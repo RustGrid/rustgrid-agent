@@ -16,6 +16,13 @@ Semantic Versioning.
   `trace status` shows the failure. A checkout made before a pull request is
   opened is reported the same way.
 
+### Dependencies
+
+- Update `anyhow` to 1.0.105, `clap` to 4.6.10, `ctrlc` to 3.5.3, `regex` to
+  1.13.2, `sha2` to 0.11.2, `uuid` to 1.29.3, and `zeroize` to 1.9.2.
+- Update `anchore/scan-action` to 7.4.3, `anchore/sbom-action` to 0.24.4, and
+  `EmbarkStudios/cargo-deny-action` to 2.1.4, each pinned to its commit.
+
 ## 1.14.1 - 2026-11-26
 
 ### Fixed
