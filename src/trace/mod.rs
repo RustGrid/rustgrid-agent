@@ -37,7 +37,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    api::{self, RustGridClient},
+    api::{self, InteractiveRun, RustGridClient},
     config::AppContext,
     lifecycle::StepStatus,
     telemetry::{
@@ -127,6 +127,10 @@ struct Session {
     cwd: Option<PathBuf>,
     repository: Option<String>,
     branch: Option<String>,
+    /// The branch the run records in RustGrid, as a link or flush last saw
+    /// it. A session on another branch reports it to the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reported_branch: Option<String>,
     start_sha: Option<String>,
     claude_code_version: Option<String>,
     ticket: Option<LinkedTicket>,
@@ -497,6 +501,11 @@ fn hook_in(
         session.repository = git(&cwd, &["remote", "get-url", "origin"])
             .as_deref()
             .and_then(repository_from_remote);
+    } else if let Some(cwd) = session.cwd.clone()
+        && let Some(branch) = git(&cwd, &["rev-parse", "--abbrev-ref", "HEAD"])
+    {
+        // A checkout during the session reaches the run with the next flush.
+        session.branch = Some(branch);
     }
     // A session that was ended (by the "new conversation" button heuristic,
     // or a resumed conversation) and is used again picks its run back up.
@@ -607,6 +616,7 @@ impl Session {
             self.generation += 1;
         }
         self.link_problem = None;
+        self.reported_branch = None;
         self.execution_reported = false;
         self.ended = false;
         self.finalized = false;
@@ -763,7 +773,8 @@ fn link(config_path: &Path, session: &mut Session, key: &str) -> Result<Linked, 
                 .and_then(|dir| {
                     architecture::prepare(&dir, &started.run.id, started.architecture.as_ref())
                 });
-            session.run_id = Some(started.run.id);
+            session.run_id = Some(started.run.id.clone());
+            session.reported_branch = recorded_branch(&started.run);
             session.ticket = Some(LinkedTicket {
                 key: started.ticket.key.clone(),
                 id: Some(started.ticket.id),
@@ -776,16 +787,13 @@ fn link(config_path: &Path, session: &mut Session, key: &str) -> Result<Linked, 
             session.execution_reported = false;
             session.ended = false;
             session.finalized = false;
-            let branch_note = session
-                .cwd
-                .clone()
-                .map(|cwd| switch_to_ticket_branch(&cwd, &ticket_key, &started.ticket.title))
-                .and_then(|switch| {
-                    if let BranchSwitch::Switched { to, .. } = &switch {
-                        session.branch = Some(to.clone());
-                    }
-                    switch.note()
-                });
+            let branch_note = move_to_ticket_branch(
+                &client,
+                session,
+                &started.run,
+                &ticket_key,
+                &started.ticket.title,
+            );
             let linked = format!(
                 "RustGrid linked this Claude Code session to ticket {} ({}). From now on the session is traced on that ticket.",
                 started.ticket.key, started.ticket.title
@@ -835,6 +843,105 @@ fn link(config_path: &Path, session: &mut Session, key: &str) -> Result<Linked, 
         )),
         Err(error) => Err(format!("Could not link {key}: {error}")),
     }
+}
+
+/// Puts the session on the ticket's branch, then has the run record that
+/// branch: RustGrid merges a run's pull request only from the branch the run
+/// records, and the run was started on the branch the session was on. A failed
+/// update leaves the link standing; the flush retries it. Returns what Claude
+/// should tell the person about the branch.
+fn move_to_ticket_branch(
+    client: &RustGridClient,
+    session: &mut Session,
+    run: &InteractiveRun,
+    key: &str,
+    title: &str,
+) -> Option<String> {
+    let switch = session
+        .cwd
+        .clone()
+        .map(|cwd| switch_to_ticket_branch(&cwd, key, title))?;
+    if let BranchSwitch::Switched { to, .. } = &switch {
+        session.branch = Some(to.clone());
+    }
+    if let Err(error) = report_branch(client, session, run, true) {
+        eprintln!("[warning] {error:#}; RustGrid retries it with the next prompt");
+    }
+    switch.note()
+}
+
+/// The branch the session works on; none on a detached HEAD.
+fn working_branch(session: &Session) -> Option<&str> {
+    session.branch.as_deref().filter(|branch| *branch != "HEAD")
+}
+
+/// The branch the run's metadata records.
+fn recorded_branch(run: &InteractiveRun) -> Option<String> {
+    run.metadata
+        .get("branch")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+/// Whether the run may record another branch than the session works on. Once
+/// the run opened a pull request, its branch is the pull request's and stays.
+fn branch_unreported(session: &Session) -> bool {
+    session.run_id.is_some()
+        && !session.ended
+        && !session.finalized
+        && session.pull_requests.is_empty()
+        && working_branch(session)
+            .is_some_and(|branch| session.reported_branch.as_deref() != Some(branch))
+}
+
+/// Has `run`, as RustGrid just returned it, record the session's branch and
+/// head. Sends nothing when the run already records the branch. On success
+/// the branch is remembered as reported.
+fn report_branch(
+    client: &RustGridClient,
+    session: &mut Session,
+    run: &InteractiveRun,
+    quick: bool,
+) -> Result<()> {
+    let Some(branch) = working_branch(session).map(str::to_owned) else {
+        return Ok(());
+    };
+    if recorded_branch(run).as_deref() != Some(branch.as_str()) {
+        let (Value::Object(_), Some(row_version)) = (&run.metadata, run.row_version) else {
+            bail!(
+                "RustGrid did not return run {}'s metadata to record branch {branch} in",
+                run.id
+            );
+        };
+        let mut metadata = run.metadata.clone();
+        metadata["branch"] = json!(branch);
+        if let Some(head) = session
+            .cwd
+            .as_deref()
+            .and_then(|cwd| git(cwd, &["rev-parse", "HEAD"]))
+        {
+            metadata["head_sha"] = json!(head);
+        }
+        client
+            .update_interactive_run_branch(&run.id, row_version, metadata, quick)
+            .with_context(|| format!("could not record branch {branch} on run {}", run.id))?;
+    }
+    session.reported_branch = Some(branch);
+    Ok(())
+}
+
+/// Reports the session's branch to its run, read fresh from RustGrid so the
+/// update starts from its current metadata and row version.
+fn sync_branch(client: &RustGridClient, dir: &Path, session: &mut Session) -> Result<()> {
+    let Some(key) = session.ticket.as_ref().map(|ticket| ticket.key.clone()) else {
+        return Ok(());
+    };
+    let started = client.start_interactive_run(start_body(session, &key), false)?;
+    if session.run_id.as_deref() != Some(started.run.id.as_str()) {
+        return Ok(());
+    }
+    report_branch(client, session, &started.run, false)?;
+    save_merged(dir, session)
 }
 
 /// What linking a ticket did to the repository's working branch.
@@ -1072,6 +1179,7 @@ fn flush_pass(client: &RustGridClient, dir: &Path, session_id: &str) -> Result<(
     {
         match client.start_interactive_run(start_body(&session, &ticket.key), false) {
             Ok(started) => {
+                session.reported_branch = recorded_branch(&started.run);
                 session.run_id = Some(started.run.id);
                 session.ticket = Some(LinkedTicket {
                     key: started.ticket.key,
@@ -1099,6 +1207,11 @@ fn flush_pass(client: &RustGridClient, dir: &Path, session_id: &str) -> Result<(
         return Ok(());
     }
     let ticket_id = session.ticket.as_ref().and_then(|ticket| ticket.id.clone());
+    // A branch RustGrid has not recorded is retried on every flush. Its
+    // failure does not hold up the transcript; it is reported after it.
+    let branch_problem = branch_unreported(&session)
+        .then(|| sync_branch(client, dir, &mut session).err())
+        .flatten();
 
     if !session.execution_reported {
         report_execution(client, &mut session, &run_id, ExecutionStatus::Running)?;
@@ -1214,7 +1327,7 @@ fn flush_pass(client: &RustGridClient, dir: &Path, session_id: &str) -> Result<(
         session.finalized = true;
         save_merged(dir, &session)?;
     }
-    Ok(())
+    branch_problem.map_or(Ok(()), Err)
 }
 
 /// Ends the session because a turn opened a pull request, unless a hook
@@ -1300,6 +1413,7 @@ fn save_merged(dir: &Path, flushed: &Session) -> Result<()> {
         current.finalized = flushed.finalized;
         current.pull_requests_ended = flushed.pull_requests_ended;
         current.telemetry_refused_run = flushed.telemetry_refused_run.clone();
+        current.reported_branch = flushed.reported_branch.clone();
     }
     current.previous_run = match current.previous_run.take() {
         // A hook retired the run this flush was reporting to: the flush has
@@ -1993,6 +2107,30 @@ mod tests {
 
     /// Answers every request with `200 {}` and records `METHOD path`.
     fn fake_rustgrid() -> (String, std::sync::mpsc::Receiver<String>) {
+        serve(|_| (200, "{}".into()), |request| request.line)
+    }
+
+    /// A request the scripted RustGrid received.
+    struct Received {
+        /// `METHOD path`.
+        line: String,
+        if_match: Option<String>,
+        body: Value,
+    }
+
+    /// Answers each request with what `respond` returns for it, and records it.
+    fn scripted_rustgrid(
+        respond: impl Fn(&Received) -> (u16, String) + Send + 'static,
+    ) -> (String, std::sync::mpsc::Receiver<Received>) {
+        serve(respond, |request| request)
+    }
+
+    /// Records each request as `record` makes it before answering, so a
+    /// request is in the channel once its client has the answer.
+    fn serve<T: Send + 'static>(
+        respond: impl Fn(&Received) -> (u16, String) + Send + 'static,
+        record: impl Fn(Received) -> T + Send + 'static,
+    ) -> (String, std::sync::mpsc::Receiver<T>) {
         use std::io::{BufRead, BufReader};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -2004,32 +2142,268 @@ mod tests {
                 let mut request_line = String::new();
                 reader.read_line(&mut request_line).unwrap();
                 let mut length = 0usize;
+                let mut if_match = None;
                 loop {
                     let mut header = String::new();
                     reader.read_line(&mut header).unwrap();
                     if header.trim().is_empty() {
                         break;
                     }
-                    if let Some((name, value)) = header.split_once(':')
-                        && name.eq_ignore_ascii_case("content-length")
-                    {
-                        length = value.trim().parse().unwrap();
+                    if let Some((name, value)) = header.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap();
+                        } else if name.eq_ignore_ascii_case("if-match") {
+                            if_match = Some(value.trim().to_owned());
+                        }
                     }
                 }
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
                 let mut parts = request_line.split_whitespace();
-                let _ = sender.send(format!(
-                    "{} {}",
-                    parts.next().unwrap_or_default(),
-                    parts.next().unwrap_or_default()
-                ));
+                let received = Received {
+                    line: format!(
+                        "{} {}",
+                        parts.next().unwrap_or_default(),
+                        parts.next().unwrap_or_default()
+                    ),
+                    if_match,
+                    body: serde_json::from_slice(&body).unwrap_or(Value::Null),
+                };
+                let (status, text) = respond(&received);
+                let _ = sender.send(record(received));
                 let _ = stream.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    format!(
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                        text.len()
+                    )
+                    .as_bytes(),
                 );
             }
         });
         (url, receiver)
+    }
+
+    /// The run as RustGrid returns it, recording `branch`.
+    fn run_on(branch: &str, row_version: i64) -> Value {
+        json!({
+            "id": "run-1",
+            "status": "running",
+            "metadata": {
+                "dispatch": "interactive",
+                "claude_session_id": "s-1",
+                "model": "claude-opus-5-5",
+                "branch": branch,
+                "head_sha": "14ccf21",
+            },
+            "row_version": row_version,
+        })
+    }
+
+    fn interactive_run(value: Value) -> InteractiveRun {
+        serde_json::from_value(value).unwrap()
+    }
+
+    /// A session linked to ADD-493's run in `repo`, as `link` leaves it.
+    fn session_in(repo: &Path, reported: &str) -> Session {
+        Session {
+            session_id: "s-1".into(),
+            cwd: Some(repo.to_path_buf()),
+            branch: git(repo, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            start_sha: git(repo, &["rev-parse", "HEAD"]),
+            reported_branch: Some(reported.into()),
+            ticket: Some(LinkedTicket {
+                key: "ADD-493".into(),
+                id: Some("ticket-1".into()),
+                title: Some("Human review sign-off".into()),
+                unconfirmed: false,
+            }),
+            run_id: Some("run-1".into()),
+            execution_reported: true,
+            ..Session::default()
+        }
+    }
+
+    const TICKET_BRANCH: &str = "agent/add-493-human-review-sign-off";
+
+    #[test]
+    fn linking_from_another_tickets_branch_records_the_ticket_branch() {
+        let repo = repo_on("rustgrid/add-499-run-sessions");
+        let (url, requests) = scripted_rustgrid(|_| (200, "{}".into()));
+        let client = RustGridClient::for_tests(&url);
+        let run = interactive_run(run_on("rustgrid/add-499-run-sessions", 3));
+        let mut session = session_in(repo.path(), "rustgrid/add-499-run-sessions");
+
+        let note = move_to_ticket_branch(
+            &client,
+            &mut session,
+            &run,
+            "ADD-493",
+            "Human review sign-off",
+        );
+        assert!(note.is_some_and(|note| note.contains(TICKET_BRANCH)));
+
+        // The update is sent after the switch, so it carries the new branch.
+        let requests: Vec<Received> = requests.try_iter().collect();
+        assert_eq!(requests.len(), 1);
+        let update = &requests[0];
+        assert_eq!(update.line, "PATCH /agent-runs/run-1");
+        assert_eq!(update.if_match.as_deref(), Some("\"agent-runs:run-1:3\""));
+        let metadata = &update.body["metadata"];
+        assert_eq!(metadata["branch"], TICKET_BRANCH);
+        assert_eq!(
+            metadata["head_sha"].as_str(),
+            git(repo.path(), &["rev-parse", "HEAD"]).as_deref()
+        );
+        // The rest of the run's metadata is kept: RustGrid replaces it.
+        assert_eq!(metadata["model"], "claude-opus-5-5");
+        assert_eq!(metadata["dispatch"], "interactive");
+        assert_eq!(session.reported_branch.as_deref(), Some(TICKET_BRANCH));
+        assert!(!branch_unreported(&session));
+    }
+
+    #[test]
+    fn linking_on_the_tickets_branch_sends_no_update() {
+        let repo = repo_on(TICKET_BRANCH);
+        let (url, requests) = scripted_rustgrid(|_| (200, "{}".into()));
+        let client = RustGridClient::for_tests(&url);
+        let run = interactive_run(run_on(TICKET_BRANCH, 1));
+        let mut session = session_in(repo.path(), TICKET_BRANCH);
+
+        let note = move_to_ticket_branch(
+            &client,
+            &mut session,
+            &run,
+            "ADD-493",
+            "Human review sign-off",
+        );
+        assert!(note.is_none());
+        assert_eq!(requests.try_iter().count(), 0);
+        assert_eq!(session.reported_branch.as_deref(), Some(TICKET_BRANCH));
+        assert!(!branch_unreported(&session));
+    }
+
+    #[test]
+    fn a_failed_branch_update_is_retried_by_the_flush() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_path_buf();
+        let repo = repo_on("rustgrid/add-499-run-sessions");
+        // The first two updates are refused, as for a stale row version.
+        let updates = std::sync::atomic::AtomicUsize::new(0);
+        let (url, requests) = scripted_rustgrid(move |request| {
+            if request.line == "POST /agent-runs/interactive" {
+                let started = json!({
+                    "run": run_on("rustgrid/add-499-run-sessions", 7),
+                    "ticket": {"id": "ticket-1", "key": "ADD-493", "title": "Human review sign-off"},
+                    "created": false,
+                });
+                return (200, started.to_string());
+            }
+            if request.line == "PATCH /agent-runs/run-1"
+                && updates.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2
+            {
+                return (409, r#"{"code":"conflict"}"#.into());
+            }
+            (200, "{}".into())
+        });
+        let client = RustGridClient::for_tests(&url);
+        let run = interactive_run(run_on("rustgrid/add-499-run-sessions", 3));
+        let mut session = session_in(repo.path(), "rustgrid/add-499-run-sessions");
+
+        // The link stands, and the run is still on the old branch.
+        let note = move_to_ticket_branch(
+            &client,
+            &mut session,
+            &run,
+            "ADD-493",
+            "Human review sign-off",
+        );
+        assert!(note.is_some());
+        assert_eq!(
+            session.reported_branch.as_deref(),
+            Some("rustgrid/add-499-run-sessions")
+        );
+        assert!(branch_unreported(&session));
+        session.save(&dir).unwrap();
+        let lines = |requests: &std::sync::mpsc::Receiver<Received>| {
+            requests.try_iter().map(|r| r.line).collect::<Vec<_>>()
+        };
+        assert_eq!(lines(&requests), ["PATCH /agent-runs/run-1"]);
+
+        // The next flush retries from the run's current row version. Failing
+        // again, it says so for `trace status`.
+        let error = flush_pass(&client, &dir, "s-1").unwrap_err();
+        assert!(format!("{error:#}").contains(TICKET_BRANCH), "{error:#}");
+        assert_eq!(
+            lines(&requests),
+            ["POST /agent-runs/interactive", "PATCH /agent-runs/run-1"]
+        );
+        assert!(branch_unreported(&Session::load(&dir, "s-1").unwrap()));
+
+        flush_pass(&client, &dir, "s-1").unwrap();
+        let retried: Vec<Received> = requests.try_iter().collect();
+        assert_eq!(retried[1].line, "PATCH /agent-runs/run-1");
+        assert_eq!(
+            retried[1].if_match.as_deref(),
+            Some("\"agent-runs:run-1:7\"")
+        );
+        assert_eq!(retried[1].body["metadata"]["branch"], TICKET_BRANCH);
+        let saved = Session::load(&dir, "s-1").unwrap();
+        assert_eq!(saved.reported_branch.as_deref(), Some(TICKET_BRANCH));
+
+        // Once recorded, flushes send nothing more about the branch.
+        flush_pass(&client, &dir, "s-1").unwrap();
+        assert!(lines(&requests).is_empty());
+    }
+
+    #[test]
+    fn a_checkout_before_a_pull_request_is_reported_on_the_next_hook() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("trace");
+        fs::create_dir_all(&dir).unwrap();
+        let config = root.path().join("config.json");
+        fs::write(
+            &config,
+            r#"{"worker_id":"9b0f4c4e-8f43-4a07-9a3e-3d2b0c3e1f10"}"#,
+        )
+        .unwrap();
+        let repo = repo_on(TICKET_BRANCH);
+        let (url, requests) = scripted_rustgrid(|request| {
+            if request.line == "POST /agent-runs/interactive" {
+                let started = json!({
+                    "run": run_on(TICKET_BRANCH, 4),
+                    "ticket": {"id": "ticket-1", "key": "ADD-493", "title": "Human review sign-off"},
+                    "created": false,
+                });
+                return (200, started.to_string());
+            }
+            (200, "{}".into())
+        });
+        let client = RustGridClient::for_tests(&url);
+        session_in(repo.path(), TICKET_BRANCH).save(&dir).unwrap();
+
+        git_status(
+            repo.path(),
+            &["switch", "--quiet", "--create", "add-493-retry"],
+        )
+        .unwrap();
+        prompt(&dir, &config, repo.path(), "go on");
+        flush_pass(&client, &dir, "s-1").unwrap();
+        let sent: Vec<Received> = requests.try_iter().collect();
+        assert_eq!(sent[1].line, "PATCH /agent-runs/run-1");
+        assert_eq!(sent[1].body["metadata"]["branch"], "add-493-retry");
+
+        // After a pull request, the run keeps the pull request's branch.
+        let mut session = Session::load(&dir, "s-1").unwrap();
+        session.pull_requests = vec!["https://github.com/RustGrid/x/pull/57".into()];
+        session.save(&dir).unwrap();
+        git_status(repo.path(), &["switch", "--quiet", "--create", "other"]).unwrap();
+        prompt(&dir, &config, repo.path(), "and again");
+        flush_pass(&client, &dir, "s-1").unwrap();
+        assert!(
+            requests
+                .try_iter()
+                .all(|request| request.line != "PATCH /agent-runs/run-1")
+        );
     }
 
     const USER_LINE: &str = r#"{"type":"user","uuid":"u1","timestamp":"2026-11-14T10:00:00Z","origin":{"kind":"human"},"message":{"role":"user","content":[{"type":"text","text":"Redesign the dialog"}]}}"#;
