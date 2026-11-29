@@ -373,6 +373,12 @@ struct TicketAttachmentList {
 pub struct InteractiveRun {
     pub id: String,
     pub status: String,
+    /// The run's metadata, which holds the branch and head it reported. A
+    /// metadata update replaces it, so updates start from this copy.
+    #[serde(default)]
+    pub metadata: Value,
+    #[serde(default)]
+    pub row_version: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1056,6 +1062,40 @@ impl RustGridClient {
             },
         )?;
         Ok(serde_json::from_value(value)?)
+    }
+
+    /// Records the branch an IDE session's run works on, so RustGrid can merge
+    /// the pull request it opens from that branch. RustGrid replaces the run's
+    /// metadata (keeping its control keys), so `metadata` is the run's current
+    /// metadata with `branch` and `head_sha` changed.
+    pub fn update_interactive_run_branch(
+        &self,
+        run_id: &str,
+        row_version: i64,
+        metadata: Value,
+        quick: bool,
+    ) -> Result<()> {
+        let branch = metadata
+            .get("branch")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let idempotency = format!(
+            "interactive-branch-{run_id}-{row_version}-{}",
+            crate::telemetry::stable_uuid(branch)
+        );
+        self.send_value_with_policy(
+            Method::PATCH,
+            &format!("{RUNS}/{run_id}"),
+            Some(json!({ "metadata": metadata })),
+            Some(&idempotency),
+            Some(&format!("\"agent-runs:{run_id}:{row_version}\"")),
+            if quick {
+                QUICK_RETRY_POLICY
+            } else {
+                STANDARD_RETRY_POLICY
+            },
+        )?;
+        Ok(())
     }
 
     /// Ends an IDE session's run; RustGrid posts the summary comment.
