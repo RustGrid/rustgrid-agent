@@ -52,6 +52,9 @@ pub struct StreamingCommand<'a> {
     /// They are applied after the allowlist and never read from the host.
     pub extra_environment: &'a [(String, String)],
     pub limits: Option<ChildLimits>,
+    /// Called whenever the command has printed nothing for a moment, so a
+    /// caller can pick up work that arrives outside its output.
+    pub on_quiet: Option<&'a dyn Fn()>,
 }
 
 #[derive(Debug)]
@@ -443,6 +446,7 @@ where
             environment_allowlist: None,
             extra_environment: &[],
             limits: None,
+            on_quiet: None,
         },
         on_line,
     )
@@ -464,6 +468,7 @@ where
         environment_allowlist,
         extra_environment,
         limits,
+        on_quiet,
     } = execution;
     if args.is_empty() {
         bail!("command cannot be empty");
@@ -569,6 +574,9 @@ where
                 return Err(CommandFailure::OutputLimit { detail: error }.into());
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(on_quiet) = on_quiet {
+                    on_quiet();
+                }
                 if child
                     .try_wait()
                     .context("failed while checking command")?
@@ -1051,6 +1059,7 @@ mod tests {
                 environment_allowlist: None,
                 extra_environment: &[],
                 limits: None,
+                on_quiet: None,
             },
             |_| Ok(()),
         )
@@ -1063,6 +1072,52 @@ mod tests {
             Some(CommandFailure::IdleTimedOut { .. })
         ));
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn streaming_commands_call_back_while_the_command_prints_nothing() {
+        let running = AtomicBool::new(true);
+        let args = [
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "printf 'started\\n'; sleep 1; printf 'done\\n'".to_owned(),
+        ];
+        let quiet_calls = std::cell::Cell::new(0u32);
+        let lines = std::cell::RefCell::new(Vec::new());
+        let on_quiet = || quiet_calls.set(quiet_calls.get() + 1);
+        let status = streaming_args(
+            StreamingCommand {
+                args: &args,
+                cwd: Path::new("."),
+                stdin_text: None,
+                running: &running,
+                timeout: Duration::from_secs(10),
+                idle_timeout: None,
+                output_is_activity: None,
+                max_output_bytes: 1024 * 1024,
+                environment_allowlist: None,
+                extra_environment: &[],
+                limits: None,
+                on_quiet: Some(&on_quiet),
+            },
+            |line| {
+                // Each quiet callback came between the two lines.
+                lines
+                    .borrow_mut()
+                    .push((line.to_owned(), quiet_calls.get()));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(status.success());
+        let lines = lines.into_inner();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], ("started".to_owned(), 0));
+        assert!(
+            lines[1].1 >= 2,
+            "the silent second should be reported as quiet: {lines:?}"
+        );
     }
 
     #[test]
