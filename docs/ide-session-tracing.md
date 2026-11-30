@@ -31,7 +31,7 @@ Restart Claude Code afterwards.
 | Command | What it does |
 |---|---|
 | `rustgrid-agent trace status` | Shows whether sessions are traced, where the hooks are, whether RustGrid answers, which ticket the current branch names, and the last traced session. |
-| `rustgrid-agent trace check` | Checks the ticket linked in this folder for architect decisions and ticket changes now, updates `architecture.md` and `ticket.md`, and prints what changed. `--session <id>` picks another session. |
+| `rustgrid-agent trace check` | Checks the ticket linked in this folder for architect decisions, ticket changes and comments now, updates `architecture.md` and `ticket.md`, and prints what changed. `--session <id>` picks another session. |
 | `rustgrid-agent trace install --user` | Writes the hooks into your own `~/.claude/settings.json` instead, without sudo. Good for trying it out, but you can remove them. |
 | `rustgrid-agent trace uninstall` | Removes exactly what `install` added. |
 
@@ -159,7 +159,12 @@ Claude Code runs `rustgrid-agent trace hook <event>` for `SessionStart`,
     escalations, a new escalation was raised, or the ticket's title, status or
     description changed, it rewrites `architecture.md` and `ticket.md` and
     Claude tells you in plain terms, for example "Architect approved
-    protected-1,3,4,5,6 for RUSTGRID-33: Add it to core." A new contract
+    protected-1,3,4,5,6 for RUSTGRID-33: Add it to core." A comment written
+    or edited on the ticket after the link reaches Claude as steering for the
+    work, quoted up to 2,000 characters. Claude tells you about it and takes
+    it into account, but your prompts come first: when a comment conflicts
+    with what you asked, Claude asks you which to follow. Comments from
+    before the link are the ticket's history and are not repeated. A new contract
     version is announced but not loaded: the session stays on the version it
     was linked under until a new conversation links again. If RustGrid can't
     be reached, the session carries on with the copy it already has and

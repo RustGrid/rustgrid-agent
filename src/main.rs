@@ -163,7 +163,7 @@ enum TraceCommand {
     },
     /// Show whether Claude Code sessions on this computer are traced.
     Status,
-    /// Check the linked ticket for architect decisions and ticket changes now.
+    /// Check the linked ticket for architect decisions, ticket changes and comments now.
     ///
     /// Runs the check every prompt runs: updates the ticket's
     /// `architecture.md` and `ticket.md` and prints what changed. Claude

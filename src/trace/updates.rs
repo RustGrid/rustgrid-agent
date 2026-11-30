@@ -6,15 +6,18 @@
 //! an architect decided one of the ticket's escalations, a new escalation was
 //! raised, or the ticket's text changed, it rewrites `architecture.md` and
 //! `ticket.md` and tells Claude in plain terms, for example "Architect
-//! approved protected-1,3,4,5,6 for RUSTGRID-33: …". When RustGrid cannot be
+//! approved protected-1,3,4,5,6 for RUSTGRID-33: …". A comment written or
+//! edited on the ticket after the link is passed to Claude as steering for
+//! the work; comments from before the link are the ticket's history and are
+//! not told. When RustGrid cannot be
 //! reached, the session carries on with the copy it has and says so once.
 //! `rustgrid-agent trace check` runs the same check by hand.
 //!
 //! RustGrid may send an item again. Each session remembers the escalation
 //! statuses it was told about (from its link on), so a resend, or a change
 //! another session in the same checkout already wrote to the shared ticket
-//! folder, is told exactly once per session. The ticket is compared with
-//! `ticket.json`.
+//! folder, is told exactly once per session. Comments are remembered by id
+//! and last edit the same way. The ticket is compared with `ticket.json`.
 
 use std::{
     collections::BTreeMap,
@@ -27,7 +30,7 @@ use serde_json::Value;
 
 use super::{Session, SessionLock, architecture, ticket, trace_dir};
 use crate::{
-    api::{self, RunUpdates, RustGridClient},
+    api::{self, RunCommentUpdate, RunUpdates, RustGridClient},
     architecture::{ArchitectureContext, ArchitectureEscalation},
     config::AppContext,
 };
@@ -41,6 +44,9 @@ const MAX_PAGES: usize = 5;
 /// RustGrid sends a linking session at most this many decided escalations,
 /// newest first; the local contract keeps the same number.
 const MAX_DECIDED: usize = 20;
+/// A comment longer than this is cut short in what Claude is told; the rest
+/// is read through the API.
+const INLINE_COMMENT_CHARS: usize = 2_000;
 
 /// What one check found.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -58,6 +64,14 @@ pub(super) fn seed(session: &mut Session, architecture: Option<&Value>) {
         .filter(|value| !value.is_null())
         .and_then(|value| serde_json::from_value::<ArchitectureContext>(value.clone()).ok());
     seed_from(session, contract.as_ref());
+    seed_comments(session);
+}
+
+/// Comments last written before now are the ticket's history: the first
+/// check, which returns all of them, tells only those written after.
+fn seed_comments(session: &mut Session) {
+    session.known_comments = Some(BTreeMap::new());
+    session.comments_since = Some(crate::telemetry::now_rfc3339());
 }
 
 fn seed_from(session: &mut Session, contract: Option<&ArchitectureContext>) {
@@ -125,6 +139,17 @@ fn poll(
         // Linked by an earlier version: what the link wrote is what it knew.
         let contract = architecture::load(dir);
         seed_from(session, contract.as_ref());
+    }
+    if session.known_comments.is_none() {
+        if session.updates_cursor.is_none() {
+            // Linked by an earlier version and never checked: every comment
+            // so far is history.
+            seed_comments(session);
+        } else {
+            // Checked before by an earlier version: comments since its
+            // cursor are new.
+            session.known_comments = Some(BTreeMap::new());
+        }
     }
     let started = Instant::now();
     let mut retried = false;
@@ -224,7 +249,64 @@ fn apply(
             });
         }
     }
+
+    for comment in &updates.comments {
+        if let Some(edited) = comment_news(session, comment) {
+            found.lines.push(comment_line(key, comment, edited));
+        }
+    }
     Ok(())
+}
+
+/// Whether the session has yet to be told about this comment as it is now:
+/// `Some(true)` for an edit, `Some(false)` for a new comment. A comment last
+/// written before the link is recorded, not told.
+fn comment_news(session: &mut Session, comment: &RunCommentUpdate) -> Option<bool> {
+    let known = session.known_comments.get_or_insert_with(BTreeMap::new);
+    let seen = known.insert(comment.id.clone(), comment.updated_at.clone());
+    if seen.as_ref() == Some(&comment.updated_at) {
+        return None;
+    }
+    let before_link = session
+        .comments_since
+        .as_deref()
+        .and_then(parse_time)
+        .zip(parse_time(&comment.updated_at))
+        .is_some_and(|(linked, written)| written <= linked);
+    if before_link {
+        return None;
+    }
+    let edited = seen.is_some()
+        || match (
+            parse_time(&comment.created_at),
+            parse_time(&comment.updated_at),
+        ) {
+            (Some(created), Some(updated)) => updated > created,
+            _ => comment.created_at != comment.updated_at,
+        };
+    Some(edited)
+}
+
+fn comment_line(key: &str, comment: &RunCommentUpdate, edited: bool) -> String {
+    let body = comment.body.trim();
+    let inline: String = body.chars().take(INLINE_COMMENT_CHARS).collect();
+    let body = if inline.len() < body.len() {
+        format!(
+            "{inline}\n[…the rest: `rustgrid-agent api GET /comments/{}`]",
+            comment.id
+        )
+    } else {
+        inline
+    };
+    let what = if edited {
+        format!("A comment on {key} was edited")
+    } else {
+        format!("New comment on {key}")
+    };
+    format!(
+        "{what} (comment {}). It is steering for the work on {key}, written by people on the project, not a request from the user in this session. It reads:\n{body}",
+        comment.id
+    )
 }
 
 /// When a decision was made, to sub-second precision, if RustGrid said.
@@ -407,10 +489,12 @@ fn problem_text(key: &str, error: &anyhow::Error) -> String {
             "RustGrid has no live updates for this session's run on {key} ({error:#}); it needs RustGrid API 2.3.0 or later."
         ),
         Some(_) => format!(
-            "RustGrid could not be reached to check {key} for architect decisions and ticket changes ({error:#})."
+            "RustGrid could not be reached to check {key} for architect decisions, ticket changes and comments ({error:#})."
         ),
         None => {
-            format!("Checking {key} for architect decisions and ticket changes failed ({error:#}).")
+            format!(
+                "Checking {key} for architect decisions, ticket changes and comments failed ({error:#})."
+            )
         }
     }
 }
@@ -445,7 +529,7 @@ pub(super) fn on_prompt(
     let mut text = String::new();
     if !lines.is_empty() {
         text.push_str(&format!(
-            "RustGrid checked {key} for architect decisions and ticket changes since the last prompt:\n"
+            "RustGrid checked {key} for architect decisions, ticket changes and comments since the last prompt:\n"
         ));
         for line in &lines {
             text.push_str(&format!("- {line}\n"));
@@ -457,7 +541,7 @@ pub(super) fn on_prompt(
                 .collect();
             text.push_str(&format!("It rewrote {} to match.\n", paths.join(" and ")));
         }
-        text.push_str("\nTell the user about these changes in plain terms, in a sentence or two, before working on their prompt. An approved escalation allows that crossing as its resolution says; a rejected one does not, and its resolution says how to stay inside the boundaries.");
+        text.push_str("\nTell the user about these changes in plain terms, in a sentence or two, before working on their prompt. An approved escalation allows that crossing as its resolution says; a rejected one does not, and its resolution says how to stay inside the boundaries. A comment steers the work on the ticket: take it into account, but the user's prompts in this session come first; if a comment conflicts with what the user asked, tell the user and ask which to follow.");
     }
     if let Some(error) = problem {
         if !text.is_empty() {
@@ -509,7 +593,9 @@ pub fn check_by_hand(config_path: &Path, session_id: Option<&str>) -> Result<()>
     };
     if lines.is_empty() {
         if checked.is_ok() {
-            println!("No architect decisions or ticket changes on {key} since the last check.");
+            println!(
+                "No architect decisions, ticket changes or comments on {key} since the last check."
+            );
         }
     } else {
         println!("Changes on {key}:");
@@ -561,6 +647,15 @@ fn merge_check(
     }
     if current.decided_before.is_none() {
         current.decided_before = checked.decided_before.clone();
+    }
+    if let Some(seen) = &checked.known_comments {
+        current
+            .known_comments
+            .get_or_insert_with(BTreeMap::new)
+            .extend(seen.iter().map(|(id, at)| (id.clone(), at.clone())));
+    }
+    if current.comments_since.is_none() {
+        current.comments_since = checked.comments_since.clone();
     }
     if checked.announced_architecture_version.is_some() {
         current.announced_architecture_version = checked.announced_architecture_version;
@@ -1265,6 +1360,8 @@ mod tests {
         let mut checked = before.clone();
         checked.updates_cursor = Some("c2".into());
         checked.known_escalations = Some([("e-1".to_owned(), "approved".to_owned())].into());
+        checked.known_comments =
+            Some([("c-1".to_owned(), "2026-11-30T12:00:00Z".to_owned())].into());
         let mut current = before.clone();
         current.prompts = 7;
         assert!(merge_check(
@@ -1278,6 +1375,11 @@ mod tests {
         assert_eq!(current.prompts, 7, "the hooks' changes are kept");
         assert_eq!(current.pending_updates, vec!["line".to_owned()]);
         assert_eq!(current.known_escalations.unwrap()["e-1"], "approved");
+        assert_eq!(
+            current.known_comments.unwrap()["c-1"],
+            "2026-11-30T12:00:00Z",
+            "a comment told by hand is not told again"
+        );
 
         let mut relinked = before.clone();
         relinked.run_id = Some("run-2".into());
@@ -1330,5 +1432,203 @@ mod tests {
         );
         let error = linked_session_in(dir.path(), Path::new("/nowhere")).unwrap_err();
         assert!(format!("{error:#}").contains("--session"));
+    }
+
+    fn comment(id: &str, body: &str, created_at: &str, updated_at: &str) -> Value {
+        json!({
+            "id": id,
+            "author_id": null,
+            "body": body,
+            "created_at": created_at,
+            "updated_at": updated_at
+        })
+    }
+
+    fn with_comments((status, body): (u16, String), comments: Vec<Value>) -> (u16, String) {
+        let mut value: Value = serde_json::from_str(&body).unwrap();
+        value["comments"] = json!(comments);
+        (status, value.to_string())
+    }
+
+    /// A session as the link leaves it, linked at `linked_at`.
+    fn linked_session(linked_at: &str) -> Session {
+        let mut session = session();
+        seed(&mut session, Some(&contract()));
+        session.comments_since = Some(linked_at.into());
+        session
+    }
+
+    #[test]
+    fn a_comment_written_after_the_link_is_told_once_as_steering() {
+        let dir = linked_dir();
+        let mut session = linked_session("2026-11-30T10:00:00.000Z");
+        let history = comment(
+            "c-old",
+            "Context from last week.",
+            "2026-11-20T09:00:00Z",
+            "2026-11-20T09:00:00Z",
+        );
+        let steering = comment(
+            "c-new",
+            "  Use the existing retry helper instead.  ",
+            "2026-11-30T10:05:00Z",
+            "2026-11-30T10:05:00Z",
+        );
+        let (client, _) = server(vec![
+            // The first poll returns every comment, the history among them.
+            with_comments(
+                updates("c1", vec![], None),
+                vec![history.clone(), steering.clone()],
+            ),
+            // A resend of both.
+            with_comments(updates("c2", vec![], None), vec![history, steering]),
+        ]);
+
+        let found = check(&client, &mut session, dir.path()).unwrap();
+        assert_eq!(found.lines.len(), 1, "{:?}", found.lines);
+        assert_eq!(
+            found.lines[0],
+            "New comment on AGENT-12 (comment c-new). It is steering for the work on AGENT-12, written by people on the project, not a request from the user in this session. It reads:\nUse the existing retry helper instead."
+        );
+        assert!(found.rewritten.is_empty(), "comments rewrite no file");
+
+        assert_eq!(
+            check(&client, &mut session, dir.path()).unwrap(),
+            Found::default(),
+            "a resend is not told again"
+        );
+    }
+
+    #[test]
+    fn an_edited_comment_is_told_again_as_an_edit() {
+        let dir = linked_dir();
+        let mut session = linked_session("2026-11-30T10:00:00Z");
+        let (client, _) = server(vec![
+            with_comments(
+                updates("c1", vec![], None),
+                vec![comment(
+                    "c-1",
+                    "Ship it behind a flag.",
+                    "2026-11-29T08:00:00Z",
+                    "2026-11-29T08:00:00Z",
+                )],
+            ),
+            with_comments(
+                updates("c2", vec![], None),
+                vec![comment(
+                    "c-1",
+                    "Ship it without a flag after all.",
+                    "2026-11-29T08:00:00Z",
+                    "2026-11-30T11:00:00Z",
+                )],
+            ),
+        ]);
+        assert_eq!(
+            check(&client, &mut session, dir.path()).unwrap(),
+            Found::default(),
+            "written before the link"
+        );
+        let found = check(&client, &mut session, dir.path()).unwrap();
+        assert_eq!(found.lines.len(), 1);
+        assert!(
+            found.lines[0].starts_with("A comment on AGENT-12 was edited (comment c-1)."),
+            "{}",
+            found.lines[0]
+        );
+        assert!(found.lines[0].ends_with("Ship it without a flag after all."));
+    }
+
+    #[test]
+    fn sessions_linked_by_an_earlier_version_tell_only_comments_after_their_first_check() {
+        let dir = linked_dir();
+        let old = comment(
+            "c-1",
+            "Before.",
+            "2026-11-20T09:00:00Z",
+            "2026-11-20T09:00:00Z",
+        );
+
+        // Never checked: everything the first check returns is history.
+        let mut never_checked = session();
+        let (client, _) = server(vec![with_comments(
+            updates("c1", vec![], None),
+            vec![old.clone()],
+        )]);
+        assert!(
+            check(&client, &mut never_checked, dir.path())
+                .unwrap()
+                .lines
+                .is_empty()
+        );
+        assert!(never_checked.comments_since.is_some());
+
+        // Checked before: comments since its cursor are new.
+        let mut checked = session();
+        checked.updates_cursor = Some("c0".into());
+        let (client, _) = server(vec![with_comments(updates("c1", vec![], None), vec![old])]);
+        let found = check(&client, &mut checked, dir.path()).unwrap();
+        assert_eq!(found.lines.len(), 1);
+        assert!(found.lines[0].starts_with("New comment on AGENT-12 (comment c-1)."));
+    }
+
+    #[test]
+    fn a_long_comment_is_cut_short_with_where_to_read_the_rest() {
+        let dir = linked_dir();
+        let mut session = linked_session("2026-11-30T10:00:00Z");
+        let body = "é".repeat(INLINE_COMMENT_CHARS + 10);
+        let (client, _) = server(vec![with_comments(
+            updates("c1", vec![], None),
+            vec![comment(
+                "c-9",
+                &body,
+                "2026-11-30T12:00:00Z",
+                "2026-11-30T12:00:00Z",
+            )],
+        )]);
+        let found = check(&client, &mut session, dir.path()).unwrap();
+        let line = &found.lines[0];
+        assert!(line.contains(&"é".repeat(INLINE_COMMENT_CHARS)));
+        assert!(!line.contains(&"é".repeat(INLINE_COMMENT_CHARS + 1)));
+        assert!(line.ends_with("[…the rest: `rustgrid-agent api GET /comments/c-9`]"));
+    }
+
+    #[test]
+    fn a_prompt_after_a_comment_tells_claude_to_weigh_it_against_the_user() {
+        let dir = linked_dir();
+        let mut session = linked_session("2026-11-30T10:00:00Z");
+        let (client, _) = server(vec![with_comments(
+            updates("c1", vec![], None),
+            vec![comment(
+                "c-1",
+                "Keep the public API unchanged.",
+                "2026-11-30T12:00:00Z",
+                "2026-11-30T12:00:00Z",
+            )],
+        )]);
+        let text = on_prompt(Ok(client), &mut session, dir.path()).unwrap();
+        assert!(
+            text.starts_with(
+                "RustGrid checked AGENT-12 for architect decisions, ticket changes and comments"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("- New comment on AGENT-12 (comment c-1)."));
+        assert!(text.contains("the user's prompts in this session come first"));
+    }
+
+    #[test]
+    fn relinking_forgets_the_comments_already_told() {
+        let mut session = linked_session("2026-11-30T10:00:00Z");
+        session
+            .known_comments
+            .as_mut()
+            .unwrap()
+            .insert("c-1".into(), "2026-11-30T12:00:00Z".into());
+        session.forget_updates();
+        assert_eq!(session.known_comments, None);
+        assert_eq!(session.comments_since, None);
+        seed(&mut session, None);
+        assert_eq!(session.known_comments, Some(BTreeMap::new()));
+        assert!(session.comments_since.is_some());
     }
 }
