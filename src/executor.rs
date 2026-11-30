@@ -24,6 +24,9 @@ use crate::{
 };
 
 const SANDBOX_NETWORK_ATTEMPTS: u32 = 3;
+const SANDBOX_LIST_ATTEMPTS: u32 = 3;
+const SANDBOX_LIST_RETRY_DELAY: Duration = Duration::from_secs(2);
+const SANDBOX_LIST_EXCERPT_CHARS: usize = 400;
 pub(crate) const SANDBOX_PREPARE_TIMEOUT_SECONDS: u64 = 180;
 const NPM_REGISTRY: &str = "https://registry.npmjs.org";
 // Playwright fetches browser revisions separately from its npm package. Include
@@ -211,20 +214,11 @@ impl Executor {
         let Self::DockerSandbox { command, .. } = self else {
             return Ok(0);
         };
-        let output = command::capture_with_env(
+        let value = list_sandboxes(
             command,
-            ["ls", "--json"],
             cwd,
-            std::iter::empty::<(&str, &str)>(),
+            "list Docker Sandboxes for orphan reconciliation",
         )?;
-        if !output.status.success() {
-            bail!(
-                "could not list Docker Sandboxes for orphan reconciliation: {}",
-                output.stderr.trim()
-            );
-        }
-        let value: serde_json::Value =
-            serde_json::from_str(&output.stdout).context("sbx ls --json returned invalid JSON")?;
         let mut removed = 0;
         for name in orphan_sandbox_names(&value, protected_sandbox_names) {
             let cleanup = command::capture_with_env(
@@ -767,23 +761,103 @@ fn capture_sandbox_prepare_command(
 }
 
 fn sandbox_exists(command: &str, name: &str, cwd: &Path) -> Result<bool> {
-    let output = command::capture_with_env(
-        command,
-        ["ls", "--json"],
-        cwd,
-        std::iter::empty::<(&str, &str)>(),
-    )?;
-    if !output.status.success() {
-        bail!(
-            "could not inspect retained Docker Sandboxes: {}",
-            output.stderr.trim()
-        );
-    }
-    let value: serde_json::Value =
-        serde_json::from_str(&output.stdout).context("sbx ls --json returned invalid JSON")?;
+    let value = list_sandboxes(command, cwd, "inspect retained Docker Sandboxes")?;
     Ok(sandbox_names(&value)
         .iter()
         .any(|candidate| candidate == name))
+}
+
+/// Runs `sbx ls --json`, retrying briefly. After the worker has been idle for
+/// hours the first CLI call can exit non-zero or print a notice around (or
+/// instead of) the JSON document; a retry moments later succeeds. Persistent
+/// failure is transient infrastructure, so RustGrid retries the run instead of
+/// blocking the ticket on a human.
+fn list_sandboxes(command: &str, cwd: &Path, purpose: &str) -> Result<serde_json::Value> {
+    list_sandboxes_with(purpose, SANDBOX_LIST_RETRY_DELAY, || {
+        command::capture_with_env(
+            command,
+            ["ls", "--json"],
+            cwd,
+            std::iter::empty::<(&str, &str)>(),
+        )
+    })
+}
+
+fn list_sandboxes_with(
+    purpose: &str,
+    retry_delay: Duration,
+    mut run: impl FnMut() -> Result<CommandOutput>,
+) -> Result<serde_json::Value> {
+    let mut last_failure = String::new();
+    for attempt in 1..=SANDBOX_LIST_ATTEMPTS {
+        if attempt > 1 {
+            thread::sleep(retry_delay);
+        }
+        let output = run()?;
+        if !output.status.success() {
+            last_failure = format!(
+                "sbx ls --json exited with {} (stderr: {})",
+                output.status,
+                output_excerpt(&output.stderr)
+            );
+            continue;
+        }
+        match parse_sandbox_list(&output.stdout) {
+            Some(value) => return Ok(value),
+            None => {
+                last_failure = format!(
+                    "sbx ls --json returned invalid JSON (stdout: {}; stderr: {})",
+                    output_excerpt(&output.stdout),
+                    output_excerpt(&output.stderr)
+                );
+            }
+        }
+    }
+    Err(RunFailure::InfrastructureTransient {
+        detail: format!(
+            "could not {purpose} after {SANDBOX_LIST_ATTEMPTS} attempts: {last_failure}"
+        ),
+    }
+    .into())
+}
+
+/// Accepts the whole output as JSON, or else the first JSON object or array
+/// that starts a line, so a CLI notice before or after the document is ignored.
+fn parse_sandbox_list(stdout: &str) -> Option<serde_json::Value> {
+    let is_document = |value: &serde_json::Value| value.is_object() || value.is_array();
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(stdout) {
+        return is_document(&value).then_some(value);
+    }
+    let mut line_start = 0;
+    for line in stdout.split_inclusive('\n') {
+        let indent = line.len() - line.trim_start().len();
+        let start = line_start + indent;
+        line_start += line.len();
+        if !matches!(stdout.as_bytes().get(start), Some(b'{' | b'[')) {
+            continue;
+        }
+        let mut values =
+            serde_json::Deserializer::from_str(&stdout[start..]).into_iter::<serde_json::Value>();
+        if let Some(Ok(value)) = values.next()
+            && is_document(&value)
+        {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// A short, redacted view of CLI output for diagnostics.
+fn output_excerpt(output: &str) -> String {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return "<empty>".to_owned();
+    }
+    let mut excerpt: String = trimmed.chars().take(SANDBOX_LIST_EXCERPT_CHARS).collect();
+    if trimmed.chars().count() > SANDBOX_LIST_EXCERPT_CHARS {
+        excerpt.push('…');
+    }
+    crate::error::redact_diagnostic(excerpt)
 }
 
 fn verify_sandbox_agent_version(
@@ -1149,6 +1223,75 @@ fn parse_sbx_version(output: &str) -> Option<(u64, u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    fn sbx_output(code: i32, stdout: &str, stderr: &str) -> CommandOutput {
+        CommandOutput {
+            status: ExitStatus::from_raw(code << 8),
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        }
+    }
+
+    const SANDBOX_LIST: &str = "{\n  \"sandboxes\": [\n    {\n      \"name\": \"rustgrid-af8bb5ef604d9c8615c86922f2a045a2\",\n      \"status\": \"stopped\"\n    }\n  ]\n}\n";
+
+    #[test]
+    fn parses_sandbox_lists_wrapped_in_cli_notices() {
+        let expected = serde_json::from_str::<serde_json::Value>(SANDBOX_LIST).unwrap();
+        assert_eq!(parse_sandbox_list(SANDBOX_LIST), Some(expected.clone()));
+        let noisy = format!(
+            "A new version of sbx is available [v0.38.0]\n{SANDBOX_LIST}Run `sbx login` to refresh\n"
+        );
+        assert_eq!(parse_sandbox_list(&noisy), Some(expected));
+        assert_eq!(parse_sandbox_list(""), None);
+        assert_eq!(parse_sandbox_list("daemon is starting\n"), None);
+        assert_eq!(parse_sandbox_list("\"just a string\""), None);
+        assert_eq!(
+            parse_sandbox_list("{\"sandboxes\": [ truncated"),
+            None,
+            "a truncated document must not be mistaken for an empty list"
+        );
+    }
+
+    #[test]
+    fn retries_sandbox_listing_after_an_idle_daemon_hiccup() {
+        let mut responses = vec![
+            sbx_output(0, SANDBOX_LIST, ""),
+            sbx_output(0, "", ""),
+            sbx_output(1, "", "daemon not ready"),
+        ];
+        let value =
+            list_sandboxes_with("list", Duration::ZERO, || Ok(responses.pop().unwrap())).unwrap();
+        assert!(responses.is_empty());
+        assert_eq!(
+            sandbox_names(&value),
+            ["rustgrid-af8bb5ef604d9c8615c86922f2a045a2"]
+        );
+    }
+
+    #[test]
+    fn persistent_invalid_sandbox_listing_is_transient_and_diagnosable() {
+        let mut calls = 0;
+        let error =
+            list_sandboxes_with("inspect retained Docker Sandboxes", Duration::ZERO, || {
+                calls += 1;
+                Ok(sbx_output(0, "garbage token=abc123", "warning"))
+            })
+            .unwrap_err();
+        assert_eq!(calls, SANDBOX_LIST_ATTEMPTS);
+        assert_eq!(
+            crate::run_error::classify(&error),
+            crate::run_error::RunErrorKind::Transient
+        );
+        let message = error.to_string();
+        assert!(message.contains("inspect retained Docker Sandboxes after 3 attempts"));
+        assert!(
+            message.contains("stdout: garbage token=<redacted>"),
+            "{message}"
+        );
+        assert!(message.contains("stderr: warning"), "{message}");
+        assert!(!message.contains("abc123"));
+    }
 
     #[test]
     fn host_executors_reach_worker_services_on_loopback() {
