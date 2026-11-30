@@ -832,6 +832,12 @@ fn link(config_path: &Path, session: &mut Session, key: &str) -> Result<Linked, 
                     attachments: false,
                 },
             };
+            linked.context.push_str("\n\n");
+            linked
+                .context
+                .push_str(&ticket::api_access_note(crate::personal_api::has_key(
+                    &context,
+                )));
             if let Some(note) = branch_note {
                 linked.context.push_str("\n\n");
                 linked.context.push_str(&note);

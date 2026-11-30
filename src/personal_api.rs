@@ -1,0 +1,400 @@
+//! Calls to the RustGrid API made with a person's own API key.
+//!
+//! `rustgrid-agent api-key set` stores the key in the OS keychain (or the
+//! private-file fallback), apart from the worker credential `login` stores.
+//! `rustgrid-agent api <METHOD> <PATH>` then signs requests with it in this
+//! process, so a Claude Code session can call RustGrid without the key ever
+//! being pasted into the chat, exported in the shell, or printed.
+
+use std::{
+    io::{BufRead, IsTerminal, Read, Write},
+    path::Path,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail};
+use reqwest::{Method, blocking::Client, redirect::Policy};
+use serde_json::Value;
+use zeroize::Zeroizing;
+
+use crate::{
+    config::AppContext,
+    credentials::CredentialStore,
+    trace::redact::{redact, redact_truncated},
+};
+
+pub const NO_KEY_STORED: &str = "no RustGrid API key is stored on this computer. Ask the person to run `rustgrid-agent api-key set` in their own terminal; never ask for the key in the chat";
+
+/// Longest error body echoed back, after redaction.
+const MAX_ERROR_BODY: usize = 2_000;
+
+pub fn store(context: &AppContext) -> Result<CredentialStore> {
+    CredentialStore::personal(&context.api_url, &context.installation_id)
+}
+
+/// Reads a key from stdin and stores it. A terminal gets a prompt and the
+/// key is not echoed.
+pub fn set_key(context: &AppContext) -> Result<()> {
+    let stdin = std::io::stdin();
+    let key = if stdin.is_terminal() {
+        prompt_hidden("Paste your RustGrid API key, then press Enter: ")?
+    } else {
+        let mut key = Zeroizing::new(String::new());
+        stdin
+            .lock()
+            .read_to_string(&mut key)
+            .context("could not read the API key from stdin")?;
+        key
+    };
+    save(context, validate_key(&key)?)
+}
+
+/// Whether `rustgrid-agent api` has a key to sign with. Any problem reading
+/// the store counts as no key.
+pub fn has_key(context: &AppContext) -> bool {
+    matches!(
+        store(context).and_then(|store| store.load()),
+        Ok((Some(_), _))
+    )
+}
+
+/// Asks for the key once during `trace install`, so linked sessions can call
+/// RustGrid without a separate setup step. Skipped when a key is stored, when
+/// there is no terminal to ask in, or when the person presses Enter.
+pub fn offer_to_store_key(context: &AppContext) -> Result<()> {
+    if has_key(context) || !std::io::stdin().is_terminal() {
+        return Ok(());
+    }
+    println!(
+        "\nClaude Code sessions call RustGrid with your API key through `rustgrid-agent api`, so it never has to be pasted into a chat."
+    );
+    let key = prompt_hidden("Paste your RustGrid API key (or press Enter to skip): ")?;
+    if key.trim().is_empty() {
+        println!("Skipped. Run `rustgrid-agent api-key set` when you want to add it.");
+        return Ok(());
+    }
+    save(context, validate_key(&key)?)
+}
+
+fn save(context: &AppContext, key: &str) -> Result<()> {
+    let source = store(context)?.save(key)?;
+    println!(
+        "Stored your RustGrid API key ({}). Claude Code sessions can now call RustGrid with `rustgrid-agent api`.",
+        source.as_str()
+    );
+    Ok(())
+}
+
+fn prompt_hidden(prompt: &str) -> Result<Zeroizing<String>> {
+    eprint!("{prompt}");
+    std::io::stderr().flush().ok();
+    let key = read_line_without_echo()?;
+    eprintln!();
+    Ok(key)
+}
+
+pub fn remove_key(context: &AppContext) -> Result<()> {
+    store(context)?.delete()?;
+    println!("Removed your RustGrid API key from this computer.");
+    Ok(())
+}
+
+pub fn key_status(context: &AppContext) -> Result<()> {
+    match store(context)?.load()? {
+        (Some(_), source) => println!("A RustGrid API key is stored ({}).", source.as_str()),
+        (None, _) => println!(
+            "No RustGrid API key is stored. Run `rustgrid-agent api-key set` and paste it there, not in a Claude Code chat."
+        ),
+    }
+    Ok(())
+}
+
+fn validate_key(raw: &str) -> Result<&str> {
+    let key = raw.trim();
+    if key.is_empty() {
+        bail!("no API key was given");
+    }
+    if key.chars().any(char::is_whitespace) {
+        bail!("the API key must be a single line without spaces");
+    }
+    Ok(key)
+}
+
+pub struct ApiRequest<'a> {
+    pub method: &'a str,
+    pub path: &'a str,
+    /// A JSON body file, or `-` for stdin.
+    pub input: Option<&'a Path>,
+    pub idempotency_key: Option<&'a str>,
+}
+
+/// Sends one request with the stored key and prints the response body.
+pub fn call(context: &AppContext, request: ApiRequest<'_>) -> Result<()> {
+    let key = match store(context)?.load()? {
+        (Some(key), _) => Zeroizing::new(key),
+        (None, _) => bail!("{NO_KEY_STORED}"),
+    };
+    let body = match request.input {
+        Some(path) => Some(read_body(path)?),
+        None => None,
+    };
+    let output = send(&context.api_url, key.trim(), &request, body)?;
+    println!("{output}");
+    Ok(())
+}
+
+fn send(api_url: &str, key: &str, request: &ApiRequest<'_>, body: Option<Value>) -> Result<String> {
+    let method = Method::from_bytes(request.method.to_ascii_uppercase().as_bytes())
+        .with_context(|| format!("unknown HTTP method {}", request.method))?;
+    let url = format!(
+        "{}/{}",
+        api_url.trim_end_matches('/'),
+        relative_path(request.path)?
+    );
+    let http = Client::builder()
+        .timeout(Duration::from_secs(30))
+        // A redirect could carry the key somewhere else.
+        .redirect(Policy::none())
+        .user_agent(concat!("rustgrid-agent/", env!("CARGO_PKG_VERSION")))
+        .build()?;
+    let mut builder = http
+        .request(method.clone(), &url)
+        .bearer_auth(key)
+        .header("Accept", "application/json");
+    if !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        let idempotency_key = request
+            .idempotency_key
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        builder = builder.header("Idempotency-Key", idempotency_key);
+    }
+    if let Some(body) = body {
+        builder = builder.json(&body);
+    }
+    let response = builder
+        .send()
+        .with_context(|| format!("could not reach RustGrid for {method} {}", request.path))?;
+    let status = response.status();
+    let text = response
+        .text()
+        .context("could not read RustGrid's response")?;
+    if !status.is_success() {
+        bail!(
+            "RustGrid answered {status} for {method} {}: {}",
+            request.path,
+            redact_truncated(text.trim(), MAX_ERROR_BODY)
+        );
+    }
+    Ok(redact(&pretty(&text)))
+}
+
+/// The request path relative to the API root. Only paths on the configured
+/// RustGrid instance are accepted, so the key never leaves it.
+fn relative_path(path: &str) -> Result<String> {
+    let path = path.trim();
+    if path.contains("://") || path.starts_with("//") || path.contains('\\') {
+        bail!("give a path on the RustGrid API, such as /tickets/ADD-1, not a URL");
+    }
+    let path = path.trim_start_matches('/');
+    let path = path.strip_prefix("api/v1/").unwrap_or(path);
+    if path.is_empty() {
+        bail!("give a path on the RustGrid API, such as /tickets/ADD-1");
+    }
+    let route = path.split(['?', '#']).next().unwrap_or_default();
+    if route
+        .split('/')
+        .any(|segment| segment == ".." || segment == "." || segment.eq_ignore_ascii_case("%2e%2e"))
+    {
+        bail!("the API path must not contain . or .. segments");
+    }
+    Ok(path.to_owned())
+}
+
+fn read_body(path: &Path) -> Result<Value> {
+    let text = if path == Path::new("-") {
+        let mut text = String::new();
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .context("could not read the request body from stdin")?;
+        text
+    } else {
+        std::fs::read_to_string(path)
+            .with_context(|| format!("could not read {}", path.display()))?
+    };
+    serde_json::from_str(&text).context("the request body must be JSON")
+}
+
+fn pretty(text: &str) -> String {
+    match serde_json::from_str::<Value>(text) {
+        Ok(value) => serde_json::to_string_pretty(&value).unwrap_or_else(|_| text.to_owned()),
+        Err(_) => text.trim_end().to_owned(),
+    }
+}
+
+#[cfg(unix)]
+fn read_line_without_echo() -> Result<Zeroizing<String>> {
+    use std::os::fd::AsRawFd;
+    let fd = std::io::stdin().as_raw_fd();
+    // SAFETY: termios is plain data, filled by tcgetattr before it is used.
+    let mut original: libc::termios = unsafe { std::mem::zeroed() };
+    let echo_off = unsafe { libc::tcgetattr(fd, &mut original) } == 0 && {
+        let mut silent = original;
+        silent.c_lflag &= !libc::ECHO;
+        silent.c_lflag |= libc::ECHONL;
+        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &silent) == 0 }
+    };
+    let mut line = Zeroizing::new(String::new());
+    let read = std::io::stdin().lock().read_line(&mut line);
+    if echo_off {
+        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &original) };
+    }
+    read.context("could not read the API key")?;
+    Ok(line)
+}
+
+#[cfg(not(unix))]
+fn read_line_without_echo() -> Result<Zeroizing<String>> {
+    let mut line = Zeroizing::new(String::new());
+    std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .context("could not read the API key")?;
+    Ok(line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::BufReader;
+    use std::sync::mpsc;
+
+    #[test]
+    fn paths_stay_on_the_configured_api() {
+        assert_eq!(relative_path("/tickets/ADD-1").unwrap(), "tickets/ADD-1");
+        assert_eq!(relative_path("tickets/ADD-1").unwrap(), "tickets/ADD-1");
+        assert_eq!(
+            relative_path("/api/v1/tickets?status=open").unwrap(),
+            "tickets?status=open"
+        );
+        for rejected in [
+            "https://evil.example/tickets",
+            "//evil.example/tickets",
+            "/tickets/../../admin",
+            "/tickets/%2E%2E/admin",
+            "/",
+            "",
+        ] {
+            assert!(relative_path(rejected).is_err(), "{rejected} was accepted");
+        }
+    }
+
+    #[test]
+    fn keys_must_be_one_token() {
+        assert_eq!(validate_key("  rgk_abc\n").unwrap(), "rgk_abc");
+        assert!(validate_key("\n").is_err());
+        assert!(validate_key("rgk abc").is_err());
+    }
+
+    /// Answers one request with `(status, body)` and sends back the raw
+    /// request head and body.
+    fn server(status: u16, body: &'static str) -> (String, mpsc::Receiver<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/api/v1", listener.local_addr().unwrap());
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut head = String::new();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                if line.trim().is_empty() {
+                    break;
+                }
+                head.push_str(&line);
+            }
+            let mut request_body = vec![0; length];
+            reader.read_exact(&mut request_body).unwrap();
+            head.push_str(&String::from_utf8_lossy(&request_body));
+            sender.send(head).unwrap();
+            let reply = format!(
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+        (url, receiver)
+    }
+
+    #[test]
+    fn requests_are_signed_with_the_stored_key_and_mutations_get_an_idempotency_key() {
+        let (url, requests) = server(201, r#"{"id":"c-1"}"#);
+        let request = ApiRequest {
+            method: "post",
+            path: "/tickets/ADD-1/comments",
+            input: None,
+            idempotency_key: Some("retry-1"),
+        };
+        let output = send(
+            &url,
+            "rgk_personal",
+            &request,
+            Some(serde_json::json!({"body": "hi"})),
+        )
+        .unwrap();
+        let seen = requests.recv().unwrap().to_ascii_lowercase();
+        assert!(
+            seen.starts_with("post /api/v1/tickets/add-1/comments "),
+            "{seen}"
+        );
+        assert!(seen.contains("authorization: bearer rgk_personal"));
+        assert!(seen.contains("idempotency-key: retry-1"));
+        assert!(seen.contains(r#"{"body":"hi"}"#));
+        assert!(output.contains("\"id\": \"c-1\""));
+    }
+
+    #[test]
+    fn reads_carry_no_idempotency_key() {
+        let (url, requests) = server(200, "{}");
+        let request = ApiRequest {
+            method: "GET",
+            path: "tickets/ADD-1",
+            input: None,
+            idempotency_key: None,
+        };
+        send(&url, "rgk_personal", &request, None).unwrap();
+        assert!(
+            !requests
+                .recv()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("idempotency-key")
+        );
+    }
+
+    #[test]
+    fn responses_and_errors_are_redacted() {
+        let (url, _requests) = server(
+            200,
+            r#"{"token":"rgk_live_0123456789abcdefghijklmnop","name":"ok"}"#,
+        );
+        let request = ApiRequest {
+            method: "GET",
+            path: "/me",
+            input: None,
+            idempotency_key: None,
+        };
+        let output = send(&url, "k", &request, None).unwrap();
+        assert!(!output.contains("rgk_live_0123456789"), "{output}");
+        assert!(output.contains("\"name\": \"ok\""));
+
+        let (url, _requests) = server(403, r#"{"error":"forbidden"}"#);
+        let error = send(&url, "k", &request, None).unwrap_err().to_string();
+        assert!(error.contains("403"), "{error}");
+        assert!(error.contains("forbidden"), "{error}");
+    }
+}

@@ -34,8 +34,18 @@ pub struct CredentialStore {
 }
 
 impl CredentialStore {
+    /// The worker credential that `login` stores.
     pub fn new(instance_api_url: &str, installation_id: &str) -> Result<Self> {
-        let account = account_name(instance_api_url, installation_id);
+        Self::for_account(account_name("worker", instance_api_url, installation_id))
+    }
+
+    /// A person's own RustGrid API key, stored by `api-key set` and used by
+    /// `rustgrid-agent api` so it never has to be pasted into a session.
+    pub fn personal(instance_api_url: &str, installation_id: &str) -> Result<Self> {
+        Self::for_account(account_name("personal", instance_api_url, installation_id))
+    }
+
+    fn for_account(account: String) -> Result<Self> {
         let fallback_path = credentials_directory()?.join(format!("{account}.token"));
         Ok(Self {
             account,
@@ -123,12 +133,12 @@ impl CredentialStore {
     }
 }
 
-fn account_name(instance_api_url: &str, installation_id: &str) -> String {
+fn account_name(kind: &str, instance_api_url: &str, installation_id: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(instance_api_url.trim_end_matches('/').as_bytes());
     hasher.update(b"\0");
     hasher.update(installation_id.as_bytes());
-    format!("worker-{}", hex::encode(hasher.finalize()))
+    format!("{kind}-{}", hex::encode(hasher.finalize()))
 }
 
 fn credentials_directory() -> Result<PathBuf> {
@@ -261,11 +271,20 @@ mod tests {
     #[test]
     fn account_names_do_not_expose_instance_or_installation() {
         let account = account_name(
+            "worker",
             "https://app.rustgrid.com/api/v1",
             "00000000-0000-4000-8000-000000000001",
         );
         assert!(account.starts_with("worker-"));
         assert!(!account.contains("rustgrid.com"));
         assert!(!account.contains("00000000"));
+    }
+
+    #[test]
+    fn personal_keys_never_share_the_worker_credential_slot() {
+        let worker = account_name("worker", "https://app.rustgrid.com/api/v1", "id");
+        let personal = account_name("personal", "https://app.rustgrid.com/api/v1", "id");
+        assert!(personal.starts_with("personal-"));
+        assert_ne!(worker, personal);
     }
 }

@@ -358,6 +358,10 @@ pub fn install(config_path: &Path, options: InstallOptions) -> Result<()> {
         let mut context = AppContext::load_for_login(config_path, options.instance.as_deref())?;
         crate::auth::login(&mut context, options.open_browser)?;
     }
+    if options.login {
+        let context = AppContext::load_for_login(config_path, None)?;
+        crate::personal_api::offer_to_store_key(&context)?;
+    }
     println!();
     status(config_path)
 }
@@ -506,6 +510,16 @@ pub fn status(config_path: &Path) -> Result<()> {
                         "  Sessions are kept on this computer and uploaded once RustGrid answers."
                     );
                 }
+            }
+            // Optional: without a key, Claude can't call the API for you,
+            // but tracing works.
+            match crate::personal_api::store(&context).and_then(|store| store.load()) {
+                Ok((Some(_), _)) => {
+                    println!("{} API key stored for `rustgrid-agent api`", mark(true))
+                }
+                _ => println!(
+                    "  No API key stored for `rustgrid-agent api`; run `rustgrid-agent api-key set` so Claude never needs it pasted."
+                ),
             }
         }
         _ => {

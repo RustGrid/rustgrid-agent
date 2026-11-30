@@ -22,6 +22,8 @@ rustgrid-agent trace install
   hooks;
 - installs the `/rustgrid-link` command;
 - signs the computer in to RustGrid if it isn't yet;
+- asks once for your RustGrid API key, without echoing it, so Claude can call
+  RustGrid for you (press Enter to skip);
 - runs `trace status` to check that it all works.
 
 Restart Claude Code afterwards.
@@ -32,6 +34,22 @@ Restart Claude Code afterwards.
 | `rustgrid-agent trace check` | Checks the ticket linked in this folder for architect decisions and ticket changes now, updates `architecture.md` and `ticket.md`, and prints what changed. `--session <id>` picks another session. |
 | `rustgrid-agent trace install --user` | Writes the hooks into your own `~/.claude/settings.json` instead, without sudo. Good for trying it out, but you can remove them. |
 | `rustgrid-agent trace uninstall` | Removes exactly what `install` added. |
+
+## Letting Claude call RustGrid
+
+Claude Code never needs your RustGrid API key in the chat or in an exported
+variable. `trace install` asks for it once and stores it in the OS keychain;
+`rustgrid-agent api-key set` stores or replaces it later.
+
+`/rustgrid-link` tells Claude to call the API with
+`rustgrid-agent api <METHOD> <PATH>` (for example
+`rustgrid-agent api GET /tickets/ADD-354`). The command reads the key from the
+OS keychain, signs the request in its own process, and prints only the
+redacted response, so the key never reaches the session's transcript or the
+trace. If no key is stored when you link, Claude says so when it confirms the
+link and gives you the one command to run; it never asks for the key itself.
+The hook has no terminal, so it cannot ask for the key directly. `trace status`
+shows whether a key is stored.
 
 ## What is recorded
 

@@ -72,6 +72,28 @@ enum Commands {
         #[arg(long, value_name = "PATH")]
         workspace_root: PathBuf,
     },
+    /// Call the RustGrid API with your stored API key, which is never printed.
+    ///
+    /// For example `rustgrid-agent api GET /tickets/ADD-1`. Claude Code uses
+    /// this instead of asking for the key. Store it once with `api-key set`.
+    Api {
+        /// HTTP method, such as GET, POST, PATCH or DELETE.
+        method: String,
+        /// Path on the RustGrid API, such as /tickets/ADD-1 (the /api/v1
+        /// prefix is optional). Full URLs are refused.
+        path: String,
+        /// JSON request body file, or `-` to read it from stdin.
+        #[arg(long, value_name = "PATH")]
+        input: Option<PathBuf>,
+        /// Idempotency key for a retried mutation; a fresh one by default.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: Option<String>,
+    },
+    /// Store or remove the RustGrid API key `rustgrid-agent api` uses.
+    ApiKey {
+        #[command(subcommand)]
+        command: ApiKeyCommand,
+    },
     /// Trace Claude Code sessions on this computer onto RustGrid tickets.
     Trace {
         #[command(subcommand)]
@@ -83,6 +105,17 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum ApiKeyCommand {
+    /// Store your key in the OS keychain; paste it at the prompt or pipe it
+    /// on stdin. Run it in your own terminal, never in a Claude Code chat.
+    Set,
+    /// Show whether a key is stored, without printing it.
+    Status,
+    /// Remove the stored key from this computer.
+    Remove,
 }
 
 #[derive(Debug, Subcommand)]
@@ -241,6 +274,36 @@ fn run(cli: Cli) -> Result<()> {
             &run_as,
             &workspace_root,
         ),
+        Commands::Api {
+            method,
+            path,
+            input,
+            idempotency_key,
+        } => {
+            if !config_path.exists() {
+                anyhow::bail!("{}", rustgrid_agent::personal_api::NO_KEY_STORED);
+            }
+            let context = AppContext::load(&config_path)?;
+            rustgrid_agent::personal_api::call(
+                &context,
+                rustgrid_agent::personal_api::ApiRequest {
+                    method: &method,
+                    path: &path,
+                    input: input.as_deref(),
+                    idempotency_key: idempotency_key.as_deref(),
+                },
+            )
+        }
+        Commands::ApiKey { command } => {
+            // Storing a key needs no worker sign-in, so a missing
+            // configuration is created the way `login` creates it.
+            let context = AppContext::load_for_login(&config_path, None)?;
+            match command {
+                ApiKeyCommand::Set => rustgrid_agent::personal_api::set_key(&context),
+                ApiKeyCommand::Status => rustgrid_agent::personal_api::key_status(&context),
+                ApiKeyCommand::Remove => rustgrid_agent::personal_api::remove_key(&context),
+            }
+        }
         Commands::Trace {
             command: TraceCommand::Flush { session },
         } => rustgrid_agent::trace::flush(&config_path, &session),
