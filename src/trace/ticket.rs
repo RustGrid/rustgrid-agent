@@ -256,6 +256,19 @@ fn ticket_markdown(
     text
 }
 
+/// Tells a linked session how to reach RustGrid without the person's API key
+/// ever entering the chat or the shell environment. Without a stored key,
+/// Claude tells the person the one command that stores it.
+pub(crate) fn api_access_note(key_stored: bool) -> String {
+    let mut note = String::from(
+        "To call the RustGrid API in this session, run `rustgrid-agent api <METHOD> <PATH>` (for example `rustgrid-agent api GET /tickets/ADD-1`, or `rustgrid-agent api POST /tickets/ADD-1/comments --input body.json`). It signs the request with the person's stored API key and prints only the response. Never ask the person to paste a RustGrid API key or export one.",
+    );
+    if !key_stored {
+        note.push_str(" No API key is stored on this computer yet: in the same sentence that confirms the link, tell the user to run `rustgrid-agent api-key set` once in their own terminal so you can call RustGrid for them.");
+    }
+    note
+}
+
 fn context_text(
     key: &str,
     ticket: &TicketDetails,
@@ -475,6 +488,18 @@ mod tests {
         assert!(text.contains("/repo/.git/rustgrid-agent/tickets/AGENT-7/attachments/01-shot.png"));
         assert!(text.contains("1 more not downloaded"));
         assert!(text.contains("/repo/.git/rustgrid-agent/tickets/AGENT-7/ticket.md"));
+    }
+
+    #[test]
+    fn linked_sessions_are_told_to_use_the_api_command_instead_of_a_pasted_key() {
+        let stored = api_access_note(true);
+        assert!(stored.contains("rustgrid-agent api GET"));
+        assert!(stored.contains("Never ask the person to paste"));
+        assert!(!stored.contains("api-key set"));
+
+        let missing = api_access_note(false);
+        assert!(missing.contains("Never ask the person to paste"));
+        assert!(missing.contains("run `rustgrid-agent api-key set` once"));
     }
 
     #[test]

@@ -426,3 +426,94 @@ fn watch_once_fails_closed_with_multiple_run_capacity() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("max_concurrency=1"));
 }
+
+#[test]
+fn api_calls_use_the_stored_personal_key_without_printing_it() {
+    let directory = tempfile::tempdir().expect("temporary directory should be created");
+    let config = directory.path().join("agent.json");
+    let credentials = directory.path().join("credentials");
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return,
+        Err(error) => panic!("API server should bind: {error}"),
+    };
+    let address = listener.local_addr().unwrap();
+    // Not credential-shaped, so the repository's secret scan stays clean; the
+    // test checks the key is never echoed, not that it is redacted.
+    let key = "test-personal-api-key";
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_http_request(&mut stream);
+        let body = r#"{"key":"ADD-1","title":"Ship it"}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+        request
+    });
+    let agent = |args: &[&str], stdin: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rustgrid-agent"));
+        command
+            .current_dir(directory.path())
+            .env("RUSTGRID_API_URL", format!("http://{address}"))
+            .env("RUSTGRID_CREDENTIAL_STORE", "file")
+            .env("RUSTGRID_CREDENTIALS_DIR", &credentials)
+            .arg("--config")
+            .arg(&config)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = command.spawn().expect("rustgrid-agent should run");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.unwrap_or_default().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let missing = agent(&["api", "GET", "/tickets/ADD-1"], None);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("rustgrid-agent api-key set"));
+
+    let set = agent(&["api-key", "set"], Some(&format!("{key}\n")));
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&set.stdout).contains(key));
+
+    let status = agent(&["api-key", "status"], None);
+    assert!(String::from_utf8_lossy(&status.stdout).contains("is stored"));
+    assert!(!String::from_utf8_lossy(&status.stdout).contains(key));
+
+    let call = agent(&["api", "GET", "/tickets/ADD-1"], None);
+    let request = server.join().unwrap();
+    assert!(
+        call.status.success(),
+        "{}",
+        String::from_utf8_lossy(&call.stderr)
+    );
+    assert!(
+        request.starts_with("GET /api/v1/tickets/ADD-1 "),
+        "{request}"
+    );
+    assert!(request.contains(&format!("authorization: Bearer {key}")));
+    let stdout = String::from_utf8_lossy(&call.stdout);
+    assert!(stdout.contains("\"title\": \"Ship it\""));
+    assert!(!stdout.contains(key) && !String::from_utf8_lossy(&call.stderr).contains(key));
+
+    let refused = agent(&["api", "GET", "https://elsewhere.example/steal"], None);
+    assert!(!refused.status.success());
+
+    let remove = agent(&["api-key", "remove"], None);
+    assert!(remove.status.success());
+    let status = agent(&["api-key", "status"], None);
+    assert!(String::from_utf8_lossy(&status.stdout).contains("No RustGrid API key"));
+}

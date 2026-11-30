@@ -25,6 +25,7 @@ pub mod manifest;
 pub mod mission;
 pub mod optimization;
 pub mod outcome;
+pub mod personal_api;
 pub mod prompt;
 mod publishing;
 mod reporting;

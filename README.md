@@ -431,6 +431,25 @@ work on: prompts, steps, commands, replies, usage and the pull request, plus
 one summary comment. Install it through Claude Code managed settings so it
 cannot be turned off; see [IDE session tracing](docs/ide-session-tracing.md).
 
+### `api` and `api-key`
+
+```sh
+rustgrid-agent api-key set                      # store your key (trace install asks for it once)
+rustgrid-agent api GET /tickets/ADD-1           # call RustGrid with it
+rustgrid-agent api POST /tickets/ADD-1/comments --input body.json
+rustgrid-agent api-key status                   # is a key stored? (never prints it)
+rustgrid-agent api-key remove
+```
+
+Lets Claude Code call the RustGrid API without your API key being pasted
+into the chat or exported in the shell. `api-key set` stores the key in the
+OS keychain (or the owner-only file fallback), apart from the worker
+credential `login` stores. `api` signs each request in its own process and
+prints only the response, redacted. It accepts only paths on the configured
+RustGrid instance, never follows redirects, and sends a fresh
+`Idempotency-Key` on mutations unless `--idempotency-key` gives one.
+Linked sessions are told to use it instead of asking for the key.
+
 ## Run lifecycle, recovery, and telemetry
 
 Manifest version `2` owns the repository, input prompt, selected model, agent
