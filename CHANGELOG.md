@@ -16,6 +16,12 @@ Semantic Versioning.
   gives the one command that stores it. `trace status` shows whether a key is
   stored. `api-key status` and `api-key remove` manage the
   key. (AGENT-20)
+- Comments on a linked ticket now reach the Claude Code session working on
+  it. When someone writes or edits a comment after `/rustgrid-link`, the next
+  prompt passes it to Claude as steering for the work, and Claude tells you
+  about it. Your prompts still come first: when a comment conflicts with what
+  you asked, Claude asks which to follow. Comments from before the link are
+  not repeated, and `trace check` shows new comments too. (AGENT-18)
 
 ### Dependencies
 

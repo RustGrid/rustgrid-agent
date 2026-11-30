@@ -339,6 +339,19 @@ pub struct RunUpdates {
     /// The ticket as it is now, when it changed (always on the first poll).
     #[serde(default)]
     pub ticket: Option<RunTicketUpdate>,
+    /// Comments written or edited since the cursor (all of them on the first
+    /// poll).
+    #[serde(default)]
+    pub comments: Vec<RunCommentUpdate>,
+}
+
+/// `AgentRunCommentUpdate`: a comment written or edited since the cursor.
+#[derive(Clone, Debug, Deserialize)]
+pub struct RunCommentUpdate {
+    pub id: String,
+    pub body: String,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 /// `AgentRunArchitectureUpdate`.

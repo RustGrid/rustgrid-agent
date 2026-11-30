@@ -209,6 +209,14 @@ struct Session {
     /// the link had, on the first check.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     decided_before_pending: bool,
+    /// Comment id to the `updated_at` this session last saw it with; `None`
+    /// until the link (or, for older links, the first check) sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    known_comments: Option<std::collections::BTreeMap<String, String>>,
+    /// When the session linked: comments last written before then are the
+    /// ticket's history, not steering, and are not told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    comments_since: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -585,7 +593,8 @@ fn hook_in(
     Ok(outcome)
 }
 
-/// Checks the linked ticket for architect decisions and ticket changes before
+/// Checks the linked ticket for architect decisions, ticket changes and
+/// steering comments before
 /// the prompt reaches Claude; see [`updates`].
 fn prompt_updates(config_path: &Path, session: &mut Session) -> Option<String> {
     let key = session.ticket.as_ref()?.key.clone();
@@ -632,6 +641,8 @@ impl Session {
         self.known_escalations = None;
         self.decided_before = None;
         self.decided_before_pending = false;
+        self.known_comments = None;
+        self.comments_since = None;
     }
 
     /// Hands the session's run over to the flush to end once the transcript
