@@ -438,7 +438,9 @@ fn api_calls_use_the_stored_personal_key_without_printing_it() {
         Err(error) => panic!("API server should bind: {error}"),
     };
     let address = listener.local_addr().unwrap();
-    let key = "rgk_personal_0123456789abcdefghijklmnop";
+    // Not credential-shaped, so the repository's secret scan stays clean; the
+    // test checks the key is never echoed, not that it is redacted.
+    let key = "test-personal-api-key";
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let request = read_http_request(&mut stream);
