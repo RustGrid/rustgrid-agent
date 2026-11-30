@@ -3,7 +3,7 @@
 All notable changes to rustgrid-agent are documented here. The project follows
 Semantic Versioning.
 
-## Unreleased
+## 1.15.0 - 2026-12-01
 
 ### Added
 
@@ -22,6 +22,21 @@ Semantic Versioning.
   about it. Your prompts still come first: when a comment conflicts with what
   you asked, Claude asks which to follow. Comments from before the link are
   not repeated, and `trace check` shows new comments too. (AGENT-18)
+
+### Fixed
+
+- Codex runs report token usage for each model call as it happens, even while
+  Codex is running a long command and printing nothing. Before, a call made
+  just before such a command was reported only when the command finished. The
+  total still settles when the turn ends. When the usage receiver cannot
+  start, the run now shows a step with the error instead of only a warning on
+  the worker's stderr. (AGENT-19)
+- A worker that sat idle for hours no longer fails its next run when the
+  first `sbx ls --json` prints something besides JSON. The call is retried up
+  to three times, a JSON document with a notice around it is accepted, and a
+  persistent failure is reported as transient infrastructure, so RustGrid
+  retries the run instead of blocking the ticket on a person. The error now
+  includes a redacted excerpt of the output. (AGENT-17)
 
 ### Dependencies
 
