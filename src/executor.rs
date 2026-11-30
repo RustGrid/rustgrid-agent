@@ -103,6 +103,8 @@ pub(crate) struct RunCommand<'a> {
     pub extra_environment: &'a [(String, String)],
     pub limits: Option<command::ChildLimits>,
     pub max_workspace_bytes: u64,
+    /// Streaming only: called while the command prints nothing.
+    pub on_quiet: Option<&'a dyn Fn()>,
 }
 
 impl Executor {
@@ -514,6 +516,7 @@ impl Executor {
                     &[]
                 },
                 limits: self.runs_on_host().then_some(request.limits).flatten(),
+                on_quiet: request.on_quiet,
             },
             on_line,
         );

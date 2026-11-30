@@ -267,6 +267,7 @@ pub(crate) fn bootstrap_dependencies(
                     Duration::from_secs(policy.timeout_seconds.min(1_800)),
                 )),
                 max_workspace_bytes: app.config.max_workspace_bytes,
+                on_quiet: None,
             },
         )?;
         let output = combine_output(&install.stdout, &install.stderr);
@@ -470,9 +471,25 @@ pub(crate) fn run_agent_prompt(
             )?;
         }
     }
-    let codex_usage = (provider == AgentProvider::Codex)
-        .then(|| codex_usage_receiver(context))
-        .flatten();
+    let codex_usage = if provider == AgentProvider::Codex {
+        match codex_usage_receiver(context) {
+            Ok(receiver) => Some(receiver),
+            Err(error) => {
+                // Without the receiver, Codex reports usage only when its turn
+                // ends, which for `codex exec` is the end of the session.
+                eprintln!("[warning] Codex per-call usage is unavailable: {error:#}");
+                context.reporter.step(
+                    &format!("{step_id}_codex_per_call_usage_unavailable"),
+                    StepStatus::Running,
+                    "Codex per-call usage is unavailable; its consumption will be reported when the session ends",
+                    Some(json!({"error": format!("{error:#}"), "fallback": "turn_aggregate"})),
+                )?;
+                None
+            }
+        }
+    } else {
+        None
+    };
     let agent_succeeded = loop {
         agent_sessions = agent_sessions.saturating_add(1);
         let agent_attempt = agent_sessions;
@@ -510,6 +527,17 @@ pub(crate) fn run_agent_prompt(
             agent_attempt,
             retry_of_call_id,
         ));
+        // Codex exports each response's usage about a second after it ends,
+        // often while it runs a tool and prints nothing. Reporting it then,
+        // instead of at Codex's next line, keeps consumption current over the
+        // session as Claude Code's per-message usage is.
+        let report_codex_calls = || {
+            if let Some((receiver, _)) = &codex_usage {
+                for call in receiver.take_calls() {
+                    telemetry.borrow_mut().observe_line(&call);
+                }
+            }
+        };
         let result = context.executor.streaming(
             context.executor_handle,
             RunCommand {
@@ -528,6 +556,7 @@ pub(crate) fn run_agent_prompt(
                     Duration::from_secs(policy.timeout_seconds),
                 )),
                 max_workspace_bytes: context.app.config.max_workspace_bytes,
+                on_quiet: codex_usage.as_ref().map(|_| &report_codex_calls as &dyn Fn()),
             },
             |raw_line| {
                 for line in stream.translate(raw_line) {
@@ -921,21 +950,15 @@ fn model_gateway_session(
 /// Starts the receiver for Codex's per-response usage and resolves how Codex
 /// reaches it. Without it Codex still reports each turn's aggregate, so a
 /// failure here only costs the per-call detail.
-fn codex_usage_receiver(context: &AgentContext<'_>) -> Option<(CodexUsageReceiver, String)> {
-    let receiver = CodexUsageReceiver::start()
-        .map_err(|error| eprintln!("[warning] Codex per-call usage is unavailable: {error:#}"))
-        .ok()?;
-    let address = context
-        .executor
-        .worker_service_address(
-            context.executor_handle,
-            &context.repo.root,
-            context.running,
-            receiver.port(),
-        )
-        .map_err(|error| eprintln!("[warning] Codex per-call usage is unavailable: {error:#}"))
-        .ok()?;
-    Some((receiver, address))
+fn codex_usage_receiver(context: &AgentContext<'_>) -> Result<(CodexUsageReceiver, String)> {
+    let receiver = CodexUsageReceiver::start()?;
+    let address = context.executor.worker_service_address(
+        context.executor_handle,
+        &context.repo.root,
+        context.running,
+        receiver.port(),
+    )?;
+    Ok((receiver, address))
 }
 
 /// Inserts Codex configuration overrides before the stdin prompt marker.
@@ -1476,6 +1499,7 @@ fn run_quality_gates(
                         Duration::from_secs(gate_policy.timeout_seconds),
                     )),
                     max_workspace_bytes: app.config.max_workspace_bytes,
+                    on_quiet: None,
                 },
             )?;
             let output = combine_output(&gate.stdout, &gate.stderr);
