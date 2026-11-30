@@ -17,6 +17,11 @@ Semantic Versioning.
   stored. `api-key status` and `api-key remove` manage the
   key. (AGENT-20)
 
+### Dependencies
+
+- Update `sha2` to 0.11.3. 0.11.2 was yanked from crates.io, which fails the
+  dependency policy check.
+
 ## 1.14.2 - 2026-11-29
 
 ### Fixed
