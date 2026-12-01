@@ -261,7 +261,7 @@ fn ticket_markdown(
 /// Claude tells the person the one command that stores it.
 pub(crate) fn api_access_note(key_stored: bool) -> String {
     let mut note = String::from(
-        "To call the RustGrid API in this session, run `rustgrid-agent api <METHOD> <PATH>` (for example `rustgrid-agent api GET /tickets/ADD-1`, or `rustgrid-agent api POST /tickets/ADD-1/comments --input body.json`). It signs the request with the person's stored API key and prints only the response. Never ask the person to paste a RustGrid API key or export one.",
+        "To call the RustGrid API in this session, run `rustgrid-agent api <METHOD> <PATH>` (for example `rustgrid-agent api GET /tickets/ADD-1`, or `rustgrid-agent api POST /tickets/ADD-1/comments --input body.json`). It signs the request with the person's stored API key and prints only the response. To update a versioned resource, add `--if-match-from` with the path that holds its version, so the update carries the ETag RustGrid expects in `If-Match` (for example `rustgrid-agent api POST /tickets/ADD-1/assign --input body.json --if-match-from /tickets/ADD-1` to assign, or `rustgrid-agent api PATCH /tickets/ADD-1 --input status.json --if-match-from /tickets/ADD-1` to change the status). If it fails with a conflict, the ticket changed since it was read: re-read it and decide again rather than retrying blindly. Never ask the person to paste a RustGrid API key or export one.",
     );
     if !key_stored {
         note.push_str(" No API key is stored on this computer yet: in the same sentence that confirms the link, tell the user to run `rustgrid-agent api-key set` once in their own terminal so you can call RustGrid for them.");
@@ -495,6 +495,12 @@ mod tests {
         let stored = api_access_note(true);
         assert!(stored.contains("rustgrid-agent api GET"));
         assert!(stored.contains("Never ask the person to paste"));
+        assert!(
+            stored
+                .contains("/tickets/ADD-1/assign --input body.json --if-match-from /tickets/ADD-1")
+        );
+        assert!(stored.contains("PATCH /tickets/ADD-1 --input status.json --if-match-from"));
+        assert!(stored.contains("re-read it"));
         assert!(!stored.contains("api-key set"));
 
         let missing = api_access_note(false);

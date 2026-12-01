@@ -76,6 +76,16 @@ enum Commands {
     ///
     /// For example `rustgrid-agent api GET /tickets/ADD-1`. Claude Code uses
     /// this instead of asking for the key. Store it once with `api-key set`.
+    ///
+    /// Updates to versioned resources need the version they were read at:
+    ///
+    ///   rustgrid-agent api POST /tickets/ADD-1/assign --input body.json --if-match-from /tickets/ADD-1
+    ///
+    ///   rustgrid-agent api PATCH /tickets/ADD-1 --input status.json --if-match-from /tickets/ADD-1
+    ///
+    /// If the resource changed since it was read, RustGrid answers 412 and the
+    /// command exits non-zero without retrying: re-read it and decide again.
+    #[command(verbatim_doc_comment)]
     Api {
         /// HTTP method, such as GET, POST, PATCH or DELETE.
         method: String,
@@ -88,6 +98,17 @@ enum Commands {
         /// Idempotency key for a retried mutation; a fresh one by default.
         #[arg(long, value_name = "KEY")]
         idempotency_key: Option<String>,
+        /// Send this If-Match value unchanged, such as an ETag printed by
+        /// --show-etag.
+        #[arg(long, value_name = "ETAG", conflicts_with = "if_match_from")]
+        if_match: Option<String>,
+        /// GET this path first and send its ETag as If-Match, such as
+        /// /tickets/ADD-1 for POST /tickets/ADD-1/assign.
+        #[arg(long, value_name = "PATH")]
+        if_match_from: Option<String>,
+        /// Print the response ETag on stderr.
+        #[arg(long)]
+        show_etag: bool,
     },
     /// Store or remove the RustGrid API key `rustgrid-agent api` uses.
     ApiKey {
@@ -279,6 +300,9 @@ fn run(cli: Cli) -> Result<()> {
             path,
             input,
             idempotency_key,
+            if_match,
+            if_match_from,
+            show_etag,
         } => {
             if !config_path.exists() {
                 anyhow::bail!("{}", rustgrid_agent::personal_api::NO_KEY_STORED);
@@ -291,6 +315,9 @@ fn run(cli: Cli) -> Result<()> {
                     path: &path,
                     input: input.as_deref(),
                     idempotency_key: idempotency_key.as_deref(),
+                    if_match: if_match.as_deref(),
+                    if_match_from: if_match_from.as_deref(),
+                    show_etag,
                 },
             )
         }

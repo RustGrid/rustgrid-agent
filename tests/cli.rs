@@ -517,3 +517,159 @@ fn api_calls_use_the_stored_personal_key_without_printing_it() {
     let status = agent(&["api-key", "status"], None);
     assert!(String::from_utf8_lossy(&status.stdout).contains("No RustGrid API key"));
 }
+
+#[test]
+fn api_updates_send_if_match_and_report_conflicts() {
+    let directory = tempfile::tempdir().expect("temporary directory should be created");
+    let config = directory.path().join("agent.json");
+    let credentials = directory.path().join("credentials");
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return,
+        Err(error) => panic!("API server should bind: {error}"),
+    };
+    let address = listener.local_addr().unwrap();
+    let key = "test-personal-api-key";
+    fs::write(
+        directory.path().join("body.json"),
+        r#"{"assignee_id":"me"}"#,
+    )
+    .unwrap();
+    let server = thread::spawn(move || {
+        let replies = [
+            ("200 OK", Some("\"ticket:t-1:7\""), r#"{"id":"t-1"}"#),
+            (
+                "200 OK",
+                Some("\"ticket:t-1:8\""),
+                r#"{"id":"t-1","assignee_id":"me"}"#,
+            ),
+            (
+                "412 Precondition Failed",
+                None,
+                r#"{"code":"precondition_failed"}"#,
+            ),
+        ];
+        let mut requests = Vec::new();
+        for (status, etag, body) in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            requests.push(read_http_request(&mut stream));
+            let etag = etag
+                .map(|etag| format!("ETag: {etag}\r\n"))
+                .unwrap_or_default();
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{etag}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+        requests
+    });
+    let agent = |args: &[&str], stdin: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rustgrid-agent"));
+        command
+            .current_dir(directory.path())
+            .env("RUSTGRID_API_URL", format!("http://{address}"))
+            .env("RUSTGRID_CREDENTIAL_STORE", "file")
+            .env("RUSTGRID_CREDENTIALS_DIR", &credentials)
+            .arg("--config")
+            .arg(&config)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = command.spawn().expect("rustgrid-agent should run");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.unwrap_or_default().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let set = agent(&["api-key", "set"], Some(&format!("{key}\n")));
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+
+    let both = agent(
+        &[
+            "api",
+            "PATCH",
+            "/tickets/t-1",
+            "--if-match",
+            "\"ticket:t-1:1\"",
+            "--if-match-from",
+            "/tickets/t-1",
+        ],
+        None,
+    );
+    assert!(!both.status.success());
+
+    let assign = agent(
+        &[
+            "api",
+            "POST",
+            "/tickets/t-1/assign",
+            "--input",
+            "body.json",
+            "--if-match-from",
+            "/tickets/t-1",
+            "--show-etag",
+        ],
+        None,
+    );
+    assert!(
+        assign.status.success(),
+        "{}",
+        String::from_utf8_lossy(&assign.stderr)
+    );
+    assert!(String::from_utf8_lossy(&assign.stdout).contains("\"assignee_id\": \"me\""));
+    assert!(String::from_utf8_lossy(&assign.stderr).contains("ETag: \"ticket:t-1:8\""));
+
+    let stale = agent(
+        &[
+            "api",
+            "PATCH",
+            "/tickets/t-1",
+            "--input",
+            "body.json",
+            "--if-match",
+            "\"ticket:t-1:7\"",
+        ],
+        None,
+    );
+    assert!(!stale.status.success());
+    let stderr = String::from_utf8_lossy(&stale.stderr);
+    assert!(stderr.contains("conflict:"), "{stderr}");
+    assert!(stderr.contains("Re-read it"), "{stderr}");
+    assert!(!stderr.contains(key));
+
+    let requests = server.join().unwrap();
+    assert!(
+        requests[0].starts_with("GET /api/v1/tickets/t-1 "),
+        "{}",
+        requests[0]
+    );
+    assert!(!requests[0].to_ascii_lowercase().contains("if-match"));
+    assert!(
+        requests[1].starts_with("POST /api/v1/tickets/t-1/assign "),
+        "{}",
+        requests[1]
+    );
+    assert!(
+        requests[1].contains("if-match: \"ticket:t-1:7\"\r\n"),
+        "{}",
+        requests[1]
+    );
+    assert!(requests[1].contains(r#"{"assignee_id":"me"}"#));
+    assert!(requests[2].starts_with("PATCH /api/v1/tickets/t-1 "));
+    assert!(
+        requests[2].contains("if-match: \"ticket:t-1:7\"\r\n"),
+        "{}",
+        requests[2]
+    );
+}
