@@ -51,6 +51,20 @@ link and gives you the one command to run; it never asks for the key itself.
 The hook has no terminal, so it cannot ask for the key directly. `trace status`
 shows whether a key is stored.
 
+Updates to versioned resources, such as assigning a ticket or changing its
+status, must carry the version they were read at. Claude is told to add
+`--if-match-from`, which reads that path first and sends its `ETag` as
+`If-Match`:
+
+```sh
+rustgrid-agent api POST /tickets/ADD-354/assign --input body.json --if-match-from /tickets/ADD-354
+rustgrid-agent api PATCH /tickets/ADD-354 --input status.json --if-match-from /tickets/ADD-354
+```
+
+If the ticket changed in between, RustGrid answers 412 and the command exits
+with a `conflict:` error instead of retrying, so Claude re-reads the ticket
+and decides again.
+
 ## What is recorded
 
 **On the run's timeline:**

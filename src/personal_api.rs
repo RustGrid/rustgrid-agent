@@ -126,6 +126,21 @@ pub struct ApiRequest<'a> {
     /// A JSON body file, or `-` for stdin.
     pub input: Option<&'a Path>,
     pub idempotency_key: Option<&'a str>,
+    /// An `If-Match` value sent as given, such as an `ETag` printed by
+    /// `--show-etag`.
+    pub if_match: Option<&'a str>,
+    /// A path read first; its `ETag` is sent as `If-Match`.
+    pub if_match_from: Option<&'a str>,
+    /// Print the response `ETag` on stderr.
+    pub show_etag: bool,
+}
+
+/// A successful response: the redacted body and the version RustGrid
+/// returned for the resource, if any.
+#[derive(Debug)]
+struct ApiResponse {
+    body: String,
+    etag: Option<String>,
 }
 
 /// Sends one request with the stored key and prints the response body.
@@ -138,54 +153,120 @@ pub fn call(context: &AppContext, request: ApiRequest<'_>) -> Result<()> {
         Some(path) => Some(read_body(path)?),
         None => None,
     };
-    let output = send(&context.api_url, key.trim(), &request, body)?;
-    println!("{output}");
+    let response = send(&context.api_url, key.trim(), &request, body)?;
+    if request.show_etag {
+        match &response.etag {
+            Some(etag) => eprintln!("ETag: {etag}"),
+            None => eprintln!("ETag: (none returned)"),
+        }
+    }
+    println!("{}", response.body);
     Ok(())
 }
 
-fn send(api_url: &str, key: &str, request: &ApiRequest<'_>, body: Option<Value>) -> Result<String> {
+fn send(
+    api_url: &str,
+    key: &str,
+    request: &ApiRequest<'_>,
+    body: Option<Value>,
+) -> Result<ApiResponse> {
     let method = Method::from_bytes(request.method.to_ascii_uppercase().as_bytes())
         .with_context(|| format!("unknown HTTP method {}", request.method))?;
-    let url = format!(
-        "{}/{}",
-        api_url.trim_end_matches('/'),
-        relative_path(request.path)?
-    );
     let http = Client::builder()
         .timeout(Duration::from_secs(30))
         // A redirect could carry the key somewhere else.
         .redirect(Policy::none())
         .user_agent(concat!("rustgrid-agent/", env!("CARGO_PKG_VERSION")))
         .build()?;
+    let if_match = match (request.if_match, request.if_match_from) {
+        (Some(_), Some(_)) => bail!("give either --if-match or --if-match-from, not both"),
+        (Some(etag), None) => {
+            if etag.trim().is_empty() {
+                bail!("--if-match needs the ETag to send, such as \"ticket:<id>:3\"");
+            }
+            Some(etag.trim().to_owned())
+        }
+        (None, Some(path)) => {
+            let read = execute(&http, api_url, key, &Method::GET, path, None, None, None)?;
+            let Some(etag) = read.etag else {
+                bail!(
+                    "GET {path} returned no ETag, so there is no version to send as If-Match; read a versioned resource, such as /tickets/ADD-1, or pass --if-match"
+                );
+            };
+            Some(etag)
+        }
+        (None, None) => None,
+    };
+    execute(
+        &http,
+        api_url,
+        key,
+        &method,
+        request.path,
+        request.idempotency_key,
+        if_match.as_deref(),
+        body,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute(
+    http: &Client,
+    api_url: &str,
+    key: &str,
+    method: &Method,
+    path: &str,
+    idempotency_key: Option<&str>,
+    if_match: Option<&str>,
+    body: Option<Value>,
+) -> Result<ApiResponse> {
+    let url = format!("{}/{}", api_url.trim_end_matches('/'), relative_path(path)?);
     let mut builder = http
         .request(method.clone(), &url)
         .bearer_auth(key)
         .header("Accept", "application/json");
-    if !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS) {
-        let idempotency_key = request
-            .idempotency_key
+    if !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        let idempotency_key = idempotency_key
             .map(str::to_owned)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         builder = builder.header("Idempotency-Key", idempotency_key);
+    }
+    if let Some(if_match) = if_match {
+        builder = builder.header("If-Match", if_match);
     }
     if let Some(body) = body {
         builder = builder.json(&body);
     }
     let response = builder
         .send()
-        .with_context(|| format!("could not reach RustGrid for {method} {}", request.path))?;
+        .with_context(|| format!("could not reach RustGrid for {method} {path}"))?;
     let status = response.status();
+    let etag = response
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let text = response
         .text()
         .context("could not read RustGrid's response")?;
-    if !status.is_success() {
+    if status == reqwest::StatusCode::PRECONDITION_FAILED {
+        // Writes are strongly consistent, so a retry with the old version
+        // can never succeed; the caller re-reads and decides.
         bail!(
-            "RustGrid answered {status} for {method} {}: {}",
-            request.path,
+            "conflict: the resource changed since it was read, so RustGrid refused {method} {path} ({status}). Re-read it, check the change still applies, and send it again with the new ETag: {}",
             redact_truncated(text.trim(), MAX_ERROR_BODY)
         );
     }
-    Ok(redact(&pretty(&text)))
+    if !status.is_success() {
+        bail!(
+            "RustGrid answered {status} for {method} {path}: {}",
+            redact_truncated(text.trim(), MAX_ERROR_BODY)
+        );
+    }
+    Ok(ApiResponse {
+        body: redact(&pretty(&text)),
+        etag,
+    })
 }
 
 /// The request path relative to the API root. Only paths on the configured
@@ -298,47 +379,69 @@ mod tests {
     /// Answers one request with `(status, body)` and sends back the raw
     /// request head and body.
     fn server(status: u16, body: impl Into<String>) -> (String, mpsc::Receiver<String>) {
-        let body = body.into();
+        replies(vec![(status, body.into(), None)])
+    }
+
+    /// Answers one request per `(status, body, etag)` reply, in order, and
+    /// sends back each raw request head and body.
+    fn replies(
+        replies: Vec<(u16, String, Option<&'static str>)>,
+    ) -> (String, mpsc::Receiver<String>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/api/v1", listener.local_addr().unwrap());
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut head = String::new();
-            let mut length = 0;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = value.trim().parse().unwrap();
+            for (status, body, etag) in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    head.push_str(&line);
                 }
-                if line.trim().is_empty() {
-                    break;
-                }
-                head.push_str(&line);
+                let mut request_body = vec![0; length];
+                reader.read_exact(&mut request_body).unwrap();
+                head.push_str(&String::from_utf8_lossy(&request_body));
+                sender.send(head).unwrap();
+                let etag = etag
+                    .map(|etag| format!("ETag: {etag}\r\n"))
+                    .unwrap_or_default();
+                let reply = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{etag}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
             }
-            let mut request_body = vec![0; length];
-            reader.read_exact(&mut request_body).unwrap();
-            head.push_str(&String::from_utf8_lossy(&request_body));
-            sender.send(head).unwrap();
-            let reply = format!(
-                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            stream.write_all(reply.as_bytes()).unwrap();
         });
         (url, receiver)
+    }
+
+    fn api_request<'a>(method: &'a str, path: &'a str) -> ApiRequest<'a> {
+        ApiRequest {
+            method,
+            path,
+            input: None,
+            idempotency_key: None,
+            if_match: None,
+            if_match_from: None,
+            show_etag: false,
+        }
     }
 
     #[test]
     fn requests_are_signed_with_the_stored_key_and_mutations_get_an_idempotency_key() {
         let (url, requests) = server(201, r#"{"id":"c-1"}"#);
         let request = ApiRequest {
-            method: "post",
-            path: "/tickets/ADD-1/comments",
-            input: None,
             idempotency_key: Some("retry-1"),
+            ..api_request("post", "/tickets/ADD-1/comments")
         };
         let output = send(
             &url,
@@ -355,26 +458,17 @@ mod tests {
         assert!(seen.contains("authorization: bearer rgk_personal"));
         assert!(seen.contains("idempotency-key: retry-1"));
         assert!(seen.contains(r#"{"body":"hi"}"#));
-        assert!(output.contains("\"id\": \"c-1\""));
+        assert!(output.body.contains("\"id\": \"c-1\""));
     }
 
     #[test]
     fn reads_carry_no_idempotency_key() {
         let (url, requests) = server(200, "{}");
-        let request = ApiRequest {
-            method: "GET",
-            path: "tickets/ADD-1",
-            input: None,
-            idempotency_key: None,
-        };
+        let request = api_request("GET", "tickets/ADD-1");
         send(&url, "rgk_personal", &request, None).unwrap();
-        assert!(
-            !requests
-                .recv()
-                .unwrap()
-                .to_ascii_lowercase()
-                .contains("idempotency-key")
-        );
+        let seen = requests.recv().unwrap().to_ascii_lowercase();
+        assert!(!seen.contains("idempotency-key"), "{seen}");
+        assert!(!seen.contains("if-match"), "{seen}");
     }
 
     #[test]
@@ -386,13 +480,8 @@ mod tests {
             200,
             format!(r#"{{"note":"rotate {leaked} soon","name":"ok"}}"#),
         );
-        let request = ApiRequest {
-            method: "GET",
-            path: "/me",
-            input: None,
-            idempotency_key: None,
-        };
-        let output = send(&url, "k", &request, None).unwrap();
+        let request = api_request("GET", "/me");
+        let output = send(&url, "k", &request, None).unwrap().body;
         assert!(!output.contains(&leaked), "{output}");
         assert!(output.contains("[REDACTED]"), "{output}");
         assert!(output.contains("\"name\": \"ok\""));
@@ -401,5 +490,128 @@ mod tests {
         let error = send(&url, "k", &request, None).unwrap_err().to_string();
         assert!(error.contains("403"), "{error}");
         assert!(error.contains("forbidden"), "{error}");
+    }
+
+    #[test]
+    fn if_match_is_sent_unchanged_and_the_etag_is_returned() {
+        let (url, requests) = replies(vec![(200, "{}".to_owned(), Some(r#""ticket:t-1:4""#))]);
+        let request = ApiRequest {
+            if_match: Some(r#""ticket:t-1:3""#),
+            ..api_request("PATCH", "/tickets/t-1")
+        };
+        let response = send(&url, "k", &request, Some(serde_json::json!({}))).unwrap();
+        let seen = requests.recv().unwrap();
+        assert!(seen.contains("if-match: \"ticket:t-1:3\"\r\n"), "{seen}");
+        assert_eq!(response.etag.as_deref(), Some(r#""ticket:t-1:4""#));
+    }
+
+    #[test]
+    fn if_match_from_reads_the_resource_first_and_sends_its_etag() {
+        let (url, requests) = replies(vec![
+            (200, r#"{"id":"t-1"}"#.to_owned(), Some(r#""ticket:t-1:7""#)),
+            (
+                200,
+                r#"{"assignee":"me"}"#.to_owned(),
+                Some(r#""ticket:t-1:8""#),
+            ),
+        ]);
+        let request = ApiRequest {
+            if_match_from: Some("/api/v1/tickets/t-1"),
+            ..api_request("POST", "/tickets/t-1/assign")
+        };
+        let response = send(
+            &url,
+            "rgk_personal",
+            &request,
+            Some(serde_json::json!({"assignee_id": "me"})),
+        )
+        .unwrap();
+        let read = requests.recv().unwrap();
+        assert!(read.starts_with("GET /api/v1/tickets/t-1 "), "{read}");
+        assert!(
+            read.contains("authorization: Bearer rgk_personal"),
+            "{read}"
+        );
+        assert!(!read.to_ascii_lowercase().contains("if-match"), "{read}");
+        let update = requests.recv().unwrap();
+        assert!(
+            update.starts_with("POST /api/v1/tickets/t-1/assign "),
+            "{update}"
+        );
+        assert!(
+            update.contains("if-match: \"ticket:t-1:7\"\r\n"),
+            "{update}"
+        );
+        assert!(
+            update.contains("authorization: Bearer rgk_personal"),
+            "{update}"
+        );
+        assert!(update.contains("idempotency-key: "), "{update}");
+        assert_eq!(response.etag.as_deref(), Some(r#""ticket:t-1:8""#));
+        assert!(response.body.contains("\"assignee\": \"me\""));
+    }
+
+    #[test]
+    fn if_match_from_without_an_etag_stops_before_the_update() {
+        let (url, requests) = replies(vec![(200, "{}".to_owned(), None)]);
+        let request = ApiRequest {
+            if_match_from: Some("/tickets/t-1"),
+            ..api_request("PATCH", "/tickets/t-1")
+        };
+        let error = send(&url, "k", &request, None).unwrap_err().to_string();
+        assert!(error.contains("returned no ETag"), "{error}");
+        assert!(requests.recv().unwrap().starts_with("GET "));
+        assert!(
+            requests.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the update was sent"
+        );
+    }
+
+    #[test]
+    fn if_match_from_stays_on_the_configured_api_and_excludes_if_match() {
+        let request = ApiRequest {
+            if_match_from: Some("https://evil.example/tickets/t-1"),
+            ..api_request("PATCH", "/tickets/t-1")
+        };
+        let error = send("http://127.0.0.1:9/api/v1", "k", &request, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not a URL"), "{error}");
+
+        let request = ApiRequest {
+            if_match: Some("\"ticket:t-1:1\""),
+            if_match_from: Some("/tickets/t-1"),
+            ..api_request("PATCH", "/tickets/t-1")
+        };
+        let error = send("http://127.0.0.1:9/api/v1", "k", &request, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not both"), "{error}");
+    }
+
+    #[test]
+    fn a_stale_version_is_reported_as_a_conflict_and_stays_redacted() {
+        let leaked = format!("rgk_{}", "f".repeat(32));
+        let (url, requests) = replies(vec![(
+            412,
+            format!(r#"{{"code":"precondition_failed","hint":"{leaked}"}}"#),
+            None,
+        )]);
+        let request = ApiRequest {
+            if_match: Some("\"ticket:t-1:2\""),
+            ..api_request("PATCH", "/tickets/t-1")
+        };
+        let error = send(&url, "k", &request, Some(serde_json::json!({})))
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("conflict: "), "{error}");
+        assert!(error.contains("changed since it was read"), "{error}");
+        assert!(error.contains("Re-read it"), "{error}");
+        assert!(!error.contains(&leaked), "{error}");
+        requests.recv().unwrap();
+        assert!(
+            requests.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the conflict was retried"
+        );
     }
 }

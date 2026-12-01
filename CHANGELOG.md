@@ -3,6 +3,18 @@
 All notable changes to rustgrid-agent are documented here. The project follows
 Semantic Versioning.
 
+## Unreleased
+
+### Added
+
+- `rustgrid-agent api` can update versioned resources, such as assigning a
+  ticket or changing its status. `--if-match <ETAG>` sends `If-Match`
+  unchanged, `--if-match-from <PATH>` reads that path first and sends its
+  `ETag`, and `--show-etag` prints the response `ETag` on stderr. A 412 exits
+  non-zero with a `conflict:` error that says to re-read the resource; it is
+  never retried. Linked Claude Code sessions are told how to use it.
+  (AGENT-21)
+
 ## 1.15.0 - 2026-12-01
 
 ### Added

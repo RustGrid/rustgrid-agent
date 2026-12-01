@@ -437,6 +437,8 @@ cannot be turned off; see [IDE session tracing](docs/ide-session-tracing.md).
 rustgrid-agent api-key set                      # store your key (trace install asks for it once)
 rustgrid-agent api GET /tickets/ADD-1           # call RustGrid with it
 rustgrid-agent api POST /tickets/ADD-1/comments --input body.json
+rustgrid-agent api POST /tickets/ADD-1/assign --input body.json --if-match-from /tickets/ADD-1
+rustgrid-agent api PATCH /tickets/ADD-1 --input status.json --if-match-from /tickets/ADD-1
 rustgrid-agent api-key status                   # is a key stored? (never prints it)
 rustgrid-agent api-key remove
 ```
@@ -448,6 +450,12 @@ credential `login` stores. `api` signs each request in its own process and
 prints only the response, redacted. It accepts only paths on the configured
 RustGrid instance, never follows redirects, and sends a fresh
 `Idempotency-Key` on mutations unless `--idempotency-key` gives one.
+Updates to versioned resources need `If-Match`: `--if-match <ETAG>` sends it
+unchanged, and `--if-match-from <PATH>` first reads that path and sends its
+`ETag`. `--show-etag` prints the response `ETag` on stderr. When the resource
+changed since it was read, RustGrid answers 412 and `api` exits non-zero with
+a `conflict:` error; it never retries, so re-read the resource and decide
+again. Reads send no `If-Match`.
 Linked sessions are told to use it instead of asking for the key.
 
 ## Run lifecycle, recovery, and telemetry
