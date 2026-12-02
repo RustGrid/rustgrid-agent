@@ -48,6 +48,11 @@ For each run, the worker:
    ticket to `awaiting_review`. Failures that require intervention move it to
    `blocked` and retain the workspace for recovery.
 
+RustGrid can also assign a **verification job**: run the repository's CI gate
+against one exact pull request commit and report the results, with no agent
+and no changes. It keeps merges backed by real checks when GitHub Actions is
+down. See [verification jobs](docs/worker-api-contract.md#verification-jobs).
+
 The directory from which the worker is launched is not used as the run
 repository. Every run gets its own clone, branch, journal, and sandbox.
 
@@ -418,6 +423,23 @@ leases before taking new work, and supervises every run independently. SIGTERM
 drains active runs without accepting new assignments. SIGINT cancels active
 child process groups and exits safely.
 
+### `verify`
+
+```sh
+rustgrid-agent verify --repository owner/name --sha <sha> -- "cargo fmt --check" "cargo test"
+rustgrid-agent verify --repository owner/name --sha <sha> --pull-request 42 -- "cargo test"
+```
+
+Runs a verification job on this computer for debugging, with the configured
+executor and limits and without RustGrid. It checks out exactly `<sha>` (with
+`--pull-request`, from the pull request's head, refusing if that is a
+different commit), runs each argument after `--` as one command in order,
+stopping at the first failure, and prints the JSON result a job reports:
+exit codes, durations, log hashes and redacted log tails. Nothing is committed
+or pushed and the workspace is removed. `--remote` fetches from another Git
+URL or path, and `--postgres` asks for Postgres like a job's
+`environment.postgres`. It exits non-zero when verification did not pass.
+
 ### `trace`
 
 ```sh
@@ -569,6 +591,7 @@ The configured API base is `/api/v1`. The worker uses these endpoint groups:
 | Publish and replay lifecycle events | `POST` and `GET /agent-runs/{run_id}/events` |
 | Append run steps | `POST /agent-runs/{run_id}/steps` |
 | Report token consumption | `PUT /agent-runs/{run_id}/token-consumption` |
+| Report a verification job's result | `POST /agent-runs/{job_id}/verification-result` |
 | Update ticket and run status | `PATCH /tickets/{ticket_id}`; `PATCH /agent-runs/{run_id}` |
 | Report gates and attach the pull request | `POST /tickets/{ticket_id}/quality-gate-results`; `POST /tickets/{ticket_id}/external-links` |
 

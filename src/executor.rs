@@ -118,6 +118,13 @@ impl Executor {
         matches!(self, Self::Local | Self::DisposableVm { .. })
     }
 
+    /// Whether this executor can start a disposable Postgres for a
+    /// verification job that asks for one. None of the current executors can,
+    /// so such jobs report an error instead of a failed check.
+    pub(crate) const fn provides_postgres(&self) -> bool {
+        false
+    }
+
     pub(crate) fn sandbox_name_for_run(run_id: &str) -> String {
         sandbox_name(run_id)
     }

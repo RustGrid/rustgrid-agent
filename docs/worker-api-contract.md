@@ -283,7 +283,9 @@ the process starts. The process receives both the worker UUID and credential,
 then proves the binding by heartbeating that UUID. It never registers a new
 worker using its runtime credential.
 
-The heartbeat advertises `max_concurrency`. The worker resumes
+The heartbeat advertises `max_concurrency` and `capabilities`, the work kinds
+this worker can run besides coding runs. This version advertises
+`["verification"]`. The worker resumes
 `GET /agent-workers/{worker_id}/queue/stream` with `Last-Event-ID`, replays gaps
 through `GET /agent-workers/{worker_id}/queue`, and reconciles only active runs
 from `GET /agent-workers/{worker_id}/runs?status=running`. That recovery
@@ -297,6 +299,79 @@ fallback when the stream is temporarily unavailable.
 The worker has no configured project lock. Each run manifest provides the
 project and repository context. RustGrid authorizes manifest access by tenant,
 assigned worker identity, and active lease.
+
+## Verification jobs
+
+A verification job runs the repository's CI gate against one exact pull
+request commit, with no agent and no changes. RustGrid only assigns one to a
+worker whose heartbeat advertises `verification`; a worker that does not
+advertise it never starts one, even if one appears in its collection.
+
+Verification jobs travel through the same queue, lease and heartbeat
+machinery as runs. They appear in
+`GET /agent-workers/{worker_id}/runs?status=running` with `kind:
+"verification"` and their payload; `ticket_id` may be null. Items without a
+`kind` are coding runs.
+
+```json
+{
+  "id": "job-uuid", "kind": "verification", "worker_id": "worker-uuid",
+  "status": "running", "row_version": 1, "project_id": "project-uuid",
+  "payload": {
+    "repository": "owner/name",
+    "pull_request": 42,
+    "head_sha": "<40 hex>",
+    "commands": ["cargo fmt --check", "cargo test"],
+    "environment": { "postgres": false }
+  }
+}
+```
+
+`commands` come from the repository's verification gate; a ticket cannot
+supply them. The worker renews the job's lease with
+`POST /agent-runs/{job_id}/lease` and obtains a repository token with
+`POST /agent-runs/{job_id}/github-token`. It then:
+
+1. fetches `refs/pull/{pull_request}/head`, refuses when the fetched commit is
+   not `head_sha`, and checks out exactly `head_sha`. The checkout only runs
+   `git init`, `remote`, `fetch`, `checkout` and `rev-parse`;
+2. never starts Codex or Claude Code, and never commits or pushes;
+3. prepares the sandbox like a run (repository toolchain, Playwright and
+   dependency install) within the configured sandbox, limits and
+   `max_workspace_bytes`;
+4. runs the commands in order, each for at most an hour, stopping at the first
+   failure. A job may run for at most four hours;
+5. reports the result, then destroys the sandbox and workspace. Verification
+   workspaces are never kept.
+
+`POST /agent-runs/{job_id}/verification-result`, with idempotency key
+`verification-result-{job_id}-{fingerprint}`:
+
+```json
+{
+  "head_sha": "<40 hex>",
+  "commands": [{
+    "command": "cargo test",
+    "exit_code": 101,
+    "duration_ms": 81234,
+    "log_sha256": "<sha256 of the command's full log>",
+    "log_tail": "<last 200 lines, secrets redacted>"
+  }],
+  "passed": false,
+  "agent_version": "<rustgrid-agent version>",
+  "worker_id": "worker-uuid"
+}
+```
+
+`exit_code` is null when a command timed out or was killed by a signal. A job
+that could not verify the commit at all reports `passed: false`, no further
+commands and an `error`: an invalid payload, a refused checkout, a sandbox or
+preparation failure, or `"this worker can't provide Postgres"` when
+`environment.postgres` is true. No executor provides Postgres yet. A failed
+command is a failed check and carries no `error`. The result is retried with
+the client's standard retry. A job whose lease is lost, or that a worker
+shutdown interrupts, is not reported, so RustGrid assigns it again; it restarts
+from a fresh checkout.
 
 ## GitHub installation token
 

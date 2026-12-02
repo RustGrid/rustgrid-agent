@@ -495,7 +495,10 @@ impl Repo {
     }
 }
 
-fn github_environment(github_token: &str, web_base_url: &str) -> Vec<(&'static str, String)> {
+pub(crate) fn github_environment(
+    github_token: &str,
+    web_base_url: &str,
+) -> Vec<(&'static str, String)> {
     let authorization = STANDARD.encode(format!("x-access-token:{github_token}"));
     vec![
         ("GIT_CONFIG_COUNT", "3".to_owned()),

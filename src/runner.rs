@@ -17,14 +17,14 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    api::{AgentRun, RustGridClient, Ticket, Worker},
+    api::{AgentRun, RustGridClient, Ticket, VerificationAssignment, Worker},
     attachments,
     config::AppContext,
     coordinator::CoordinatorHealth,
     execution::{
-        AgentContext, ImplementationContext, QualityGateContext, UnvalidatedChange,
-        bootstrap_dependencies, bootstrap_playwright, implement_and_commit, prepare_rust_toolchain,
-        run_agent_prompt, run_gates_with_repairs, short_sha,
+        AgentContext, ImplementationContext, PreparationPolicy, QualityGateContext,
+        UnvalidatedChange, bootstrap_dependencies, bootstrap_playwright, implement_and_commit,
+        prepare_rust_toolchain, run_agent_prompt, run_gates_with_repairs, short_sha,
     },
     executor::{ExecutionHandle, Executor, SANDBOX_PREPARE_TIMEOUT_SECONDS},
     finalization::finalize,
@@ -47,6 +47,7 @@ use crate::{
     shutdown,
     supervisor::{RunSupervisor, RunSupervisorConfig},
     token::GitHubTokenManager,
+    verification,
     workspace::RunWorkspace,
 };
 
@@ -1070,7 +1071,7 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
         reporter,
         &repo,
         running,
-        manifest,
+        PreparationPolicy::of(&policy),
         executor,
         executor_handle,
     )?;
@@ -1079,7 +1080,7 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
         reporter,
         &repo,
         running,
-        manifest,
+        PreparationPolicy::of(&policy),
         executor,
         executor_handle,
     )?;
@@ -1088,7 +1089,7 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
         reporter,
         &repo,
         running,
-        manifest,
+        PreparationPolicy::of(&policy),
         executor,
         executor_handle,
     )?;
@@ -1451,10 +1452,13 @@ fn watch_impl(
     })
     .context("could not install Ctrl-C handler")?;
 
-    let active_runs = api.active_runs(&worker.id)?;
+    let active_work = api.assigned_work(&worker.id)?;
+    let active_runs = active_work.runs;
+    // Verification jobs are protected too; they restart fresh in the loop below.
     let active_run_ids = active_runs
         .iter()
         .map(|run| run.id.clone())
+        .chain(active_work.verifications.iter().map(|job| job.id.clone()))
         .collect::<HashSet<_>>();
     let retention = Duration::from_secs(
         context
@@ -1575,7 +1579,8 @@ fn watch_impl(
             context.config.max_concurrency.saturating_sub(tasks.len())
         };
         let mut assigned = 0usize;
-        let assigned_runs = api.active_runs(&worker.id)?;
+        let work = api.assigned_work(&worker.id)?;
+        let assigned_runs = work.runs;
         let in_flight_ticket_ids = tasks
             .iter()
             .map(|(ticket_id, _)| ticket_id.clone())
@@ -1619,6 +1624,37 @@ fn watch_impl(
                         task_running,
                     ) {
                         eprintln!("[error] ticket {} failed: {error:#}", ticket.key);
+                    }
+                }),
+            ));
+            assigned += 1;
+        }
+        for job in select_unstarted_verifications(
+            work.verifications,
+            &started_run_ids,
+            api.advertises(verification::CAPABILITY),
+            available_slots.saturating_sub(assigned),
+        ) {
+            console_event(
+                "assigned",
+                &format!("RustGrid assigned verification job {}", job.id),
+                "32",
+            );
+            started_run_ids.insert(job.id.clone());
+            let task_context = context.clone();
+            let task_api = api.clone();
+            let task_worker = worker.clone();
+            tasks.push((
+                format!("verification:{}", job.id),
+                thread::spawn(move || {
+                    if let Err(error) = verification::execute_assignment(
+                        &task_context,
+                        &task_api,
+                        &task_worker,
+                        &job,
+                        Arc::new(AtomicBool::new(true)),
+                    ) {
+                        eprintln!("[error] verification job {} failed: {error:#}", job.id);
                     }
                 }),
             ));
@@ -1672,6 +1708,23 @@ fn select_unstarted_assignments(
         .into_iter()
         .filter(|run| !started_run_ids.contains(&run.id))
         .filter(|run| selected_ticket_ids.insert(run.ticket_id.clone()))
+        .take(available_slots)
+        .collect()
+}
+
+/// Verification jobs to start now. A worker that does not advertise the
+/// verification capability never starts one, even if one is assigned to it.
+fn select_unstarted_verifications(
+    jobs: Vec<VerificationAssignment>,
+    started_run_ids: &HashSet<String>,
+    advertises_verification: bool,
+    available_slots: usize,
+) -> Vec<VerificationAssignment> {
+    if !advertises_verification {
+        return Vec::new();
+    }
+    jobs.into_iter()
+        .filter(|job| !started_run_ids.contains(&job.id))
         .take(available_slots)
         .collect()
 }
@@ -1790,6 +1843,35 @@ mod tests {
             ticket_id: format!("ticket-{id}"),
             row_version: 0,
         }
+    }
+
+    fn verification_job(id: &str) -> VerificationAssignment {
+        VerificationAssignment {
+            id: id.into(),
+            row_version: 0,
+            payload: serde_json::json!({}),
+        }
+    }
+
+    #[test]
+    fn a_worker_without_the_verification_capability_never_starts_verification_jobs() {
+        let jobs = vec![verification_job("job-1"), verification_job("job-2")];
+        assert!(select_unstarted_verifications(jobs.clone(), &HashSet::new(), false, 4).is_empty());
+
+        let started = HashSet::from(["job-1".to_owned()]);
+        let selected = select_unstarted_verifications(jobs, &started, true, 4);
+        assert_eq!(
+            selected
+                .iter()
+                .map(|job| job.id.as_str())
+                .collect::<Vec<_>>(),
+            ["job-2"]
+        );
+        let jobs = vec![verification_job("job-3"), verification_job("job-4")];
+        assert_eq!(
+            select_unstarted_verifications(jobs, &HashSet::new(), true, 1).len(),
+            1
+        );
     }
 
     #[test]
