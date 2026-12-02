@@ -1621,11 +1621,23 @@ fn report_item(
                 }]),
             )
         }
-        TraceItem::PullRequest { url, number } => {
+        TraceItem::PullRequest {
+            url,
+            number,
+            repository,
+            branch,
+        } => {
             if !session.pull_requests.contains(url) {
                 session.pull_requests.push(url.clone());
             }
-            if let (Some(ticket_id), Some(number)) = (ticket_id, number) {
+            let ticket_key = session.ticket.as_ref().map(|ticket| ticket.key.as_str());
+            if let (Some(ticket_id), Some(ticket_key), Some(number)) =
+                (ticket_id, ticket_key, number)
+                && branch_belongs_to(branch.as_deref(), ticket_key)
+                && repository.as_deref().is_some_and(|repository| {
+                    bound_to_ticket_project(client, ticket_id, repository)
+                })
+            {
                 client.attach_pr(ticket_id, run_id, url, *number)?;
             }
             client.publish_trace_event(
@@ -1636,6 +1648,42 @@ fn report_item(
             )
         }
     }
+}
+
+/// Whether a pull request from `branch` is the ticket's work: the branch
+/// carries the ticket's key. The branch RustGrid moves a session to always
+/// does, so a pull request from the session's working branch qualifies.
+fn branch_belongs_to(branch: Option<&str>, key: &str) -> bool {
+    branch.is_some_and(|branch| {
+        ticket_keys_in_branch(branch)
+            .iter()
+            .any(|found| found.eq_ignore_ascii_case(key))
+    })
+}
+
+/// Whether `repository` is bound to the project of the ticket. A repository
+/// RustGrid cannot confirm is treated as unbound: attaching a pull request to
+/// a ticket lets RustGrid move that ticket's status, so in doubt it is not.
+fn bound_to_ticket_project(client: &RustGridClient, ticket_id: &str, repository: &str) -> bool {
+    let bound = (|| -> Result<bool> {
+        let Some(project_key) = client.fetch_ticket_details(ticket_id)?.project_key else {
+            return Ok(false);
+        };
+        let Some(project_id) = client.project_id_by_key(&project_key)? else {
+            return Ok(false);
+        };
+        Ok(client.repository_bindings()?.iter().any(|binding| {
+            binding.enabled
+                && binding.project_id.as_deref() == Some(project_id.as_str())
+                && binding.repository.eq_ignore_ascii_case(repository)
+        }))
+    })();
+    bound.unwrap_or_else(|error| {
+        eprintln!(
+            "[warning] could not check that {repository} is bound to the ticket's project, so its pull request is not attached: {error:#}"
+        );
+        false
+    })
 }
 
 fn execution_id(run_id: &str, generation: u32) -> Uuid {
@@ -2762,5 +2810,107 @@ mod tests {
         assert!(valid_session_id("b1d026a4-cf3a-4f40-a325-5d5cdcea34d4"));
         assert!(!valid_session_id("../../etc/passwd"));
         assert!(!valid_session_id(""));
+    }
+
+    /// RustGrid as the pull request cases see it: ticket-1 is in project
+    /// ADD, which `RustGrid/app` is bound to, and `RustGrid/agentops` is bound
+    /// to another project.
+    fn rustgrid_with_bindings() -> (String, std::sync::mpsc::Receiver<Received>) {
+        scripted_rustgrid(|request| {
+            let body = match request.line.split('?').next().unwrap_or_default() {
+                "GET /tickets/ticket-1" => json!({
+                    "id": "ticket-1",
+                    "title": "Human review sign-off",
+                    "project_key": "ADD",
+                }),
+                "GET /projects" => json!({
+                    "items": [
+                        {"id": "project-other", "key": "OPS"},
+                        {"id": "project-add", "key": "ADD"},
+                    ],
+                    "page": 1, "size": 100, "total": 2,
+                }),
+                "GET /integrations/github/repositories" => json!([
+                    {"repository": "RustGrid/app", "project_id": "project-add", "enabled": true},
+                    {"repository": "RustGrid/agentops", "project_id": "project-other", "enabled": true},
+                ]),
+                _ => json!({}),
+            };
+            (200, body.to_string())
+        })
+    }
+
+    /// Reports a pull request opened by a session linked to ADD-493, and
+    /// returns the requests RustGrid received.
+    fn report_pull_request(repository: &str, branch: &str) -> Vec<Received> {
+        let (url, requests) = rustgrid_with_bindings();
+        let client = RustGridClient::for_tests(&url);
+        let mut session = Session {
+            ticket: Some(LinkedTicket {
+                key: "ADD-493".into(),
+                id: Some("ticket-1".into()),
+                title: None,
+                unconfirmed: false,
+            }),
+            run_id: Some("run-1".into()),
+            ..Session::default()
+        };
+        report_item(
+            &client,
+            &mut session,
+            "run-1",
+            Some("ticket-1"),
+            &TraceItem::PullRequest {
+                url: format!("https://github.com/{repository}/pull/508"),
+                number: Some(508),
+                repository: Some(repository.into()),
+                branch: Some(branch.into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(session.pull_requests.len(), 1);
+        requests.try_iter().collect()
+    }
+
+    fn attached(requests: &[Received]) -> bool {
+        requests
+            .iter()
+            .any(|request| request.line == "POST /tickets/ticket-1/external-links")
+    }
+
+    fn opened_event(requests: &[Received]) -> bool {
+        requests.iter().any(|request| {
+            request.line == "POST /agent-runs/run-1/events"
+                && request.body["data"]["event_type"] == "ide.pull_request"
+        })
+    }
+
+    #[test]
+    fn a_pull_request_from_the_sessions_working_branch_is_attached() {
+        let requests = report_pull_request("RustGrid/app", TICKET_BRANCH);
+        assert!(attached(&requests));
+        assert!(opened_event(&requests));
+    }
+
+    #[test]
+    fn a_pull_request_from_an_unrelated_branch_is_only_recorded_on_the_run() {
+        let requests = report_pull_request("RustGrid/app", "regenerate-api-client");
+        assert!(!attached(&requests));
+        assert!(opened_event(&requests));
+        // A branch naming another ticket is not this ticket's work either.
+        let requests = report_pull_request("RustGrid/app", "rustgrid/add-499-run-sessions");
+        assert!(!attached(&requests));
+        assert!(opened_event(&requests));
+    }
+
+    #[test]
+    fn a_pull_request_in_another_projects_repository_is_never_attached() {
+        let requests = report_pull_request("RustGrid/agentops", TICKET_BRANCH);
+        assert!(!attached(&requests));
+        assert!(opened_event(&requests));
+        // Nor in a repository bound to no project.
+        let requests = report_pull_request("RustGrid/elsewhere", TICKET_BRANCH);
+        assert!(!attached(&requests));
+        assert!(opened_event(&requests));
     }
 }

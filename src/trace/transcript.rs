@@ -72,6 +72,12 @@ pub enum TraceItem {
     PullRequest {
         url: String,
         number: Option<u64>,
+        /// `owner/repo` the pull request is in.
+        repository: Option<String>,
+        /// The branch the pull request is from, as far as the transcript tells:
+        /// the `--head` the session created it with, else the branch the
+        /// session was on.
+        branch: Option<String>,
     },
 }
 
@@ -92,6 +98,12 @@ pub struct TranslatorState {
     /// turn's outcome; earlier ones narrate work the steps already show.
     #[serde(default)]
     reply: Option<PendingReply>,
+    /// The branch the session was on, from the latest record's `gitBranch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    git_branch: Option<String>,
+    /// The head branch the latest pull request creation named explicitly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pr_head: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -126,6 +138,13 @@ pub fn translate(state: &mut TranslatorState, line: &str) -> Vec<TraceItem> {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
+    if let Some(branch) = record
+        .get("gitBranch")
+        .and_then(Value::as_str)
+        .filter(|branch| !branch.is_empty() && *branch != "HEAD")
+    {
+        state.git_branch = Some(branch.to_owned());
+    }
     match record.get("type").and_then(Value::as_str) {
         Some("user") => user(state, &record, &uuid, at),
         Some("assistant") => assistant(state, &record, &uuid, at),
@@ -135,6 +154,12 @@ pub fn translate(state: &mut TranslatorState, line: &str) -> Vec<TraceItem> {
                 vec![TraceItem::PullRequest {
                     url: url.to_owned(),
                     number: record.get("prNumber").and_then(Value::as_u64),
+                    repository: record
+                        .get("prRepository")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| repository_from_pr_url(url)),
+                    branch: state.pr_head.take().or_else(|| state.git_branch.clone()),
                 }]
             }
             _ => Vec::new(),
@@ -333,6 +358,9 @@ fn assistant(
                 }
             }
             Some("tool_use") => {
+                if let Some(head) = pull_request_head(block) {
+                    state.pr_head = head;
+                }
                 let Some(item) = tool_item(block) else {
                     continue;
                 };
@@ -354,6 +382,63 @@ fn assistant(
         }
     }
     items
+}
+
+/// `owner/repo` from a pull request URL such as
+/// `https://github.com/owner/repo/pull/7`.
+fn repository_from_pr_url(url: &str) -> Option<String> {
+    let path = url.split_once("://")?.1.split_once('/')?.1;
+    let mut parts = path.split('/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(owner), Some(repo), Some("pull")) if !owner.is_empty() && !repo.is_empty() => {
+            Some(format!("{owner}/{repo}"))
+        }
+        _ => None,
+    }
+}
+
+/// For a tool call that creates a pull request (`gh pr create` or a GitHub
+/// tool's `create_pull_request`), the head branch it names, if any. `None`
+/// for any other call.
+fn pull_request_head(block: &Value) -> Option<Option<String>> {
+    let name = block
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let input = block.get("input");
+    let head = if name == "Bash" {
+        let command = input?.get("command").and_then(Value::as_str)?;
+        let words = shlex::split(command)
+            .unwrap_or_else(|| command.split_whitespace().map(str::to_owned).collect());
+        let start = words
+            .windows(3)
+            .position(|window| window == ["gh", "pr", "create"])?;
+        let mut head = None;
+        let mut rest = words[start + 3..].iter();
+        while let Some(word) = rest.next() {
+            if ["&&", "||", ";", "|"].contains(&word.as_str()) {
+                break;
+            }
+            if let Some(value) = word.strip_prefix("--head=") {
+                head = Some(value.to_owned());
+            } else if word == "--head" || word == "-H" {
+                head = rest.next().cloned();
+            }
+        }
+        head
+    } else if name.ends_with("create_pull_request") {
+        input
+            .and_then(|input| input.get("head"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    } else {
+        return None;
+    };
+    // `owner:branch` names a branch in a fork.
+    Some(head.map(|head| match head.rsplit_once(':') {
+        Some((_, branch)) => branch.to_owned(),
+        None => head,
+    }))
 }
 
 fn tool_name(item: &Value) -> String {
@@ -500,6 +585,8 @@ mod tests {
                 TraceItem::PullRequest {
                     url: "https://github.com/RustGrid/x/pull/57".into(),
                     number: Some(57),
+                    repository: Some("RustGrid/x".into()),
+                    branch: None,
                 },
                 // Claude's last reply is the turn's outcome, recorded when it ends.
                 TraceItem::AgentMessage {
@@ -561,6 +648,59 @@ mod tests {
             translate(&mut reloaded, SAME_MESSAGE_BASH)
                 .iter()
                 .all(|item| !matches!(item, TraceItem::ModelCall { .. }))
+        );
+    }
+
+    #[test]
+    fn a_pull_request_carries_its_repository_and_head_branch() {
+        let pull_request = |lines: &[&str]| {
+            let mut state = TranslatorState::default();
+            lines
+                .iter()
+                .flat_map(|line| translate(&mut state, line))
+                .find_map(|item| match item {
+                    TraceItem::PullRequest {
+                        repository, branch, ..
+                    } => Some((repository, branch)),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let on_branch = r#"{"type":"user","uuid":"u1","gitBranch":"rustgrid/add-7-fix","origin":{"kind":"human"},"message":{"role":"user","content":"Open the PR"}}"#;
+        let pr =
+            r#"{"type":"pr-link","prNumber":8,"prUrl":"https://github.com/RustGrid/app/pull/8"}"#;
+        // Without a `--head`, the pull request is from the session's branch.
+        assert_eq!(
+            pull_request(&[on_branch, pr]),
+            (
+                Some("RustGrid/app".into()),
+                Some("rustgrid/add-7-fix".into())
+            )
+        );
+        // A `--head` names another branch, also from a fork.
+        let create = |command: &str| {
+            json!({"type":"assistant","uuid":"a1","gitBranch":"rustgrid/add-7-fix","message":{"id":"m1","model":"m","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":command}}]}})
+                .to_string()
+        };
+        let head = create("git push -u origin spec-sync && gh pr create --head spec-sync --fill");
+        assert_eq!(
+            pull_request(&[on_branch, &head, pr]).1.as_deref(),
+            Some("spec-sync")
+        );
+        let fork = create("gh pr create -R RustGrid/app --head=someone:spec-sync --fill");
+        assert_eq!(
+            pull_request(&[on_branch, &fork, pr]).1.as_deref(),
+            Some("spec-sync")
+        );
+        let plain = create("gh pr create --fill");
+        assert_eq!(
+            pull_request(&[&head, &plain, pr]).1.as_deref(),
+            Some("rustgrid/add-7-fix")
+        );
+        let tool = json!({"type":"assistant","uuid":"a2","message":{"id":"m2","model":"m","content":[{"type":"tool_use","id":"t2","name":"mcp__github__create_pull_request","input":{"owner":"RustGrid","repo":"app","head":"spec-sync","base":"main"}}]}}).to_string();
+        assert_eq!(
+            pull_request(&[on_branch, &tool, pr]).1.as_deref(),
+            Some("spec-sync")
         );
     }
 }
