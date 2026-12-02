@@ -438,7 +438,6 @@ mod tests {
             status: Some("in_progress".into()),
             priority: None,
             kind: Some("task".into()),
-            project_key: None,
         }
     }
 

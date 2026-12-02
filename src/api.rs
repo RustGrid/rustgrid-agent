@@ -305,36 +305,6 @@ pub struct TicketDetails {
     pub priority: Option<String>,
     #[serde(default, rename = "type")]
     pub kind: Option<String>,
-    #[serde(default)]
-    pub project_key: Option<String>,
-}
-
-/// One project in a list.
-#[derive(Debug, Deserialize)]
-struct ProjectSummary {
-    id: String,
-    key: String,
-}
-
-#[derive(Deserialize)]
-struct ProjectList {
-    items: Vec<ProjectSummary>,
-}
-
-/// A GitHub repository bound to a RustGrid project.
-#[derive(Clone, Debug, Deserialize)]
-pub struct RepositoryBinding {
-    /// `owner/repo`.
-    #[serde(alias = "full_name")]
-    pub repository: String,
-    #[serde(default)]
-    pub project_id: Option<String>,
-    #[serde(default = "enabled_by_default")]
-    pub enabled: bool,
-}
-
-fn enabled_by_default() -> bool {
-    true
 }
 
 /// One file attached to a ticket.
@@ -776,35 +746,6 @@ impl RustGridClient {
             SINGLE_ATTEMPT_POLICY,
         )?;
         deserialize_envelope(value, &[])
-    }
-
-    /// The id of the project with `key`, if the caller can see it.
-    pub fn project_id_by_key(&self, key: &str) -> Result<Option<String>> {
-        let value = self.send_value(
-            Method::GET,
-            &format!("projects?q={}&size=100", query_escape(key)),
-            None,
-            None,
-            None,
-        )?;
-        let list: ProjectList = deserialize_envelope(value, &[])?;
-        Ok(list
-            .items
-            .into_iter()
-            .find(|project| project.key.eq_ignore_ascii_case(key))
-            .map(|project| project.id))
-    }
-
-    /// The tenant's GitHub repository bindings.
-    pub fn repository_bindings(&self) -> Result<Vec<RepositoryBinding>> {
-        let value = self.send_value(
-            Method::GET,
-            "integrations/github/repositories",
-            None,
-            None,
-            None,
-        )?;
-        deserialize_envelope(value, &["items"])
     }
 
     pub fn list_ticket_attachments(&self, ticket_id: &str) -> Result<Vec<TicketAttachment>> {

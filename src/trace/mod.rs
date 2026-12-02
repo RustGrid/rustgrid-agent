@@ -1624,7 +1624,7 @@ fn report_item(
         TraceItem::PullRequest {
             url,
             number,
-            repository,
+            repository: _,
             branch,
         } => {
             if !session.pull_requests.contains(url) {
@@ -1634,9 +1634,6 @@ fn report_item(
             if let (Some(ticket_id), Some(ticket_key), Some(number)) =
                 (ticket_id, ticket_key, number)
                 && branch_belongs_to(branch.as_deref(), ticket_key)
-                && repository.as_deref().is_some_and(|repository| {
-                    bound_to_ticket_project(client, ticket_id, repository)
-                })
             {
                 client.attach_pr(ticket_id, run_id, url, *number)?;
             }
@@ -1658,31 +1655,6 @@ fn branch_belongs_to(branch: Option<&str>, key: &str) -> bool {
         ticket_keys_in_branch(branch)
             .iter()
             .any(|found| found.eq_ignore_ascii_case(key))
-    })
-}
-
-/// Whether `repository` is bound to the project of the ticket. A repository
-/// RustGrid cannot confirm is treated as unbound: attaching a pull request to
-/// a ticket lets RustGrid move that ticket's status, so in doubt it is not.
-fn bound_to_ticket_project(client: &RustGridClient, ticket_id: &str, repository: &str) -> bool {
-    let bound = (|| -> Result<bool> {
-        let Some(project_key) = client.fetch_ticket_details(ticket_id)?.project_key else {
-            return Ok(false);
-        };
-        let Some(project_id) = client.project_id_by_key(&project_key)? else {
-            return Ok(false);
-        };
-        Ok(client.repository_bindings()?.iter().any(|binding| {
-            binding.enabled
-                && binding.project_id.as_deref() == Some(project_id.as_str())
-                && binding.repository.eq_ignore_ascii_case(repository)
-        }))
-    })();
-    bound.unwrap_or_else(|error| {
-        eprintln!(
-            "[warning] could not check that {repository} is bound to the ticket's project, so its pull request is not attached: {error:#}"
-        );
-        false
     })
 }
 
@@ -2812,38 +2784,15 @@ mod tests {
         assert!(!valid_session_id(""));
     }
 
-    /// RustGrid as the pull request cases see it: ticket-1 is in project
-    /// ADD, which `RustGrid/app` is bound to, and `RustGrid/agentops` is bound
-    /// to another project.
-    fn rustgrid_with_bindings() -> (String, std::sync::mpsc::Receiver<Received>) {
-        scripted_rustgrid(|request| {
-            let body = match request.line.split('?').next().unwrap_or_default() {
-                "GET /tickets/ticket-1" => json!({
-                    "id": "ticket-1",
-                    "title": "Human review sign-off",
-                    "project_key": "ADD",
-                }),
-                "GET /projects" => json!({
-                    "items": [
-                        {"id": "project-other", "key": "OPS"},
-                        {"id": "project-add", "key": "ADD"},
-                    ],
-                    "page": 1, "size": 100, "total": 2,
-                }),
-                "GET /integrations/github/repositories" => json!([
-                    {"repository": "RustGrid/app", "project_id": "project-add", "enabled": true},
-                    {"repository": "RustGrid/agentops", "project_id": "project-other", "enabled": true},
-                ]),
-                _ => json!({}),
-            };
-            (200, body.to_string())
-        })
+    /// RustGrid answering every request the pull request cases make.
+    fn rustgrid_for_pull_requests() -> (String, std::sync::mpsc::Receiver<Received>) {
+        scripted_rustgrid(|_| (200, json!({}).to_string()))
     }
 
     /// Reports a pull request opened by a session linked to ADD-493, and
     /// returns the requests RustGrid received.
     fn report_pull_request(repository: &str, branch: &str) -> Vec<Received> {
-        let (url, requests) = rustgrid_with_bindings();
+        let (url, requests) = rustgrid_for_pull_requests();
         let client = RustGridClient::for_tests(&url);
         let mut session = Session {
             ticket: Some(LinkedTicket {
@@ -2904,13 +2853,17 @@ mod tests {
     }
 
     #[test]
-    fn a_pull_request_in_another_projects_repository_is_never_attached() {
+    fn attaching_needs_no_repository_lookups() {
+        // The branch decides. The trace doesn't read projects or GitHub
+        // repository bindings, which many API keys can't read: RustGrid
+        // already ignores a link whose repository isn't bound to the
+        // ticket's project.
         let requests = report_pull_request("RustGrid/agentops", TICKET_BRANCH);
-        assert!(!attached(&requests));
+        assert!(attached(&requests));
         assert!(opened_event(&requests));
-        // Nor in a repository bound to no project.
-        let requests = report_pull_request("RustGrid/elsewhere", TICKET_BRANCH);
-        assert!(!attached(&requests));
-        assert!(opened_event(&requests));
+        assert!(!requests.iter().any(|request| {
+            request.line.starts_with("GET /projects")
+                || request.line.starts_with("GET /integrations/")
+        }));
     }
 }
