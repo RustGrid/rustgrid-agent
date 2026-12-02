@@ -117,7 +117,9 @@ impl QualityGateOutcome {
     }
 }
 
-pub(crate) fn implement_and_commit(implementation: ImplementationContext<'_>) -> Result<String> {
+pub(crate) fn implement_and_commit(
+    implementation: ImplementationContext<'_>,
+) -> Result<(String, Option<UnvalidatedChange>)> {
     let ImplementationContext {
         app: context,
         api,
@@ -156,7 +158,7 @@ pub(crate) fn implement_and_commit(implementation: ImplementationContext<'_>) ->
         baseline,
         ticket,
     };
-    run_agent_prompt(
+    let unvalidated = run_agent_prompt(
         &codex_context,
         generated_prompt,
         image_paths,
@@ -179,6 +181,15 @@ pub(crate) fn implement_and_commit(implementation: ImplementationContext<'_>) ->
         },
         "local quality gates",
     )?;
+    if let Some(unvalidated) = &unvalidated {
+        api.report_quality_gate_not_run(
+            &ticket.id,
+            &run.id,
+            UnvalidatedChange::GATE_ID,
+            "Focused validation",
+            &unvalidated.note(),
+        )?;
+    }
 
     reporter.set_phase(RunPhase::Publishing);
     let paths = repo.new_agent_paths(baseline)?;
@@ -205,7 +216,7 @@ pub(crate) fn implement_and_commit(implementation: ImplementationContext<'_>) ->
         &format!("Created commit {}", short_sha(&commit)),
         Some(json!({"commit": commit})),
     )?;
-    Ok(commit)
+    Ok((commit, unvalidated))
 }
 
 pub(crate) fn bootstrap_dependencies(
@@ -390,7 +401,7 @@ pub(crate) fn run_agent_prompt(
     image_paths: &[PathBuf],
     step_id: &str,
     message: &str,
-) -> Result<()> {
+) -> Result<Option<UnvalidatedChange>> {
     let policy = context.manifest.policy()?;
     let provider = policy.agent.provider;
     let agent_name = provider.display_name();
@@ -433,6 +444,7 @@ pub(crate) fn run_agent_prompt(
     let focused_validation = RefCell::new(Vec::<FocusedValidationEvidence>::new());
     let completion_ready = Cell::new(false);
     let completion_rejection_reported = Cell::new(false);
+    let deferred_validation_reason = RefCell::new(None::<String>);
     let started = Instant::now();
     let mut session_prompt = prompt.to_owned();
     match accumulated_usage.stage(context.budget) {
@@ -658,6 +670,10 @@ pub(crate) fn run_agent_prompt(
                             &completion_rejection_reported,
                         ) {
                             CompletionNotice::Ready => {
+                                if readiness.validation_mode == "deferred_to_worker" {
+                                    deferred_validation_reason
+                                        .replace(validation_reason(&message));
+                                }
                                 context.reporter.step(
                                     &format!("{step_id}_completion_ready"),
                                     StepStatus::Completed,
@@ -882,7 +898,35 @@ pub(crate) fn run_agent_prompt(
             "duration_ms": started.elapsed().as_millis()
         })),
     )?;
-    Ok(())
+    let Some(reason) = deferred_validation_reason.into_inner() else {
+        return Ok(None);
+    };
+    let changed_paths = context.repo.new_agent_paths(context.baseline)?;
+    let gates = policy
+        .quality_gates
+        .iter()
+        .map(|gate| expanded_gate_command(&context.repo.root, &gate.command))
+        .collect::<Vec<_>>();
+    let uncovered_paths = uncovered_by_gates(&changed_paths, &gates);
+    if uncovered_paths.is_empty() {
+        return Ok(None);
+    }
+    let unvalidated = UnvalidatedChange {
+        reason,
+        uncovered_paths,
+    };
+    context.reporter.step(
+        &format!("{step_id}_validation_not_covered"),
+        StepStatus::Completed,
+        &unvalidated.note(),
+        Some(json!({
+            "validation_mode": "deferred_to_worker",
+            "reason": unvalidated.reason,
+            "uncovered_paths": unvalidated.uncovered_paths,
+            "quality_gates": policy.quality_gates.iter().map(|gate| &gate.command).collect::<Vec<_>>()
+        })),
+    )?;
+    Ok(Some(unvalidated))
 }
 
 /// Obtains a run-scoped RustGrid model gateway token for one agent session and
@@ -1190,6 +1234,113 @@ fn completion_readiness(
             "missing"
         },
     }
+}
+
+/// A change whose agent deferred focused validation to the worker although no
+/// worker quality gate exercises some of the changed paths.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct UnvalidatedChange {
+    pub reason: String,
+    pub uncovered_paths: Vec<String>,
+}
+
+impl UnvalidatedChange {
+    pub(crate) const GATE_ID: &'static str = "focused_validation";
+
+    pub(crate) fn note(&self) -> String {
+        format!(
+            "Not validated: {}. No worker quality gate exercises {}.",
+            self.reason.trim_end_matches('.'),
+            self.uncovered_paths
+                .iter()
+                .map(|path| format!("`{path}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GateRequirement {
+    Playwright,
+    Cargo,
+}
+
+fn validation_reason(message: &str) -> Option<String> {
+    message.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("RUSTGRID_VALIDATION_REASON:")
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+            .map(str::to_owned)
+    })
+}
+
+/// The kind of gate a changed path needs before deferred validation counts as
+/// covered. Paths without a known requirement are assumed covered.
+fn gate_requirement(path: &str) -> Option<GateRequirement> {
+    let lower = path.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    let script = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"]
+        .iter()
+        .any(|extension| file_name.ends_with(extension));
+    if file_name.starts_with("playwright.config.")
+        || file_name.contains(".pw.")
+        || (script && lower.split('/').any(|segment| segment == "e2e"))
+    {
+        Some(GateRequirement::Playwright)
+    } else if file_name.ends_with(".rs") || file_name == "cargo.toml" {
+        Some(GateRequirement::Cargo)
+    } else {
+        None
+    }
+}
+
+fn gate_satisfies(requirement: GateRequirement, gate: &str) -> bool {
+    let gate = gate.to_ascii_lowercase();
+    match requirement {
+        GateRequirement::Playwright => gate.contains("playwright"),
+        GateRequirement::Cargo => gate
+            .split(|character: char| !character.is_ascii_alphanumeric() && character != '-')
+            .any(|word| word == "cargo"),
+    }
+}
+
+/// Expands `npm test`, `npm run <script>`, `yarn <script>` and `pnpm <script>`
+/// gates with the script body from the repository's `package.json`, so a gate
+/// that runs Playwright through a package script counts as covering specs.
+fn expanded_gate_command(repo_root: &std::path::Path, command: &str) -> String {
+    let words = command.split_whitespace().collect::<Vec<_>>();
+    let script = match words.as_slice() {
+        ["npm" | "pnpm" | "yarn", "run" | "run-script", script, ..] => Some(*script),
+        ["npm" | "pnpm" | "yarn", script @ ("test" | "t"), ..] => {
+            Some(if *script == "t" { "test" } else { script })
+        }
+        ["pnpm" | "yarn", script, ..] if !script.starts_with('-') => Some(*script),
+        _ => None,
+    };
+    let body = script.and_then(|script| {
+        let manifest = std::fs::read_to_string(repo_root.join("package.json")).ok()?;
+        let manifest: serde_json::Value = serde_json::from_str(&manifest).ok()?;
+        manifest["scripts"][script].as_str().map(str::to_owned)
+    });
+    match body {
+        Some(body) => format!("{command}\n{body}"),
+        None => command.to_owned(),
+    }
+}
+
+/// Changed paths that need a specific kind of gate none of `gates` provides.
+fn uncovered_by_gates(changed_paths: &[String], gates: &[String]) -> Vec<String> {
+    changed_paths
+        .iter()
+        .filter(|path| {
+            gate_requirement(path).is_some_and(|requirement| {
+                !gates.iter().any(|gate| gate_satisfies(requirement, gate))
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 fn compact_handoff_prompt(
@@ -2277,6 +2428,60 @@ mod tests {
         assert!(!completion_readiness(no_validation, &["src/nav.tsx".into()], "tree-2", &[]).ready);
         let deferred = "RUSTGRID_IMPLEMENTATION_COMPLETE: YES\nRUSTGRID_FOCUSED_VALIDATION: DEFERRED_TO_WORKER\nRUSTGRID_VALIDATION_REASON: repository exposes only the authoritative full gate\nRUSTGRID_AGENT_STATUS: COMPLETED";
         assert!(completion_readiness(deferred, &["src/nav.tsx".into()], "tree-2", &[]).ready);
+    }
+
+    #[test]
+    fn deferred_playwright_specs_are_not_covered_by_unit_and_build_gates() {
+        let gates = ["npm test".to_owned(), "npm run build".to_owned()];
+        let changed = ["e2e/task-quality-gates.pw.ts".to_owned()];
+        assert_eq!(uncovered_by_gates(&changed, &gates), changed);
+        let with_playwright = ["npx playwright test".to_owned()];
+        assert!(uncovered_by_gates(&changed, &with_playwright).is_empty());
+        let config = ["playwright.config.ts".to_owned()];
+        assert_eq!(uncovered_by_gates(&config, &gates), config);
+    }
+
+    #[test]
+    fn deferred_rust_sources_need_a_cargo_gate() {
+        let changed = ["src/lib.rs".to_owned(), "README.md".to_owned()];
+        assert_eq!(
+            uncovered_by_gates(&changed, &["npm test".to_owned()]),
+            ["src/lib.rs"]
+        );
+        assert!(uncovered_by_gates(&changed, &["cargo test --locked".to_owned()]).is_empty());
+        let other = ["src/nav.tsx".to_owned()];
+        assert!(uncovered_by_gates(&other, &["npm test".to_owned()]).is_empty());
+    }
+
+    #[test]
+    fn package_scripts_that_run_playwright_cover_specs() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("package.json"),
+            r#"{"scripts":{"test":"vitest run && playwright test","build":"vite build"}}"#,
+        )
+        .unwrap();
+        let gates = ["npm test", "npm run build"]
+            .map(|command| expanded_gate_command(directory.path(), command));
+        assert!(gates[0].contains("playwright test"));
+        assert_eq!(gates[1], "npm run build\nvite build");
+        assert!(uncovered_by_gates(&["e2e/a.pw.ts".to_owned()], &gates).is_empty());
+    }
+
+    #[test]
+    fn unvalidated_change_note_states_the_reason_and_paths() {
+        let message = "RUSTGRID_IMPLEMENTATION_COMPLETE: YES\nRUSTGRID_FOCUSED_VALIDATION: DEFERRED_TO_WORKER\nRUSTGRID_VALIDATION_REASON: No Playwright browser on RustGrid Cloud.\nRUSTGRID_AGENT_STATUS: COMPLETED";
+        let reason = validation_reason(message).unwrap();
+        let note = UnvalidatedChange {
+            reason,
+            uncovered_paths: vec!["e2e/task-quality-gates.pw.ts".into()],
+        }
+        .note();
+        assert_eq!(
+            note,
+            "Not validated: No Playwright browser on RustGrid Cloud. No worker quality gate exercises `e2e/task-quality-gates.pw.ts`."
+        );
+        assert_eq!(validation_reason("RUSTGRID_VALIDATION_REASON:   "), None);
     }
 
     #[test]

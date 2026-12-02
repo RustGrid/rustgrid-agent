@@ -11,13 +11,20 @@ pub struct RunSummary {
     pub commit: String,
     pub pull_request_url: String,
     pub direct_operation_summary: Option<String>,
+    /// Set when the agent deferred validation that no worker gate exercised.
+    pub validation_note: Option<String>,
 }
 
 impl RunSummary {
-    pub fn output_summary(&self) -> &str {
-        self.direct_operation_summary
+    pub fn output_summary(&self) -> String {
+        let summary = self
+            .direct_operation_summary
             .as_deref()
-            .unwrap_or(&self.pull_request_url)
+            .unwrap_or(&self.pull_request_url);
+        match &self.validation_note {
+            Some(note) => format!("{summary}\n{note}"),
+            None => summary.to_owned(),
+        }
     }
 }
 
@@ -154,6 +161,7 @@ mod tests {
                 commit: "abc".into(),
                 pull_request_url: "https://github.com/o/r/pull/1".into(),
                 direct_operation_summary: None,
+                validation_note: None,
             })
             .should_retain_sandbox()
         );

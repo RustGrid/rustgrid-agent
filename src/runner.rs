@@ -22,8 +22,9 @@ use crate::{
     config::AppContext,
     coordinator::CoordinatorHealth,
     execution::{
-        AgentContext, ImplementationContext, QualityGateContext, bootstrap_dependencies,
-        implement_and_commit, run_agent_prompt, run_gates_with_repairs, short_sha,
+        AgentContext, ImplementationContext, QualityGateContext, UnvalidatedChange,
+        bootstrap_dependencies, implement_and_commit, run_agent_prompt, run_gates_with_repairs,
+        short_sha,
     },
     executor::{ExecutionHandle, Executor, SANDBOX_PREPARE_TIMEOUT_SECONDS},
     finalization::finalize,
@@ -634,6 +635,7 @@ fn execute_direct_operation(
         commit: String::new(),
         pull_request_url: String::new(),
         direct_operation_summary: Some(summary),
+        validation_note: None,
     })
 }
 
@@ -1009,7 +1011,7 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
         RecoveryPlan::ResumeFromCommit { commit }
         | RecoveryPlan::ResumeFromPullRequest { commit, .. } => Some(commit.clone()),
     };
-    let mut commit = if let Some(commit) = recovered_commit {
+    let (mut commit, unvalidated) = if let Some(commit) = recovered_commit {
         if !repo.has_commit(&commit)? {
             bail!("recovery journal commit {commit} is missing from the run workspace");
         }
@@ -1019,7 +1021,7 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
             &format!("Resuming from commit {}", short_sha(&commit)),
             Some(json!({"commit": commit})),
         )?;
-        commit
+        (commit, None)
     } else {
         implement_and_commit(ImplementationContext {
             app: context,
@@ -1038,6 +1040,7 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
         })?
     };
 
+    let validation_note = unvalidated.as_ref().map(UnvalidatedChange::note);
     if reporter.phase() == RunPhase::Preparing {
         reporter.set_phase(RunPhase::Publishing);
     }
@@ -1091,7 +1094,13 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
             github.create_pull_request(
                 &repo_config,
                 &format!("{}: {}", ticket.key, ticket.title),
-                &pull_request_body(ticket, &run.id, &gate_summary, stale_branch.as_deref()),
+                &pull_request_body(
+                    ticket,
+                    &run.id,
+                    &gate_summary,
+                    stale_branch.as_deref(),
+                    validation_note.as_deref(),
+                ),
                 &branch,
                 base_branch,
             )?
@@ -1274,8 +1283,17 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
     reporter.step(
         "run_complete",
         StepStatus::Completed,
-        "Agent run completed successfully",
-        None,
+        validation_note
+            .as_deref()
+            .unwrap_or("Agent run completed successfully"),
+        unvalidated.as_ref().map(|unvalidated| {
+            json!({
+                "validation_mode": "deferred_to_worker",
+                "validated": false,
+                "reason": unvalidated.reason,
+                "uncovered_paths": unvalidated.uncovered_paths
+            })
+        }),
     )?;
     reporter.set_ticket_status(TicketStatus::AwaitingReview)?;
     let summary = RunSummary {
@@ -1285,6 +1303,7 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
         commit,
         pull_request_url: pr.html_url,
         direct_operation_summary: None,
+        validation_note,
     };
     print_summary(&summary, &gate_summary);
     Ok(summary)
