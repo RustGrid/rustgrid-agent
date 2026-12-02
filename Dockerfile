@@ -16,7 +16,9 @@ ARG CLAUDE_CODE_VERSION=2.1.251
 ARG NPM_VERSION=12.0.1
 ARG NPM_BRACE_EXPANSION_VERSION=5.0.11
 ARG NPM_IP_ADDRESS_VERSION=10.3.1
-ARG NPM_TAR_VERSION=7.5.22
+# tar stays on 7.x: npm pipes into tar.x() as a stream, which tar 8 removed
+# (AGENT-25). The smoke install below fails the build if a patch breaks npm.
+ARG NPM_TAR_VERSION=7.5.24
 ARG NPM_UNDICI_VERSION=6.29.1
 RUN test -n "${CODEX_VERSION}" \
     && test -n "${CLAUDE_CODE_VERSION}" \
@@ -57,7 +59,9 @@ RUN test -n "${CODEX_VERSION}" \
     && test "$(node -p "require('/usr/local/lib/node_modules/npm/node_modules/ip-address/package.json').version")" = "${NPM_IP_ADDRESS_VERSION}" \
     && test "$(node -p "require('/usr/local/lib/node_modules/npm/node_modules/tar/package.json').version")" = "${NPM_TAR_VERSION}" \
     && test "$(node -p "require('/usr/local/lib/node_modules/npm/node_modules/undici/package.json').version")" = "${NPM_UNDICI_VERSION}" \
-    && rm -rf /tmp/npm-security-patches \
+    && npm install --prefix /tmp/npm-smoke --ignore-scripts --no-audit --no-fund "is-number@7.0.0" \
+    && test "$(node -p "require('/tmp/npm-smoke/node_modules/is-number/package.json').version")" = "7.0.0" \
+    && rm -rf /tmp/npm-smoke /tmp/npm-security-patches \
     && npm cache clean --force \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* \

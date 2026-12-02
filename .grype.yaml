@@ -1,0 +1,16 @@
+# Container scan exceptions (grype; read by anchore/scan-action in ci.yml and
+# release.yml). Each entry names one advisory, one package and the path it is
+# allowed at, says why it cannot be reached, and when it goes away.
+
+ignore:
+  # GHSA-25mm-r35j-6hgm (tar >= 7.5.22, < 8.0.0; fixed only in 8.0.0): sync
+  # extraction (UnpackSync) never completes after a failing entry. npm 12
+  # only extracts asynchronously (pacote's tar.x stream, node-gyp's
+  # `await tar.extract`), so npm never reaches it. npm cannot take tar 8,
+  # which drops Node streams (AGENT-25). Remove this entry once npm ships
+  # with tar 8 or tar 7.x is patched.
+  - vulnerability: GHSA-25mm-r35j-6hgm
+    package:
+      name: tar
+      type: npm
+      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
