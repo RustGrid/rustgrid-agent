@@ -172,6 +172,9 @@ pub struct ExecutionFailure {
     context: String,
     source: Option<DiagnosticSource>,
     failure_kind: FailureKind,
+    /// Fields added to `metadata`, such as a merge conflict's `conflicted_files`.
+    /// Boxed to keep `ExecutionFailure` small.
+    extra_metadata: Option<Box<serde_json::Map<String, serde_json::Value>>>,
 }
 
 /// Why a run failed, as reported to RustGrid in the terminal run update's
@@ -182,6 +185,8 @@ pub enum FailureKind {
     GitHubUnavailable,
     HumanIntervention,
     ResourceLimit,
+    /// The change conflicts with newer changes on the base branch.
+    MergeConflict,
     Other,
 }
 
@@ -191,6 +196,7 @@ impl FailureKind {
             Self::GitHubUnavailable => "external_service_unavailable",
             Self::HumanIntervention => "human_intervention",
             Self::ResourceLimit => "resource_limit",
+            Self::MergeConflict => "merge_conflict",
             Self::Other => "other",
         }
     }
@@ -246,6 +252,7 @@ impl ExecutionFailure {
             context: redact_diagnostic(context.into()),
             source: None,
             failure_kind: FailureKind::Other,
+            extra_metadata: None,
         }
     }
 
@@ -261,6 +268,7 @@ impl ExecutionFailure {
                 message: redact_diagnostic(source.into()),
             }),
             failure_kind: FailureKind::Other,
+            extra_metadata: None,
         }
     }
 
@@ -272,6 +280,20 @@ impl ExecutionFailure {
 
     pub const fn failure_kind(&self) -> FailureKind {
         self.failure_kind
+    }
+
+    /// The terminal run update's `metadata`: `failure_kind`, plus
+    /// `conflicted_files` for a merge conflict.
+    pub fn metadata(&self) -> serde_json::Value {
+        let mut metadata = self.failure_kind.metadata();
+        if let (Some(extra), Some(fields)) = (&self.extra_metadata, metadata.as_object_mut()) {
+            fields.extend(
+                extra
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
+        }
+        metadata
     }
 
     pub const fn kind(&self) -> &ExecutionFailureKind {
@@ -499,6 +521,29 @@ impl ExecutionFailure {
             };
             return Self::with_safe_source(kind, error.to_string(), failure.to_string());
         }
+        if let Some(RunFailure::MergeConflict {
+            conflicted_files, ..
+        }) = error.downcast_ref::<RunFailure>()
+        {
+            // Only the short, human message: git's output is in the run's steps.
+            let message = error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<RunFailure>())
+                .map_or_else(|| error.to_string(), ToString::to_string);
+            return Self {
+                extra_metadata: Some(Box::new(serde_json::Map::from_iter([(
+                    "conflicted_files".to_owned(),
+                    serde_json::json!(conflicted_files),
+                )]))),
+                ..Self::new(
+                    ExecutionFailureKind::Repository(RepositoryError::Conflict {
+                        path: conflicted_files.first().cloned(),
+                    }),
+                    message,
+                )
+                .with_failure_kind(FailureKind::MergeConflict)
+            };
+        }
         if let Some(failure) = error.downcast_ref::<RunFailure>() {
             let kind = match failure {
                 RunFailure::RequiredWorkflowsTimedOut { seconds } => {
@@ -524,9 +569,15 @@ impl ExecutionFailure {
                     ExecutionFailureKind::Manifest(ManifestError::InvalidPolicy)
                 }
                 RunFailure::Invariant { .. } => ExecutionFailureKind::Invariant,
+                RunFailure::MergeConflict {
+                    conflicted_files, ..
+                } => ExecutionFailureKind::Repository(RepositoryError::Conflict {
+                    path: conflicted_files.first().cloned(),
+                }),
             };
             let failure_kind = match failure {
                 RunFailure::HumanIntervention { .. } => FailureKind::HumanIntervention,
+                RunFailure::MergeConflict { .. } => FailureKind::MergeConflict,
                 _ => FailureKind::Other,
             };
             return Self::with_safe_source(kind, error.to_string(), failure.to_string())

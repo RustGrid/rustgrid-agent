@@ -20,6 +20,7 @@ use crate::{
     api::{AgentRun, RustGridClient, Ticket, Worker},
     attachments,
     config::AppContext,
+    conflicts::{merge_conflict_failure, resolve_base_conflict},
     coordinator::CoordinatorHealth,
     execution::{
         AgentContext, ImplementationContext, QualityGateContext, UnvalidatedChange,
@@ -28,7 +29,10 @@ use crate::{
     },
     executor::{ExecutionHandle, Executor, SANDBOX_PREPARE_TIMEOUT_SECONDS},
     finalization::finalize,
-    git::{ReconciledCommit, ReconciliationKind, RemoteBranchMoved, Repo, choose_run_branch},
+    git::{
+        BaseRebase, ReconciledCommit, ReconciliationKind, RemoteBranchMoved, Repo,
+        choose_run_branch,
+    },
     github::GitHubClient,
     github_retry,
     journal::{RecoveryPlan, RunJournal},
@@ -43,6 +47,7 @@ use crate::{
         WorkflowRequirements, print_summary, pull_request_body, wait_for_required_workflows,
     },
     reporting::{Reporter, console_event},
+    repository_gate,
     run_error::{RunErrorKind, RunFailure, classify},
     shutdown,
     supervisor::{RunSupervisor, RunSupervisorConfig},
@@ -266,7 +271,8 @@ fn execute_claimed(
         journal,
         &context.workspace_root,
     )
-    .with_agent_provider(execution_policy.agent.provider);
+    .with_agent_provider(execution_policy.agent.provider)
+    .with_initial_ticket_status(ticket.status.clone());
 
     let supervisor = RunSupervisor::start(
         api.clone(),
@@ -663,7 +669,8 @@ fn report_preparation_failure(
         ticket.row_version,
         journal,
         workspace_root,
-    );
+    )
+    .with_initial_ticket_status(ticket.status.clone());
     match classify(error) {
         RunErrorKind::Transient | RunErrorKind::Invariant => reporter.fail_retryable(error),
         _ => reporter.fail(error),
@@ -701,6 +708,28 @@ struct PublicationContext<'a> {
     executor_handle: &'a ExecutionHandle,
 }
 
+fn publication_agent<'a>(context: &'a PublicationContext<'a>) -> AgentContext<'a> {
+    let mission_profile = MissionProfile::classify_after_checkout(
+        context.ticket,
+        context.manifest,
+        &context.repo.root,
+    );
+    AgentContext {
+        app: context.app,
+        api: context.api,
+        reporter: context.reporter,
+        repo: context.repo,
+        running: context.running,
+        manifest: context.manifest,
+        executor: context.executor,
+        executor_handle: context.executor_handle,
+        mission_class: mission_profile.class,
+        budget: mission_profile.budget,
+        baseline: context.baseline,
+        ticket: context.ticket,
+    }
+}
+
 fn validate_reconciled_commit(
     context: &PublicationContext<'_>,
     step_id: &str,
@@ -727,27 +756,8 @@ fn validate_reconciled_commit(
             }
         })),
     )?;
-    let mission_profile = MissionProfile::classify_after_checkout(
-        context.ticket,
-        context.manifest,
-        &context.repo.root,
-    );
-    let codex = AgentContext {
-        app: context.app,
-        api: context.api,
-        reporter: context.reporter,
-        repo: context.repo,
-        running: context.running,
-        manifest: context.manifest,
-        executor: context.executor,
-        executor_handle: context.executor_handle,
-        mission_class: mission_profile.class,
-        budget: mission_profile.budget,
-        baseline: context.baseline,
-        ticket: context.ticket,
-    };
     run_gates_with_repairs(
-        &codex,
+        &publication_agent(context),
         QualityGateContext {
             app: context.app,
             api: context.api,
@@ -837,7 +847,7 @@ fn publish_commit(
                 &context.manifest.web_base_url,
             )
         })?;
-        let base_reconciled = retry_github(context.reporter, context.running, &step_id, || {
+        let base_rebase = retry_github(context.reporter, context.running, &step_id, || {
             context.repo.rebase_onto_remote_base(
                 branch,
                 context.base_branch,
@@ -846,8 +856,17 @@ fn publish_commit(
                 &context.manifest.web_base_url,
             )
         })?;
+        let original_commit = commit.clone();
+        let (base_reconciled, resolved_conflicts) = match base_rebase {
+            BaseRebase::Reconciled(reconciled) => (reconciled, None),
+            BaseRebase::Conflicted(conflict) => {
+                let (reconciled, files) =
+                    resolve_base_conflict(&publication_agent(&context), conflict, &step_id)?;
+                (reconciled, Some(files))
+            }
+        };
         let base_changed = base_reconciled.requires_validation();
-        validate_reconciled_commit(
+        let validated = validate_reconciled_commit(
             &context,
             &format!("{step_id}_base_reconciliation"),
             branch,
@@ -857,7 +876,25 @@ fn publish_commit(
                 "Rebased all agent commits onto latest remote base {}",
                 context.base_branch
             ),
-        )?;
+        );
+        match (validated, resolved_conflicts) {
+            (Ok(()), _) => {}
+            // Gates that reject the resolution leave the conflict unresolved; the
+            // resolved commits stay in the retained workspace.
+            (Err(error), Some(conflicted_files)) if classify(&error) != RunErrorKind::LeaseLost => {
+                return Err(merge_conflict_failure(
+                    context.reporter,
+                    &step_id,
+                    context.base_branch,
+                    conflicted_files,
+                    &original_commit,
+                    &[format!(
+                        "quality gates failed after resolving the conflicts: {error:#}"
+                    )],
+                ));
+            }
+            (Err(error), _) => return Err(error),
+        }
 
         let expected_remote = if base_changed {
             base_lease.as_deref()
@@ -983,9 +1020,11 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
         executor_handle,
     } = execution;
     let policy = manifest.policy()?;
+    let repository_gate = repository_gate::repository_gate(&repo.root, &policy.quality_gates);
     let gate_summary = policy
         .quality_gates
         .iter()
+        .chain(repository_gate.as_ref())
         .filter(|gate| gate.required)
         .map(|gate| gate.command.as_str())
         .collect::<Vec<_>>()
@@ -1165,6 +1204,12 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
         &mut commit,
         0,
     )?;
+    let validation_note = match repository_gate.as_ref().and_then(|gate| {
+        repository_gate::skipped_note(&gate.command, &reporter.repository_gate_skips())
+    }) {
+        Some(skipped) => playwright::with_summary_note(validation_note, Some(&skipped)),
+        None => validation_note,
+    };
 
     reporter.step(
         "pull_request",

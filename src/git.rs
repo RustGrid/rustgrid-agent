@@ -55,6 +55,28 @@ impl std::fmt::Display for RemoteBranchMoved {
 
 impl std::error::Error for RemoteBranchMoved {}
 
+/// How rebasing the agent commits onto the latest base branch ended.
+#[derive(Debug)]
+pub enum BaseRebase {
+    Reconciled(ReconciledCommit),
+    /// The rebase stopped on conflicts and is still in progress, so they can be
+    /// resolved in place. [`Repo::abort_rebase`] restores the agent commits.
+    Conflicted(BaseConflict),
+}
+
+#[derive(Clone, Debug)]
+pub struct BaseConflict {
+    pub base_branch: String,
+    /// The fetched latest base commit the agent commits are rebased onto.
+    pub base_ref: String,
+    pub merge_base: String,
+    /// The agent commit before the rebase.
+    pub original_commit: String,
+    pub conflicted_files: Vec<String>,
+    /// Git's full output, for diagnostics only.
+    pub output: String,
+}
+
 impl ReconciledCommit {
     pub const fn requires_validation(&self) -> bool {
         !matches!(self.kind, ReconciliationKind::Unchanged)
@@ -386,7 +408,7 @@ impl Repo {
         expected_commit: &str,
         github_token: &str,
         web_base_url: &str,
-    ) -> Result<ReconciledCommit> {
+    ) -> Result<BaseRebase> {
         let head = command::checked("git", ["rev-parse", "HEAD"], &self.root)?;
         if head != expected_commit {
             bail!(
@@ -407,10 +429,10 @@ impl Repo {
         }
         let base_commit = command::checked("git", ["rev-parse", &remote_ref], &self.root)?;
         if self.is_ancestor(&base_commit, expected_commit)? {
-            return Ok(ReconciledCommit {
+            return Ok(BaseRebase::Reconciled(ReconciledCommit {
                 commit: expected_commit.to_owned(),
                 kind: ReconciliationKind::Unchanged,
-            });
+            }));
         }
         let merge_base = command::capture(
             "git",
@@ -441,21 +463,149 @@ impl Repo {
             &self.root,
         )?;
         if !rebase.status.success() {
+            let conflicted_files = self.conflicted_paths()?;
+            if conflicted_files.is_empty() {
+                self.abort_rebase();
+                bail!(
+                    "could not rebase agent changes onto latest base branch {base_branch}; the rebase was aborted cleanly: {}",
+                    without_git_hints(&rebase.stderr)
+                );
+            }
+            return Ok(BaseRebase::Conflicted(BaseConflict {
+                base_branch: base_branch.to_owned(),
+                base_ref: remote_ref,
+                merge_base: merge_base.to_owned(),
+                original_commit: expected_commit.to_owned(),
+                conflicted_files,
+                output: combine_git_output(&rebase.stdout, &rebase.stderr),
+            }));
+        }
+        let commit = command::checked("git", ["rev-parse", "HEAD"], &self.root)?;
+        Ok(BaseRebase::Reconciled(ReconciledCommit {
+            commit,
+            kind: ReconciliationKind::Rebased,
+        }))
+    }
+
+    /// Paths with unresolved merge conflicts in the index.
+    pub fn conflicted_paths(&self) -> Result<Vec<String>> {
+        let output = command::capture(
+            "git",
+            ["diff", "--name-only", "--diff-filter=U", "-z"],
+            &self.root,
+        )?;
+        if !output.status.success() {
+            bail!("git diff exited with {}: {}", output.status, output.stderr);
+        }
+        let mut paths = output
+            .stdout
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        paths.dedup();
+        Ok(paths)
+    }
+
+    pub fn rebase_in_progress(&self) -> Result<bool> {
+        for state in ["rebase-merge", "rebase-apply"] {
+            let path = command::checked("git", ["rev-parse", "--git-path", state], &self.root)?;
+            if self.root.join(path).exists() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// `git log --oneline <merge-base>..<base> -- <files>`: the base commits that
+    /// touched the conflicted files since the agent branched off.
+    pub fn base_commits_touching(&self, conflict: &BaseConflict) -> Result<String> {
+        let range = format!("{}..{}", conflict.merge_base, conflict.base_ref);
+        let mut args = vec![
+            "log",
+            "--oneline",
+            "--no-decorate",
+            "-n",
+            "50",
+            &range,
+            "--",
+        ];
+        args.extend(conflict.conflicted_files.iter().map(String::as_str));
+        command::checked("git", args, &self.root)
+    }
+
+    /// Conflicted files that still contain conflict markers.
+    pub fn files_with_conflict_markers(&self, files: &[String]) -> Vec<String> {
+        files
+            .iter()
+            .filter(|file| {
+                std::fs::read(self.root.join(file)).is_ok_and(|bytes| {
+                    String::from_utf8_lossy(&bytes).lines().any(|line| {
+                        line.starts_with("<<<<<<< ")
+                            || line.starts_with(">>>>>>> ")
+                            || line == "<<<<<<<"
+                            || line == ">>>>>>>"
+                    })
+                })
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Stages the resolved working tree and continues the rebase. It either finishes,
+    /// or stops again on the next commit's conflicts.
+    pub fn continue_rebase(&self, conflict: &BaseConflict) -> Result<BaseRebase> {
+        if !self.rebase_in_progress()? {
+            return self.finished_rebase(conflict);
+        }
+        command::checked("git", ["add", "--all"], &self.root)?;
+        let continued = command::capture_with_env(
+            "git",
+            ["-c", hooks_disabled(), "rebase", "--continue"],
+            &self.root,
+            [("GIT_EDITOR", "true")],
+        )?;
+        if continued.status.success() && !self.rebase_in_progress()? {
+            return self.finished_rebase(conflict);
+        }
+        let conflicted_files = self.conflicted_paths()?;
+        if conflicted_files.is_empty() {
+            bail!(
+                "git rebase --continue did not finish: {}",
+                without_git_hints(&combine_git_output(&continued.stdout, &continued.stderr))
+            );
+        }
+        Ok(BaseRebase::Conflicted(BaseConflict {
+            conflicted_files,
+            output: combine_git_output(&continued.stdout, &continued.stderr),
+            ..conflict.clone()
+        }))
+    }
+
+    /// Aborts a rebase in progress, returning the branch to its commit before the
+    /// rebase. Doing nothing when no rebase is in progress.
+    pub fn abort_rebase(&self) {
+        if self.rebase_in_progress().unwrap_or(true) {
             let _ = command::capture(
                 "git",
                 ["-c", hooks_disabled(), "rebase", "--abort"],
                 &self.root,
             );
+        }
+    }
+
+    fn finished_rebase(&self, conflict: &BaseConflict) -> Result<BaseRebase> {
+        let commit = command::checked("git", ["rev-parse", "HEAD"], &self.root)?;
+        if !self.is_ancestor(&conflict.base_ref, &commit)? {
             bail!(
-                "agent changes conflict with latest base branch {base_branch}; automatic rebase was attempted and aborted cleanly: {}",
-                rebase.stderr
+                "the rebase finished without the latest base branch {}",
+                conflict.base_branch
             );
         }
-        let commit = command::checked("git", ["rev-parse", "HEAD"], &self.root)?;
-        Ok(ReconciledCommit {
+        Ok(BaseRebase::Reconciled(ReconciledCommit {
             commit,
             kind: ReconciliationKind::Rebased,
-        })
+        }))
     }
 
     fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
@@ -526,6 +676,23 @@ fn null_git_config() -> &'static str {
     {
         "/dev/null"
     }
+}
+
+fn combine_git_output(stdout: &str, stderr: &str) -> String {
+    [stdout.trim(), stderr.trim()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Git output without its `hint:` advice lines.
+pub fn without_git_hints(output: &str) -> String {
+    output
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("hint:"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn remote_repository(remote: &str) -> Option<(&str, &str)> {
@@ -1131,6 +1298,7 @@ mod tests {
                 "token",
                 "https://github.com",
             )
+            .map(reconciled)
             .unwrap();
         assert_eq!(reconciled.kind, ReconciliationKind::Rebased);
         assert!(repo.is_ancestor(&latest_base, &reconciled.commit).unwrap());
@@ -1178,6 +1346,7 @@ mod tests {
                 "token",
                 "https://github.com",
             )
+            .map(reconciled)
             .unwrap();
         assert!(
             repo.push_with_lease(
@@ -1364,34 +1533,131 @@ mod tests {
     }
 
     #[test]
-    fn base_rebase_conflict_is_attempted_and_aborted_cleanly() {
+    fn base_rebase_conflict_stays_in_progress_and_aborts_cleanly() {
         let directory = tempfile::tempdir().unwrap();
-        let (repo, remote) = initialized_repository(directory.path());
-        command::checked("git", ["switch", "-c", "agent/work"], &repo.root).unwrap();
-        std::fs::write(repo.root.join("file.txt"), "agent\n").unwrap();
-        let agent_commit = commit_all(&repo.root, "agent work");
+        let (repo, agent_commit) = conflicting_changelog(directory.path());
 
-        let collaborator = directory.path().join("collaborator");
-        clone_branch(&remote, &collaborator);
-        std::fs::write(collaborator.join("file.txt"), "merged\n").unwrap();
-        commit_all(&collaborator, "merged pull request");
-        command::checked("git", ["push", "origin", "main"], &collaborator).unwrap();
-
-        let error = repo
-            .rebase_onto_remote_base(
+        let conflict = conflicted(
+            repo.rebase_onto_remote_base(
                 "agent/work",
                 "main",
                 &agent_commit,
                 "token",
                 "https://github.com",
             )
-            .unwrap_err();
-        assert!(error.to_string().contains("automatic rebase was attempted"));
+            .unwrap(),
+        );
+        assert_eq!(conflict.conflicted_files, ["CHANGELOG.md"]);
+        assert_eq!(conflict.original_commit, agent_commit);
+        assert!(repo.rebase_in_progress().unwrap());
+        assert!(conflict.output.contains("CONFLICT"));
+        assert_eq!(
+            repo.files_with_conflict_markers(&conflict.conflicted_files),
+            ["CHANGELOG.md"]
+        );
+        assert!(
+            repo.base_commits_touching(&conflict)
+                .unwrap()
+                .contains("merged changelog entry")
+        );
+
+        repo.abort_rebase();
+        assert!(!repo.rebase_in_progress().unwrap());
         assert_eq!(
             command::checked("git", ["rev-parse", "HEAD"], &repo.root).unwrap(),
             agent_commit
         );
         assert!(repo.dirty_paths().unwrap().is_empty());
+    }
+
+    #[test]
+    fn resolved_base_conflict_continues_onto_the_latest_base() {
+        let directory = tempfile::tempdir().unwrap();
+        let (repo, agent_commit) = conflicting_changelog(directory.path());
+        let conflict = conflicted(
+            repo.rebase_onto_remote_base(
+                "agent/work",
+                "main",
+                &agent_commit,
+                "token",
+                "https://github.com",
+            )
+            .unwrap(),
+        );
+
+        std::fs::write(
+            repo.root.join("CHANGELOG.md"),
+            "# Changelog\n- merged entry\n- agent entry\n",
+        )
+        .unwrap();
+        assert!(
+            repo.files_with_conflict_markers(&conflict.conflicted_files)
+                .is_empty()
+        );
+        let reconciled = reconciled(repo.continue_rebase(&conflict).unwrap());
+
+        assert_eq!(reconciled.kind, ReconciliationKind::Rebased);
+        assert!(!repo.rebase_in_progress().unwrap());
+        assert!(
+            repo.is_ancestor(&conflict.base_ref, &reconciled.commit)
+                .unwrap()
+        );
+        assert_eq!(
+            command::checked("git", ["branch", "--show-current"], &repo.root).unwrap(),
+            "agent/work"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.root.join("CHANGELOG.md")).unwrap(),
+            "# Changelog\n- merged entry\n- agent entry\n"
+        );
+    }
+
+    #[test]
+    fn git_hints_are_removed_from_rebase_output() {
+        let output = "Rebasing (1/1)\nerror: could not apply 1234567... agent work\nhint: Resolve all conflicts manually\n  hint: or run git rebase --abort\nCONFLICT (content): Merge conflict in CHANGELOG.md";
+        let cleaned = without_git_hints(output);
+        assert!(!cleaned.contains("hint:"));
+        assert!(cleaned.contains("CONFLICT (content)"));
+    }
+
+    /// An agent branch and a newer `main` that both appended to CHANGELOG.md.
+    fn conflicting_changelog(directory: &Path) -> (Repo, String) {
+        let (repo, remote) = initialized_repository(directory);
+        std::fs::write(repo.root.join("CHANGELOG.md"), "# Changelog\n").unwrap();
+        commit_all(&repo.root, "changelog");
+        command::checked("git", ["push", "origin", "main"], &repo.root).unwrap();
+        command::checked("git", ["switch", "-c", "agent/work"], &repo.root).unwrap();
+        std::fs::write(
+            repo.root.join("CHANGELOG.md"),
+            "# Changelog\n- agent entry\n",
+        )
+        .unwrap();
+        let agent_commit = commit_all(&repo.root, "agent work");
+
+        let collaborator = directory.join("collaborator");
+        clone_branch(&remote, &collaborator);
+        std::fs::write(
+            collaborator.join("CHANGELOG.md"),
+            "# Changelog\n- merged entry\n",
+        )
+        .unwrap();
+        commit_all(&collaborator, "merged changelog entry");
+        command::checked("git", ["push", "origin", "main"], &collaborator).unwrap();
+        (repo, agent_commit)
+    }
+
+    fn reconciled(rebase: BaseRebase) -> ReconciledCommit {
+        match rebase {
+            BaseRebase::Reconciled(reconciled) => reconciled,
+            BaseRebase::Conflicted(conflict) => panic!("unexpected conflict: {conflict:?}"),
+        }
+    }
+
+    fn conflicted(rebase: BaseRebase) -> BaseConflict {
+        match rebase {
+            BaseRebase::Conflicted(conflict) => conflict,
+            BaseRebase::Reconciled(reconciled) => panic!("unexpected rebase: {reconciled:?}"),
+        }
     }
 
     fn initialized_repository(directory: &Path) -> (Repo, PathBuf) {

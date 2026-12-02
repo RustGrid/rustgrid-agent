@@ -19,6 +19,7 @@ use crate::{
     journal::{RecoveryPlan, RunJournal},
     lifecycle::{AgentRunStatus, LifecycleEvent, RunPhase, StepStatus, TicketStatus},
     mission::MissionClass,
+    run_error::RunFailure,
     telemetry::{
         AgentInvocation, AgentTelemetrySession, TelemetryEmitter, codex_provider_and_model,
     },
@@ -69,6 +70,11 @@ pub(crate) struct Reporter<'a> {
     token_consumption: Cell<TokenConsumption>,
     telemetry: Option<TelemetryEmitter>,
     agent_provider: AgentProvider,
+    /// The ticket's status when the run started, restored when an unsuccessful run
+    /// would otherwise leave the ticket in a stage status.
+    initial_ticket_status: Option<String>,
+    conflict_resolution_attempts: Cell<u32>,
+    repository_gate_skips: RefCell<Vec<String>>,
 }
 
 impl<'a> Reporter<'a> {
@@ -111,7 +117,16 @@ impl<'a> Reporter<'a> {
             token_consumption: Cell::new(token_consumption),
             telemetry,
             agent_provider: AgentProvider::default(),
+            initial_ticket_status: None,
+            conflict_resolution_attempts: Cell::new(0),
+            repository_gate_skips: RefCell::new(Vec::new()),
         }
+    }
+
+    /// Records the ticket's status at the start of the run.
+    pub(crate) fn with_initial_ticket_status(mut self, status: Option<String>) -> Self {
+        self.initial_ticket_status = status.filter(|status| !status.trim().is_empty());
+        self
     }
 
     /// Attributes reported token consumption to the run's coding agent.
@@ -185,6 +200,27 @@ impl<'a> Reporter<'a> {
             .journal
             .borrow_mut()
             .record_token_consumption(consumption)?)
+    }
+
+    /// Agent sessions this run has spent resolving conflicts with its base branch.
+    pub(crate) fn conflict_resolution_attempts(&self) -> u32 {
+        self.conflict_resolution_attempts.get()
+    }
+
+    /// Counts one more conflict resolution session and returns the run's total.
+    pub(crate) fn record_conflict_resolution_attempt(&self) -> u32 {
+        let attempts = self.conflict_resolution_attempts.get() + 1;
+        self.conflict_resolution_attempts.set(attempts);
+        attempts
+    }
+
+    /// Parts the repository gate's latest run skipped for lack of a service.
+    pub(crate) fn repository_gate_skips(&self) -> Vec<String> {
+        self.repository_gate_skips.borrow().clone()
+    }
+
+    pub(crate) fn set_repository_gate_skips(&self, skips: Vec<String>) {
+        self.repository_gate_skips.replace(skips);
     }
 
     pub(crate) fn dependency_state(&self) -> Option<crate::optimization::DependencyState> {
@@ -397,6 +433,34 @@ impl<'a> Reporter<'a> {
         Ok(())
     }
 
+    /// The terminal ticket update of a run that did not succeed. A ticket left in a
+    /// stage status such as `quality_gate_running` goes back to the status it had
+    /// when the run started, or `in_progress`; any other ticket moves to `otherwise`.
+    pub(crate) fn settle_unsuccessful_ticket(&self, otherwise: TicketStatus) -> Result<()> {
+        let (current, row_version) = self
+            .api
+            .fetch_ticket_status(self.ticket_id)
+            .context("could not refresh ticket ETag before status update")?;
+        self.ticket_row_version.set(row_version);
+        let target = unsuccessful_ticket_status(
+            current.as_deref(),
+            self.initial_ticket_status.as_deref(),
+            otherwise,
+        );
+        if current.as_deref() == Some(target.as_str()) {
+            return Ok(());
+        }
+        let version = self.api.mutate_ticket_status(
+            self.ticket_id,
+            row_version,
+            &target,
+            &format!("ticket-status-{}-{target}-{row_version}", self.run_id),
+        )?;
+        self.ticket_row_version.set(version);
+        console_event("status", &format!("Ticket is now {target}"), "34");
+        Ok(())
+    }
+
     pub(crate) fn feedback(&self, message: &str) -> Result<()> {
         console_event("feedback", message, "36");
         let sequence = self.sequence.get() + 1;
@@ -444,7 +508,7 @@ impl<'a> Reporter<'a> {
     }
 
     pub(crate) fn fail(&self, error: &anyhow::Error) -> Result<()> {
-        let message = format!("{error:#}");
+        let message = failure_message(error);
         if let Err(journal_error) = self.record_error(&message) {
             eprintln!("[warning] could not retain failure diagnostic: {journal_error:#}");
         }
@@ -462,7 +526,7 @@ impl<'a> Reporter<'a> {
             ),
             &format!("agent-comment-{}-blocked", self.run_id),
         );
-        let ticket_result = self.set_ticket_status(TicketStatus::Blocked);
+        let ticket_result = self.settle_unsuccessful_ticket(TicketStatus::Blocked);
         let update_result = self.update_run_with_metadata(
             AgentRunStatus::Failed,
             Some(&message),
@@ -482,7 +546,7 @@ impl<'a> Reporter<'a> {
     }
 
     pub(crate) fn fail_retryable(&self, error: &anyhow::Error) -> Result<()> {
-        let message = format!("{error:#}");
+        let message = failure_message(error);
         if let Err(journal_error) = self.record_error(&message) {
             eprintln!("[warning] could not retain failure diagnostic: {journal_error:#}");
         }
@@ -495,7 +559,7 @@ impl<'a> Reporter<'a> {
             ),
             &format!("agent-comment-{}-failed", self.run_id),
         );
-        let ticket_result = self.set_ticket_status(TicketStatus::Todo);
+        let ticket_result = self.settle_unsuccessful_ticket(TicketStatus::Todo);
         let update_result = self.update_run_with_metadata(
             AgentRunStatus::Failed,
             Some(&message),
@@ -528,18 +592,67 @@ impl<'a> Reporter<'a> {
             "🛑 **RustGrid Agent stopped**\n\nThe run was cancelled by the worker operator and can be retried.",
             &format!("agent-comment-{}-cancelled", self.run_id),
         )?;
-        self.set_ticket_status(TicketStatus::Todo)?;
+        self.settle_unsuccessful_ticket(TicketStatus::Todo)?;
         self.update_run(AgentRunStatus::Cancelled, Some("cancelled by operator"))
     }
 }
 
-/// `metadata.failure_kind` (and `external_service`) for a failed run's terminal update.
+/// Ticket statuses RustGrid shows while a run works through a stage. A run that
+/// ends unsuccessfully must not leave its ticket in one.
+const STAGE_TICKET_STATUSES: [&str; 2] = ["quality_gate_running", "pr_opened"];
+
+fn is_stage_status(status: &str) -> bool {
+    STAGE_TICKET_STATUSES.contains(&status)
+}
+
+fn unsuccessful_ticket_status(
+    current: Option<&str>,
+    initial: Option<&str>,
+    otherwise: TicketStatus,
+) -> String {
+    if !current.is_some_and(is_stage_status) {
+        return otherwise.as_str().to_owned();
+    }
+    initial
+        .filter(|status| !is_stage_status(status))
+        .unwrap_or(TicketStatus::InProgress.as_str())
+        .to_owned()
+}
+
+/// `metadata.failure_kind` (and `external_service` or `conflicted_files`) for a failed
+/// run's terminal update.
 fn failure_metadata(error: &anyhow::Error) -> serde_json::Value {
-    error
+    if let Some(failure) = error
         .chain()
         .find_map(|cause| cause.downcast_ref::<ExecutionFailure>())
-        .map_or(FailureKind::Other, ExecutionFailure::failure_kind)
-        .metadata()
+    {
+        return failure.metadata();
+    }
+    match error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<RunFailure>())
+    {
+        Some(RunFailure::MergeConflict {
+            conflicted_files, ..
+        }) => {
+            let mut metadata = FailureKind::MergeConflict.metadata();
+            metadata["conflicted_files"] = json!(conflicted_files);
+            metadata
+        }
+        _ => FailureKind::Other.metadata(),
+    }
+}
+
+/// The run's failure message. A merge conflict is reported only by its short, human
+/// message; git's output stays in the diagnostic steps.
+fn failure_message(error: &anyhow::Error) -> String {
+    error
+        .chain()
+        .find_map(|cause| match cause.downcast_ref::<RunFailure>() {
+            Some(conflict @ RunFailure::MergeConflict { .. }) => Some(conflict.to_string()),
+            _ => None,
+        })
+        .unwrap_or_else(|| format!("{error:#}"))
 }
 
 fn truncate(value: &str, max: usize) -> String {
@@ -559,7 +672,145 @@ fn step_api_metadata(event: &LifecycleEvent) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        sync::mpsc,
+    };
+
     use super::*;
+    use crate::error::ExecutionFailure;
+
+    #[test]
+    fn an_unsuccessful_run_never_leaves_the_ticket_in_a_stage_status() {
+        for current in ["quality_gate_running", "pr_opened"] {
+            assert_eq!(
+                unsuccessful_ticket_status(Some(current), Some("todo"), TicketStatus::Blocked),
+                "todo"
+            );
+            assert_eq!(
+                unsuccessful_ticket_status(Some(current), None, TicketStatus::Blocked),
+                "in_progress"
+            );
+            assert_eq!(
+                unsuccessful_ticket_status(
+                    Some(current),
+                    Some("quality_gate_running"),
+                    TicketStatus::Todo
+                ),
+                "in_progress"
+            );
+        }
+        assert_eq!(
+            unsuccessful_ticket_status(Some("in_progress"), Some("todo"), TicketStatus::Blocked),
+            "blocked"
+        );
+        assert_eq!(
+            unsuccessful_ticket_status(None, Some("todo"), TicketStatus::Todo),
+            "todo"
+        );
+    }
+
+    #[test]
+    fn a_failed_run_restores_a_ticket_left_in_gates_running() {
+        let (api, requests) = ticket_server("quality_gate_running");
+        let directory = tempfile::tempdir().unwrap();
+        let journal =
+            RunJournal::create(&directory.path().join("journal.json"), "run-1", "t-1").unwrap();
+        let reporter = Reporter::new(
+            &api,
+            "run-1",
+            Arc::new(AtomicI64::new(1)),
+            "t-1",
+            1,
+            journal,
+            directory.path(),
+        )
+        .with_initial_ticket_status(Some("todo".into()));
+
+        reporter
+            .settle_unsuccessful_ticket(TicketStatus::Blocked)
+            .unwrap();
+
+        let read = requests.recv().unwrap();
+        assert!(read.starts_with("GET /tickets/t-1 "), "{read}");
+        let update = requests.recv().unwrap();
+        assert!(update.starts_with("PATCH /tickets/t-1 "), "{update}");
+        assert!(
+            update.contains("if-match: \"tickets:t-1:4\""),
+            "the update must use the fresh ETag: {update}"
+        );
+        assert!(update.ends_with(r#"{"status":"todo"}"#), "{update}");
+    }
+
+    #[test]
+    fn merge_conflicts_report_their_files_and_a_short_message() {
+        let failure = || {
+            anyhow::Error::new(RunFailure::MergeConflict {
+                base_branch: "main".into(),
+                conflicted_files: vec![
+                    "docs/api_changelog.md".into(),
+                    "migrations/checksums.sha256".into(),
+                ],
+            })
+        };
+        let expected_message = "This change conflicts with newer changes on main in docs/api_changelog.md and migrations/checksums.sha256. Run the ticket again to retry, or resolve the conflict on the branch.";
+        let expected_metadata = json!({
+            "failure_kind": "merge_conflict",
+            "conflicted_files": ["docs/api_changelog.md", "migrations/checksums.sha256"],
+        });
+
+        let raw = failure().context("hint: Resolve all conflicts manually");
+        assert_eq!(failure_message(&raw), expected_message);
+        assert_eq!(failure_metadata(&raw), expected_metadata);
+
+        // The terminal path reports the run's ExecutionFailure.
+        let terminal = anyhow::Error::new(ExecutionFailure::from_anyhow(failure()));
+        assert_eq!(failure_message(&terminal), expected_message);
+        assert!(!failure_message(&terminal).contains("hint:"));
+        assert_eq!(failure_metadata(&terminal), expected_metadata);
+    }
+
+    /// Serves the ticket in `status` with ETag version 4, accepts one update, and
+    /// sends each request's line, headers and body.
+    fn ticket_server(status: &str) -> (RustGridClient, mpsc::Receiver<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (sender, receiver) = mpsc::channel();
+        let ticket = json!({"id": "t-1", "title": "Ticket", "status": status}).to_string();
+        std::thread::spawn(move || {
+            for version in [4, 5] {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    let lower = header.to_ascii_lowercase();
+                    if let Some(value) = lower.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    request.push_str(&lower);
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                request.push_str(&String::from_utf8(body).unwrap());
+                let _ = sender.send(request);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"tickets:t-1:{version}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ticket}",
+                    ticket.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (RustGridClient::for_tests(&url), receiver)
+    }
 
     #[test]
     fn feedback_keys_are_stable_and_message_specific() {

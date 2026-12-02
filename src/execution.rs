@@ -26,6 +26,7 @@ use crate::{
     optimization::{DependencyState, process_command_output},
     playwright,
     reporting::Reporter,
+    repository_gate,
     run_error::RunFailure,
     rust_toolchain::{self, RustReadiness, ToolchainPin},
     telemetry::SessionOutcome,
@@ -1807,7 +1808,9 @@ fn run_quality_gates(
     let policy = manifest.policy()?;
     reporter.set_phase(RunPhase::Verifying);
     let mut outcome = QualityGateOutcome::default();
-    for gate_policy in &policy.quality_gates {
+    // The repository's own full gate runs last, after every configured gate.
+    let repository_gate = repository_gate::repository_gate(&repo.root, &policy.quality_gates);
+    for gate_policy in policy.quality_gates.iter().chain(repository_gate.as_ref()) {
         if !gate_policy.applies_to(&repo.root) {
             reporter.step(
                 &gate_policy.id,
@@ -1912,6 +1915,9 @@ fn run_quality_gates(
         print_output(&gate.stdout, &gate.stderr);
         let gate_output = combine_output(&gate.stdout, &gate.stderr);
         let passed = gate.status.success();
+        if gate_policy.id == repository_gate::REPOSITORY_GATE_ID {
+            reporter.set_repository_gate_skips(repository_gate::skipped_parts(&gate_output));
+        }
         if passed {
             executed.insert((gate_policy.command.clone(), source_tree_hash.clone()));
             if !dependency_bootstrap_reused
@@ -2829,6 +2835,7 @@ mod tests {
             comments: vec![],
             custom_fields: serde_json::json!({}),
             previous_quality_gate_failures: vec![],
+            status: None,
             row_version: 1,
         };
         let prompt = render_compact_handoff(

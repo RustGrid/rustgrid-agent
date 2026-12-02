@@ -1,5 +1,6 @@
 use crate::error::{
-    CancellationError, ExecutionFailure, ExecutionFailureKind, ExecutionResult, TerminalOutcome,
+    CancellationError, ExecutionFailure, ExecutionFailureKind, ExecutionResult, FailureKind,
+    TerminalOutcome,
 };
 
 #[derive(Debug)]
@@ -60,12 +61,19 @@ impl RunOutcome {
             ));
         }
         if timed_out {
-            return Self::TimedOut(ExecutionFailure::new(
-                ExecutionFailureKind::TimedOut {
-                    seconds: Some(timeout_seconds),
-                },
-                format!("agent run timed out after {timeout_seconds} seconds"),
-            ));
+            return match result {
+                // The time budget ran out while resolving a conflict: the run still
+                // reports the conflict, so it can be retried or resolved by hand.
+                Err(error) if error.failure_kind() == FailureKind::MergeConflict => {
+                    Self::TimedOut(error)
+                }
+                _ => Self::TimedOut(ExecutionFailure::new(
+                    ExecutionFailureKind::TimedOut {
+                        seconds: Some(timeout_seconds),
+                    },
+                    format!("agent run timed out after {timeout_seconds} seconds"),
+                )),
+            };
         }
         match result {
             Ok(summary) => Self::Succeeded(summary),
@@ -91,7 +99,7 @@ impl RunOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::{FailureKind, InfrastructureError};
+    use crate::error::InfrastructureError;
     use crate::run_error::RunFailure;
 
     #[test]
@@ -107,6 +115,23 @@ mod tests {
             RunOutcome::resolve(result, true, false, true, false, 30),
             RunOutcome::LeaseLost(_)
         ));
+    }
+
+    #[test]
+    fn a_conflict_resolution_cut_short_by_the_time_budget_reports_the_conflict() {
+        let result = Err(ExecutionFailure::from_anyhow(anyhow::Error::new(
+            RunFailure::MergeConflict {
+                base_branch: "main".into(),
+                conflicted_files: vec!["CHANGELOG.md".into()],
+            },
+        )));
+        let RunOutcome::TimedOut(failure) =
+            RunOutcome::resolve(result, false, true, false, false, 30)
+        else {
+            panic!("a timed-out run must resolve as timed out");
+        };
+        assert_eq!(failure.failure_kind(), FailureKind::MergeConflict);
+        assert_eq!(failure.metadata()["conflicted_files"][0], "CHANGELOG.md");
     }
 
     #[test]

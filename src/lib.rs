@@ -6,11 +6,13 @@ pub mod auth;
 mod codex_usage;
 pub mod command;
 pub mod config;
+mod conflicts;
 pub mod coordinator;
 pub mod credentials;
 pub mod error;
 mod execution;
 mod playwright;
+mod repository_gate;
 // Protocol v1 is intentionally compiled but not routed to production while its
 // conformance suite and backend contract are built phase by phase.
 #[allow(dead_code)]

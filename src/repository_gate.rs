@@ -1,0 +1,246 @@
+//! The repository's own full local gate, run as the last quality gate before the
+//! worker publishes, so a branch the repository's CI would reject is not published.
+
+use std::path::Path;
+
+use crate::manifest::QualityGatePolicy;
+
+pub(crate) const REPOSITORY_GATE_ID: &str = "repository_gate";
+
+/// Used when the execution policy has no gate to take a timeout from.
+const DEFAULT_TIMEOUT_SECONDS: u64 = 1_800;
+
+/// Most skipped parts the pull request description lists.
+const MAX_SKIPPED_PARTS: usize = 10;
+
+/// The repository's full local gate as a required quality gate, unless the
+/// execution policy already runs it. The repository declares one through a
+/// documented entry point: a `verify` package script or a `cargo xtask ci-gate`
+/// task.
+pub(crate) fn repository_gate(
+    root: &Path,
+    configured: &[QualityGatePolicy],
+) -> Option<QualityGatePolicy> {
+    let command = declared_command(root)?;
+    if configured
+        .iter()
+        .any(|gate| gate.command.contains(&command))
+    {
+        return None;
+    }
+    let timeout_seconds = configured
+        .iter()
+        .map(|gate| gate.timeout_seconds)
+        .max()
+        .unwrap_or(DEFAULT_TIMEOUT_SECONDS);
+    Some(QualityGatePolicy {
+        id: REPOSITORY_GATE_ID.to_owned(),
+        command,
+        timeout_seconds,
+        required: true,
+    })
+}
+
+fn declared_command(root: &Path) -> Option<String> {
+    if let Some(manager) = verify_script_manager(root) {
+        return Some(format!("{manager} run verify"));
+    }
+    declares_xtask_ci_gate(root).then(|| "cargo xtask ci-gate".to_owned())
+}
+
+/// The package manager to run a `verify` script with, if `package.json` has one.
+fn verify_script_manager(root: &Path) -> Option<&'static str> {
+    let manifest = std::fs::read_to_string(root.join("package.json")).ok()?;
+    let manifest: serde_json::Value = serde_json::from_str(&manifest).ok()?;
+    manifest.get("scripts")?.get("verify")?.as_str()?;
+    Some(if root.join("pnpm-lock.yaml").is_file() {
+        "pnpm"
+    } else if root.join("yarn.lock").is_file() {
+        "yarn"
+    } else {
+        "npm"
+    })
+}
+
+/// Whether the repository has an `xtask` alias and an xtask that handles `ci-gate`.
+fn declares_xtask_ci_gate(root: &Path) -> bool {
+    let has_alias = ["config.toml", "config"].iter().any(|name| {
+        std::fs::read_to_string(root.join(".cargo").join(name)).is_ok_and(|config| {
+            config
+                .lines()
+                .any(|line| line.trim_start().starts_with("xtask"))
+        })
+    });
+    has_alias && mentions_ci_gate(&root.join("xtask").join("src"), 3)
+}
+
+fn mentions_ci_gate(directory: &Path, depth: u32) -> bool {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => depth > 0 && mentions_ci_gate(&path, depth - 1),
+            Ok(kind) if kind.is_file() => {
+                path.extension().is_some_and(|extension| extension == "rs")
+                    && std::fs::read_to_string(&path)
+                        .is_ok_and(|source| source.contains("\"ci-gate\""))
+            }
+            _ => false,
+        }
+    })
+}
+
+/// Lines of the repository gate's output that report a part it skipped because
+/// the sandbox lacks a service, such as Postgres for integration tests.
+pub(crate) fn skipped_parts(output: &str) -> Vec<String> {
+    const SERVICES: [&str; 8] = [
+        "postgres",
+        "database_url",
+        "database",
+        "docker",
+        "redis",
+        "testcontainers",
+        "service",
+        "not available",
+    ];
+    let mut parts = Vec::new();
+    for line in output.lines() {
+        let line = line.trim();
+        let lower = line.to_ascii_lowercase();
+        if !(lower.contains("skip") && SERVICES.iter().any(|service| lower.contains(service))) {
+            continue;
+        }
+        let part = bounded_line(line);
+        if !parts.contains(&part) {
+            parts.push(part);
+        }
+        if parts.len() == MAX_SKIPPED_PARTS {
+            break;
+        }
+    }
+    parts
+}
+
+fn bounded_line(line: &str) -> String {
+    const MAX: usize = 200;
+    if line.len() <= MAX {
+        return line.to_owned();
+    }
+    let mut end = MAX;
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &line[..end])
+}
+
+/// The pull request note listing the repository gate's skipped parts.
+pub(crate) fn skipped_note(command: &str, parts: &[String]) -> Option<String> {
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "The repository gate `{command}` skipped parts the sandbox cannot provide: {}.",
+        parts.join("; ")
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gate(command: &str, timeout_seconds: u64) -> QualityGatePolicy {
+        QualityGatePolicy {
+            id: "gate-1".into(),
+            command: command.into(),
+            timeout_seconds,
+            required: true,
+        }
+    }
+
+    #[test]
+    fn a_verify_script_becomes_the_last_required_gate() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("package.json"),
+            r#"{"scripts":{"test":"jest","verify":"npm test && npm run lint"}}"#,
+        )
+        .unwrap();
+
+        let gate = repository_gate(directory.path(), &[gate("npm test", 900)]).unwrap();
+        assert_eq!(gate.id, REPOSITORY_GATE_ID);
+        assert_eq!(gate.command, "npm run verify");
+        assert_eq!(gate.timeout_seconds, 900);
+        assert!(gate.required);
+
+        std::fs::write(directory.path().join("pnpm-lock.yaml"), "").unwrap();
+        assert_eq!(
+            repository_gate(directory.path(), &[]).unwrap().command,
+            "pnpm run verify"
+        );
+    }
+
+    #[test]
+    fn an_xtask_ci_gate_is_detected() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(directory.path().join(".cargo")).unwrap();
+        std::fs::write(
+            directory.path().join(".cargo/config.toml"),
+            "[alias]\nxtask = \"run --package xtask --\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(directory.path().join("xtask/src")).unwrap();
+        std::fs::write(
+            directory.path().join("xtask/src/main.rs"),
+            "fn main() { match arg.as_str() { \"ci-gate\" => ci_gate(), _ => {} } }",
+        )
+        .unwrap();
+
+        assert_eq!(
+            repository_gate(directory.path(), &[]).unwrap().command,
+            "cargo xtask ci-gate"
+        );
+    }
+
+    #[test]
+    fn no_declared_gate_or_an_already_configured_one_adds_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        assert!(repository_gate(directory.path(), &[]).is_none());
+
+        std::fs::write(
+            directory.path().join("package.json"),
+            r#"{"scripts":{"test":"jest"}}"#,
+        )
+        .unwrap();
+        assert!(repository_gate(directory.path(), &[]).is_none());
+
+        std::fs::write(
+            directory.path().join("package.json"),
+            r#"{"scripts":{"verify":"jest"}}"#,
+        )
+        .unwrap();
+        assert!(
+            repository_gate(directory.path(), &[gate("npm ci && npm run verify", 600)]).is_none()
+        );
+    }
+
+    #[test]
+    fn skipped_service_parts_are_listed_for_the_pull_request() {
+        let output = "running 12 tests\nSKIPPED: cross-tenant isolation probe (DATABASE_URL is not set)\ntest port_size ... ok\nskipping integration tests: Postgres is not available\nSKIPPED: cross-tenant isolation probe (DATABASE_URL is not set)\n";
+        let parts = skipped_parts(output);
+        assert_eq!(
+            parts,
+            [
+                "SKIPPED: cross-tenant isolation probe (DATABASE_URL is not set)",
+                "skipping integration tests: Postgres is not available"
+            ]
+        );
+        assert_eq!(
+            skipped_note("cargo xtask ci-gate", &parts).unwrap(),
+            "The repository gate `cargo xtask ci-gate` skipped parts the sandbox cannot provide: SKIPPED: cross-tenant isolation probe (DATABASE_URL is not set); skipping integration tests: Postgres is not available."
+        );
+        assert!(skipped_parts("test result: ok. 3 passed\n").is_empty());
+        assert!(skipped_note("npm run verify", &[]).is_none());
+    }
+}

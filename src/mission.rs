@@ -485,6 +485,7 @@ mod tests {
             comments: vec![],
             custom_fields: json!({}),
             previous_quality_gate_failures: vec![],
+            status: None,
             row_version: 1,
         }
     }
