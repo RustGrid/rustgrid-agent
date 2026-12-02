@@ -38,6 +38,13 @@ pub enum RunFailure {
     Invariant {
         detail: String,
     },
+    /// The agent commits conflict with newer changes on the base branch, and the
+    /// conflicts could not be resolved. Git's output stays in the run's diagnostic
+    /// steps; the message is meant for people.
+    MergeConflict {
+        base_branch: String,
+        conflicted_files: Vec<String>,
+    },
 }
 
 impl std::fmt::Display for RunFailure {
@@ -68,11 +75,32 @@ impl std::fmt::Display for RunFailure {
             }
             Self::PolicyViolation { detail } => write!(formatter, "policy violation: {detail}"),
             Self::Invariant { detail } => write!(formatter, "internal invariant failed: {detail}"),
+            Self::MergeConflict {
+                base_branch,
+                conflicted_files,
+            } => write!(
+                formatter,
+                "This change conflicts with newer changes on {base_branch}{}. Run the ticket again to retry, or resolve the conflict on the branch.",
+                if conflicted_files.is_empty() {
+                    String::new()
+                } else {
+                    format!(" in {}", human_list(conflicted_files))
+                }
+            ),
         }
     }
 }
 
 impl std::error::Error for RunFailure {}
+
+/// `a`, `a and b`, `a, b and c`.
+pub(crate) fn human_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => only.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
 
 pub fn classify(error: &anyhow::Error) -> RunErrorKind {
     if is_lease_lost(error) {
@@ -96,6 +124,7 @@ pub fn classify(error: &anyhow::Error) -> RunErrorKind {
             RunFailure::HumanIntervention { .. } => RunErrorKind::HumanBlocked,
             RunFailure::PolicyViolation { .. } => RunErrorKind::PolicyViolation,
             RunFailure::Invariant { .. } => RunErrorKind::Invariant,
+            RunFailure::MergeConflict { .. } => RunErrorKind::HumanBlocked,
         };
     }
     if crate::api::typed_access_error(error).is_some() {

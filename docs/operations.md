@@ -210,9 +210,16 @@ Required-workflow polling treats a transient GitHub error as a missed poll.
 
 Every failed run's `PATCH /agent-runs/{run_id}` sets `metadata.failure_kind`:
 `external_service_unavailable` (with `metadata.external_service: "github"`)
-for a GitHub outage, `human_intervention` for architecture escalations and other
-human hand-offs, `resource_limit` for the workspace size limit, and `other`
-otherwise.
+for a GitHub outage, `merge_conflict` (with `metadata.conflicted_files`) for a
+conflict with the base branch the agent could not resolve, `human_intervention`
+for architecture escalations and other human hand-offs, `resource_limit` for the
+workspace size limit, and `other` otherwise.
+
+A run that ends failed or cancelled never leaves its ticket in a stage status.
+The terminal ticket update re-reads the ticket; if it shows
+`quality_gate_running` or `pr_opened`, it goes back, with `If-Match`, to the
+status it had when the run started, or `in_progress` when that is unknown or was
+itself a stage status. Any other ticket moves to `blocked` or `todo` as before.
 
 Publication also fetches the manifest-selected remote base branch immediately
 before every initial or CI-repair push and rebases the complete agent commit
@@ -220,6 +227,39 @@ range when the base advanced. If the agent branch already exists, the rewritten
 history is pushed only with an exact force-with-lease for the previously
 observed SHA. A stale lease is a concurrency signal and must not be bypassed
 with an unconditional force push.
+
+When that rebase conflicts, the worker keeps the rebase in progress and starts
+a focused agent session in the same workspace. The prompt lists the conflicted
+files and the base commits that touched them (`git log --oneline
+<merge-base>..origin/<base> -- <files>`), and asks the agent to keep both
+sides' intent: keep both appended entries, and renumber a colliding migration
+after the base's highest migration, updating checksums. The agent may change
+nothing else except what the resolution needs, such as renumbered migrations,
+checksums or regenerated snapshots, and must not continue, abort or commit the
+rebase itself. Once no conflict markers remain, the worker stages the tree,
+continues the rebase, re-runs every quality gate and publishes as usual. Each
+attempt is a run step ("Resolving conflicts with main in
+docs/api_changelog.md"); a run gets at most two attempts, within its usual
+timeout. If the agent gives up, markers remain, the attempts run out, or the
+gates fail after the resolution, the worker aborts any rebase in progress and
+keeps the workspace and commits. The run fails with `failure_kind:
+merge_conflict` and a short message such as "This change conflicts with newer
+changes on main in docs/api_changelog.md and migrations/checksums.sha256. Run
+the ticket again to retry, or resolve the conflict on the branch." Git's full
+output is only in the `*_conflict_unresolved` step's details, never in the
+message.
+
+When the repository declares its own full local gate, the worker runs it as the
+last required quality gate, after the manifest's gates and after any conflict
+resolution, so a branch the repository's CI would reject is not published. The
+worker recognises a `verify` package script (run with npm, pnpm or yarn
+according to the lockfile) and a `cargo xtask ci-gate` task (an `xtask` alias in
+`.cargo/config.toml` and an xtask that handles `ci-gate`). A manifest gate that
+already runs the same command, for example the CI policy RustGrid derives from
+the architecture contract, is not repeated. Its failures go to the same repair
+sessions as any gate. When its output reports parts skipped because the sandbox
+lacks a service, such as Postgres for integration tests, the pull request
+description lists them.
 
 Required validation is iterative. Local quality gates collect all required
 failures before returning normalized summaries and bounded excerpts to a new

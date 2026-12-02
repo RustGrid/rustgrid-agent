@@ -254,6 +254,7 @@ mod tests {
                 command: Some("cargo test".into()),
                 message: "one failed".into(),
             }],
+            status: None,
             row_version: 1,
         };
         let value = build(
@@ -301,6 +302,7 @@ mod tests {
             comments: Vec::new(),
             custom_fields: serde_json::Value::Null,
             previous_quality_gate_failures: Vec::new(),
+            status: None,
             row_version: 1,
         };
         let built = build_with_composition(

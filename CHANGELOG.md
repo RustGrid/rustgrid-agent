@@ -25,6 +25,28 @@ Semantic Versioning.
   architecture escalations and other human hand-offs, `resource_limit` for the
   workspace size limit, and `other` otherwise. (AGENT-28)
 
+### Added
+
+- A conflict when rebasing onto the latest base branch no longer fails the run.
+  The worker keeps the rebase in progress, gives the agent the conflicted files
+  and the base commits that touched them, and asks it to keep both sides'
+  intent, renumbering a colliding migration after the base's highest. It then
+  continues the rebase, re-runs the quality gates and publishes. Each attempt is
+  a run step, with at most two per run. An unresolved conflict aborts the
+  rebase, keeps the workspace and commits, and fails the run with
+  `metadata.failure_kind = "merge_conflict"`, `metadata.conflicted_files` and a
+  short message without git's output or `hint:` lines. (AGENT-30)
+- When the repository declares a full local gate, a `verify` package script or
+  `cargo xtask ci-gate`, the worker runs it as the last required quality gate
+  before publishing, and the pull request lists parts it skipped for lack of a
+  service such as Postgres. (AGENT-30)
+
+### Fixed
+
+- A failed or cancelled run no longer leaves its ticket in a stage status such
+  as **Gates running**: the ticket returns to the status it had when the run
+  started, or `in_progress`. (AGENT-30)
+
 ## 1.17.0 - 2026-12-02
 
 ### Added

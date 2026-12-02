@@ -141,6 +141,9 @@ pub struct Ticket {
     pub custom_fields: Value,
     #[serde(default)]
     pub previous_quality_gate_failures: Vec<QualityGateFailure>,
+    /// The ticket's status when it was fetched.
+    #[serde(default)]
+    pub status: Option<String>,
     #[serde(skip)]
     pub row_version: i64,
 }
@@ -865,6 +868,25 @@ impl RustGridClient {
             "tickets",
             ticket_id,
         )
+    }
+
+    /// The ticket's current status and row version, without its comments.
+    pub fn fetch_ticket_status(&self, ticket_id: &str) -> Result<(Option<String>, i64)> {
+        let (value, etag) = self.send_value_with_etag(
+            Method::GET,
+            &format!("tickets/{ticket_id}"),
+            None,
+            None,
+            None,
+        )?;
+        let details: TicketDetails = deserialize_envelope(value, &[])?;
+        let row_version = parse_etag_row_version(
+            etag.as_deref()
+                .context("ticket response did not include an ETag")?,
+            "tickets",
+            ticket_id,
+        )?;
+        Ok((details.status, row_version))
     }
 
     pub fn mutate_ticket_status(
