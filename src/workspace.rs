@@ -156,12 +156,41 @@ impl RunWorkspace {
     pub fn enforce_size_limit(&self, max_bytes: u64) -> Result<u64> {
         let size = directory_size(&self.root)?;
         if size > max_bytes {
-            return Err(crate::error::ResourceLimitExceeded {
-                detail: format!("run workspace uses {size} bytes, exceeding limit {max_bytes}"),
+            return Err(WorkspaceLimitExceeded {
+                limit_bytes: max_bytes,
+                used_bytes: Some(size),
             }
             .into());
         }
         Ok(size)
+    }
+
+    /// The number and total size of run workspaces kept under the root, such
+    /// as failed runs retained for recovery.
+    pub fn retained_usage(workspace_root: &Path) -> Result<(usize, u64)> {
+        if !workspace_root.exists() {
+            return Ok((0, 0));
+        }
+        let mut count = 0;
+        let mut total = 0u64;
+        for entry in fs::read_dir(workspace_root)
+            .with_context(|| format!("could not scan {}", workspace_root.display()))?
+        {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .is_none_or(|name| validate_run_id(name).is_err())
+            {
+                continue;
+            }
+            count += 1;
+            total = total.saturating_add(directory_size(&entry.path())?);
+        }
+        Ok((count, total))
     }
 
     pub fn sweep_stale(
@@ -260,6 +289,69 @@ fn git_hooks_disabled() -> &'static str {
     }
 }
 
+/// A run workspace grew past `max_workspace_bytes`. The worker stops the run
+/// and reports it as a resource limit that needs operator action.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct WorkspaceLimitExceeded {
+    pub limit_bytes: u64,
+    /// Measured size when the worker checked after a step; unknown when the
+    /// sandbox monitor stopped execution as soon as the limit was crossed.
+    pub used_bytes: Option<u64>,
+}
+
+impl std::fmt::Display for WorkspaceLimitExceeded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.used_bytes {
+            Some(used) => write!(
+                formatter,
+                "run workspace uses {used} bytes, exceeding limit {}",
+                self.limit_bytes
+            ),
+            None => write!(
+                formatter,
+                "sandbox workspace exceeded {} bytes",
+                self.limit_bytes
+            ),
+        }
+    }
+}
+
+impl std::error::Error for WorkspaceLimitExceeded {}
+
+/// A size for operators, such as `20.0 GiB` or `512.0 MiB`.
+pub fn human_bytes(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let value = bytes as f64;
+    if value >= GIB {
+        format!("{:.1} GiB", value / GIB)
+    } else {
+        format!("{:.1} MiB", value / MIB)
+    }
+}
+
+/// The startup notice shown when retained run workspaces together use more
+/// than one run's `max_workspace_bytes`; `None` otherwise.
+pub fn retained_workspace_notice(
+    workspace_root: &Path,
+    count: usize,
+    total_bytes: u64,
+    max_workspace_bytes: u64,
+    retention_hours: u64,
+) -> Option<String> {
+    if total_bytes <= max_workspace_bytes {
+        return None;
+    }
+    Some(format!(
+        "{count} retained run workspace(s) under {root} use {used}, more than max_workspace_bytes ({limit}). \
+They are kept for recovery and removed automatically {retention_hours} hours after their last change (failed_workspace_retention_hours). \
+To free the space now, stop the worker, check that no ticket still needs a run's work, remove the run directories you no longer need with `rm -rf {root}/<workspace-id>` and their stopped sandboxes with `sbx rm <name>`, then start the worker. See docs/operations.md#retained-workspaces.",
+        root = workspace_root.display(),
+        used = human_bytes(total_bytes),
+        limit = human_bytes(max_workspace_bytes),
+    ))
+}
+
 pub(crate) fn directory_size(path: &Path) -> Result<u64> {
     let mut total = 0u64;
     for entry in fs::read_dir(path)? {
@@ -350,7 +442,10 @@ mod tests {
         assert!(first.repo.root.join("README.md").is_file());
         let second = RunWorkspace::prepare(&root, "run-1", &manifest, "token").unwrap();
         assert!(second.resumed());
-        assert!(second.enforce_size_limit(1).is_err());
+        let error = second.enforce_size_limit(1).unwrap_err();
+        let limit = error.downcast_ref::<WorkspaceLimitExceeded>().unwrap();
+        assert_eq!(limit.limit_bytes, 1);
+        assert!(limit.used_bytes.is_some_and(|used| used > 1));
     }
 
     #[cfg(unix)]
@@ -367,6 +462,44 @@ mod tests {
         symlink(&outside, workspace.join("escape")).unwrap();
 
         assert!(directory_size(&workspace).unwrap() < 1024 * 1024);
+    }
+
+    #[test]
+    fn human_bytes_reports_gibibytes_and_mebibytes() {
+        assert_eq!(human_bytes(21_474_836_480), "20.0 GiB");
+        assert_eq!(human_bytes(5 * 1024 * 1024 * 1024), "5.0 GiB");
+        assert_eq!(human_bytes(3 * 1024 * 1024 * 1024 / 2), "1.5 GiB");
+        assert_eq!(human_bytes(64 * 1024 * 1024), "64.0 MiB");
+    }
+
+    #[test]
+    fn retained_workspace_notice_appears_only_above_the_limit() {
+        let root = Path::new("/var/lib/rustgrid-agent/workspaces");
+        let limit = 5 * 1024 * 1024 * 1024;
+        assert_eq!(retained_workspace_notice(root, 2, limit, limit, 72), None);
+        assert_eq!(retained_workspace_notice(root, 0, 0, limit, 72), None);
+
+        let notice = retained_workspace_notice(root, 3, 3 * limit, limit, 72).unwrap();
+        assert!(notice.contains("3 retained run workspace(s)"));
+        assert!(notice.contains("use 15.0 GiB"));
+        assert!(notice.contains("max_workspace_bytes (5.0 GiB)"));
+        assert!(notice.contains("rm -rf /var/lib/rustgrid-agent/workspaces/<workspace-id>"));
+    }
+
+    #[test]
+    fn retained_usage_counts_only_run_workspaces() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("workspaces");
+        assert_eq!(RunWorkspace::retained_usage(&root).unwrap(), (0, 0));
+        fs::create_dir_all(root.join("run-1/repo")).unwrap();
+        fs::create_dir_all(root.join("run-2")).unwrap();
+        fs::create_dir_all(root.join("not a run")).unwrap();
+        fs::write(root.join("run-1/repo/large"), vec![0u8; 4096]).unwrap();
+        fs::write(root.join("run-2/journal.json"), b"{}").unwrap();
+        fs::write(root.join("not a run/ignored"), vec![0u8; 8192]).unwrap();
+        fs::write(root.join("worker.lock"), vec![0u8; 8192]).unwrap();
+
+        assert_eq!(RunWorkspace::retained_usage(&root).unwrap(), (2, 4098));
     }
 
     #[test]

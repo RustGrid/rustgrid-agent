@@ -24,6 +24,18 @@ Semantic Versioning.
 - Every failed run reports `metadata.failure_kind`: `human_intervention` for
   architecture escalations and other human hand-offs, `resource_limit` for the
   workspace size limit, and `other` otherwise. (AGENT-28)
+- A run stopped because its workspace grew past `max_workspace_bytes` is now a
+  resource-limit failure instead of an unclassified one. The run blocks for the
+  operator, and its error, ticket comment, and worker log read "The run's
+  workspace reached the worker's 20.0 GiB limit (max_workspace_bytes in
+  <config path>). Raise it and restart the worker, then run the ticket again."
+  The exact byte counts stay in the `run_failed` step details. (AGENT-27)
+- At startup the worker logs the total size of retained run workspaces when it
+  exceeds `max_workspace_bytes`, with steps to remove them. (AGENT-27)
+- `README.md` and `docs/operations.md` explain workspace sizing: why the
+  default is 5 GiB, that Rust and other compiled-language repositories usually
+  need 20–40 GiB, that the limit applies per run, and how to clean up retained
+  workspaces safely. The default is unchanged. (AGENT-27)
 
 ## 1.17.0 - 2026-12-02
 

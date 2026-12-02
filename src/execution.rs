@@ -533,6 +533,10 @@ pub(crate) fn prepare_rust_toolchain(
                 output.status.success(),
                 combine_output(&output.stdout, &output.stderr),
             ),
+            // The workspace limit stops the run instead of skipping the toolchain.
+            Err(error) if error.is::<crate::workspace::WorkspaceLimitExceeded>() => {
+                return Err(error);
+            }
             Err(error) => (false, format!("{error:#}")),
         })
     };

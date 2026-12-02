@@ -508,7 +508,9 @@ fn execute_claimed(
     let timed_out = supervisor.timed_out();
     drop(supervisor);
     let outcome = RunOutcome::resolve(
-        result.map_err(crate::error::ExecutionFailure::from_anyhow),
+        result.map_err(|error| {
+            crate::error::ExecutionFailure::from_anyhow_with_config(error, &context.config_path)
+        }),
         lease_lost,
         timed_out,
         running.load(Ordering::SeqCst),
@@ -1478,6 +1480,7 @@ fn watch_impl(
         );
     }
     sweep_workspaces(context, &active_run_ids)?;
+    report_retained_workspaces(context);
     // Each task is keyed by its ticket so a ticket never has two attempts in flight,
     // while a retry RustGrid assigns after the previous attempt finished still starts.
     let mut tasks: Vec<(String, thread::JoinHandle<()>)> = Vec::new();
@@ -1717,6 +1720,27 @@ fn sweep_workspaces(context: &AppContext, protected_run_ids: &HashSet<String>) -
         println!("[  cleanup] Removed {removed} expired run workspace(s)");
     }
     Ok(())
+}
+
+/// Retained failed workspaces can each hold up to `max_workspace_bytes`, so
+/// tell the operator at startup when together they use more than that.
+fn report_retained_workspaces(context: &AppContext) {
+    let (count, total_bytes) = match RunWorkspace::retained_usage(&context.workspace_root) {
+        Ok(usage) => usage,
+        Err(error) => {
+            eprintln!("[warning] could not measure retained run workspaces: {error:#}");
+            return;
+        }
+    };
+    if let Some(notice) = crate::workspace::retained_workspace_notice(
+        &context.workspace_root,
+        count,
+        total_bytes,
+        context.config.max_workspace_bytes,
+        context.config.failed_workspace_retention_hours,
+    ) {
+        console_event("disk", &notice, "33");
+    }
 }
 
 pub fn status(context: &AppContext, json_output: bool) -> Result<()> {

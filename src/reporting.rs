@@ -451,7 +451,10 @@ impl<'a> Reporter<'a> {
         if self.phase() != RunPhase::TimedOut {
             self.set_phase(RunPhase::Blocked);
         }
-        let step_result = self.step("run_failed", StepStatus::Failed, &message, None);
+        let details = error
+            .downcast_ref::<crate::error::ExecutionFailure>()
+            .and_then(crate::error::ExecutionFailure::diagnostic_details);
+        let step_result = self.step("run_failed", StepStatus::Failed, &message, details);
         let comment_result = self.api.create_comment(
             self.ticket_id,
             &format!(
