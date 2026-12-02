@@ -24,6 +24,7 @@ use crate::{
     manifest::{CODEX_GATEWAY_TOKEN_ENV, ExecutionManifest, codex_gateway_args},
     mission::{BudgetStage, BudgetUsage, MissionBudget, MissionClass, MissionProfile},
     optimization::{DependencyState, process_command_output},
+    playwright,
     reporting::Reporter,
     run_error::RunFailure,
     telemetry::SessionOutcome,
@@ -351,6 +352,115 @@ pub(crate) fn bootstrap_dependencies(
     unreachable!("bounded dependency bootstrap loop always returns")
 }
 
+/// `PLAYWRIGHT_BROWSERS_PATH` for the agent and quality gates when the
+/// repository locks Playwright. Docker Sandboxes keep their own default cache,
+/// because only the run clone crosses into the sandbox.
+pub(crate) fn playwright_environment(
+    app: &AppContext,
+    executor: &Executor,
+    root: &std::path::Path,
+) -> Vec<(String, String)> {
+    playwright::environment(&app.workspace_root, executor.runs_on_host(), root)
+}
+
+/// Installs the repository's Playwright Chromium after the dependency
+/// bootstrap. Returns a note for the agent, summary, and pull request when the
+/// browser could not be installed; the run continues either way.
+pub(crate) fn bootstrap_playwright(
+    app: &AppContext,
+    reporter: &Reporter<'_>,
+    repo: &Repo,
+    running: &AtomicBool,
+    manifest: &ExecutionManifest,
+    executor: &Executor,
+    executor_handle: &ExecutionHandle,
+) -> Result<Option<&'static str>> {
+    let Some(version) = playwright::locked_version(&repo.root) else {
+        return Ok(None);
+    };
+    let environment = playwright_environment(app, executor, &repo.root);
+    if let Some((_, path)) = environment.first() {
+        let created = std::fs::create_dir_all(path);
+        #[cfg(unix)]
+        let created = created.and_then(|()| {
+            use std::os::unix::fs::PermissionsExt;
+            // A disposable-VM run user installs into this worker-owned cache.
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o2775))
+        });
+        if let Err(error) = created {
+            reporter.step(
+                "playwright_browser",
+                StepStatus::Failed,
+                playwright::UNAVAILABLE_NOTE,
+                Some(json!({"version": version, "error": error.to_string()})),
+            )?;
+            return Ok(Some(playwright::UNAVAILABLE_NOTE));
+        }
+    }
+    let policy = manifest.policy()?;
+    reporter.step(
+        "playwright_browser",
+        StepStatus::Running,
+        &format!("Installing Playwright {version} Chromium before agent execution"),
+        Some(json!({"version": version, "command": playwright::INSTALL_COMMAND})),
+    )?;
+    let started = Instant::now();
+    let mut last_output = String::new();
+    for attempt in 1..=DEPENDENCY_INSTALL_ATTEMPTS {
+        let install = executor.captured(
+            executor_handle,
+            playwright::INSTALL_COMMAND,
+            RunCommand {
+                args: &[],
+                cwd: &repo.root,
+                stdin_text: None,
+                running,
+                timeout: Duration::from_secs(policy.timeout_seconds.min(900)),
+                idle_timeout: None,
+                output_is_activity: None,
+                max_output_bytes: app.config.max_command_output_bytes as usize,
+                environment_allowlist: &policy.agent.environment_allowlist,
+                extra_environment: &environment,
+                limits: Some(child_limits(
+                    app,
+                    Duration::from_secs(policy.timeout_seconds.min(900)),
+                )),
+                max_workspace_bytes: app.config.max_workspace_bytes,
+                on_quiet: None,
+            },
+        )?;
+        if install.status.success() {
+            reporter.step(
+                "playwright_browser",
+                StepStatus::Completed,
+                &format!("Installed Playwright {version} Chromium"),
+                Some(json!({
+                    "version": version,
+                    "attempt": attempt,
+                    "browsers_path": environment.first().map(|(_, path)| path),
+                    "duration_ms": started.elapsed().as_millis()
+                })),
+            )?;
+            return Ok(None);
+        }
+        last_output = combine_output(&install.stdout, &install.stderr);
+        if attempt < DEPENDENCY_INSTALL_ATTEMPTS {
+            thread::sleep(Duration::from_secs(u64::from(attempt) * 2));
+        }
+    }
+    reporter.step(
+        "playwright_browser",
+        StepStatus::Failed,
+        playwright::UNAVAILABLE_NOTE,
+        Some(json!({
+            "version": version,
+            "attempts": DEPENDENCY_INSTALL_ATTEMPTS,
+            "output": truncate_text(&last_output, 8_000)
+        })),
+    )?;
+    Ok(Some(playwright::UNAVAILABLE_NOTE))
+}
+
 fn dependency_bootstrap_command(root: &std::path::Path) -> Option<(&'static str, &'static str)> {
     if !root.join("package.json").is_file() {
         return None;
@@ -509,7 +619,7 @@ pub(crate) fn run_agent_prompt(
         // Each session gets a fresh run-scoped token; the tenant key stays in RustGrid.
         let GatewaySession {
             args: session_args,
-            environment: gateway_environment,
+            environment: mut gateway_environment,
         } = if policy.uses_model_gateway() {
             model_gateway_session(context, provider, &agent_args, step_id, agent_attempt)?
         } else {
@@ -518,6 +628,11 @@ pub(crate) fn run_agent_prompt(
                 environment: Vec::new(),
             }
         };
+        gateway_environment.extend(playwright_environment(
+            context.app,
+            context.executor,
+            &context.repo.root,
+        ));
         // Exporting usage is not part of the agent's context, so telemetry
         // sizes the session from the arguments without it.
         let command_args = match &codex_usage {
@@ -1627,6 +1742,7 @@ fn run_quality_gates(
             )?;
             continue;
         }
+        let gate_environment = playwright_environment(app, executor, &repo.root);
         let gate_total_started = Instant::now();
         let mut gate_attempt = 1u32;
         let gate = loop {
@@ -1644,7 +1760,7 @@ fn run_quality_gates(
                     output_is_activity: None,
                     max_output_bytes: app.config.max_command_output_bytes as usize,
                     environment_allowlist: &policy.agent.environment_allowlist,
-                    extra_environment: &[],
+                    extra_environment: &gate_environment,
                     limits: Some(child_limits(
                         app,
                         Duration::from_secs(gate_policy.timeout_seconds),
