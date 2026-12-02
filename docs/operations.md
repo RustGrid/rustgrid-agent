@@ -126,6 +126,7 @@ host disk quota for enforcement while commands are actively writing.
 The worker also monitors workspace growth while sandbox commands run and stops
 the sandbox if `max_workspace_bytes` is crossed. Retain a host filesystem quota
 as defense against races and writes outside the polling interval.
+See [workspace sizing](#workspace-sizing) for choosing the limit.
 The worker also applies Unix child limits for address space, individual file
 size, open files, CPU time, wall time, and captured output. These limits are
 defense in depth for local development and do not replace host quotas.
@@ -154,6 +155,75 @@ verifies access to the worker's active-run recovery collection; unhealthy JSON o
 exits non-zero. Local interactive telemetry is colorized; set
 `NO_COLOR=1` for plain logs or `RUSTGRID_AGENT_LOG=json` for newline-delimited
 structured lifecycle events collected by a service manager.
+
+## Workspace sizing
+
+`max_workspace_bytes` caps one run's workspace: the clone, installed
+dependencies, caches the repository keeps inside it, and build output. The
+default is 5 GiB (`5368709120`). It fits most JavaScript, Python, and other
+interpreted-language repositories and keeps a runaway run from filling a small
+host disk.
+
+Rust and other compiled-language repositories usually need 20–40 GiB, because
+their build output (for example Cargo's `target/` directory with debug and
+test artifacts) lives in the workspace. For example, building and testing the
+RustGrid backend needs about 20 GiB. For such projects set, for example:
+
+```json
+{ "max_workspace_bytes": 21474836480 }
+```
+
+(`21474836480` is 20 GiB; `42949672960` is 40 GiB.) Restart the worker after
+changing it.
+
+The limit applies to each run separately. With `max_concurrency` runs at once,
+active workspaces can use up to `max_workspace_bytes × max_concurrency`, and
+each retained failed workspace (below) adds up to one more limit. Size the disk
+under `workspace_root` for both.
+
+When a run crosses the limit, the worker stops its sandbox and blocks the
+ticket. The run's error, the ticket comment, and the worker log say:
+
+```text
+The run's workspace reached the worker's 20.0 GiB limit (max_workspace_bytes in ~/.config/rustgrid-agent/config.json). Raise it and restart the worker, then run the ticket again.
+```
+
+The path is the configuration file the worker loaded. The exact byte counts are
+in the `run_failed` step details (`max_workspace_bytes`, and `workspace_bytes`
+when the worker measured it), and the failure's telemetry code is
+`resource_limit_exceeded`.
+
+### Retained workspaces
+
+Each run's workspace is a directory under `workspace_root`:
+
+```text
+<workspace_root>/<workspace-id>/journal.json
+<workspace_root>/<workspace-id>/repo/
+```
+
+Failed, blocked, cancelled, timed-out, and interrupted workspaces are kept for
+recovery for `failed_workspace_retention_hours` (72 by default) and removed
+automatically at the next worker start or queue reconciliation after that.
+A run stopped at the workspace limit therefore leaves up to
+`max_workspace_bytes` on disk until it expires or is adopted by a retry.
+
+When the worker starts, it logs the number and total size of retained
+workspaces if together they use more than `max_workspace_bytes`, with the
+steps below. To free the space sooner:
+
+1. Stop the worker (`systemctl stop rustgrid-agent` or SIGTERM), so no run is
+   writing to a workspace.
+2. Check in AgentOps that no ticket still needs the run's work. Removing a
+   workspace discards uncommitted changes and makes recovery with
+   `metadata.resume_from_run_id` impossible.
+3. Remove the run directories you no longer need, for example
+   `rm -rf <workspace_root>/<workspace-id>`. Keep `.worker-*.lock` and
+   `.telemetry-outbox`.
+4. Remove their stopped Docker Sandboxes with `sbx ls` and `sbx rm <name>`
+   (names start with `rustgrid-`). Otherwise the next start removes sandboxes
+   whose workspace is gone.
+5. Start the worker again.
 
 ## External production boundaries
 

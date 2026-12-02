@@ -298,7 +298,7 @@ development-only local executor unless `executor` is set.
 | `command_timeout_seconds`, `run_timeout_seconds` | Deprecated | Accepted for compatibility; manifest timeouts are authoritative. |
 | `failed_workspace_retention_hours` | `72`; maximum `720` | Retention for unsuccessful workspaces and stopped sandboxes. |
 | `max_command_output_bytes` | `8388608`; minimum `65536` | Combined in-memory command-output budget. |
-| `max_workspace_bytes` | `5368709120`; minimum `67108864` | Maximum run-workspace size. The worker monitors active sandbox execution. |
+| `max_workspace_bytes` | `5368709120` (5 GiB); minimum `67108864` | Maximum size of one run's workspace, including build output. The worker monitors active sandbox execution and blocks a run that crosses it. The default suits interpreted-language repositories; Rust and other compiled-language repositories usually need 20–40 GiB (`21474836480`–`42949672960`). The limit applies per run, so disk use can reach it times `max_concurrency`, plus retained failed workspaces. See [workspace sizing](docs/operations.md#workspace-sizing). |
 | `max_child_memory_bytes` | `8589934592`; minimum `268435456` | Unix child address-space ceiling for local execution. |
 | `max_child_file_bytes` | `1073741824`; minimum `1048576` | Unix per-child file-size ceiling for local execution. |
 | `max_child_open_files` | `1024`; range `64..=65536` | Unix per-child open-file ceiling for local execution. |
@@ -608,6 +608,11 @@ run and login boundaries used by the client.
   has an enabled GitHub repository binding, and the run is assigned to this
   worker. Queue events are wake-up hints; the active-run collection is the
   source of truth.
+- **A run blocks with "The run's workspace reached the worker's … limit":**
+  the repository's checkout, dependencies, and build output outgrew
+  `max_workspace_bytes`. Raise it in the configuration file the message names,
+  restart the worker, and run the ticket again. See
+  [workspace sizing](docs/operations.md#workspace-sizing).
 - **A run fails after changing code:** inspect the retained workspace and final
   diagnostics. Required local gates and GitHub workflows receive bounded repair
   attempts before the ticket is blocked.

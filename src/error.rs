@@ -1,6 +1,11 @@
-use std::{error::Error, fmt};
+use std::{error::Error, fmt, path::Path};
 
-use crate::{command::CommandFailure, git::RemoteBranchMoved, run_error::RunFailure};
+use crate::{
+    command::CommandFailure,
+    git::RemoteBranchMoved,
+    run_error::RunFailure,
+    workspace::{WorkspaceLimitExceeded, human_bytes},
+};
 
 pub type ExecutionResult<T> = std::result::Result<T, ExecutionFailure>;
 
@@ -35,6 +40,7 @@ pub enum TelemetryErrorCode {
     LocalInfrastructureFailed,
     ExecutionTimedOut,
     HumanInterventionRequired,
+    ResourceLimitExceeded,
     InternalInvariantFailed,
 }
 
@@ -61,6 +67,7 @@ impl TelemetryErrorCode {
             Self::LocalInfrastructureFailed => "local_infrastructure_failed",
             Self::ExecutionTimedOut => "execution_timed_out",
             Self::HumanInterventionRequired => "human_intervention_required",
+            Self::ResourceLimitExceeded => "resource_limit_exceeded",
             Self::InternalInvariantFailed => "internal_invariant_failed",
         }
     }
@@ -135,6 +142,16 @@ pub enum RecoveryError {
 pub struct InfrastructureError {
     pub component: String,
     pub retryable: bool,
+}
+
+/// A worker resource limit stopped the run. The operator must change the
+/// worker configuration before the ticket can run again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResourceLimitError {
+    Workspace {
+        limit_bytes: u64,
+        used_bytes: Option<u64>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -218,6 +235,7 @@ pub enum ExecutionFailureKind {
     Infrastructure(InfrastructureError),
     TimedOut { seconds: Option<u64> },
     HumanBlocked,
+    ResourceLimit(ResourceLimitError),
     Invariant,
 }
 
@@ -274,6 +292,7 @@ impl ExecutionFailure {
             | ExecutionFailureKind::Repository(RepositoryError::RemoteBranchMoved { .. })
             | ExecutionFailureKind::Recovery(RecoveryError::InvalidCheckpoint)
             | ExecutionFailureKind::HumanBlocked
+            | ExecutionFailureKind::ResourceLimit(_)
             | ExecutionFailureKind::Invariant => false,
             ExecutionFailureKind::ControlPlane(ControlPlaneError::Retryable { .. })
             | ExecutionFailureKind::Recovery(RecoveryError::JournalRead)
@@ -309,7 +328,8 @@ impl ExecutionFailure {
             | ExecutionFailureKind::Infrastructure(InfrastructureError {
                 retryable: false, ..
             })
-            | ExecutionFailureKind::HumanBlocked => TerminalOutcome::Blocked,
+            | ExecutionFailureKind::HumanBlocked
+            | ExecutionFailureKind::ResourceLimit(_) => TerminalOutcome::Blocked,
             ExecutionFailureKind::ControlPlane(ControlPlaneError::Retryable { .. })
             | ExecutionFailureKind::Publication(PublicationError {
                 retryable: true, ..
@@ -370,6 +390,7 @@ impl ExecutionFailure {
             }
             ExecutionFailureKind::TimedOut { .. } => TelemetryErrorCode::ExecutionTimedOut,
             ExecutionFailureKind::HumanBlocked => TelemetryErrorCode::HumanInterventionRequired,
+            ExecutionFailureKind::ResourceLimit(_) => TelemetryErrorCode::ResourceLimitExceeded,
             ExecutionFailureKind::Invariant => TelemetryErrorCode::InternalInvariantFailed,
         }
     }
@@ -378,7 +399,52 @@ impl ExecutionFailure {
         !matches!(self.kind, ExecutionFailureKind::LeaseLost { .. })
     }
 
+    /// A run stopped at `max_workspace_bytes`. The message names the setting,
+    /// the configuration file that holds it, and the limit in readable units;
+    /// the exact byte counts stay in [`Self::diagnostic_details`].
+    pub fn workspace_limit(limit: WorkspaceLimitExceeded, config_path: Option<&Path>) -> Self {
+        Self::new(
+            ExecutionFailureKind::ResourceLimit(ResourceLimitError::Workspace {
+                limit_bytes: limit.limit_bytes,
+                used_bytes: limit.used_bytes,
+            }),
+            workspace_limit_message(limit.limit_bytes, config_path),
+        )
+        // Reported to RustGrid as a resource limit (metadata.failure_kind),
+        // like every other worker limit.
+        .with_failure_kind(FailureKind::ResourceLimit)
+    }
+
+    /// Structured details for the run's failure step, such as exact byte
+    /// counts that the readable message rounds.
+    pub fn diagnostic_details(&self) -> Option<serde_json::Value> {
+        match self.kind {
+            ExecutionFailureKind::ResourceLimit(ResourceLimitError::Workspace {
+                limit_bytes,
+                used_bytes,
+            }) => Some(serde_json::json!({
+                "error_code": self.telemetry_code().as_str(),
+                "setting": "max_workspace_bytes",
+                "max_workspace_bytes": limit_bytes,
+                "workspace_bytes": used_bytes,
+            })),
+            _ => None,
+        }
+    }
+
+    /// Like [`Self::from_anyhow`], but names the configuration file the worker
+    /// loaded when the failure points at a worker setting.
+    pub fn from_anyhow_with_config(error: anyhow::Error, config_path: &Path) -> Self {
+        if let Some(limit) = error.downcast_ref::<WorkspaceLimitExceeded>() {
+            return Self::workspace_limit(*limit, Some(config_path));
+        }
+        Self::from_anyhow(error)
+    }
+
     pub fn from_anyhow(error: anyhow::Error) -> Self {
+        if let Some(limit) = error.downcast_ref::<WorkspaceLimitExceeded>() {
+            return Self::workspace_limit(*limit, None);
+        }
         if crate::api::is_lease_lost(&error) {
             return Self::with_safe_source(
                 ExecutionFailureKind::LeaseLost {
@@ -518,6 +584,28 @@ impl ExecutionFailure {
             message,
             "an unclassified local worker operation failed",
         )
+    }
+}
+
+fn workspace_limit_message(limit_bytes: u64, config_path: Option<&Path>) -> String {
+    let location = config_path.map_or_else(
+        || "the worker configuration".to_owned(),
+        |path| display_config_path(path, std::env::var_os("HOME").as_deref().map(Path::new)),
+    );
+    format!(
+        "The run's workspace reached the worker's {} limit (max_workspace_bytes in {location}). Raise it and restart the worker, then run the ticket again.",
+        human_bytes(limit_bytes)
+    )
+}
+
+/// Shows a configuration path under the home directory as `~/...`.
+fn display_config_path(path: &Path, home: Option<&Path>) -> String {
+    match home
+        .filter(|home| !home.as_os_str().is_empty())
+        .and_then(|home| path.strip_prefix(home).ok())
+    {
+        Some(relative) => format!("~/{}", relative.display()),
+        None => path.display().to_string(),
     }
 }
 
@@ -799,6 +887,17 @@ mod tests {
                 TelemetryErrorCode::HumanInterventionRequired,
             ),
             (
+                ExecutionFailure::new(
+                    K::ResourceLimit(ResourceLimitError::Workspace {
+                        limit_bytes: 1,
+                        used_bytes: None,
+                    }),
+                    "workspace",
+                ),
+                TerminalOutcome::Blocked,
+                TelemetryErrorCode::ResourceLimitExceeded,
+            ),
+            (
                 ExecutionFailure::new(K::Invariant, "invariant"),
                 TerminalOutcome::Failed,
                 TelemetryErrorCode::InternalInvariantFailed,
@@ -888,6 +987,84 @@ mod tests {
         assert!(!format!("{failure}").contains(secret));
         assert!(!chain.contains(secret));
         assert!(failure.source().is_some());
+    }
+
+    #[test]
+    fn workspace_limit_message_names_the_setting_path_and_readable_size() {
+        let home = Path::new("/home/operator");
+        let path = home.join(".config/rustgrid-agent/config.json");
+        assert_eq!(
+            display_config_path(&path, Some(home)),
+            "~/.config/rustgrid-agent/config.json"
+        );
+        assert_eq!(
+            display_config_path(Path::new("/etc/rustgrid-agent/agent.json"), Some(home)),
+            "/etc/rustgrid-agent/agent.json"
+        );
+        assert_eq!(
+            workspace_limit_message(
+                21_474_836_480,
+                Some(Path::new("/etc/rustgrid-agent/agent.json"))
+            ),
+            "The run's workspace reached the worker's 20.0 GiB limit (max_workspace_bytes in /etc/rustgrid-agent/agent.json). Raise it and restart the worker, then run the ticket again."
+        );
+    }
+
+    #[test]
+    fn workspace_limit_stops_are_classified_with_exact_bytes_in_details() {
+        let path = Path::new("/etc/rustgrid-agent/agent.json");
+        let error = anyhow::Error::new(WorkspaceLimitExceeded {
+            limit_bytes: 21_474_836_480,
+            used_bytes: None,
+        })
+        .context("agent session failed");
+        let failure = ExecutionFailure::from_anyhow_with_config(error, path);
+
+        assert_eq!(
+            failure.kind(),
+            &ExecutionFailureKind::ResourceLimit(ResourceLimitError::Workspace {
+                limit_bytes: 21_474_836_480,
+                used_bytes: None,
+            })
+        );
+        assert!(!failure.retryable());
+        assert_eq!(failure.terminal_outcome(), TerminalOutcome::Blocked);
+        assert_eq!(
+            failure.telemetry_code(),
+            TelemetryErrorCode::ResourceLimitExceeded
+        );
+        // Reported to RustGrid as a resource limit, as AGENT-28 defines.
+        assert_eq!(failure.failure_kind(), FailureKind::ResourceLimit);
+        let message = format!("{:#}", anyhow::Error::new(failure));
+        assert_eq!(
+            message,
+            "The run's workspace reached the worker's 20.0 GiB limit (max_workspace_bytes in /etc/rustgrid-agent/agent.json). Raise it and restart the worker, then run the ticket again."
+        );
+        assert!(!message.contains("unclassified"));
+
+        let measured = ExecutionFailure::from_anyhow_with_config(
+            anyhow::Error::new(WorkspaceLimitExceeded {
+                limit_bytes: 5_368_709_120,
+                used_bytes: Some(5_368_709_121),
+            }),
+            path,
+        );
+        let details = measured.diagnostic_details().unwrap();
+        assert_eq!(details["max_workspace_bytes"], 5_368_709_120u64);
+        assert_eq!(details["workspace_bytes"], 5_368_709_121u64);
+        assert_eq!(details["error_code"], "resource_limit_exceeded");
+    }
+
+    #[test]
+    fn other_unclassified_failures_keep_their_message() {
+        let path = Path::new("/etc/rustgrid-agent/agent.json");
+        let failure =
+            ExecutionFailure::from_anyhow_with_config(anyhow::anyhow!("disk is read-only"), path);
+        assert!(failure.diagnostic_details().is_none());
+        assert_eq!(
+            format!("{:#}", anyhow::Error::new(failure)),
+            "disk is read-only: an unclassified local worker operation failed"
+        );
     }
 
     #[test]
