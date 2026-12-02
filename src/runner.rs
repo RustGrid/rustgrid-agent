@@ -23,8 +23,8 @@ use crate::{
     coordinator::CoordinatorHealth,
     execution::{
         AgentContext, ImplementationContext, QualityGateContext, UnvalidatedChange,
-        bootstrap_dependencies, implement_and_commit, prepare_rust_toolchain, run_agent_prompt,
-        run_gates_with_repairs, short_sha,
+        bootstrap_dependencies, bootstrap_playwright, implement_and_commit, prepare_rust_toolchain,
+        run_agent_prompt, run_gates_with_repairs, short_sha,
     },
     executor::{ExecutionHandle, Executor, SANDBOX_PREPARE_TIMEOUT_SECONDS},
     finalization::finalize,
@@ -37,7 +37,7 @@ use crate::{
         DirectOperation, ExecutionOwnership, MissionProfile, ValidationPlan, direct_operation,
     },
     outcome::{RunOutcome, RunSummary},
-    prompt,
+    playwright, prompt,
     publishing::{
         WorkflowRequirements, print_summary, pull_request_body, wait_for_required_workflows,
     },
@@ -1004,6 +1004,15 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
         executor,
         executor_handle,
     )?;
+    let playwright_note = bootstrap_playwright(
+        context,
+        reporter,
+        &repo,
+        running,
+        manifest,
+        executor,
+        executor_handle,
+    )?;
     let rust_readiness = prepare_rust_toolchain(
         context,
         reporter,
@@ -1013,9 +1022,10 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
         executor,
         executor_handle,
     )?;
+    let generated_prompt = playwright::with_agent_notice(&generated_prompt, playwright_note);
     let generated_prompt = match rust_readiness.prompt_section() {
         Some(section) => format!("{generated_prompt}{section}"),
-        None => generated_prompt.to_owned(),
+        None => generated_prompt,
     };
 
     let recovery = reporter.recovery_plan()?;
@@ -1060,6 +1070,7 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
     .into_iter()
     .flatten()
     .reduce(|notes, note| format!("{notes} {note}"));
+    let validation_note = playwright::with_summary_note(validation_note, playwright_note);
     if reporter.phase() == RunPhase::Preparing {
         reporter.set_phase(RunPhase::Publishing);
     }
