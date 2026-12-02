@@ -1059,6 +1059,27 @@ impl RustGridClient {
         )
     }
 
+    /// Records a gate the worker did not run. The result API only knows
+    /// `running`, `passed` and `failed`, so the result is `failed` with a
+    /// `not_run` check; a ticket must never look green for untested work.
+    pub fn report_quality_gate_not_run(
+        &self,
+        ticket_id: &str,
+        run_id: &str,
+        gate_id: &str,
+        name: &str,
+        summary: &str,
+    ) -> Result<()> {
+        let body = quality_gate_not_run_body(run_id, gate_id, name, summary);
+        let fingerprint = payload_fingerprint(&body);
+        self.send_empty(
+            Method::POST,
+            &format!("tickets/{ticket_id}/quality-gate-results"),
+            Some(body),
+            Some(&format!("gate-{run_id}-{fingerprint}")),
+        )
+    }
+
     /// Starts, or continues, the interactive run for a Claude Code IDE session.
     pub fn start_interactive_run(&self, body: Value, quick: bool) -> Result<InteractiveRunStarted> {
         let idempotency = format!("interactive-start-{}", Uuid::new_v4());
@@ -1612,6 +1633,15 @@ fn query_escape(value: &str) -> String {
     escaped
 }
 
+fn quality_gate_not_run_body(run_id: &str, gate_id: &str, name: &str, summary: &str) -> Value {
+    json!({
+        "run_id": run_id,
+        "status": "failed",
+        "checks": [{"id": gate_id, "name": name, "status": "not_run", "summary": truncate(summary, 16000)}],
+        "summary": truncate(summary, 5000)
+    })
+}
+
 fn payload_fingerprint(value: &Value) -> String {
     let digest = hex::encode(Sha256::digest(value.to_string().as_bytes()));
     digest[..16].to_owned()
@@ -1658,6 +1688,20 @@ fn parse_etag_row_version(etag: &str, prefix: &str, id: &str) -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn not_run_gate_result_is_not_green() {
+        let body = quality_gate_not_run_body(
+            "run-1",
+            "focused_validation",
+            "Focused validation",
+            "Not validated: no browser.",
+        );
+        assert_eq!(body["status"], "failed");
+        assert_eq!(body["checks"][0]["status"], "not_run");
+        assert_eq!(body["checks"][0]["id"], "focused_validation");
+        assert_eq!(body["summary"], "Not validated: no browser.");
+    }
 
     #[test]
     fn parses_ticket_etag_versions() {

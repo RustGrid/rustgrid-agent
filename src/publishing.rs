@@ -228,15 +228,20 @@ pub(crate) fn pull_request_body(
     run_id: &str,
     quality_gate: &str,
     stale_branch: Option<&str>,
+    validation_note: Option<&str>,
 ) -> String {
+    let not_validated = validation_note
+        .map(|note| format!("- {note}\n"))
+        .unwrap_or_default();
     let mut body = format!(
-        "Implements RustGrid ticket **{}**.\n\n{}\n\n### Verification\n\n- `{}`\n\nRustGrid agent run: `{}`\n",
+        "Implements RustGrid ticket **{}**.\n\n{}\n\n### Verification\n\n- `{}`\n{}\nRustGrid agent run: `{}`\n",
         ticket.key,
         ticket
             .description
             .as_deref()
             .unwrap_or("No description provided."),
         quality_gate,
+        not_validated,
         run_id
     );
     if let Some(stale) = stale_branch {
@@ -264,6 +269,9 @@ pub(crate) fn print_summary(summary: &RunSummary, gate: &str) {
     }
     println!("  Commit:       {}", summary.commit);
     println!("  Quality gate: passed ({gate})");
+    if let Some(note) = &summary.validation_note {
+        println!("  Validation:   {note}");
+    }
     println!("  Pull request: {}", summary.pull_request_url);
 }
 
@@ -280,12 +288,34 @@ mod tests {
             "description": "Do the thing.",
         }))
         .unwrap();
-        let plain = pull_request_body(&ticket, "run-2", "cargo test", None);
+        let plain = pull_request_body(&ticket, "run-2", "cargo test", None, None);
         assert!(!plain.contains("Stale branch"));
-        let marked = pull_request_body(&ticket, "run-2", "cargo test", Some("agent/rg-1-fix-it"));
+        assert!(!plain.contains("Not validated"));
+        let marked = pull_request_body(
+            &ticket,
+            "run-2",
+            "cargo test",
+            Some("agent/rg-1-fix-it"),
+            None,
+        );
         assert!(marked.starts_with(&plain));
         assert!(marked.contains("### Stale branch"));
         assert!(marked.contains("`agent/rg-1-fix-it`"));
+    }
+
+    #[test]
+    fn pull_request_body_states_validation_was_not_run() {
+        let ticket: Ticket = serde_json::from_value(serde_json::json!({
+            "id": "ticket-1",
+            "key": "ADD-549",
+            "title": "Fix e2e",
+            "description": "Fix the spec.",
+        }))
+        .unwrap();
+        let note = "Not validated: no browser on RustGrid Cloud. No worker quality gate exercises `e2e/task-quality-gates.pw.ts`.";
+        let body = pull_request_body(&ticket, "run-1", "npm test", None, Some(note));
+        assert!(body.contains(&format!("### Verification\n\n- `npm test`\n- {note}\n")));
+        assert!(body.contains("RustGrid agent run: `run-1`"));
     }
 
     #[test]
