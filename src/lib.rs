@@ -31,6 +31,7 @@ mod publishing;
 mod reporting;
 pub mod run_error;
 pub mod runner;
+mod rust_toolchain;
 pub mod setup;
 pub mod shutdown;
 pub mod supervisor;
