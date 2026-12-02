@@ -522,10 +522,13 @@ impl Executor {
         );
         let quota_exceeded = monitor.finish();
         if quota_exceeded {
-            bail!(
-                "sandbox workspace exceeded {} bytes",
-                request.max_workspace_bytes
-            );
+            return Err(crate::error::ResourceLimitExceeded {
+                detail: format!(
+                    "sandbox workspace exceeded {} bytes",
+                    request.max_workspace_bytes
+                ),
+            }
+            .into());
         }
         if result.is_err() {
             self.stop(handle, request.cwd);
@@ -566,10 +569,13 @@ impl Executor {
         );
         let quota_exceeded = monitor.finish();
         if quota_exceeded {
-            bail!(
-                "sandbox workspace exceeded {} bytes",
-                request.max_workspace_bytes
-            );
+            return Err(crate::error::ResourceLimitExceeded {
+                detail: format!(
+                    "sandbox workspace exceeded {} bytes",
+                    request.max_workspace_bytes
+                ),
+            }
+            .into());
         }
         if result.is_err() {
             self.stop(handle, request.cwd);

@@ -192,6 +192,28 @@ fetched remote head, reruns all quality gates, atomically checkpoints the new
 commit, and retries a normal push up to three times. A conflict aborts the
 rebase and retains the clean pre-rebase workspace for a human-assisted retry.
 
+GitHub-side failures during publication are retried. Every GitHub-facing step
+(push and fetch against `origin`, pull-request lookup and creation) classifies
+its error: HTTP 5xx, 429, 403 with a rate-limit message, connection resets,
+timeouts, DNS failures, and Git server faults such as `fatal error in
+commit_refs_rules`, `Internal Server Error`, `RPC failed`, or `early EOF` are
+transient; 401, other 403s, 404, 422, non-fast-forward, and protected-branch or
+ruleset rejections fail immediately. Transient errors wait 5 s, doubling with
+jitter to at most 2 minutes per wait and 10 minutes per step, honouring
+`Retry-After` and `x-ratelimit-reset`. Each retry is logged as a run step
+("GitHub unavailable, retrying in 40 s (attempt 3)"), and every push attempt
+first re-reads the remote branch head, so a push GitHub applied but answered
+with an error is not repeated. When retries run out, the run fails with "GitHub
+was unavailable while publishing: …", returns the ticket to todo, and keeps the
+workspace and its commit checkpoint; a re-run adopts it and only publishes.
+Required-workflow polling treats a transient GitHub error as a missed poll.
+
+Every failed run's `PATCH /agent-runs/{run_id}` sets `metadata.failure_kind`:
+`external_service_unavailable` (with `metadata.external_service: "github"`)
+for a GitHub outage, `human_intervention` for architecture escalations and other
+human hand-offs, `resource_limit` for the workspace size limit, and `other`
+otherwise.
+
 Publication also fetches the manifest-selected remote base branch immediately
 before every initial or CI-repair push and rebases the complete agent commit
 range when the base advanced. If the agent branch already exists, the rewritten

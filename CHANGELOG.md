@@ -3,6 +3,28 @@
 All notable changes to rustgrid-agent are documented here. The project follows
 Semantic Versioning.
 
+## Unreleased
+
+### Changed
+
+- Publication survives GitHub hiccups. Git push and fetch against `origin` and
+  pull-request lookup and creation classify GitHub errors as transient (5xx,
+  429, rate-limited 403, connection resets, timeouts, DNS failures, and Git
+  server faults such as `fatal error in commit_refs_rules`) or permanent (401,
+  other 403s, 404, 422, non-fast-forward, protected-branch and ruleset
+  rejections). Transient errors retry with jittered exponential backoff from
+  5 s, capped at 2 minutes per wait and 10 minutes per step, honouring
+  `Retry-After` and `x-ratelimit-reset`, and each retry is logged as a run
+  step. A push re-checks the remote head before every attempt. When GitHub
+  stays down the run fails with "GitHub was unavailable while publishing: …",
+  keeps its commit for the next run to publish, and reports
+  `metadata.failure_kind = "external_service_unavailable"` with
+  `metadata.external_service = "github"`. Required-workflow polling skips a
+  poll on a transient GitHub error instead of failing the run. (AGENT-28)
+- Every failed run reports `metadata.failure_kind`: `human_intervention` for
+  architecture escalations and other human hand-offs, `resource_limit` for the
+  workspace size limit, and `other` otherwise. (AGENT-28)
+
 ## 1.17.0 - 2026-12-02
 
 ### Added

@@ -538,6 +538,39 @@ mod tests {
     }
 
     #[test]
+    fn rerun_after_a_github_outage_resumes_from_the_kept_commit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("journal.json");
+        let mut source = RunJournal::create(&path, "run-1", "ticket-1").unwrap();
+        source.record_branch("agent/rg-1").unwrap();
+        source.record_commit("abc123").unwrap();
+        source
+            .record_error(
+                "GitHub was unavailable while publishing: git push exited with exit status: 1: remote: fatal error in commit_refs_rules. The commits are kept; the next run publishes them.",
+            )
+            .unwrap();
+        source.checkpoint(RunPhase::Failed, 9).unwrap();
+        source
+            .record_executor(
+                "docker_sandbox",
+                "rustgrid-0123456789abcdef0123456789abcdef",
+                "retained",
+            )
+            .unwrap();
+
+        let adopted = RunJournal::adopt_recovery(&path, "run-2", "ticket-1", "run-1").unwrap();
+
+        // The runner skips the coding agent for a commit checkpoint and only publishes.
+        assert_eq!(
+            adopted.recovery_plan().unwrap(),
+            RecoveryPlan::ResumeFromCommit {
+                commit: "abc123".into()
+            }
+        );
+        assert_eq!(adopted.branch.as_deref(), Some("agent/rg-1"));
+    }
+
+    #[test]
     fn cross_attempt_adoption_rejects_live_or_unretained_sources() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("journal.json");

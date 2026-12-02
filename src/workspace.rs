@@ -156,7 +156,10 @@ impl RunWorkspace {
     pub fn enforce_size_limit(&self, max_bytes: u64) -> Result<u64> {
         let size = directory_size(&self.root)?;
         if size > max_bytes {
-            bail!("run workspace uses {size} bytes, exceeding limit {max_bytes}");
+            return Err(crate::error::ResourceLimitExceeded {
+                detail: format!("run workspace uses {size} bytes, exceeding limit {max_bytes}"),
+            }
+            .into());
         }
         Ok(size)
     }

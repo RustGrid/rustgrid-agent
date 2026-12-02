@@ -91,7 +91,7 @@ impl RunOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::InfrastructureError;
+    use crate::error::{FailureKind, InfrastructureError};
     use crate::run_error::RunFailure;
 
     #[test]
@@ -135,6 +135,70 @@ mod tests {
             RunOutcome::resolve(result, false, false, true, false, 30),
             RunOutcome::Failed(_)
         ));
+    }
+
+    #[test]
+    fn exhausted_github_retries_fail_retryably_as_an_outage() {
+        let error = crate::github_retry::retry(
+            &crate::github_retry::PUBLICATION_RETRY,
+            |_| Ok(()),
+            |_| Ok(()),
+            || -> anyhow::Result<()> {
+                Err(crate::github_retry::GitHubFailure::git(
+                    "git push",
+                    "exit status: 1",
+                    "remote: fatal error in commit_refs_rules",
+                )
+                .into())
+            },
+        )
+        .unwrap_err();
+        let failure = ExecutionFailure::from_anyhow(error);
+        assert_eq!(
+            failure.to_string(),
+            "GitHub was unavailable while publishing: git push exited with exit status: 1: remote: fatal error in commit_refs_rules. The commits are kept; the next run publishes them."
+        );
+        assert_eq!(
+            failure.failure_kind().metadata(),
+            serde_json::json!({
+                "failure_kind": "external_service_unavailable",
+                "external_service": "github"
+            })
+        );
+        let outcome = RunOutcome::resolve(Err(failure), false, false, true, false, 30);
+        assert!(matches!(outcome, RunOutcome::Failed(_)));
+        assert!(outcome.should_retain_sandbox());
+    }
+
+    #[test]
+    fn reports_the_kind_of_every_other_failure() {
+        let kind = |error: anyhow::Error| ExecutionFailure::from_anyhow(error).failure_kind();
+        assert_eq!(
+            kind(
+                RunFailure::HumanIntervention {
+                    action: "An architect must resolve architecture escalation esc-1".into()
+                }
+                .into()
+            ),
+            FailureKind::HumanIntervention
+        );
+        assert_eq!(
+            kind(
+                crate::error::ResourceLimitExceeded {
+                    detail: "sandbox workspace exceeded 67108864 bytes".into()
+                }
+                .into()
+            ),
+            FailureKind::ResourceLimit
+        );
+        assert_eq!(
+            kind(anyhow::anyhow!("could not read the repository")),
+            FailureKind::Other
+        );
+        assert_eq!(
+            FailureKind::Other.metadata(),
+            serde_json::json!({"failure_kind": "other"})
+        );
     }
 
     #[test]

@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
-use crate::command;
+use crate::{command, github_retry::GitHubFailure};
 
 #[derive(Debug, Clone)]
 pub struct Repo {
@@ -237,10 +237,15 @@ impl Repo {
         let output = command::capture_with_env("git", push_args, &self.root, environment.clone())?;
         if !output.status.success() {
             let remote_after = self.remote_branch_commit(branch, environment.clone())?;
+            // GitHub can apply a push and still fail the response; the branch then
+            // already holds the commit and there is nothing left to push.
+            if remote_after.as_deref() == Some(expected_commit) {
+                return Ok(true);
+            }
             if remote_after != remote_before {
                 return Err(RemoteBranchMoved::new(branch).into());
             }
-            bail!("git push exited with {}: {}", output.status, output.stderr);
+            return Err(GitHubFailure::git("git push", output.status, &output.stderr).into());
         }
         let remote = self.remote_branch_commit(branch, environment)?;
         if remote.as_deref() != Some(expected_commit) {
@@ -288,7 +293,7 @@ impl Repo {
             environment,
         )?;
         if !fetch.status.success() {
-            bail!("git fetch exited with {}: {}", fetch.status, fetch.stderr);
+            return Err(GitHubFailure::git("git fetch", fetch.status, &fetch.stderr).into());
         }
         let fetched_commit = command::checked("git", ["rev-parse", &remote_ref], &self.root)?;
         if fetched_commit != remote_commit {
@@ -397,11 +402,8 @@ impl Repo {
             github_environment(github_token, web_base_url),
         )?;
         if !fetch.status.success() {
-            bail!(
-                "could not fetch latest base branch {base_branch}: git fetch exited with {}: {}",
-                fetch.status,
-                fetch.stderr
-            );
+            return Err(GitHubFailure::git("git fetch", fetch.status, &fetch.stderr))
+                .with_context(|| format!("could not fetch latest base branch {base_branch}"));
         }
         let base_commit = command::checked("git", ["rev-parse", &remote_ref], &self.root)?;
         if self.is_ancestor(&base_commit, expected_commit)? {
@@ -487,11 +489,7 @@ impl Repo {
             environment,
         )?;
         if !output.status.success() {
-            bail!(
-                "git ls-remote exited with {}: {}",
-                output.status,
-                output.stderr
-            );
+            return Err(GitHubFailure::git("git ls-remote", output.status, &output.stderr).into());
         }
         Ok(output.stdout.split_whitespace().next().map(str::to_owned))
     }
@@ -1250,6 +1248,118 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some(concurrent_commit.as_str())
+        );
+    }
+
+    const COMMIT_REFS_RULES: &str = "remote: fatal error in commit_refs_rules\nTo https://github.com/o/r.git\n ! [remote rejected] agent/work -> agent/work (failure)\nerror: failed to push some refs to 'https://github.com/o/r.git'";
+
+    #[test]
+    fn push_that_fails_transiently_twice_publishes_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let (repo, _remote) = initialized_repository(directory.path());
+        command::checked("git", ["switch", "-c", "agent/work"], &repo.root).unwrap();
+        std::fs::write(repo.root.join("agent.txt"), "agent\n").unwrap();
+        let commit = commit_all(&repo.root, "agent work");
+
+        let mut attempts = 0;
+        let mut pushes = 0;
+        let mut waits = Vec::new();
+        let pushed = crate::github_retry::retry(
+            &crate::github_retry::PUBLICATION_RETRY,
+            |delay| {
+                waits.push(delay);
+                Ok(())
+            },
+            |_| Ok(()),
+            || {
+                attempts += 1;
+                if attempts <= 2 {
+                    return Err(GitHubFailure::git(
+                        "git push",
+                        "exit status: 1",
+                        COMMIT_REFS_RULES,
+                    )
+                    .into());
+                }
+                let pushed = repo.push("agent/work", &commit, "token", "https://github.com")?;
+                pushes += usize::from(pushed);
+                Ok(pushed)
+            },
+        )
+        .unwrap();
+
+        assert!(pushed);
+        assert_eq!((attempts, pushes, waits.len()), (3, 1, 2));
+        assert_eq!(
+            repo.remote_branch_head("agent/work", "token", "https://github.com")
+                .unwrap()
+                .as_deref(),
+            Some(commit.as_str())
+        );
+    }
+
+    #[test]
+    fn push_retry_rechecks_the_remote_before_pushing_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let (repo, _remote) = initialized_repository(directory.path());
+        command::checked("git", ["switch", "-c", "agent/work"], &repo.root).unwrap();
+        std::fs::write(repo.root.join("agent.txt"), "agent\n").unwrap();
+        let commit = commit_all(&repo.root, "agent work");
+
+        // The first push lands but GitHub answers with a server fault.
+        let mut results = Vec::new();
+        crate::github_retry::retry(
+            &crate::github_retry::PUBLICATION_RETRY,
+            |_| Ok(()),
+            |_| Ok(()),
+            || {
+                let pushed = repo.push("agent/work", &commit, "token", "https://github.com")?;
+                results.push(pushed);
+                if results.len() == 1 {
+                    return Err(GitHubFailure::git(
+                        "git push",
+                        "exit status: 1",
+                        COMMIT_REFS_RULES,
+                    )
+                    .into());
+                }
+                Ok(pushed)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(results, [true, false]);
+    }
+
+    #[test]
+    fn non_fast_forward_push_fails_without_retrying() {
+        let directory = tempfile::tempdir().unwrap();
+        let (repo, remote) = initialized_repository(directory.path());
+        let collaborator = directory.path().join("collaborator");
+        clone_branch(&remote, &collaborator);
+        std::fs::write(collaborator.join("other.txt"), "other\n").unwrap();
+        commit_all(&collaborator, "collaborator work");
+        command::checked("git", ["push", "origin", "main"], &collaborator).unwrap();
+        std::fs::write(repo.root.join("agent.txt"), "agent\n").unwrap();
+        let commit = commit_all(&repo.root, "agent work");
+
+        let mut attempts = 0;
+        let error = crate::github_retry::retry(
+            &crate::github_retry::PUBLICATION_RETRY,
+            |_| panic!("a rejected push must not wait"),
+            |_| panic!("a rejected push must not retry"),
+            || {
+                attempts += 1;
+                repo.push("main", &commit, "token", "https://github.com")
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(attempts, 1);
+        let failure = crate::github_retry::github_failure(&error).unwrap();
+        assert_eq!(
+            failure.class,
+            crate::github_retry::GitHubErrorClass::Permanent
         );
     }
 
