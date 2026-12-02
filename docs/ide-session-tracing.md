@@ -76,7 +76,12 @@ and decides again.
 - edited file paths;
 - the tools Claude used and what they acted on;
 - each model call's token usage, priced by RustGrid;
-- pull requests Claude Code opened, which are also attached to the ticket.
+- pull requests Claude Code opened. One is also attached to the ticket when
+  it is the ticket's work: its branch carries the ticket key, as the branch
+  linking moves the session to does. Other pull requests, such as a helper
+  PR from another branch, stay on the run only, so merging them never moves
+  the ticket. RustGrid itself ignores a link whose repository isn't bound to
+  the ticket's project.
 
 **On the ticket**, when the session ends, one summary comment:
 - prompt count, duration, model and cost;
