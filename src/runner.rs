@@ -23,8 +23,8 @@ use crate::{
     coordinator::CoordinatorHealth,
     execution::{
         AgentContext, ImplementationContext, QualityGateContext, UnvalidatedChange,
-        bootstrap_dependencies, bootstrap_playwright, implement_and_commit, run_agent_prompt,
-        run_gates_with_repairs, short_sha,
+        bootstrap_dependencies, bootstrap_playwright, implement_and_commit, prepare_rust_toolchain,
+        run_agent_prompt, run_gates_with_repairs, short_sha,
     },
     executor::{ExecutionHandle, Executor, SANDBOX_PREPARE_TIMEOUT_SECONDS},
     finalization::finalize,
@@ -1013,7 +1013,20 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
         executor,
         executor_handle,
     )?;
+    let rust_readiness = prepare_rust_toolchain(
+        context,
+        reporter,
+        &repo,
+        running,
+        manifest,
+        executor,
+        executor_handle,
+    )?;
     let generated_prompt = playwright::with_agent_notice(&generated_prompt, playwright_note);
+    let generated_prompt = match rust_readiness.prompt_section() {
+        Some(section) => format!("{generated_prompt}{section}"),
+        None => generated_prompt,
+    };
 
     let recovery = reporter.recovery_plan()?;
     let recovered_commit = match &recovery {
@@ -1050,10 +1063,14 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
         })?
     };
 
-    let validation_note = playwright::with_summary_note(
+    let validation_note = [
         unvalidated.as_ref().map(UnvalidatedChange::note),
-        playwright_note,
-    );
+        rust_readiness.note(),
+    ]
+    .into_iter()
+    .flatten()
+    .reduce(|notes, note| format!("{notes} {note}"));
+    let validation_note = playwright::with_summary_note(validation_note, playwright_note);
     if reporter.phase() == RunPhase::Preparing {
         reporter.set_phase(RunPhase::Publishing);
     }

@@ -27,11 +27,13 @@ use crate::{
     playwright,
     reporting::Reporter,
     run_error::RunFailure,
+    rust_toolchain::{self, RustReadiness, ToolchainPin},
     telemetry::SessionOutcome,
 };
 
 const AGENT_IDLE_ATTEMPTS: u32 = 3;
 const DEPENDENCY_INSTALL_ATTEMPTS: u32 = 3;
+const RUST_TOOLCHAIN_TIMEOUT: Duration = Duration::from_secs(1_800);
 pub(crate) const VALIDATION_REPAIR_ATTEMPTS: u32 = 3;
 
 pub(crate) struct ImplementationContext<'a> {
@@ -488,6 +490,120 @@ fn dependency_bootstrap_command(root: &std::path::Path) -> Option<(&'static str,
     }
 }
 
+/// Installs the repository's pinned Rust toolchain and fetches locked crates
+/// before the agent starts. Failures never stop the run: they are recorded
+/// and returned so the agent, run summary and pull request say Rust builds
+/// could not run.
+pub(crate) fn prepare_rust_toolchain(
+    app: &AppContext,
+    reporter: &Reporter<'_>,
+    repo: &Repo,
+    running: &AtomicBool,
+    manifest: &ExecutionManifest,
+    executor: &Executor,
+    executor_handle: &ExecutionHandle,
+) -> Result<RustReadiness> {
+    let Some(pin) = ToolchainPin::read(&repo.root) else {
+        return Ok(RustReadiness::NotApplicable);
+    };
+    let policy = manifest.policy()?;
+    let environment = rust_toolchain::build_environment(&repo.root);
+    let run = |command_text: &str| -> Result<(bool, String)> {
+        let output = executor.captured(
+            executor_handle,
+            command_text,
+            RunCommand {
+                args: &[],
+                cwd: &repo.root,
+                stdin_text: None,
+                running,
+                timeout: RUST_TOOLCHAIN_TIMEOUT,
+                idle_timeout: None,
+                output_is_activity: None,
+                max_output_bytes: app.config.max_command_output_bytes as usize,
+                environment_allowlist: &policy.agent.environment_allowlist,
+                extra_environment: &environment,
+                limits: Some(child_limits(app, RUST_TOOLCHAIN_TIMEOUT)),
+                max_workspace_bytes: app.config.max_workspace_bytes,
+                on_quiet: None,
+            },
+        );
+        Ok(match output {
+            Ok(output) => (
+                output.status.success(),
+                combine_output(&output.stdout, &output.stderr),
+            ),
+            Err(error) => (false, format!("{error:#}")),
+        })
+    };
+    if !run("rustup --version")?.0 {
+        reporter.step(
+            "rust_toolchain",
+            StepStatus::Completed,
+            "Skipped Rust toolchain preparation because rustup is not on PATH",
+            Some(json!({"channel": pin.channel, "rustup": false})),
+        )?;
+        return Ok(RustReadiness::NotApplicable);
+    }
+    let started = Instant::now();
+    reporter.step(
+        "rust_toolchain",
+        StepStatus::Running,
+        &format!("Installing pinned Rust toolchain {}", pin.channel),
+        Some(json!({
+            "channel": pin.channel,
+            "components": pin.components,
+            "sqlx_offline": !environment.is_empty()
+        })),
+    )?;
+    let mut commands = vec![pin.install_command()];
+    if repo.root.join("Cargo.lock").is_file() {
+        commands.push("cargo fetch --locked".to_owned());
+    }
+    for command_text in &commands {
+        let mut attempt = 1;
+        let failure = loop {
+            let (succeeded, output) = run(command_text)?;
+            if succeeded {
+                break None;
+            }
+            if attempt >= DEPENDENCY_INSTALL_ATTEMPTS {
+                break Some(output);
+            }
+            thread::sleep(Duration::from_secs(u64::from(attempt) * 2));
+            attempt += 1;
+        };
+        if let Some(output) = failure {
+            let readiness = RustReadiness::Unavailable {
+                reason: format!("`{command_text}` failed after {attempt} attempt(s)"),
+            };
+            reporter.step(
+                "rust_toolchain",
+                StepStatus::Failed,
+                readiness.note().as_deref().unwrap_or_default(),
+                Some(json!({
+                    "command": command_text,
+                    "attempt": attempt,
+                    "output": truncate_text(&output, 8_000)
+                })),
+            )?;
+            return Ok(readiness);
+        }
+    }
+    reporter.step(
+        "rust_toolchain",
+        StepStatus::Completed,
+        &format!("Rust toolchain {} is ready", pin.channel),
+        Some(json!({
+            "channel": pin.channel,
+            "components": pin.components,
+            "sqlx_offline": !environment.is_empty(),
+            "duration_ms": started.elapsed().as_millis()
+        })),
+    )?;
+    Ok(RustReadiness::Ready)
+}
+
 #[derive(Clone, Debug)]
 enum AgentControl {
     WorkerOwnedCommand(String),
@@ -665,6 +781,8 @@ pub(crate) fn run_agent_prompt(
                 }
             }
         };
+        let mut agent_environment = gateway_environment;
+        agent_environment.extend(rust_toolchain::build_environment(&context.repo.root));
         let result = context.executor.streaming(
             context.executor_handle,
             RunCommand {
@@ -677,7 +795,7 @@ pub(crate) fn run_agent_prompt(
                 output_is_activity: Some(provider.output_is_activity()),
                 max_output_bytes: context.app.config.max_command_output_bytes as usize,
                 environment_allowlist: &policy.agent.environment_allowlist,
-                extra_environment: &gateway_environment,
+                extra_environment: &agent_environment,
                 limits: Some(child_limits(
                     context.app,
                     Duration::from_secs(policy.timeout_seconds),
@@ -1742,7 +1860,9 @@ fn run_quality_gates(
             )?;
             continue;
         }
-        let gate_environment = playwright_environment(app, executor, &repo.root);
+        // Playwright's browser cache and, for Rust repositories, SQLX_OFFLINE.
+        let mut gate_environment = playwright_environment(app, executor, &repo.root);
+        gate_environment.extend(rust_toolchain::build_environment(&repo.root));
         let gate_total_started = Instant::now();
         let mut gate_attempt = 1u32;
         let gate = loop {
