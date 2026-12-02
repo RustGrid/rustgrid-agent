@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     agent::{AgentProvider, claude_vendor_and_model},
     api::{RustGridClient, is_lease_lost},
+    error::{ExecutionFailure, FailureKind},
     journal::{RecoveryPlan, RunJournal},
     lifecycle::{AgentRunStatus, LifecycleEvent, RunPhase, StepStatus, TicketStatus},
     mission::MissionClass,
@@ -350,11 +351,21 @@ impl<'a> Reporter<'a> {
     }
 
     pub(crate) fn update_run(&self, status: AgentRunStatus, message: Option<&str>) -> Result<()> {
+        self.update_run_with_metadata(status, message, None)
+    }
+
+    fn update_run_with_metadata(
+        &self,
+        status: AgentRunStatus,
+        message: Option<&str>,
+        metadata: Option<serde_json::Value>,
+    ) -> Result<()> {
         let run = self.api.update_run(
             self.run_id,
             self.row_version.load(Ordering::SeqCst),
             status,
             message,
+            metadata,
         )?;
         self.row_version.store(run.row_version, Ordering::SeqCst);
         Ok(())
@@ -449,7 +460,11 @@ impl<'a> Reporter<'a> {
             &format!("agent-comment-{}-blocked", self.run_id),
         );
         let ticket_result = self.set_ticket_status(TicketStatus::Blocked);
-        let update_result = self.update_run(AgentRunStatus::Failed, Some(&message));
+        let update_result = self.update_run_with_metadata(
+            AgentRunStatus::Failed,
+            Some(&message),
+            Some(failure_metadata(error)),
+        );
         for (context, result) in [
             ("report failed step", step_result),
             ("mark RustGrid run failed", update_result),
@@ -478,7 +493,11 @@ impl<'a> Reporter<'a> {
             &format!("agent-comment-{}-failed", self.run_id),
         );
         let ticket_result = self.set_ticket_status(TicketStatus::Todo);
-        let update_result = self.update_run(AgentRunStatus::Failed, Some(&message));
+        let update_result = self.update_run_with_metadata(
+            AgentRunStatus::Failed,
+            Some(&message),
+            Some(failure_metadata(error)),
+        );
         for (context, result) in [
             ("report failed step", step_result),
             ("mark RustGrid run failed", update_result),
@@ -509,6 +528,15 @@ impl<'a> Reporter<'a> {
         self.set_ticket_status(TicketStatus::Todo)?;
         self.update_run(AgentRunStatus::Cancelled, Some("cancelled by operator"))
     }
+}
+
+/// `metadata.failure_kind` (and `external_service`) for a failed run's terminal update.
+fn failure_metadata(error: &anyhow::Error) -> serde_json::Value {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ExecutionFailure>())
+        .map_or(FailureKind::Other, ExecutionFailure::failure_kind)
+        .metadata()
 }
 
 fn truncate(value: &str, max: usize) -> String {

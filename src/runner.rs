@@ -30,6 +30,7 @@ use crate::{
     finalization::finalize,
     git::{ReconciledCommit, ReconciliationKind, RemoteBranchMoved, Repo, choose_run_branch},
     github::GitHubClient,
+    github_retry,
     journal::{RecoveryPlan, RunJournal},
     lifecycle::{RunPhase, StepStatus, TicketStatus, WorkerStatus},
     manifest::ExecutionManifest,
@@ -805,13 +806,14 @@ fn publish_commit(
     )?;
     let mut pushed = false;
     for publish_attempt in 1..=3u32 {
-        let reconcile_token = tokens.token()?;
-        let reconciled = context.repo.reconcile_remote_branch(
-            branch,
-            commit,
-            &reconcile_token,
-            &context.manifest.web_base_url,
-        )?;
+        let reconciled = retry_github(context.reporter, context.running, &step_id, || {
+            context.repo.reconcile_remote_branch(
+                branch,
+                commit,
+                &tokens.token()?,
+                &context.manifest.web_base_url,
+            )
+        })?;
         let reconciliation = match reconciled.kind {
             ReconciliationKind::RemoteAdvanced => "accepted remote commits after the agent commit",
             ReconciliationKind::Rebased => "rebased the agent commit onto concurrent remote work",
@@ -826,18 +828,22 @@ fn publish_commit(
             &format!("Reconciled branch {branch}: {reconciliation}"),
         )?;
 
-        let base_token = tokens.token()?;
-        let base_lease =
-            context
-                .repo
-                .remote_branch_head(branch, &base_token, &context.manifest.web_base_url)?;
-        let base_reconciled = context.repo.rebase_onto_remote_base(
-            branch,
-            context.base_branch,
-            commit,
-            &base_token,
-            &context.manifest.web_base_url,
-        )?;
+        let base_lease = retry_github(context.reporter, context.running, &step_id, || {
+            context.repo.remote_branch_head(
+                branch,
+                &tokens.token()?,
+                &context.manifest.web_base_url,
+            )
+        })?;
+        let base_reconciled = retry_github(context.reporter, context.running, &step_id, || {
+            context.repo.rebase_onto_remote_base(
+                branch,
+                context.base_branch,
+                commit,
+                &tokens.token()?,
+                &context.manifest.web_base_url,
+            )
+        })?;
         let base_changed = base_reconciled.requires_validation();
         validate_reconciled_commit(
             &context,
@@ -851,21 +857,27 @@ fn publish_commit(
             ),
         )?;
 
-        let push_token = tokens.token()?;
         let expected_remote = if base_changed {
             base_lease.as_deref()
         } else {
             None
         };
-        match context.repo.push_with_lease(
-            branch,
-            commit,
-            expected_remote,
-            &push_token,
-            &context.manifest.web_base_url,
-        ) {
+        // Every attempt re-reads the remote head first, so a push that landed despite
+        // a failed response is not repeated.
+        let mut push_attempts = 0u32;
+        let pushed_now = retry_github(context.reporter, context.running, &step_id, || {
+            push_attempts += 1;
+            context.repo.push_with_lease(
+                branch,
+                commit,
+                expected_remote,
+                &tokens.token()?,
+                &context.manifest.web_base_url,
+            )
+        });
+        match pushed_now {
             Ok(did_push) => {
-                pushed |= did_push;
+                pushed |= did_push || push_attempts > 1;
                 break;
             }
             Err(error)
@@ -894,6 +906,62 @@ fn publish_commit(
         Some(json!({"pushed": pushed, "commit": commit})),
     )?;
     Ok(pushed)
+}
+
+fn open_or_create_pull_request(
+    github: &GitHubClient,
+    repo: &crate::config::RepoConfig,
+    title: &str,
+    body: &str,
+    head: &str,
+    base: &str,
+) -> Result<crate::github::PullRequest> {
+    match github.find_open_pull_request(repo, head)? {
+        Some(existing) => Ok(existing),
+        None => github.create_pull_request(repo, title, body, head, base),
+    }
+}
+
+/// Retries transient GitHub failures of one publication step, logging every retry to
+/// the run's steps. Exhausted retries end in [`github_retry::GitHubUnavailable`].
+fn retry_github<T>(
+    reporter: &Reporter<'_>,
+    running: &AtomicBool,
+    step_id: &str,
+    operation: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    github_retry::retry(
+        &github_retry::PUBLICATION_RETRY,
+        |delay| sleep_while_running(running, delay),
+        |notice| {
+            eprintln!("[warning] {}: {:#}", notice.message(), notice.error);
+            reporter.step(
+                &format!("{step_id}_github_retry_{}", notice.attempt),
+                StepStatus::Running,
+                &notice.message(),
+                Some(json!({
+                    "attempt": notice.attempt,
+                    "delay_seconds": notice.delay.as_secs(),
+                    "error": format!("{:#}", notice.error),
+                })),
+            )
+        },
+        operation,
+    )
+}
+
+fn sleep_while_running(running: &AtomicBool, delay: Duration) -> Result<()> {
+    let deadline = std::time::Instant::now() + delay;
+    loop {
+        if !running.load(Ordering::SeqCst) {
+            bail!("GitHub retry wait cancelled");
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(250)));
+    }
 }
 
 fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
@@ -1115,26 +1183,27 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
             body: None,
         }
     } else {
-        let pr_token = tokens.token()?;
-        let github = GitHubClient::new(&pr_token, &manifest.web_base_url)?;
         let repo_config = manifest.repo_config()?;
-        if let Some(existing) = github.find_open_pull_request(&repo_config, &branch)? {
-            existing
-        } else {
-            github.create_pull_request(
+        let body = pull_request_body(
+            ticket,
+            &run.id,
+            &gate_summary,
+            stale_branch.as_deref(),
+            validation_note.as_deref(),
+        );
+        // Looking up first on every attempt keeps a create that GitHub applied but
+        // answered with an error from failing the retry as a duplicate.
+        retry_github(reporter, running, "pull_request", || {
+            let github = GitHubClient::new(&tokens.token()?, &manifest.web_base_url)?;
+            open_or_create_pull_request(
+                &github,
                 &repo_config,
                 &format!("{}: {}", ticket.key, ticket.title),
-                &pull_request_body(
-                    ticket,
-                    &run.id,
-                    &gate_summary,
-                    stale_branch.as_deref(),
-                    validation_note.as_deref(),
-                ),
+                &body,
                 &branch,
                 base_branch,
-            )?
-        }
+            )
+        })?
     };
     reporter.record_pull_request(&pr.html_url, pr.number)?;
     reporter.step(

@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::json;
 use zeroize::Zeroizing;
 
-use crate::config::RepoConfig;
+use crate::{config::RepoConfig, github_retry::GitHubFailure};
 
 pub struct GitHubClient {
     http: Client,
@@ -216,7 +216,7 @@ impl GitHubClient {
         );
         let payload =
             json!({"title": title, "body": body, "head": head, "base": base, "draft": draft});
-        let response = self.send_with_retry("create pull request", || {
+        let response = self.send_once("create pull request", || {
             self.http
                 .post(&url)
                 .bearer_auth(self.token.as_str())
@@ -224,14 +224,7 @@ impl GitHubClient {
                 .header("X-GitHub-Api-Version", "2022-11-28")
                 .json(&payload)
         })?;
-        let status = response.status();
-        let text = response.text().context("could not read GitHub response")?;
-        if !status.is_success() {
-            bail!(
-                "GitHub create pull request returned {status}: {}",
-                truncate(&text, 2_000)
-            );
-        }
+        let text = read_response("create pull request", response)?;
         serde_json::from_str(&text).context("GitHub returned an invalid pull request response")
     }
 
@@ -248,21 +241,14 @@ impl GitHubClient {
             repo.name,
             url_encode(&head)
         );
-        let response = self.send_with_retry("look up pull request", || {
+        let response = self.send_once("look up pull request", || {
             self.http
                 .get(&url)
                 .bearer_auth(self.token.as_str())
                 .header("Accept", "application/vnd.github+json")
                 .header("X-GitHub-Api-Version", "2022-11-28")
         })?;
-        let status = response.status();
-        let text = response.text().context("could not read GitHub response")?;
-        if !status.is_success() {
-            bail!(
-                "GitHub pull request lookup returned {status}: {}",
-                truncate(&text, 2_000)
-            );
-        }
+        let text = read_response("look up pull request", response)?;
         let mut pulls: Vec<PullRequest> =
             serde_json::from_str(&text).context("GitHub returned invalid pull request results")?;
         Ok(pulls.pop())
@@ -285,16 +271,7 @@ impl GitHubClient {
                     .header("Accept", "application/vnd.github+json")
                     .header("X-GitHub-Api-Version", "2022-11-28")
             })?;
-            let status = response.status();
-            let text = response
-                .text()
-                .context("could not read GitHub check-runs response")?;
-            if !status.is_success() {
-                bail!(
-                    "GitHub check-runs request returned {status}: {}",
-                    truncate(&text, 2_000)
-                );
-            }
+            let text = read_response("list check runs", response)?;
             let mut response: CheckRunsResponse =
                 serde_json::from_str(&text).context("GitHub returned invalid check-run results")?;
             let page_len = response.check_runs.len();
@@ -323,16 +300,7 @@ impl GitHubClient {
                     .header("Accept", "application/vnd.github+json")
                     .header("X-GitHub-Api-Version", "2022-11-28")
             })?;
-            let status = response.status();
-            let text = response
-                .text()
-                .context("could not read GitHub workflow-runs response")?;
-            if !status.is_success() {
-                bail!(
-                    "GitHub workflow-runs request returned {status}: {}",
-                    truncate(&text, 2_000)
-                );
-            }
+            let text = read_response("list workflow runs", response)?;
             let mut response: WorkflowRunsResponse = serde_json::from_str(&text)
                 .context("GitHub returned invalid workflow-run results")?;
             let page_len = response.workflow_runs.len();
@@ -461,6 +429,16 @@ impl GitHubClient {
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
+    /// One attempt; the caller retries classified failures with `github_retry`.
+    fn send_once<F>(&self, operation: &str, build: F) -> Result<Response>
+    where
+        F: FnOnce() -> RequestBuilder,
+    {
+        build()
+            .send()
+            .map_err(|error| GitHubFailure::transport(operation, &error).into())
+    }
+
     fn send_with_retry<F>(&self, operation: &str, mut build: F) -> Result<Response>
     where
         F: FnMut() -> RequestBuilder,
@@ -475,9 +453,7 @@ impl GitHubClient {
                     std::thread::sleep(Duration::from_millis(300 * (1u64 << attempt)));
                     continue;
                 }
-                Err(error) => {
-                    return Err(error).with_context(|| format!("GitHub {operation} failed"));
-                }
+                Err(error) => return Err(GitHubFailure::transport(operation, &error).into()),
             };
             let status = response.status();
             if attempt < 2 && (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
@@ -494,6 +470,19 @@ impl GitHubClient {
         }
         unreachable!("GitHub retry loop always returns")
     }
+}
+
+/// The body of a successful response, or a classified [`GitHubFailure`].
+fn read_response(operation: &str, response: Response) -> Result<String> {
+    let status = response.status();
+    let headers = response.headers().clone();
+    let text = response
+        .text()
+        .map_err(|error| GitHubFailure::transport(operation, &error))?;
+    if !status.is_success() {
+        return Err(GitHubFailure::http(operation, status, &headers, &text).into());
+    }
+    Ok(text)
 }
 
 fn github_retry_delay(response: &Response, attempt: u32) -> Duration {
@@ -575,6 +564,140 @@ fn job_needs_diagnostics(job: &WorkflowJob) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serves the scripted responses in order, one per connection, and records each
+    /// request line. `None` when the sandbox forbids binding a local port.
+    fn scripted_github(
+        responses: Vec<String>,
+    ) -> Option<(String, std::sync::mpsc::Receiver<String>)> {
+        use std::io::{Read, Write};
+        let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(listener) => listener,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return None,
+            Err(error) => panic!("could not bind scripted GitHub: {error}"),
+        };
+        let address = listener.local_addr().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for response in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut bytes = Vec::new();
+                let mut buffer = [0u8; 4096];
+                loop {
+                    let read = stream.read(&mut buffer).unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&buffer[..read]);
+                    let text = String::from_utf8_lossy(&bytes);
+                    let Some(header_end) = text.find("\r\n\r\n") else {
+                        continue;
+                    };
+                    let content_length = text[..header_end]
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length: ")
+                                .and_then(|value| value.parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if bytes.len() >= header_end + 4 + content_length {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&bytes);
+                sender
+                    .send(request.lines().next().unwrap_or_default().to_owned())
+                    .unwrap();
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        Some((format!("http://{address}"), receiver))
+    }
+
+    fn http_response(status: &str, headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[test]
+    fn pull_request_creation_retries_502_and_honours_retry_after_on_429() {
+        let created = r#"{"number":7,"html_url":"https://github.com/o/r/pull/7"}"#;
+        let Some((url, requests)) = scripted_github(vec![
+            http_response("502 Bad Gateway", "", "<html>502 Bad Gateway</html>"),
+            http_response(
+                "429 Too Many Requests",
+                "Retry-After: 7\r\n",
+                r#"{"message":"API rate limit exceeded"}"#,
+            ),
+            http_response("201 Created", "", created),
+        ]) else {
+            return;
+        };
+        let github = GitHubClient::new("token", &url).unwrap();
+        let repo = RepoConfig {
+            owner: "o".into(),
+            name: "r".into(),
+        };
+        let mut waits = Vec::new();
+        let mut notices = Vec::new();
+        let pr = crate::github_retry::retry(
+            &crate::github_retry::PUBLICATION_RETRY,
+            |delay| {
+                waits.push(delay);
+                Ok(())
+            },
+            |notice| {
+                notices.push(notice.message());
+                Ok(())
+            },
+            || github.create_pull_request(&repo, "RG-1: Fix", "body", "agent/rg-1", "main"),
+        )
+        .unwrap();
+
+        assert_eq!(pr.number, 7);
+        let requests = requests.try_iter().collect::<Vec<_>>();
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests
+                .iter()
+                .all(|line| line.starts_with("POST /api/v3/repos/o/r/pulls "))
+        );
+        assert_eq!(waits.len(), 2);
+        assert!((Duration::from_secs(4)..=Duration::from_secs(5)).contains(&waits[0]));
+        assert_eq!(waits[1], Duration::from_secs(7));
+        assert_eq!(
+            notices[1],
+            "GitHub unavailable, retrying in 7 s (attempt 3)"
+        );
+    }
+
+    #[test]
+    fn pull_request_creation_fails_immediately_on_401() {
+        let Some((url, requests)) = scripted_github(vec![http_response(
+            "401 Unauthorized",
+            "",
+            r#"{"message":"Bad credentials"}"#,
+        )]) else {
+            return;
+        };
+        let github = GitHubClient::new("token", &url).unwrap();
+        let repo = RepoConfig {
+            owner: "o".into(),
+            name: "r".into(),
+        };
+        let error = crate::github_retry::retry(
+            &crate::github_retry::PUBLICATION_RETRY,
+            |_| panic!("a 401 must not wait"),
+            |_| panic!("a 401 must not retry"),
+            || github.create_pull_request(&repo, "RG-1: Fix", "body", "agent/rg-1", "main"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("401 Unauthorized"));
+        assert_eq!(requests.try_iter().count(), 1);
+    }
 
     #[test]
     fn derives_dotcom_and_enterprise_api_origins() {

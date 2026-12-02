@@ -713,6 +713,7 @@ fn lifecycle_side_effects_use_stable_idempotency_keys() {
             3,
             rustgrid_agent::lifecycle::AgentRunStatus::Succeeded,
             Some("complete"),
+            None,
         )
         .unwrap();
     let request = request.recv().unwrap().to_ascii_lowercase();

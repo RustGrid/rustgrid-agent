@@ -980,15 +980,10 @@ impl RustGridClient {
         row_version: i64,
         status: AgentRunStatus,
         message: Option<&str>,
+        metadata: Option<Value>,
     ) -> Result<AgentRun> {
+        let body = run_update_body(status, message, metadata);
         let status = status.as_str();
-        let message = message.map(|value| truncate(value, 20_000));
-        let mut body = json!({"status": status});
-        if status == "failed" {
-            body["error_message"] = json!(message.as_deref());
-        } else {
-            body["output_summary"] = json!(message.as_deref());
-        }
         self.send_json(
             Method::PATCH,
             &format!("{RUNS}/{run_id}"),
@@ -1633,6 +1628,27 @@ fn query_escape(value: &str) -> String {
     escaped
 }
 
+/// `metadata` goes into the run's free-form metadata object, which older RustGrid
+/// backends accept unchanged.
+fn run_update_body(
+    status: AgentRunStatus,
+    message: Option<&str>,
+    metadata: Option<Value>,
+) -> Value {
+    let status = status.as_str();
+    let message = message.map(|value| truncate(value, 20_000));
+    let mut body = json!({"status": status});
+    if status == "failed" {
+        body["error_message"] = json!(message.as_deref());
+    } else {
+        body["output_summary"] = json!(message.as_deref());
+    }
+    if let Some(metadata) = metadata {
+        body["metadata"] = metadata;
+    }
+    body
+}
+
 fn quality_gate_not_run_body(run_id: &str, gate_id: &str, name: &str, summary: &str) -> Value {
     json!({
         "run_id": run_id,
@@ -1688,6 +1704,29 @@ fn parse_etag_row_version(etag: &str, prefix: &str, id: &str) -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_run_update_carries_failure_metadata() {
+        let body = run_update_body(
+            AgentRunStatus::Failed,
+            Some("GitHub was unavailable while publishing: 502."),
+            Some(
+                json!({"failure_kind": "external_service_unavailable", "external_service": "github"}),
+            ),
+        );
+        assert_eq!(body["status"], "failed");
+        assert_eq!(
+            body["error_message"],
+            "GitHub was unavailable while publishing: 502."
+        );
+        assert_eq!(
+            body["metadata"]["failure_kind"],
+            "external_service_unavailable"
+        );
+        assert_eq!(body["metadata"]["external_service"], "github");
+        let plain = run_update_body(AgentRunStatus::Succeeded, Some("done"), None);
+        assert!(plain.get("metadata").is_none());
+    }
 
     #[test]
     fn not_run_gate_result_is_not_green() {

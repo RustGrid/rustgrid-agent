@@ -11,6 +11,7 @@ use crate::{
     api::Ticket,
     config::RepoConfig,
     github::{CheckConclusion, CheckRun, CheckStatus, GitHubClient, WorkflowRun},
+    github_retry,
     lifecycle::StepStatus,
     outcome::RunSummary,
     reporting::Reporter,
@@ -59,15 +60,30 @@ pub(crate) fn wait_for_required_workflows(
         }
         let token = tokens.token()?;
         let github = GitHubClient::new(&token, requirements.web_base_url)?;
-        let workflows = github.workflow_runs(requirements.repo, requirements.commit)?;
-        let needs_check_fallback = requirements
-            .required
-            .iter()
-            .any(|name| latest_workflow_run(&workflows, name).is_none());
-        let checks = if needs_check_fallback {
-            github.check_runs(requirements.repo, requirements.commit)?
-        } else {
-            Vec::new()
+        let observed = github
+            .workflow_runs(requirements.repo, requirements.commit)
+            .and_then(|workflows| {
+                let needs_check_fallback = requirements
+                    .required
+                    .iter()
+                    .any(|name| latest_workflow_run(&workflows, name).is_none());
+                let checks = if needs_check_fallback {
+                    github.check_runs(requirements.repo, requirements.commit)?
+                } else {
+                    Vec::new()
+                };
+                Ok((workflows, checks))
+            });
+        let (workflows, checks) = match observed {
+            Ok(observed) => observed,
+            // Polling is bounded by the workflow timeout, so a GitHub hiccup only
+            // delays the next observation.
+            Err(error) if github_retry::is_transient(&error) => {
+                eprintln!("[warning] GitHub unavailable while polling workflows: {error:#}");
+                pause_between_polls(running)?;
+                continue;
+            }
+            Err(error) => return Err(error),
         };
         let discovery_closed = started.elapsed() >= WORKFLOW_DISCOVERY_GRACE;
         let mut all_passed = true;
@@ -134,13 +150,18 @@ pub(crate) fn wait_for_required_workflows(
             )?;
             return Ok(());
         }
-        for _ in 0..20 {
-            if !running.load(Ordering::SeqCst) {
-                bail!("required workflow wait cancelled");
-            }
-            thread::sleep(Duration::from_millis(250));
-        }
+        pause_between_polls(running)?;
     }
+}
+
+fn pause_between_polls(running: &AtomicBool) -> Result<()> {
+    for _ in 0..20 {
+        if !running.load(Ordering::SeqCst) {
+            bail!("required workflow wait cancelled");
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Eq, PartialEq)]

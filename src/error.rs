@@ -154,7 +154,53 @@ pub struct ExecutionFailure {
     kind: ExecutionFailureKind,
     context: String,
     source: Option<DiagnosticSource>,
+    failure_kind: FailureKind,
 }
+
+/// Why a run failed, as reported to RustGrid in the terminal run update's
+/// `metadata.failure_kind`, so it can tell an outage from a code failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FailureKind {
+    /// GitHub stayed unavailable through every publication retry.
+    GitHubUnavailable,
+    HumanIntervention,
+    ResourceLimit,
+    Other,
+}
+
+impl FailureKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GitHubUnavailable => "external_service_unavailable",
+            Self::HumanIntervention => "human_intervention",
+            Self::ResourceLimit => "resource_limit",
+            Self::Other => "other",
+        }
+    }
+
+    /// The free-form run `metadata` fields describing this failure.
+    pub fn metadata(self) -> serde_json::Value {
+        let mut metadata = serde_json::json!({"failure_kind": self.as_str()});
+        if matches!(self, Self::GitHubUnavailable) {
+            metadata["external_service"] = serde_json::json!("github");
+        }
+        metadata
+    }
+}
+
+/// The run workspace outgrew its configured size limit.
+#[derive(Debug)]
+pub struct ResourceLimitExceeded {
+    pub detail: String,
+}
+
+impl fmt::Display for ResourceLimitExceeded {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.detail)
+    }
+}
+
+impl Error for ResourceLimitExceeded {}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExecutionFailureKind {
@@ -181,6 +227,7 @@ impl ExecutionFailure {
             kind,
             context: redact_diagnostic(context.into()),
             source: None,
+            failure_kind: FailureKind::Other,
         }
     }
 
@@ -195,7 +242,18 @@ impl ExecutionFailure {
             source: Some(DiagnosticSource {
                 message: redact_diagnostic(source.into()),
             }),
+            failure_kind: FailureKind::Other,
         }
+    }
+
+    #[must_use]
+    pub const fn with_failure_kind(mut self, failure_kind: FailureKind) -> Self {
+        self.failure_kind = failure_kind;
+        self
+    }
+
+    pub const fn failure_kind(&self) -> FailureKind {
+        self.failure_kind
     }
 
     pub const fn kind(&self) -> &ExecutionFailureKind {
@@ -337,6 +395,28 @@ impl ExecutionFailure {
                 "the control plane rejected the worker credential or permission",
             );
         }
+        if let Some(unavailable) = error.downcast_ref::<crate::github_retry::GitHubUnavailable>() {
+            return Self::with_safe_source(
+                ExecutionFailureKind::Publication(PublicationError {
+                    stage: "github".into(),
+                    retryable: true,
+                }),
+                unavailable.to_string(),
+                "GitHub stayed unavailable for the whole publication retry budget",
+            )
+            .with_failure_kind(FailureKind::GitHubUnavailable);
+        }
+        if let Some(limit) = error.downcast_ref::<ResourceLimitExceeded>() {
+            return Self::with_safe_source(
+                ExecutionFailureKind::Infrastructure(InfrastructureError {
+                    component: "workspace".into(),
+                    retryable: false,
+                }),
+                error.to_string(),
+                limit.to_string(),
+            )
+            .with_failure_kind(FailureKind::ResourceLimit);
+        }
         if let Some(failure) = error.downcast_ref::<CommandFailure>() {
             let kind = match failure {
                 CommandFailure::Cancelled => {
@@ -379,7 +459,12 @@ impl ExecutionFailure {
                 }
                 RunFailure::Invariant { .. } => ExecutionFailureKind::Invariant,
             };
-            return Self::with_safe_source(kind, error.to_string(), failure.to_string());
+            let failure_kind = match failure {
+                RunFailure::HumanIntervention { .. } => FailureKind::HumanIntervention,
+                _ => FailureKind::Other,
+            };
+            return Self::with_safe_source(kind, error.to_string(), failure.to_string())
+                .with_failure_kind(failure_kind);
         }
         if let Some(failure) = error.downcast_ref::<crate::manifest::ManifestValidationError>() {
             return Self::with_safe_source(
