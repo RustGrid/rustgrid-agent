@@ -57,6 +57,34 @@ enum Commands {
         #[arg(long)]
         exit_after_run: bool,
     },
+    /// Run a verification job on this computer and print its result.
+    ///
+    /// Checks out exactly --sha, runs each command in order in the configured
+    /// executor and stops at the first failure. Nothing is committed or
+    /// pushed. Each argument after `--` is one command:
+    ///
+    ///   rustgrid-agent verify --repository acme/widget --sha <SHA> -- "cargo fmt --check" "cargo test"
+    #[command(verbatim_doc_comment)]
+    Verify {
+        /// Repository as owner/name.
+        #[arg(long, value_name = "OWNER/NAME")]
+        repository: String,
+        /// The exact 40-character commit to verify.
+        #[arg(long, value_name = "SHA")]
+        sha: String,
+        /// Fetch this pull request's head and refuse if it is not --sha.
+        #[arg(long, value_name = "NUMBER")]
+        pull_request: Option<u64>,
+        /// Require a disposable Postgres, like a job with environment.postgres.
+        #[arg(long)]
+        postgres: bool,
+        /// Fetch from this Git URL or path instead of GitHub.
+        #[arg(long, value_name = "URL")]
+        remote: Option<String>,
+        /// The commands to run, in order.
+        #[arg(last = true, required = true, value_name = "COMMAND")]
+        commands: Vec<String>,
+    },
     /// Set up a RustGrid-hosted VM from its one-time bootstrap token.
     Bootstrap {
         /// RustGrid control-plane instance URL.
@@ -282,6 +310,38 @@ fn run(cli: Cli) -> Result<()> {
                 Duration::from_secs(interval),
                 exit_after_run,
             )?)
+        }
+        Commands::Verify {
+            repository,
+            sha,
+            pull_request,
+            postgres,
+            remote,
+            commands,
+        } => {
+            let context = AppContext::load(&config_path)?;
+            let result = rustgrid_agent::verification::verify_locally(
+                &context,
+                rustgrid_agent::verification::LocalVerification {
+                    repository,
+                    head_sha: sha,
+                    pull_request,
+                    postgres,
+                    remote,
+                    commands,
+                },
+            )?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+            if !result.passed {
+                anyhow::bail!(
+                    "verification did not pass: {}",
+                    result
+                        .error
+                        .as_deref()
+                        .unwrap_or("a verification command failed")
+                );
+            }
+            Ok(())
         }
         Commands::Bootstrap {
             instance,

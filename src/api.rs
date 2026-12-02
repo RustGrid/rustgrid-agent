@@ -15,6 +15,9 @@ use uuid::Uuid;
 
 use crate::architecture::{ArchitectureEscalation, EscalationRequest};
 use crate::config::AppContext;
+use crate::verification::{
+    CAPABILITY as VERIFICATION_CAPABILITY, JOB_KIND as VERIFICATION_JOB_KIND, VerificationResult,
+};
 use crate::{
     lifecycle::{AgentRunStatus, LifecycleEvent, StepStatus, TicketStatus, WorkerStatus},
     manifest::ExecutionManifest,
@@ -109,6 +112,7 @@ pub struct RustGridClient {
     api_key: String,
     session_id: Uuid,
     max_concurrency: usize,
+    capabilities: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -125,6 +129,11 @@ pub struct Worker {
 
 fn default_worker_capacity() -> usize {
     1
+}
+
+/// What this version of the worker can run besides coding runs.
+fn default_capabilities() -> Vec<String> {
+    vec![VERIFICATION_CAPABILITY.to_owned()]
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -251,11 +260,36 @@ struct AgentWorkerRunPage {
 #[derive(Debug, Deserialize)]
 struct AgentWorkerRun {
     id: String,
-    ticket_id: String,
+    #[serde(default)]
+    ticket_id: Option<String>,
+    #[serde(default)]
     project_id: String,
     worker_id: String,
     status: String,
     row_version: i64,
+    /// `verification` for a verification job; absent for a coding run.
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    payload: Option<Value>,
+}
+
+/// A verification job RustGrid assigned to this worker. It is leased like a
+/// run, under the same identifier.
+#[derive(Clone, Debug)]
+pub struct VerificationAssignment {
+    pub id: String,
+    pub row_version: i64,
+    /// The job payload, validated when the job starts so a malformed one is
+    /// reported as an error rather than hiding the worker's other work.
+    pub payload: Value,
+}
+
+/// Everything RustGrid has assigned to this worker and not yet finished.
+#[derive(Clone, Debug, Default)]
+pub struct AssignedWork {
+    pub runs: Vec<AgentRun>,
+    pub verifications: Vec<VerificationAssignment>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -425,6 +459,7 @@ impl RustGridClient {
             api_key: context.require_api_key()?.to_owned(),
             session_id: Uuid::new_v4(),
             max_concurrency: context.config.max_concurrency,
+            capabilities: default_capabilities(),
         })
     }
 
@@ -440,7 +475,20 @@ impl RustGridClient {
             api_key: "test-key".into(),
             session_id: Uuid::new_v4(),
             max_concurrency: 1,
+            capabilities: default_capabilities(),
         }
+    }
+
+    /// Replaces the capabilities this worker advertises in its heartbeat.
+    /// RustGrid only assigns work whose kind the worker advertises.
+    pub fn with_capabilities(mut self, capabilities: Vec<String>) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
+    /// Whether this worker advertises `capability`, and so may run its jobs.
+    pub fn advertises(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|item| item == capability)
     }
 
     pub fn heartbeat(&self, worker_id: &str) -> Result<()> {
@@ -451,7 +499,11 @@ impl RustGridClient {
         self.send_empty(
             Method::POST,
             &format!("{WORKERS}/{worker_id}/heartbeat"),
-            Some(json!({"status": status.as_str(), "max_concurrency": self.max_concurrency})),
+            Some(json!({
+                "status": status.as_str(),
+                "max_concurrency": self.max_concurrency,
+                "capabilities": self.capabilities
+            })),
             None,
         )
     }
@@ -931,6 +983,11 @@ impl RustGridClient {
     }
 
     pub fn active_runs(&self, worker_id: &str) -> Result<Vec<AgentRun>> {
+        Ok(self.assigned_work(worker_id)?.runs)
+    }
+
+    /// Coding runs and verification jobs leased to this worker.
+    pub fn assigned_work(&self, worker_id: &str) -> Result<AssignedWork> {
         let page: AgentWorkerRunPage = self.send_json(
             Method::GET,
             &format!(
@@ -942,26 +999,53 @@ impl RustGridClient {
             &[],
             None,
         )?;
-        page.items
-            .into_iter()
-            .map(|run| {
-                if run.worker_id != worker_id || run.status != "running" {
-                    anyhow::bail!(
-                        "worker recovery returned run {} outside worker {}'s active scope",
-                        run.id,
-                        worker_id
-                    );
-                }
-                if run.project_id.trim().is_empty() {
-                    anyhow::bail!("worker recovery returned run {} without a project", run.id);
-                }
-                Ok(AgentRun {
+        let mut work = AssignedWork::default();
+        for run in page.items {
+            if run.worker_id != worker_id || run.status != "running" {
+                anyhow::bail!(
+                    "worker recovery returned run {} outside worker {}'s active scope",
+                    run.id,
+                    worker_id
+                );
+            }
+            if run.kind.as_deref() == Some(VERIFICATION_JOB_KIND) {
+                work.verifications.push(VerificationAssignment {
                     id: run.id,
-                    ticket_id: run.ticket_id,
                     row_version: run.row_version,
-                })
-            })
-            .collect()
+                    payload: run.payload.unwrap_or(Value::Null),
+                });
+                continue;
+            }
+            if run.project_id.trim().is_empty() {
+                anyhow::bail!("worker recovery returned run {} without a project", run.id);
+            }
+            let Some(ticket_id) = run.ticket_id.filter(|id| !id.trim().is_empty()) else {
+                anyhow::bail!("worker recovery returned run {} without a ticket", run.id);
+            };
+            work.runs.push(AgentRun {
+                id: run.id,
+                ticket_id,
+                row_version: run.row_version,
+            });
+        }
+        Ok(work)
+    }
+
+    /// Reports a verification job's result. RustGrid completes the job with
+    /// it; retries replay the same idempotency key.
+    pub fn report_verification_result(
+        &self,
+        job_id: &str,
+        result: &VerificationResult,
+    ) -> Result<()> {
+        let body = serde_json::to_value(result).context("verification result is serializable")?;
+        let fingerprint = payload_fingerprint(&body);
+        self.send_empty(
+            Method::POST,
+            &format!("{RUNS}/{job_id}/verification-result"),
+            Some(body),
+            Some(&format!("verification-result-{job_id}-{fingerprint}")),
+        )
     }
 
     pub fn append_step(

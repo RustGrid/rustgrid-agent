@@ -706,6 +706,11 @@ fn configure_child(command: &mut Command, limits: Option<ChildLimits>) {
                 return Err(std::io::Error::last_os_error());
             }
             if let Some(limits) = limits {
+                // Darwin does not enforce RLIMIT_AS and refuses a value
+                // below the child's (large) virtual size with EINVAL, which
+                // made every limited command fail to start on macOS. The
+                // file, descriptor and CPU limits still apply there.
+                #[cfg(not(target_os = "macos"))]
                 set_limit(libc::RLIMIT_AS, limits.address_space_bytes)?;
                 set_limit(libc::RLIMIT_FSIZE, limits.file_bytes)?;
                 set_limit(libc::RLIMIT_NOFILE, limits.open_files)?;

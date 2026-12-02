@@ -420,6 +420,97 @@ fn heartbeat_advertises_configured_capacity() {
 }
 
 #[test]
+fn heartbeat_advertises_the_verification_capability() {
+    let Some((url, request)) = server(json!({})) else {
+        return;
+    };
+    let client = RustGridClient::new(&context(url)).unwrap();
+    assert!(client.advertises(rustgrid_agent::verification::CAPABILITY));
+    client.heartbeat("worker-1").unwrap();
+    assert!(
+        request
+            .recv()
+            .unwrap()
+            .contains("\"capabilities\":[\"verification\"]")
+    );
+
+    let Some((url, request)) = server(json!({})) else {
+        return;
+    };
+    let client = RustGridClient::new(&context(url))
+        .unwrap()
+        .with_capabilities(Vec::new());
+    assert!(!client.advertises(rustgrid_agent::verification::CAPABILITY));
+    client.heartbeat("worker-1").unwrap();
+    assert!(request.recv().unwrap().contains("\"capabilities\":[]"));
+}
+
+#[test]
+fn separates_assigned_verification_jobs_from_coding_runs() {
+    let payload = json!({
+        "repository": "acme/widget", "pull_request": 7,
+        "head_sha": "0123456789abcdef0123456789abcdef01234567",
+        "commands": ["cargo test"], "environment": {"postgres": false}
+    });
+    let Some((url, _request)) = server(json!({
+        "items": [
+            {
+                "id": "run-1", "ticket_id": "ticket-1", "project_id": "project-1",
+                "worker_id": "worker-1", "status": "running", "row_version": 3
+            },
+            {
+                "id": "job-1", "ticket_id": null, "project_id": "project-1",
+                "worker_id": "worker-1", "status": "running", "row_version": 1,
+                "kind": "verification", "payload": payload
+            }
+        ],
+        "page": 1, "size": 100, "total": 2
+    })) else {
+        return;
+    };
+    let work = RustGridClient::new(&context(url))
+        .unwrap()
+        .assigned_work("worker-1")
+        .unwrap();
+    assert_eq!(work.runs.len(), 1);
+    assert_eq!(work.runs[0].id, "run-1");
+    assert_eq!(work.verifications.len(), 1);
+    assert_eq!(work.verifications[0].id, "job-1");
+    assert_eq!(work.verifications[0].row_version, 1);
+    assert_eq!(work.verifications[0].payload, payload);
+}
+
+#[test]
+fn reports_verification_results_idempotently() {
+    let Some((url, request)) = server(json!({})) else {
+        return;
+    };
+    let result: rustgrid_agent::verification::VerificationResult = serde_json::from_value(json!({
+        "head_sha": "0123456789abcdef0123456789abcdef01234567",
+        "commands": [{
+            "command": "cargo test", "exit_code": 101, "duration_ms": 1200,
+            "log_sha256": "ab".repeat(32), "log_tail": "test failed"
+        }],
+        "passed": false,
+        "agent_version": "1.17.0",
+        "worker_id": "worker-1"
+    }))
+    .unwrap();
+    RustGridClient::new(&context(url))
+        .unwrap()
+        .report_verification_result("job-1", &result)
+        .unwrap();
+    let request = request.recv().unwrap();
+    assert!(request.starts_with("POST /agent-runs/job-1/verification-result HTTP/1.1"));
+    assert!(
+        header_value(&request, "idempotency-key")
+            .is_some_and(|key| key.starts_with("verification-result-job-1-"))
+    );
+    assert!(request.contains("\"exit_code\":101"));
+    assert!(request.contains("\"passed\":false"));
+}
+
+#[test]
 fn reports_final_run_token_consumption() {
     let Some((url, request)) = server(json!({})) else {
         return;

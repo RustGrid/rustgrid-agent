@@ -223,12 +223,69 @@ pub(crate) fn implement_and_commit(
     Ok((commit, unvalidated))
 }
 
+/// Where workspace preparation records its progress: a run's reporter, or the
+/// console for a verification job.
+pub(crate) trait PreparationLog {
+    fn step(
+        &self,
+        name: &str,
+        status: StepStatus,
+        message: &str,
+        metadata: Option<serde_json::Value>,
+    ) -> Result<()>;
+
+    /// Dependencies a previous attempt installed, if they can be reused.
+    fn dependency_state(&self) -> Option<DependencyState> {
+        None
+    }
+
+    fn record_dependency_state(&self, _state: DependencyState) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl PreparationLog for Reporter<'_> {
+    fn step(
+        &self,
+        name: &str,
+        status: StepStatus,
+        message: &str,
+        metadata: Option<serde_json::Value>,
+    ) -> Result<()> {
+        Reporter::step(self, name, status, message, metadata)
+    }
+
+    fn dependency_state(&self) -> Option<DependencyState> {
+        Reporter::dependency_state(self)
+    }
+
+    fn record_dependency_state(&self, state: DependencyState) -> Result<()> {
+        Reporter::record_dependency_state(self, state)
+    }
+}
+
+/// The limits and environment workspace preparation runs with.
+#[derive(Clone, Copy)]
+pub(crate) struct PreparationPolicy<'a> {
+    pub timeout_seconds: u64,
+    pub environment_allowlist: &'a [String],
+}
+
+impl<'a> PreparationPolicy<'a> {
+    pub(crate) fn of(policy: &'a crate::manifest::ExecutionPolicy) -> Self {
+        Self {
+            timeout_seconds: policy.timeout_seconds,
+            environment_allowlist: &policy.agent.environment_allowlist,
+        }
+    }
+}
+
 pub(crate) fn bootstrap_dependencies(
     app: &AppContext,
-    reporter: &Reporter<'_>,
+    reporter: &dyn PreparationLog,
     repo: &Repo,
     running: &AtomicBool,
-    manifest: &ExecutionManifest,
+    policy: PreparationPolicy<'_>,
     executor: &Executor,
     executor_handle: &ExecutionHandle,
 ) -> Result<()> {
@@ -253,7 +310,6 @@ pub(crate) fn bootstrap_dependencies(
         )?;
         return Ok(());
     }
-    let policy = manifest.policy()?;
     reporter.step(
         "dependency_bootstrap",
         StepStatus::Running,
@@ -275,7 +331,7 @@ pub(crate) fn bootstrap_dependencies(
                 idle_timeout: None,
                 output_is_activity: None,
                 max_output_bytes: app.config.max_command_output_bytes as usize,
-                environment_allowlist: &policy.agent.environment_allowlist,
+                environment_allowlist: policy.environment_allowlist,
                 extra_environment: &[],
                 limits: Some(child_limits(
                     app,
@@ -371,10 +427,10 @@ pub(crate) fn playwright_environment(
 /// browser could not be installed; the run continues either way.
 pub(crate) fn bootstrap_playwright(
     app: &AppContext,
-    reporter: &Reporter<'_>,
+    reporter: &dyn PreparationLog,
     repo: &Repo,
     running: &AtomicBool,
-    manifest: &ExecutionManifest,
+    policy: PreparationPolicy<'_>,
     executor: &Executor,
     executor_handle: &ExecutionHandle,
 ) -> Result<Option<&'static str>> {
@@ -400,7 +456,6 @@ pub(crate) fn bootstrap_playwright(
             return Ok(Some(playwright::UNAVAILABLE_NOTE));
         }
     }
-    let policy = manifest.policy()?;
     reporter.step(
         "playwright_browser",
         StepStatus::Running,
@@ -422,7 +477,7 @@ pub(crate) fn bootstrap_playwright(
                 idle_timeout: None,
                 output_is_activity: None,
                 max_output_bytes: app.config.max_command_output_bytes as usize,
-                environment_allowlist: &policy.agent.environment_allowlist,
+                environment_allowlist: policy.environment_allowlist,
                 extra_environment: &environment,
                 limits: Some(child_limits(
                     app,
@@ -464,7 +519,9 @@ pub(crate) fn bootstrap_playwright(
     Ok(Some(playwright::UNAVAILABLE_NOTE))
 }
 
-fn dependency_bootstrap_command(root: &std::path::Path) -> Option<(&'static str, &'static str)> {
+pub(crate) fn dependency_bootstrap_command(
+    root: &std::path::Path,
+) -> Option<(&'static str, &'static str)> {
     if !root.join("package.json").is_file() {
         return None;
     }
@@ -497,17 +554,16 @@ fn dependency_bootstrap_command(root: &std::path::Path) -> Option<(&'static str,
 /// could not run.
 pub(crate) fn prepare_rust_toolchain(
     app: &AppContext,
-    reporter: &Reporter<'_>,
+    reporter: &dyn PreparationLog,
     repo: &Repo,
     running: &AtomicBool,
-    manifest: &ExecutionManifest,
+    policy: PreparationPolicy<'_>,
     executor: &Executor,
     executor_handle: &ExecutionHandle,
 ) -> Result<RustReadiness> {
     let Some(pin) = ToolchainPin::read(&repo.root) else {
         return Ok(RustReadiness::NotApplicable);
     };
-    let policy = manifest.policy()?;
     let environment = rust_toolchain::build_environment(&repo.root);
     let run = |command_text: &str| -> Result<(bool, String)> {
         let output = executor.captured(
@@ -522,7 +578,7 @@ pub(crate) fn prepare_rust_toolchain(
                 idle_timeout: None,
                 output_is_activity: None,
                 max_output_bytes: app.config.max_command_output_bytes as usize,
-                environment_allowlist: &policy.agent.environment_allowlist,
+                environment_allowlist: policy.environment_allowlist,
                 extra_environment: &environment,
                 limits: Some(child_limits(app, RUST_TOOLCHAIN_TIMEOUT)),
                 max_workspace_bytes: app.config.max_workspace_bytes,
@@ -2101,7 +2157,7 @@ fn truncate_text(value: &str, max: usize) -> String {
     format!("{}\n...[truncated]", &value[..end])
 }
 
-fn child_limits(context: &AppContext, timeout: Duration) -> command::ChildLimits {
+pub(crate) fn child_limits(context: &AppContext, timeout: Duration) -> command::ChildLimits {
     command::ChildLimits {
         address_space_bytes: context.config.max_child_memory_bytes,
         file_bytes: context.config.max_child_file_bytes,
@@ -2110,7 +2166,7 @@ fn child_limits(context: &AppContext, timeout: Duration) -> command::ChildLimits
     }
 }
 
-fn combine_output(stdout: &str, stderr: &str) -> String {
+pub(crate) fn combine_output(stdout: &str, stderr: &str) -> String {
     match (stdout.is_empty(), stderr.is_empty()) {
         (true, true) => String::new(),
         (false, true) => stdout.to_owned(),

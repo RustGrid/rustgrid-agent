@@ -278,7 +278,7 @@ impl RunWorkspace {
     }
 }
 
-fn git_hooks_disabled() -> &'static str {
+pub(crate) fn git_hooks_disabled() -> &'static str {
     #[cfg(windows)]
     {
         "core.hooksPath=NUL"
@@ -368,7 +368,7 @@ pub(crate) fn directory_size(path: &Path) -> Result<u64> {
     Ok(total)
 }
 
-fn validate_run_id(run_id: &str) -> Result<()> {
+pub(crate) fn validate_run_id(run_id: &str) -> Result<()> {
     if run_id.is_empty()
         || !run_id
             .chars()

@@ -5,6 +5,21 @@ Semantic Versioning.
 
 ## Unreleased
 
+### Added
+
+- Verification jobs. The worker advertises a `verification` capability and
+  runs `verification` jobs RustGrid assigns through the same queue, lease and
+  heartbeat machinery as runs: it checks out exactly the pull request's
+  `head_sha` (refusing when the fetched head differs), prepares the sandbox
+  like a run without starting Codex or Claude Code, runs the job's commands in
+  order until the first failure, and reports each command's exit code,
+  duration, log SHA-256 and redacted 200-line log tail to
+  `POST /agent-runs/{job_id}/verification-result`. Nothing is committed or
+  pushed, and the sandbox and workspace are always removed. A job that needs
+  Postgres reports the error "this worker can't provide Postgres" rather than a
+  failed check. `rustgrid-agent verify --repository owner/name --sha <sha> --
+  <command>...` runs the same flow locally and prints the result. (AGENT-29)
+
 ### Changed
 
 - Publication survives GitHub hiccups. Git push and fetch against `origin` and

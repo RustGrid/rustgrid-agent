@@ -673,3 +673,99 @@ fn api_updates_send_if_match_and_report_conflicts() {
         requests[2]
     );
 }
+
+#[cfg(unix)]
+fn git(cwd: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .expect("git should run");
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+#[cfg(unix)]
+fn verify(directory: &Path, sha: &str, remote: &Path, commands: &[&str]) -> std::process::Output {
+    let config = directory.join("config.json");
+    fs::write(
+        &config,
+        serde_json::json!({"workspace_root": directory.join("workspaces")}).to_string(),
+    )
+    .unwrap();
+    Command::new(env!("CARGO_BIN_EXE_rustgrid-agent"))
+        .env("RUSTGRID_AGENT_CONFIG", &config)
+        .env("RUSTGRID_CREDENTIAL_STORE", "file")
+        .env("RUSTGRID_CREDENTIALS_DIR", directory.join("credentials"))
+        .args([
+            "verify",
+            "--repository",
+            "acme/widget",
+            "--sha",
+            sha,
+            "--remote",
+            remote.to_str().unwrap(),
+            "--",
+        ])
+        .args(commands)
+        .output()
+        .expect("rustgrid-agent verify should run")
+}
+
+/// The JSON result `verify` prints after its progress lines.
+#[cfg(unix)]
+fn printed_result(output: &std::process::Output) -> serde_json::Value {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let start = if stdout.starts_with('{') {
+        0
+    } else {
+        stdout.rfind("\n{").expect("a JSON result") + 1
+    };
+    serde_json::from_str(&stdout[start..]).expect("the result is JSON")
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_prints_the_verification_result() {
+    let directory = tempfile::tempdir().unwrap();
+    let origin = directory.path().join("origin");
+    fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "--quiet"]);
+    git(&origin, &["config", "user.name", "Test"]);
+    git(&origin, &["config", "user.email", "test@example.com"]);
+    fs::write(origin.join("README.md"), "verified\n").unwrap();
+    git(&origin, &["add", "README.md"]);
+    git(&origin, &["commit", "--quiet", "-m", "verified"]);
+    let sha = git(&origin, &["rev-parse", "HEAD"]);
+
+    let output = verify(directory.path(), &sha, &origin, &["cat README.md", "true"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result = printed_result(&output);
+    assert_eq!(result["head_sha"], sha);
+    assert_eq!(result["passed"], true);
+    assert_eq!(result["agent_version"], env!("CARGO_PKG_VERSION"));
+    assert!(result["worker_id"].is_string());
+    assert!(result.get("error").is_none());
+    let commands = result["commands"].as_array().unwrap();
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[0]["command"], "cat README.md");
+    assert_eq!(commands[0]["exit_code"], 0);
+    assert_eq!(commands[0]["log_tail"], "verified");
+    assert!(commands[0]["duration_ms"].is_u64());
+    assert_eq!(commands[0]["log_sha256"].as_str().unwrap().len(), 64);
+
+    let output = verify(directory.path(), &sha, &origin, &["false", "true"]);
+    assert!(!output.status.success());
+    let result = printed_result(&output);
+    assert_eq!(result["passed"], false);
+    assert_eq!(result["commands"].as_array().unwrap().len(), 1);
+    assert_eq!(result["commands"][0]["exit_code"], 1);
+}
