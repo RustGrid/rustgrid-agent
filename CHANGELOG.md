@@ -3,6 +3,44 @@
 All notable changes to rustgrid-agent are documented here. The project follows
 Semantic Versioning.
 
+## 1.17.0 - 2026-12-02
+
+### Added
+
+- Before the agent starts, the worker installs the Playwright Chromium the
+  repository's own Playwright version expects (`node_modules/.bin/playwright
+  install chromium`, no `--with-deps`), when the lockfile resolves
+  `@playwright/test` or `playwright`. Host-run executors share a cache keyed by
+  Playwright version and get `PLAYWRIGHT_BROWSERS_PATH`; Docker Sandboxes keep
+  their own cache. If the install fails, the run continues and the agent and
+  the run summary say browser tests couldn't run. (AGENT-22)
+- When a repository has `rust-toolchain.toml` or `rust-toolchain` and `rustup`
+  is available, the worker installs that toolchain and its components
+  (`--profile minimal --no-self-update`), runs `cargo fetch --locked`, and
+  sets `SQLX_OFFLINE=true` for the agent and quality gates when `.sqlx` exists.
+  Failures are reported the same way. (AGENT-23)
+
+### Changed
+
+- When the agent defers validation to the worker and no worker quality gate
+  exercises the changed files, the run says so: the run summary and the pull
+  request description state that the change wasn't validated, and the ticket
+  gets a failed quality gate result whose check is `not_run`. A deferral that
+  a gate covers behaves as before. (AGENT-24)
+- A Claude Code session traced on a ticket attaches a pull request to that
+  ticket only when the pull request's branch carries the ticket key, as the
+  branch the session is moved to does. Other pull requests the session opens
+  still appear on the run as `ide.pull_request` events but no longer move the
+  ticket. (AGENT-26)
+
+### Security
+
+- The container image keeps npm's bundled `tar` on 7.x (7.5.24) and installs a
+  package with the patched npm during the build, so a patch that breaks npm
+  fails the build. `.grype.yaml` accepts GHSA-25mm-r35j-6hgm for npm's bundled
+  `tar` only: it affects synchronous extraction, which npm doesn't use, and
+  `tar` 8 drops the streaming API npm relies on. (AGENT-25)
+
 ## 1.16.0 - 2026-12-01
 
 ### Added
