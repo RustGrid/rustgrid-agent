@@ -114,7 +114,7 @@ impl Executor {
 
     /// Commands run as host processes, so the worker applies the environment
     /// allowlist and child limits itself.
-    const fn runs_on_host(&self) -> bool {
+    pub(crate) const fn runs_on_host(&self) -> bool {
         matches!(self, Self::Local | Self::DisposableVm { .. })
     }
 

@@ -10,6 +10,7 @@ pub mod coordinator;
 pub mod credentials;
 pub mod error;
 mod execution;
+mod playwright;
 // Protocol v1 is intentionally compiled but not routed to production while its
 // conformance suite and backend contract are built phase by phase.
 #[allow(dead_code)]
