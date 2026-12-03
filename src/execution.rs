@@ -2,7 +2,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap, HashSet},
     path::PathBuf,
-    sync::atomic::AtomicBool,
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -36,8 +36,10 @@ use crate::{
 const AGENT_IDLE_ATTEMPTS: u32 = 3;
 const DEPENDENCY_INSTALL_ATTEMPTS: u32 = 3;
 const RUST_TOOLCHAIN_TIMEOUT: Duration = Duration::from_secs(1_800);
-/// Each of the backend gate's tools; sqlx-cli builds from source.
+/// Each of the backend gate's prebuilt tools, and its migrations.
 const GATE_TOOL_TIMEOUT: Duration = Duration::from_secs(900);
+/// sqlx-cli builds from source, which can take 15 minutes by itself.
+const SQLX_BUILD_TIMEOUT: Duration = Duration::from_secs(1_800);
 const POSTGRES_START_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) const VALIDATION_REPAIR_ATTEMPTS: u32 = 3;
 
@@ -524,30 +526,94 @@ pub(crate) fn bootstrap_playwright(
 }
 
 /// What [`prepare_ci_gate`] set up for one run of `cargo xtask ci-gate`.
-#[derive(Debug, Default)]
-pub(crate) struct CiGatePreparation {
+#[derive(Default)]
+pub(crate) struct CiGatePreparation<'a> {
     /// `TEST_DATABASE_URL`, `DATABASE_URL` and `TEST_DB_PER_PROCESS` once
-    /// Postgres is up and migrated, plus the host tool cache.
+    /// Postgres is up and migrated, plus CI's own gate settings.
     pub environment: Vec<(String, String)>,
     /// Each part that could not be prepared, and why, for the pull request.
     pub unprepared: Vec<String>,
-    pub postgres_started: bool,
+    /// The running Postgres, removed when this preparation is dropped.
+    pub postgres: Option<CiGatePostgres<'a>>,
+    /// Tools that installed, so their absence is not blamed on the sandbox.
+    pub installed: Vec<&'static str>,
+    /// The output of migrations that failed on a fresh database: the change's
+    /// failure, reported as the gate's.
+    pub migration_failure: Option<String>,
 }
 
-/// Installs the pinned tools of the repository's CI workflow and starts a
+/// The gate's disposable Postgres, removed however the gate ends: passed,
+/// failed, errored or cancelled.
+pub(crate) struct CiGatePostgres<'a> {
+    app: &'a AppContext,
+    repo: &'a Repo,
+    environment_allowlist: &'a [String],
+    executor: &'a Executor,
+    executor_handle: &'a ExecutionHandle,
+    container: String,
+}
+
+impl Drop for CiGatePostgres<'_> {
+    fn drop(&mut self) {
+        stop_ci_gate_postgres(
+            self.app,
+            self.repo,
+            self.environment_allowlist,
+            self.executor,
+            self.executor_handle,
+            &self.container,
+        );
+    }
+}
+
+/// Room left at the run's deadline for reporting the gate and cleaning up.
+const GATE_DEADLINE_MARGIN: Duration = Duration::from_secs(120);
+/// Shortest time worth starting a preparation step or a gate attempt with.
+const MIN_GATE_STEP: Duration = Duration::from_secs(30);
+
+/// The timeout for a step whose own limit is `limit`, capped at the time left
+/// before the run's `deadline` less [`GATE_DEADLINE_MARGIN`]. `None` when the
+/// step no longer fits, so the supervisor never kills the run mid-gate.
+pub(crate) fn step_timeout(limit: Duration, deadline: Instant, now: Instant) -> Option<Duration> {
+    let left = deadline
+        .saturating_duration_since(now)
+        .saturating_sub(GATE_DEADLINE_MARGIN);
+    (left >= MIN_GATE_STEP).then(|| limit.min(left))
+}
+
+/// Whether a preparation command's error must stop the run rather than
+/// leave one part unprepared. A sandbox executor stops the sandbox on any
+/// command error, and a timeout or cancellation leaves nothing to carry on
+/// in, so only an ordinary error on a host-run executor is survivable.
+fn preparation_error_is_fatal(runs_on_host: bool, cancelled: bool, error: &anyhow::Error) -> bool {
+    !runs_on_host
+        || cancelled
+        || command::is_timeout(error)
+        || error.is::<crate::workspace::WorkspaceLimitExceeded>()
+        || error
+            .downcast_ref::<command::CommandFailure>()
+            .is_some_and(|failure| matches!(failure, command::CommandFailure::Cancelled))
+}
+
+/// Installs the pinned tools of the base branch's CI workflow and starts a
 /// migrated, disposable Postgres before `cargo xtask ci-gate` runs. A part
-/// that cannot be prepared is reported and the gate still runs: the parts
-/// that need it are then treated as unavailable, as before.
-pub(crate) fn prepare_ci_gate(
-    app: &AppContext,
+/// that cannot be prepared, or no longer fits before the run's `deadline`, is
+/// reported and the gate still runs without it. Migrations that fail on the
+/// fresh database are the change's failure and returned as such.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_ci_gate<'a>(
+    app: &'a AppContext,
     reporter: &dyn PreparationLog,
-    repo: &Repo,
+    repo: &'a Repo,
     running: &AtomicBool,
-    environment_allowlist: &[String],
-    executor: &Executor,
-    executor_handle: &ExecutionHandle,
-) -> Result<CiGatePreparation> {
+    environment_allowlist: &'a [String],
+    executor: &'a Executor,
+    executor_handle: &'a ExecutionHandle,
+    base: &str,
+    deadline: Instant,
+) -> Result<CiGatePreparation<'a>> {
     const STEP: &str = "ci_gate_tools";
+    const NO_TIME: &str = "the run has no time left for it";
     let mut preparation = CiGatePreparation::default();
     if !app.config.provision_gate_tools {
         reporter.step(
@@ -558,13 +624,14 @@ pub(crate) fn prepare_ci_gate(
         )?;
         return Ok(preparation);
     }
-    let mut unprepared = |part: &str, reason: &str| {
+    let unprepared = |preparation: &mut CiGatePreparation<'_>, part: &str, reason: &str| {
         preparation
             .unprepared
             .push(gate_tools::unprepared_part(part, reason));
     };
     if app.config.max_workspace_bytes < gate_tools::MIN_WORKSPACE_BYTES {
         unprepared(
+            &mut preparation,
             "The backend gate's tools and Postgres",
             &format!(
                 "max_workspace_bytes is below the {} bytes the gate's test and coverage builds need",
@@ -572,11 +639,12 @@ pub(crate) fn prepare_ci_gate(
             ),
         );
     }
-    let plan = GatePlan::read(&repo.root);
+    let plan = GatePlan::read(&repo.root, base);
     if plan.is_none() {
         unprepared(
+            &mut preparation,
             "The backend gate's tools and Postgres",
-            &format!("{} was not found", gate_tools::WORKFLOW),
+            &format!("{} was not found on {base}", gate_tools::WORKFLOW),
         );
     }
     let (Some(plan), true) = (
@@ -592,17 +660,22 @@ pub(crate) fn prepare_ci_gate(
         return Ok(preparation);
     };
 
-    let mut environment = Vec::new();
+    // Preparation scripts get the cache; the gate itself never sees it.
+    let mut tool_environment = Vec::new();
     if executor.runs_on_host() {
-        let cache = gate_tools::cache_path(&app.workspace_root);
+        let cache = gate_tools::cache_path(&repo.root);
         if std::fs::create_dir_all(&cache).is_ok() {
-            environment.push((
+            tool_environment.push((
                 gate_tools::CACHE_ENV.to_owned(),
                 cache.display().to_string(),
             ));
         }
     }
-    let run = |script: &str, environment: &[(String, String)], timeout: Duration| {
+    // `None` when the step no longer fits before the run's deadline.
+    let run = |script: &str, environment: &[(String, String)], limit: Duration| {
+        let Some(timeout) = step_timeout(limit, deadline, Instant::now()) else {
+            return Ok(None);
+        };
         let output = executor.captured(
             executor_handle,
             &gate_tools::shell(script),
@@ -622,18 +695,23 @@ pub(crate) fn prepare_ci_gate(
                 on_quiet: None,
             },
         );
-        Ok(match output {
+        Ok(Some(match output {
             Ok(output) => (
                 output.status.success(),
                 output.status.code(),
                 combine_output(&output.stdout, &output.stderr),
             ),
-            // The workspace limit stops the run instead of skipping a part.
-            Err(error) if error.is::<crate::workspace::WorkspaceLimitExceeded>() => {
-                return Err(error);
+            Err(error)
+                if preparation_error_is_fatal(
+                    executor.runs_on_host(),
+                    !running.load(Ordering::SeqCst),
+                    &error,
+                ) =>
+            {
+                return Err(error.context("could not prepare the backend gate's tools"));
             }
             Err(error) => (false, None, format!("{error:#}")),
-        })
+        }))
     };
     let last_line = |output: &str| {
         crate::optimization::strip_ansi(output)
@@ -650,7 +728,7 @@ pub(crate) fn prepare_ci_gate(
         STEP,
         StepStatus::Running,
         &format!(
-            "Installing the backend gate's pinned tools from {}",
+            "Installing the backend gate's pinned tools from {} on {base}",
             gate_tools::WORKFLOW
         ),
         Some(json!({
@@ -666,120 +744,157 @@ pub(crate) fn prepare_ci_gate(
                 .map(|postgres| postgres.image.clone())
         })),
     )?;
-    let mut sqlx_ready = false;
     for tool in &plan.tools {
+        let limit = if tool.name == "sqlx-cli" {
+            SQLX_BUILD_TIMEOUT
+        } else {
+            GATE_TOOL_TIMEOUT
+        };
         let reason = match &tool.script {
             Err(reason) => reason.clone(),
-            Ok(script) => {
-                let (success, code, output) = run(script, &environment, GATE_TOOL_TIMEOUT)?;
-                if success {
-                    sqlx_ready |= tool.name == "sqlx-cli";
+            Ok(script) => match run(script, &tool_environment, limit)? {
+                None => NO_TIME.to_owned(),
+                Some((true, _, _)) => {
+                    preparation.installed.push(tool.name);
                     continue;
                 }
-                if code == Some(gate_tools::CHECKSUM_MISMATCH_EXIT) {
-                    format!(
-                        "its download did not match the SHA-256 in {}, so it was refused",
-                        gate_tools::WORKFLOW
-                    )
-                } else {
+                Some((false, Some(gate_tools::CHECKSUM_MISMATCH_EXIT), _)) => format!(
+                    "its download did not match the SHA-256 in {}, so it was refused",
+                    gate_tools::WORKFLOW
+                ),
+                Some((false, _, output)) => {
                     format!("installation failed: {}", last_line(&output))
                 }
-            }
+            },
         };
         let version = tool.version.as_deref().unwrap_or("unpinned");
-        unprepared(&format!("{} {version}", tool.name), &reason);
+        unprepared(
+            &mut preparation,
+            &format!("{} {version}", tool.name),
+            &reason,
+        );
     }
 
+    let mut environment = gate_tools::CI_ENVIRONMENT
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect::<Vec<_>>();
     match &plan.postgres {
         None => {}
-        Some(Err(reason)) => unprepared("Postgres", reason),
+        Some(Err(reason)) => unprepared(&mut preparation, "Postgres", reason),
         Some(Ok(postgres)) => {
-            let (started_ok, _, output) = run(
-                &postgres.start_command(),
-                &environment,
+            let container = gate_tools::postgres_container();
+            // Removes the container even if it only partly started.
+            let guard = CiGatePostgres {
+                app,
+                repo,
+                environment_allowlist,
+                executor,
+                executor_handle,
+                container: container.clone(),
+            };
+            let started = run(
+                &postgres.start_command(&container),
+                &tool_environment,
                 POSTGRES_START_TIMEOUT,
             )?;
-            let mut database = environment.clone();
-            database.extend(postgres.environment());
-            let migrated = if !started_ok {
-                Err(format!(
+            let port = match started {
+                None => Err(NO_TIME.to_owned()),
+                Some((true, _, output)) => gate_tools::published_port(&output).ok_or_else(|| {
+                    format!(
+                        "{} did not report its port: {}",
+                        postgres.image,
+                        last_line(&output)
+                    )
+                }),
+                Some((false, _, output)) => Err(format!(
                     "{} could not start: {}",
                     postgres.image,
                     last_line(&output)
-                ))
-            } else if !plan.migrations {
-                Ok(())
-            } else if !sqlx_ready {
-                Err("its migrations need sqlx-cli, which was not installed".to_owned())
-            } else {
-                let (success, _, output) =
-                    run("cargo sqlx migrate run", &database, GATE_TOOL_TIMEOUT)?;
-                if success {
-                    Ok(())
-                } else {
-                    Err(format!("its migrations failed: {}", last_line(&output)))
-                }
+                )),
             };
-            preparation.postgres_started = started_ok;
-            match migrated {
-                Ok(()) => environment = database,
-                Err(reason) => {
-                    unprepared("Postgres", &reason);
-                    if started_ok {
-                        stop_ci_gate_postgres(
-                            app,
-                            repo,
-                            running,
-                            environment_allowlist,
-                            executor,
-                            executor_handle,
-                        );
-                        preparation.postgres_started = false;
+            match port {
+                Err(reason) => unprepared(&mut preparation, "Postgres", &reason),
+                Ok(port) => {
+                    let database = postgres.environment(port);
+                    let mut migrate_environment = tool_environment.clone();
+                    migrate_environment.extend(database.iter().cloned());
+                    let migrated = match &plan.migrations {
+                        None => Ok(()),
+                        Some(_) if !preparation.installed.contains(&"sqlx-cli") => {
+                            Err("its migrations need sqlx-cli, which was not installed".to_owned())
+                        }
+                        Some(source) => match run(
+                            &format!("cargo sqlx migrate run --source {source}"),
+                            &migrate_environment,
+                            GATE_TOOL_TIMEOUT,
+                        )? {
+                            None => Err(NO_TIME.to_owned()),
+                            Some((true, _, _)) => Ok(()),
+                            // A fresh database that the change's migrations
+                            // cannot migrate is the change's failure.
+                            Some((false, _, output)) => {
+                                preparation.migration_failure = Some(output);
+                                Ok(())
+                            }
+                        },
+                    };
+                    match migrated {
+                        Ok(()) => {
+                            environment.extend(database);
+                            preparation.postgres = Some(guard);
+                        }
+                        Err(reason) => unprepared(&mut preparation, "Postgres", &reason),
                     }
                 }
             }
         }
     }
     preparation.environment = environment;
+    let postgres = preparation.postgres.is_some();
     reporter.step(
         STEP,
-        if preparation.unprepared.is_empty() {
+        if preparation.unprepared.is_empty() && preparation.migration_failure.is_none() {
             StepStatus::Completed
         } else {
             StepStatus::Failed
         },
-        if preparation.unprepared.is_empty() {
+        if preparation.migration_failure.is_some() {
+            "The repository's migrations failed on a fresh Postgres"
+        } else if preparation.unprepared.is_empty() {
             "Prepared the backend gate's pinned tools and Postgres"
         } else {
             "Prepared the backend gate only in part; the gate runs without the missing parts"
         },
         Some(json!({
             "unprepared": preparation.unprepared,
-            "postgres": preparation.postgres_started,
+            "postgres": postgres,
+            "migrations_failed": preparation.migration_failure.is_some(),
             "duration_ms": started.elapsed().as_millis()
         })),
     )?;
     Ok(preparation)
 }
 
-/// Removes the gate's disposable Postgres. Best effort: the sandbox goes with
-/// the run, and the next start replaces a leftover container.
-pub(crate) fn stop_ci_gate_postgres(
+/// Removes the gate's disposable Postgres. Best effort, and run even after
+/// the run was cancelled: the sandbox goes with the run anyway.
+fn stop_ci_gate_postgres(
     app: &AppContext,
     repo: &Repo,
-    running: &AtomicBool,
     environment_allowlist: &[String],
     executor: &Executor,
     executor_handle: &ExecutionHandle,
+    container: &str,
 ) {
+    let running = AtomicBool::new(true);
     let _ = executor.captured(
         executor_handle,
-        &gate_tools::shell(&gate_tools::PostgresPlan::stop_command()),
+        &gate_tools::shell(&gate_tools::PostgresPlan::stop_command(container)),
         RunCommand {
             args: &[],
             cwd: &repo.root,
             stdin_text: None,
-            running,
+            running: &running,
             timeout: Duration::from_secs(60),
             idle_timeout: None,
             output_is_activity: None,
@@ -2138,6 +2253,16 @@ fn run_quality_gates(
     let policy = manifest.policy()?;
     reporter.set_phase(RunPhase::Verifying);
     let mut outcome = QualityGateOutcome::default();
+    // Every gate attempt and preparation step ends before the run's own
+    // deadline, so the supervisor never kills the run mid-gate.
+    let deadline = reporter.run_started() + Duration::from_secs(policy.timeout_seconds);
+    let base_branch = format!(
+        "origin/{}",
+        manifest
+            .default_branch
+            .as_deref()
+            .unwrap_or(&app.config.default_base_branch)
+    );
     // The repository's own full gate runs last, after every configured gate.
     let repository_gate =
         repository_gate::repository_gate(&repo.root, &policy.quality_gates, policy.timeout_seconds);
@@ -2213,76 +2338,115 @@ fn run_quality_gates(
                     &policy.agent.environment_allowlist,
                     executor,
                     executor_handle,
+                    &base_branch,
+                    deadline,
                 )
             })
             .transpose()?;
         if let Some(preparation) = &ci_gate {
             gate_environment.extend(preparation.environment.iter().cloned());
         }
+        let is_repository_gate = gate_policy.id == repository_gate::REPOSITORY_GATE_ID;
+        let gate_limit = Duration::from_secs(gate_policy.timeout_seconds);
         let gate_total_started = Instant::now();
         let mut gate_attempt = 1u32;
-        let gate = loop {
-            let gate_started = Instant::now();
-            let gate = executor.captured(
-                executor_handle,
-                &effective_command,
-                RunCommand {
-                    args: &[],
-                    cwd: &repo.root,
-                    stdin_text: None,
-                    running,
-                    timeout: Duration::from_secs(gate_policy.timeout_seconds),
-                    idle_timeout: None,
-                    output_is_activity: None,
-                    max_output_bytes: app.config.max_command_output_bytes as usize,
-                    environment_allowlist: &policy.agent.environment_allowlist,
-                    extra_environment: &gate_environment,
-                    limits: Some(child_limits(
-                        app,
-                        Duration::from_secs(gate_policy.timeout_seconds),
-                    )),
-                    max_workspace_bytes: app.config.max_workspace_bytes,
-                    on_quiet: None,
-                },
-            )?;
-            let output = combine_output(&gate.stdout, &gate.stderr);
-            if gate.status.success() || gate_attempt >= 3 || !is_transient_gate_failure(&output) {
-                break (gate, gate_started.elapsed());
-            }
-            let delay = Duration::from_secs(u64::from(gate_attempt) * 2);
-            let message = format!(
-                "Quality gate hit a transient network failure; retrying attempt {} of 3 in {}s",
-                gate_attempt + 1,
-                delay.as_secs()
-            );
-            eprintln!("[warning] {message}");
-            reporter.log(&format!("{message}\n{output}"))?;
-            thread::sleep(delay);
-            gate_attempt += 1;
-        };
-        let (gate, gate_duration) = gate;
-        if ci_gate
+        let gate = if let Some(failure) = ci_gate
             .as_ref()
-            .is_some_and(|preparation| preparation.postgres_started)
+            .and_then(|preparation| preparation.migration_failure.as_ref())
         {
-            stop_ci_gate_postgres(
-                app,
-                repo,
-                running,
-                &policy.agent.environment_allowlist,
-                executor,
-                executor_handle,
-            );
-        }
+            GateRun::failed(format!(
+                "cargo sqlx migrate run failed on a fresh database before the gate ran:\n{failure}"
+            ))
+        } else if step_timeout(gate_limit, deadline, Instant::now()).is_none() {
+            if !is_repository_gate {
+                bail!(
+                    "the run has no time left for quality gate `{}`",
+                    gate_policy.id
+                );
+            }
+            GateRun::out_of_time()
+        } else {
+            loop {
+                let timeout =
+                    step_timeout(gate_limit, deadline, Instant::now()).unwrap_or(MIN_GATE_STEP);
+                let gate_started = Instant::now();
+                let gate = executor.captured(
+                    executor_handle,
+                    &effective_command,
+                    RunCommand {
+                        args: &[],
+                        cwd: &repo.root,
+                        stdin_text: None,
+                        running,
+                        timeout,
+                        idle_timeout: None,
+                        output_is_activity: None,
+                        max_output_bytes: app.config.max_command_output_bytes as usize,
+                        environment_allowlist: &policy.agent.environment_allowlist,
+                        extra_environment: &gate_environment,
+                        limits: Some(child_limits(app, timeout)),
+                        max_workspace_bytes: app.config.max_workspace_bytes,
+                        on_quiet: None,
+                    },
+                )?;
+                let output = combine_output(&gate.stdout, &gate.stderr);
+                let delay = Duration::from_secs(u64::from(gate_attempt) * 2);
+                if gate.status.success()
+                    || gate_attempt >= 3
+                    || !is_transient_gate_failure(&output)
+                    || step_timeout(gate_limit, deadline, Instant::now() + delay).is_none()
+                {
+                    break GateRun::from_output(gate, gate_started.elapsed());
+                }
+                let message = format!(
+                    "Quality gate hit a transient network failure; retrying attempt {} of 3 in {}s",
+                    gate_attempt + 1,
+                    delay.as_secs()
+                );
+                eprintln!("[warning] {message}");
+                reporter.log(&format!("{message}\n{output}"))?;
+                thread::sleep(delay);
+                gate_attempt += 1;
+            }
+        };
+        let gate_duration = gate.duration;
+        let database_provisioned = ci_gate
+            .as_ref()
+            .is_some_and(|preparation| preparation.postgres.is_some());
+        // Removes the gate's Postgres now; it also goes if the gate errored.
+        let ci_gate = ci_gate.map(|mut preparation| {
+            preparation.postgres = None;
+            preparation
+        });
         print_output(&gate.stdout, &gate.stderr);
         let gate_output = combine_output(&gate.stdout, &gate.stderr);
-        let passed = gate.status.success();
+        let passed = gate.success;
         // A repository gate that the sandbox cannot run (a missing tool or
-        // service) is reported, not blocking: the agent cannot fix that.
-        let unavailable = (!passed && gate_policy.id == repository_gate::REPOSITORY_GATE_ID)
-            .then(|| repository_gate::unavailable_reason(&gate_output))
-            .flatten();
-        if gate_policy.id == repository_gate::REPOSITORY_GATE_ID {
+        // service the worker did not provide, or no time left) is reported,
+        // not blocking: the agent cannot fix that.
+        let unavailable = if gate.out_of_time {
+            Some("the run has no time left for it".to_owned())
+        } else if !passed
+            && is_repository_gate
+            && ci_gate
+                .as_ref()
+                .is_none_or(|preparation| preparation.migration_failure.is_none())
+        {
+            let installed = ci_gate
+                .as_ref()
+                .map(|preparation| preparation.installed.clone())
+                .unwrap_or_default();
+            repository_gate::unavailable_reason(
+                &gate_output,
+                &repository_gate::Provisioned {
+                    database: database_provisioned,
+                    tools: &installed,
+                },
+            )
+        } else {
+            None
+        };
+        if is_repository_gate {
             let mut skips = repository_gate::skipped_parts(&gate_output);
             if let Some(reason) = &unavailable {
                 skips.insert(0, format!("the whole gate did not run: {reason}"));
@@ -2308,7 +2472,7 @@ fn run_quality_gates(
             &effective_command,
             &gate_output,
             passed,
-            gate.status.code(),
+            gate.code,
             gate_duration,
         )?;
         reporter.log(&processed.model_summary)?;
@@ -2336,7 +2500,7 @@ fn run_quality_gates(
             },
             Some(json!({
                 "gate_id": gate_policy.id,
-                "exit_code": gate.status.code(),
+                "exit_code": gate.code,
                 "source_tree_hash": source_tree_hash,
                 "raw_output_location": processed.raw_output_location,
                 "original_characters": processed.original_characters,
@@ -2350,7 +2514,7 @@ fn run_quality_gates(
             outcome.failures.push(QualityGateFailure {
                 gate_id: gate_policy.id.clone(),
                 command: effective_command,
-                status: gate.status.to_string(),
+                status: gate.status.clone(),
                 output: processed.model_summary,
             });
         }
@@ -2358,6 +2522,53 @@ fn run_quality_gates(
 
     reporter.set_phase(RunPhase::Publishing);
     Ok(outcome)
+}
+
+/// How one quality gate ended.
+struct GateRun {
+    stdout: String,
+    stderr: String,
+    success: bool,
+    code: Option<i32>,
+    status: String,
+    duration: Duration,
+    /// The repository gate did not run: the run had no time left for it.
+    out_of_time: bool,
+}
+
+impl GateRun {
+    fn from_output(output: command::CommandOutput, duration: Duration) -> Self {
+        Self {
+            success: output.status.success(),
+            code: output.status.code(),
+            status: output.status.to_string(),
+            stdout: output.stdout,
+            stderr: output.stderr,
+            duration,
+            out_of_time: false,
+        }
+    }
+
+    /// A gate that failed before its command ran, with `output` as the reason.
+    fn failed(output: String) -> Self {
+        Self {
+            stdout: String::new(),
+            stderr: output,
+            success: false,
+            code: None,
+            status: "failed before the gate ran".to_owned(),
+            duration: Duration::ZERO,
+            out_of_time: false,
+        }
+    }
+
+    fn out_of_time() -> Self {
+        Self {
+            out_of_time: true,
+            status: "not run: the run has no time left for it".to_owned(),
+            ..Self::failed(String::new())
+        }
+    }
 }
 
 fn source_tree_hash(root: &std::path::Path) -> Result<String> {
@@ -2742,6 +2953,58 @@ pub(crate) fn short_sha(sha: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_gate_and_its_preparation_stop_at_the_run_deadline() {
+        let now = Instant::now();
+        let limit = Duration::from_secs(2_700);
+        // A 1-hour run 25 minutes in leaves 35 minutes, less the margin.
+        let deadline = now + Duration::from_secs(35 * 60);
+        assert_eq!(
+            step_timeout(limit, deadline, now),
+            Some(Duration::from_secs(35 * 60) - GATE_DEADLINE_MARGIN)
+        );
+        // A step shorter than the time left keeps its own limit.
+        assert_eq!(
+            step_timeout(GATE_TOOL_TIMEOUT, deadline, now),
+            Some(GATE_TOOL_TIMEOUT)
+        );
+        // When it no longer fits, nothing starts.
+        assert_eq!(
+            step_timeout(
+                limit,
+                now + GATE_DEADLINE_MARGIN + Duration::from_secs(5),
+                now
+            ),
+            None
+        );
+        assert_eq!(step_timeout(limit, now, now + Duration::from_secs(1)), None);
+        let reported = GateRun::out_of_time();
+        assert!(reported.out_of_time && !reported.success);
+    }
+
+    #[test]
+    fn a_failed_migration_is_reported_as_the_gate_failing() {
+        let gate = GateRun::failed("error: migration 3 failed".to_owned());
+        assert!(!gate.success && !gate.out_of_time);
+        assert!(gate.stderr.contains("migration 3 failed"));
+    }
+
+    #[test]
+    fn a_preparation_timeout_in_a_sandbox_stops_the_run() {
+        let timeout = anyhow::Error::from(command::CommandFailure::TimedOut { seconds: 900 });
+        let cancelled = anyhow::Error::from(command::CommandFailure::Cancelled);
+        let other = anyhow::anyhow!("sbx exec failed");
+        // The sandbox executor stops the sandbox on any error: nothing to
+        // carry on in.
+        assert!(preparation_error_is_fatal(false, false, &other));
+        assert!(preparation_error_is_fatal(false, false, &timeout));
+        // On the host, only a timeout or cancellation is fatal.
+        assert!(preparation_error_is_fatal(true, false, &timeout));
+        assert!(preparation_error_is_fatal(true, false, &cancelled));
+        assert!(preparation_error_is_fatal(true, true, &other));
+        assert!(!preparation_error_is_fatal(true, false, &other));
+    }
 
     #[test]
     fn codex_overrides_go_before_the_stdin_prompt() {
