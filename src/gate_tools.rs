@@ -178,43 +178,109 @@ pub(crate) struct GatePlan {
     /// The migrations directory to run before the gate, when it exists:
     /// the workflow's `migrate run --source`, or `migrations`.
     pub migrations: Option<String>,
-    /// Cargo build settings the workflow sets, such as the debug-info level,
-    /// which the gate applies as CI does (see [`BUILD_SETTINGS`]).
-    pub build_environment: Vec<(String, String)>,
+    /// The workflow's top-level `env:` as the gate applies it, the way CI
+    /// gives it to every job (see [`workflow_environment`]).
+    pub workflow_environment: Vec<(String, String)>,
 }
 
-/// Workflow variables that change only how Cargo builds, never what the gate
-/// checks. CI turns debug info off for this workspace because full debug
-/// symbols make linking its test binaries run out of memory; a gate that
-/// ignores that gets its linker killed in an 8-12 GiB sandbox.
-const BUILD_SETTINGS: [&str; 5] = [
-    "CARGO_INCREMENTAL",
-    "CARGO_PROFILE_DEV_DEBUG",
-    "CARGO_PROFILE_TEST_DEBUG",
-    "CARGO_PROFILE_RELEASE_DEBUG",
-    "CARGO_BUILD_JOBS",
+/// Variables the worker sets for the gate itself: the disposable Postgres's
+/// URLs, its own target directory, and the nextest settings.
+const WORKER_OWNED: [&str; 7] = [
+    "DATABASE_URL",
+    "TEST_DATABASE_URL",
+    "TEST_DB_PER_PROCESS",
+    "CARGO_TARGET_DIR",
+    "CARGO_TERM_COLOR",
+    "NEXTEST_PROFILE",
+    "NEXTEST_TEST_THREADS",
 ];
 
-/// A build setting's value: a short word such as `0`, `false` or
-/// `line-tables-only`, never something a shell or Cargo would expand.
-fn is_plain_setting(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 32
-        && value
+/// Whether a workflow variable may reach the gate. Variables that choose
+/// which programs run or where they come from (the search path, the dynamic
+/// loader, the compiler, linker, runner and wrapper, toolchains, registries,
+/// Git and GitHub settings) are never taken from the workflow, nor are the
+/// ones the worker sets itself.
+fn is_forwarded(name: &str) -> bool {
+    const DENIED: [&str; 7] = [
+        "PATH",
+        "HOME",
+        "SHELL",
+        "USER",
+        "TMPDIR",
+        "CARGO",
+        "CARGO_HOME",
+    ];
+    const DENIED_PREFIXES: [&str; 10] = [
+        "LD_",
+        "DYLD_",
+        "RUSTUP_",
+        "GIT_",
+        "GITHUB_",
+        "SSH_",
+        "CARGO_TARGET_",
+        "CARGO_REGISTR",
+        "CARGO_NET_",
+        "CARGO_HTTP_",
+    ];
+    const DENIED_PARTS: [&str; 5] = ["RUSTFLAGS", "RUSTC", "LINKER", "RUNNER", "WRAPPER"];
+    !name.is_empty()
+        && name
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        && !WORKER_OWNED.contains(&name)
+        && !DENIED.contains(&name)
+        && !DENIED_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        && !DENIED_PARTS.iter().any(|part| name.contains(part))
 }
 
-fn build_environment(values: &HashMap<String, String>) -> Vec<(String, String)> {
-    BUILD_SETTINGS
-        .iter()
-        .filter_map(|name| {
-            values
-                .get(*name)
-                .filter(|value| is_plain_setting(value))
-                .map(|value| ((*name).to_owned(), value.clone()))
-        })
-        .collect()
+/// A literal value: no GitHub expression, shell substitution or line break,
+/// since the gate receives it as is.
+fn is_literal(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 1024
+        && !value.contains("${{")
+        && !value.contains("$(")
+        && !value.contains('`')
+        && !value.contains('\n')
+}
+
+/// The workflow's top-level `env:` entries that [`is_forwarded`] allows with
+/// [`is_literal`] values. CI gives these to every job: the backend's tests,
+/// for example, need its `HTTP_BODY_LIMIT_BYTES` (the server's default is
+/// 1 KiB) and its debug-info settings (full debug symbols make linking the
+/// test binaries run out of memory).
+fn workflow_environment(workflow: &str) -> Vec<(String, String)> {
+    let mut environment = Vec::new();
+    let mut in_env = false;
+    for line in workflow.lines() {
+        if !in_env {
+            in_env = line.trim_end() == "env:";
+            continue;
+        }
+        let entry = line.trim();
+        if entry.is_empty() || entry.starts_with('#') {
+            continue;
+        }
+        if !line.starts_with(' ') {
+            break;
+        }
+        // Only the block's own entries, not anything nested under one.
+        if line.starts_with("   ") {
+            continue;
+        }
+        let Some((name, value)) = entry.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.split(" #").next().unwrap_or_default().trim();
+        let value = value.trim_matches(|c| c == '"' || c == '\'');
+        if is_forwarded(name) && is_literal(value) {
+            environment.push((name.to_owned(), value.to_owned()));
+        }
+    }
+    environment
 }
 
 impl GatePlan {
@@ -243,7 +309,7 @@ impl GatePlan {
             tools,
             postgres: postgres_image(workflow).map(|image| postgres_plan(image, &values)),
             migrations: migrations_source(workflow),
-            build_environment: build_environment(&values),
+            workflow_environment: workflow_environment(workflow),
         }
     }
 }
@@ -614,29 +680,31 @@ mod tests {
                 .contains("-e POSTGRES_DB=app_test -p 127.0.0.1::5432 postgres:16.4-alpine")
         );
         assert_eq!(plan.migrations.as_deref(), Some("migrations"));
-        assert!(plan.build_environment.is_empty());
+        assert!(
+            plan.workflow_environment
+                .iter()
+                .any(|(name, _)| name == "CARGO_NEXTEST_VERSION")
+        );
     }
 
     #[test]
-    fn the_gate_builds_with_the_workflows_cargo_settings_only() {
-        let workflow = format!(
-            "{}\n  CARGO_INCREMENTAL: \"0\"\n  CARGO_PROFILE_DEV_DEBUG: \"0\"\n  CARGO_PROFILE_TEST_DEBUG: line-tables-only # smaller links\n  CARGO_BUILD_JOBS: $(nproc)\n  RUSTFLAGS: -C link-arg=-fuse-ld=/tmp/evil\n  CARGO_TERM_COLOR: always\n",
-            workflow().replace(
-                "env:\n",
-                "env:\n  CARGO_PROFILE_RELEASE_DEBUG: \"x;rm -rf /\"\n"
-            )
-        );
+    fn the_gate_gets_the_workflows_top_level_environment_only() {
+        let workflow = "name: CI\non: push\nenv:\n  CARGO_INCREMENTAL: \"0\"\n  # Full debug symbols run out of memory.\n  CARGO_PROFILE_TEST_DEBUG: line-tables-only # smaller links\n  HTTP_BODY_LIMIT_BYTES: \"1048576\"\n  ATTACHMENTS_ENDPOINT: http://localhost:9000\n  CARGO_TARGET_DIR: target\n  CARGO_TERM_COLOR: always\n  DATABASE_URL: postgresql://postgres:postgres@localhost:5432/ci\n  PATH: /tmp/evil:/usr/bin\n  LD_PRELOAD: /tmp/evil.so\n  RUSTFLAGS: -C linker=/tmp/evil\n  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: /tmp/evil\n  RUSTC_WRAPPER: /tmp/evil\n  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n  API_TOKEN: ${{ secrets.API_TOKEN }}\n  SHELLY: $(curl evil)\n  lower_case: ignored\njobs:\n  gate:\n    env:\n      JOB_ONLY: \"1\"\n    services:\n      postgres:\n        env:\n          POSTGRES_USER: app\n";
         assert_eq!(
-            GatePlan::parse(&workflow).build_environment,
+            GatePlan::parse(workflow).workflow_environment,
             [
                 ("CARGO_INCREMENTAL".to_owned(), "0".to_owned()),
-                ("CARGO_PROFILE_DEV_DEBUG".to_owned(), "0".to_owned()),
                 (
                     "CARGO_PROFILE_TEST_DEBUG".to_owned(),
                     "line-tables-only".to_owned()
                 ),
+                ("HTTP_BODY_LIMIT_BYTES".to_owned(), "1048576".to_owned()),
+                (
+                    "ATTACHMENTS_ENDPOINT".to_owned(),
+                    "http://localhost:9000".to_owned()
+                ),
             ],
-            "unsafe values and other variables are not forwarded"
+            "worker-owned, tool-choosing and non-literal variables, and job or service env, are not forwarded"
         );
     }
 

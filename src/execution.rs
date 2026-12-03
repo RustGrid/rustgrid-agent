@@ -680,12 +680,14 @@ pub(crate) fn prepare_ci_gate<'a>(
     let plan = base_commit
         .and(base_workflow)
         .map(|workflow| GatePlan::read(&repo.root, workflow));
-    // Build the way CI builds (debug info, incremental) whatever else gets
-    // prepared: without CI's settings the gate's links can run out of memory.
+    // The gate gets the workflow's top-level environment as CI's jobs do,
+    // whatever else gets prepared: its build settings keep links within
+    // memory, and the tests rely on its configuration (body limits, rate
+    // limits). The worker's own Postgres URLs are added after it.
     if let Some(plan) = &plan {
         preparation
             .environment
-            .extend(plan.build_environment.iter().cloned());
+            .extend(plan.workflow_environment.iter().cloned());
     }
     if plan.is_none() {
         unprepared(

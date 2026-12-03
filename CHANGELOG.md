@@ -95,11 +95,14 @@ Semantic Versioning.
 
 ### Fixed
 
-- The backend gate builds the way CI does. It applies the workflow's Cargo
-  build settings (`CARGO_INCREMENTAL` and the `CARGO_PROFILE_*_DEBUG` and
-  `CARGO_BUILD_JOBS` variables), so it no longer builds with full debug
-  symbols and gets its linker killed for running out of memory
-  (`ld terminated with signal 9`) in a 12 GiB sandbox. (AGENT-41)
+- The backend gate runs with CI's environment. It applies the workflow's
+  top-level `env:`: its Cargo build settings, so it no longer builds with full
+  debug symbols and gets its linker killed for running out of memory
+  (`ld terminated with signal 9`), and the configuration the tests rely on,
+  such as `HTTP_BODY_LIMIT_BYTES`, without which tests sending more than
+  1 KiB failed with 413. Variables the worker sets itself, ones that choose
+  which programs run, and non-literal values are never taken from the
+  workflow. (AGENT-41)
 - A failed or cancelled run no longer leaves its ticket in a stage status such
   as **Gates running**: the ticket returns to the status it had when the run
   started, or `in_progress`. (AGENT-30)

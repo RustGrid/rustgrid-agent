@@ -371,12 +371,19 @@ sandbox the way the repository's CI does before each run of the gate:
   of the gate, also when the gate errors or the run is cancelled;
 - it sets CI's `NEXTEST_TEST_THREADS=4`, `NEXTEST_PROFILE=ci` and
   `TEST_DB_MAX_CONNECTIONS=20`.
-- it builds with the Cargo settings the workflow sets: `CARGO_INCREMENTAL`,
-  `CARGO_PROFILE_DEV_DEBUG`, `CARGO_PROFILE_TEST_DEBUG`,
-  `CARGO_PROFILE_RELEASE_DEBUG` and `CARGO_BUILD_JOBS`, when their values are
-  plain words such as `0` or `line-tables-only`. CI turns debug info off
-  because full debug symbols make linking the test binaries run out of
-  memory, and so does the gate. No other workflow variable is forwarded.
+- it gets the workflow's top-level `env:`, as CI's jobs do: its Cargo
+  build settings (CI turns debug info off because full debug symbols make
+  linking the test binaries run out of memory) and the configuration the
+  tests rely on, such as `HTTP_BODY_LIMIT_BYTES` (the server's default is
+  1 KiB). Job-level and service `env:` blocks are not read. The worker never
+  takes from the workflow the variables it sets itself (`DATABASE_URL`,
+  `TEST_DATABASE_URL`, `TEST_DB_PER_PROCESS`, `CARGO_TARGET_DIR`,
+  `CARGO_TERM_COLOR`, the nextest settings), nor any that choose which
+  programs run (`PATH`, `HOME`, `LD_*`, `DYLD_*`, `RUSTUP_*`, `GIT_*`,
+  `GITHUB_*`, `CARGO_HOME`, `CARGO_TARGET_*`, registry and network settings,
+  or any name containing `RUSTFLAGS`, `RUSTC`, `LINKER`, `RUNNER` or
+  `WRAPPER`), nor values with a `${{ }}` expression, `$(…)`, a backtick or a
+  line break.
 
 The versions always come from the repository's base branch, never from the
 worker. Tools are cached per version and checksum: in the sandbox's home
