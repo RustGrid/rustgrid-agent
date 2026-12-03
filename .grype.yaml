@@ -15,94 +15,131 @@ ignore:
       type: npm
       location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
 
-  # tar advisories published after AGENT-25 against every tar 7.x release and
-  # fixed only in tar 8 (8.0.0, or 8.0.2 for GHSA-7c32-79xj-j3jp). 7.5.24 is
-  # the last 7.x release, so there is no patched version npm can take: tar 8
-  # drops the Node streams npm's extraction depends on (AGENT-25). These are
-  # accepted for npm's bundled copy only (it unpacks registry tarballs during
-  # tool installs), not analysed as unreachable one by one. Remove them once
+  # tar advisories against every tar 7.x release, fixed only in tar 8 (8.0.0, or
+  # 8.0.2 for GHSA-7c32-79xj-j3jp). npm cannot take tar 8: npm 12.2.3 with tar
+  # 8.1.0 fails to install any package (checked 2026-12-03, AGENT-38), and
+  # 7.5.24 is the last 7.x release. npm extracts registry tarballs only through
+  # pacote's async tar.x stream (strip 1), whose filter keeps file entries and
+  # drops every *Link entry (pacote 22, lib/fetcher.js). Checked with crafted
+  # tarballs against real npm 12.2.3 + tar 7.5.24. Remove every entry below once
   # npm ships with tar 8 or tar 7.x is patched.
-  - vulnerability: GHSA-mpg7-vg3p-wc3m
-    package:
-      name: tar
-      type: npm
-      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  #
+  # Unreachable from npm 12:
+  # GHSA-jmj2-9c5q-vw73: a symlink named 'x/.' gets past the linkpath containment check.
+  # pacote's tar.x filter drops every *Link entry (and anything not a file) before Unpack, so npm 12 never creates the link.
   - vulnerability: GHSA-jmj2-9c5q-vw73
     package:
       name: tar
       type: npm
       location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  # GHSA-4pf9-5fpx-xmr6: a symlink chain (x/y -> ..) lets a symlink target escape the extraction root.
+  # pacote's tar.x filter drops every *Link entry (and anything not a file) before Unpack, so npm 12 never creates the link.
   - vulnerability: GHSA-4pf9-5fpx-xmr6
     package:
       name: tar
       type: npm
       location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  # GHSA-gvrf-jx37-rjv5: '..' after an in-archive symlink is checked only lexically.
+  # pacote's tar.x filter drops every *Link entry (and anything not a file) before Unpack, so npm 12 never creates the link.
   - vulnerability: GHSA-gvrf-jx37-rjv5
     package:
       name: tar
       type: npm
       location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  # GHSA-hqgx-p3r3-2cfg: a backslash in a symlink linkpath escapes on non-Windows hosts.
+  # pacote's tar.x filter drops every *Link entry (and anything not a file) before Unpack, so npm 12 never creates the link.
   - vulnerability: GHSA-hqgx-p3r3-2cfg
     package:
       name: tar
       type: npm
       location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  # GHSA-3wwj-8j6r-q339: chained symlinks (sub/up -> .., esc -> sub/up/..) escape the extraction root.
+  # pacote's tar.x filter drops every *Link entry (and anything not a file) before Unpack, so npm 12 never creates the link.
   - vulnerability: GHSA-3wwj-8j6r-q339
     package:
       name: tar
       type: npm
       location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  # GHSA-6wwr-g865-f46r: a nested symlink target escapes the extraction root.
+  # pacote's tar.x filter drops every *Link entry (and anything not a file) before Unpack, so npm 12 never creates the link.
   - vulnerability: GHSA-6wwr-g865-f46r
     package:
       name: tar
       type: npm
       location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  # GHSA-mhqm-9wj8-w7r4: a nested symlink plus '..' passes the lexical linkpath check.
+  # pacote's tar.x filter drops every *Link entry (and anything not a file) before Unpack, so npm 12 never creates the link.
   - vulnerability: GHSA-mhqm-9wj8-w7r4
     package:
       name: tar
       type: npm
       location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
-  - vulnerability: GHSA-rgjp-p5j7-w36x
-    package:
-      name: tar
-      type: npm
-      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  # GHSA-72fp-85cc-g945: zstd magic bytes crash Node runtimes without native zstd (< 22.15 / < 23.8).
+  # The image runs Node 24.22.3 (NODE_RUNTIME_IMAGE), which has zlib.ZstdDecompress, so the input
+  # is rejected catchably. Holds only while the runtime image's Node has native zstd.
   - vulnerability: GHSA-72fp-85cc-g945
     package:
       name: tar
       type: npm
       location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
-  - vulnerability: GHSA-7c32-79xj-j3jp
+  # GHSA-ffhw-4r4q-5cwv: a global PAX linkpath is injected into tar.Parser / tar.list entries. npm 12
+  # only parses or lists archives in pack/publish/stage/diff, never run here, and never reads
+  # entry.linkpath; tar.x is not affected. The denial of service reachable through it is accepted below.
+  - vulnerability: GHSA-ffhw-4r4q-5cwv
     package:
       name: tar
       type: npm
       location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
-  - vulnerability: GHSA-wpwg-r92p-fjjh
-    package:
-      name: tar
-      type: npm
-      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
-  - vulnerability: GHSA-qv2w-fc3h-pm27
-    package:
-      name: tar
-      type: npm
-      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
-  - vulnerability: GHSA-9hmx-4f52-v64x
-    package:
-      name: tar
-      type: npm
-      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+
+  # Reachable, accepted risk (approved 2026-12-03, AGENT-38): none of these writes
+  # outside the extraction folder. Each needs a malicious or compromised package
+  # in a dependency tree, and the worst outcome is a failed `npm ci` or image
+  # build (denial of service) or a forged file inside that package's own folder,
+  # which its author controls anyway.
+  # GHSA-98v3-7xjr-fg83: asynchronous extraction never finishes when a file's PAX/GNU linkpath names its own ancestor (hang).
   - vulnerability: GHSA-98v3-7xjr-fg83
     package:
       name: tar
       type: npm
       location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  # GHSA-xm6h-2993-3ch9: a very deep PAX linkpath on a file exhausts memory in path reservation (fatal out of memory).
   - vulnerability: GHSA-xm6h-2993-3ch9
     package:
       name: tar
       type: npm
       location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
-  - vulnerability: GHSA-ffhw-4r4q-5cwv
+  # GHSA-7c32-79xj-j3jp: path reservation blows up memory and CPU on deep or long paths (fixed only in 8.0.2).
+  - vulnerability: GHSA-7c32-79xj-j3jp
+    package:
+      name: tar
+      type: npm
+      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  # GHSA-wpwg-r92p-fjjh: a NUL left in a ustar or GNU long name throws an uncaught TypeError (npm exits 1).
+  - vulnerability: GHSA-wpwg-r92p-fjjh
+    package:
+      name: tar
+      type: npm
+      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  # GHSA-mpg7-vg3p-wc3m: a newline in a PAX value forges records; the forged path stays inside the package's own folder.
+  - vulnerability: GHSA-mpg7-vg3p-wc3m
+    package:
+      name: tar
+      type: npm
+      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  # GHSA-rgjp-p5j7-w36x: PAX records split on newlines can be dropped or forged; same bound as GHSA-mpg7-vg3p-wc3m.
+  - vulnerability: GHSA-rgjp-p5j7-w36x
+    package:
+      name: tar
+      type: npm
+      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  # GHSA-qv2w-fc3h-pm27: a PAX size applied to meta entries frames the archive differently from other tar readers.
+  - vulnerability: GHSA-qv2w-fc3h-pm27
+    package:
+      name: tar
+      type: npm
+      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  # GHSA-9hmx-4f52-v64x: decompressed data is buffered without backpressure (likely memory exhaustion; unconfirmed).
+  - vulnerability: GHSA-9hmx-4f52-v64x
     package:
       name: tar
       type: npm
