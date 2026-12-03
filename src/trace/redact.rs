@@ -13,7 +13,7 @@ pub const REDACTED: &str = "[REDACTED]";
 
 static PREFIXED_SECRET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:rge_|rgk_|sk-|gh[pousr]_|github_pat_|do[por]_v1_|[sr]k_(?:live|test)_|whsec_|xox[abpr]-)[a-z0-9._~+/-]{12,}={0,2}",
+        r"(?i)\b(?:rge_|rgk_|rgmg_|sk-|gh[pousr]_|github_pat_|do[por]_v1_|[sr]k_(?:live|test)_|whsec_|xox[abpr]-)[a-z0-9_.~+/-]{12,}={0,2}",
     )
     .expect("prefixed secret regex must compile")
 });

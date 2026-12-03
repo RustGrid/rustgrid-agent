@@ -39,6 +39,14 @@ Semantic Versioning.
 
 ### Changed
 
+- When the agent process exits unsuccessfully, the run's failure step and the
+  worker log record its exit code or signal and the last 50 lines of its
+  stderr, secrets redacted. The failure is classified by its cause (out of
+  credits, rate limited, killed by the sandbox, timeout) instead of as an
+  unclassified worker failure. An agent that had already reported complete
+  delivery and validation evidence before exiting non-zero no longer fails the
+  run: a warning step records "exited with code N after completing" and
+  the quality gates decide whether the change is published. (AGENT-34)
 - Publication survives GitHub hiccups. Git push and fetch against `origin` and
   pull-request lookup and creation classify GitHub errors as transient (5xx,
   429, rate-limited 403, connection resets, timeouts, DNS failures, and Git

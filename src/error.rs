@@ -1,6 +1,7 @@
 use std::{error::Error, fmt, path::Path};
 
 use crate::{
+    agent_exit::{AgentExitCause, AgentProcessExit},
     command::CommandFailure,
     git::RemoteBranchMoved,
     run_error::RunFailure,
@@ -172,9 +173,17 @@ pub struct ExecutionFailure {
     context: String,
     source: Option<DiagnosticSource>,
     failure_kind: FailureKind,
-    /// Fields added to `metadata`, such as a merge conflict's `conflicted_files`.
     /// Boxed to keep `ExecutionFailure` small.
-    extra_metadata: Option<Box<serde_json::Map<String, serde_json::Value>>>,
+    extra: Option<Box<FailureExtras>>,
+}
+
+#[derive(Default)]
+struct FailureExtras {
+    /// Fields added to `metadata`, such as a merge conflict's `conflicted_files`.
+    metadata: serde_json::Map<String, serde_json::Value>,
+    /// Structured details for the run's failure step, such as how the agent
+    /// process exited.
+    details: Option<serde_json::Value>,
 }
 
 /// Why a run failed, as reported to RustGrid in the terminal run update's
@@ -252,7 +261,7 @@ impl ExecutionFailure {
             context: redact_diagnostic(context.into()),
             source: None,
             failure_kind: FailureKind::Other,
-            extra_metadata: None,
+            extra: None,
         }
     }
 
@@ -268,7 +277,7 @@ impl ExecutionFailure {
                 message: redact_diagnostic(source.into()),
             }),
             failure_kind: FailureKind::Other,
-            extra_metadata: None,
+            extra: None,
         }
     }
 
@@ -286,9 +295,10 @@ impl ExecutionFailure {
     /// `conflicted_files` for a merge conflict.
     pub fn metadata(&self) -> serde_json::Value {
         let mut metadata = self.failure_kind.metadata();
-        if let (Some(extra), Some(fields)) = (&self.extra_metadata, metadata.as_object_mut()) {
+        if let (Some(extra), Some(fields)) = (&self.extra, metadata.as_object_mut()) {
             fields.extend(
                 extra
+                    .metadata
                     .iter()
                     .map(|(key, value)| (key.clone(), value.clone())),
             );
@@ -440,6 +450,11 @@ impl ExecutionFailure {
     /// Structured details for the run's failure step, such as exact byte
     /// counts that the readable message rounds.
     pub fn diagnostic_details(&self) -> Option<serde_json::Value> {
+        if let Some(details) = self.extra.as_ref().and_then(|extra| extra.details.as_ref()) {
+            let mut details = details.clone();
+            details["error_code"] = serde_json::json!(self.telemetry_code().as_str());
+            return Some(details);
+        }
         match self.kind {
             ExecutionFailureKind::ResourceLimit(ResourceLimitError::Workspace {
                 limit_bytes,
@@ -463,9 +478,54 @@ impl ExecutionFailure {
         Self::from_anyhow(error)
     }
 
+    /// An agent process exited unsuccessfully without completing its work.
+    /// The kind follows the recognized cause; the details carry the exit code
+    /// or signal and the redacted stderr tail.
+    pub fn agent_process_exit(exit: &AgentProcessExit, context: impl Into<String>) -> Self {
+        let kind = match exit.cause {
+            AgentExitCause::OutOfCredits => {
+                ExecutionFailureKind::Provider(ProviderError::BudgetExhausted)
+            }
+            AgentExitCause::RateLimited => {
+                ExecutionFailureKind::Infrastructure(InfrastructureError {
+                    component: "model_provider".into(),
+                    retryable: true,
+                })
+            }
+            AgentExitCause::KilledBySandbox => {
+                ExecutionFailureKind::Infrastructure(InfrastructureError {
+                    component: "sandbox".into(),
+                    retryable: false,
+                })
+            }
+            AgentExitCause::Timeout => ExecutionFailureKind::TimedOut { seconds: None },
+            AgentExitCause::Unrecognized => {
+                ExecutionFailureKind::Infrastructure(InfrastructureError {
+                    component: "agent".into(),
+                    retryable: false,
+                })
+            }
+        };
+        let failure_kind = match exit.cause {
+            AgentExitCause::OutOfCredits => FailureKind::HumanIntervention,
+            _ => FailureKind::Other,
+        };
+        Self {
+            extra: Some(Box::new(FailureExtras {
+                details: Some(exit.details()),
+                ..FailureExtras::default()
+            })),
+            ..Self::with_safe_source(kind, context, exit.cause.description())
+                .with_failure_kind(failure_kind)
+        }
+    }
+
     pub fn from_anyhow(error: anyhow::Error) -> Self {
         if let Some(limit) = error.downcast_ref::<WorkspaceLimitExceeded>() {
             return Self::workspace_limit(*limit, None);
+        }
+        if let Some(exit) = error.downcast_ref::<AgentProcessExit>() {
+            return Self::agent_process_exit(exit, format!("{error:#}"));
         }
         if crate::api::is_lease_lost(&error) {
             return Self::with_safe_source(
@@ -531,10 +591,13 @@ impl ExecutionFailure {
                 .find_map(|cause| cause.downcast_ref::<RunFailure>())
                 .map_or_else(|| error.to_string(), ToString::to_string);
             return Self {
-                extra_metadata: Some(Box::new(serde_json::Map::from_iter([(
-                    "conflicted_files".to_owned(),
-                    serde_json::json!(conflicted_files),
-                )]))),
+                extra: Some(Box::new(FailureExtras {
+                    metadata: serde_json::Map::from_iter([(
+                        "conflicted_files".to_owned(),
+                        serde_json::json!(conflicted_files),
+                    )]),
+                    details: None,
+                })),
                 ..Self::new(
                     ExecutionFailureKind::Repository(RepositoryError::Conflict {
                         path: conflicted_files.first().cloned(),
@@ -1104,6 +1167,75 @@ mod tests {
         assert_eq!(details["max_workspace_bytes"], 5_368_709_120u64);
         assert_eq!(details["workspace_bytes"], 5_368_709_121u64);
         assert_eq!(details["error_code"], "resource_limit_exceeded");
+    }
+
+    #[test]
+    fn agent_process_exits_carry_their_exit_and_stderr_and_are_classified() {
+        let path = Path::new("/etc/rustgrid-agent/agent.json");
+        let exit = AgentProcessExit::from_parts(
+            "Claude Code",
+            Some(1),
+            None,
+            "starting\nAPI Error: 400 Your credit balance is too low",
+            None,
+        );
+        let failure = ExecutionFailure::from_anyhow_with_config(anyhow::Error::new(exit), path);
+        assert_eq!(
+            failure.kind(),
+            &ExecutionFailureKind::Provider(ProviderError::BudgetExhausted)
+        );
+        assert_eq!(failure.terminal_outcome(), TerminalOutcome::Blocked);
+        assert_eq!(failure.failure_kind(), FailureKind::HumanIntervention);
+        let details = failure.diagnostic_details().unwrap();
+        assert_eq!(details["exit_code"], 1);
+        assert_eq!(details["cause"], "out_of_credits");
+        assert_eq!(details["error_code"], "provider_budget_exhausted");
+        assert!(
+            details["stderr_tail"]
+                .as_str()
+                .unwrap()
+                .contains("credit balance is too low")
+        );
+        let message = format!("{:#}", anyhow::Error::new(failure));
+        assert_eq!(
+            message,
+            "Claude Code exited unsuccessfully (exit code 1): the model provider account is out of credits"
+        );
+
+        let rate_limited = ExecutionFailure::from_anyhow(anyhow::Error::new(
+            AgentProcessExit::from_parts("Codex", Some(1), None, "", Some("429 Too Many Requests")),
+        ));
+        assert!(rate_limited.retryable());
+        assert_eq!(rate_limited.terminal_outcome(), TerminalOutcome::Failed);
+
+        let killed = ExecutionFailure::from_anyhow(anyhow::Error::new(
+            AgentProcessExit::from_parts("Codex", None, Some(9), "", None),
+        ));
+        assert_eq!(killed.terminal_outcome(), TerminalOutcome::Blocked);
+        assert_eq!(killed.diagnostic_details().unwrap()["signal"], 9);
+
+        let timed_out = ExecutionFailure::from_anyhow(anyhow::Error::new(
+            AgentProcessExit::from_parts("Codex", Some(124), None, "", None),
+        ));
+        assert_eq!(timed_out.terminal_outcome(), TerminalOutcome::TimedOut);
+
+        let unrecognized = ExecutionFailure::from_anyhow(
+            anyhow::Error::new(AgentProcessExit::from_parts(
+                "Claude Code",
+                Some(1),
+                None,
+                "boom",
+                None,
+            ))
+            .context("agent session failed"),
+        );
+        assert_eq!(unrecognized.terminal_outcome(), TerminalOutcome::Blocked);
+        let message = format!("{:#}", anyhow::Error::new(unrecognized));
+        assert!(!message.contains("unclassified"), "{message}");
+        assert!(
+            message.contains("the agent process failed without a recognizable cause"),
+            "{message}"
+        );
     }
 
     #[test]
