@@ -73,6 +73,11 @@ Semantic Versioning.
 - A failed or cancelled run no longer leaves its ticket in a stage status such
   as **Gates running**: the ticket returns to the status it had when the run
   started, or `in_progress`. (AGENT-30)
+- A run whose failure report RustGrid refuses no longer stays `running`. Run
+  error messages and output summaries are capped at RustGrid's 5,000-byte
+  limit, keeping the start and end of the output with an omission marker
+  between them, and a terminal update RustGrid still rejects as invalid (400,
+  413 or 422) is sent once more with a short fixed message. (AGENT-35)
 
 ## 1.17.0 - 2026-12-02
 

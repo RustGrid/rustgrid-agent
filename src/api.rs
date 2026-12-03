@@ -1088,16 +1088,39 @@ impl RustGridClient {
         message: Option<&str>,
         metadata: Option<Value>,
     ) -> Result<AgentRun> {
-        let body = run_update_body(status, message, metadata);
-        let status = status.as_str();
+        let path = format!("{RUNS}/{run_id}");
+        let if_match = format!("\"agent-runs:{run_id}:{row_version}\"");
+        let key = format!("run-status-{run_id}-{}-{row_version}", status.as_str());
+        let body = run_update_body(status, message, metadata.clone());
+        let error = match self.send_json(
+            Method::PATCH,
+            &path,
+            Some(body),
+            Some(&key),
+            &[],
+            Some(&if_match),
+        ) {
+            Ok(run) => return Ok(run),
+            Err(error) => error,
+        };
+        // A run must never stay running because RustGrid refused its report.
+        let fallback = short_run_message(status);
+        if message.is_none_or(|message| message == fallback) || !is_rejected_run_update(&error) {
+            return Err(error);
+        }
+        eprintln!(
+            "[warning] RustGrid rejected the {} report for run {run_id}; retrying with a short message: {error:#}",
+            status.as_str()
+        );
         self.send_json(
             Method::PATCH,
-            &format!("{RUNS}/{run_id}"),
-            Some(body),
-            Some(&format!("run-status-{run_id}-{status}-{row_version}")),
+            &path,
+            Some(run_update_body(status, Some(fallback), metadata)),
+            Some(&format!("{key}-short")),
             &[],
-            Some(&format!("\"agent-runs:{run_id}:{row_version}\"")),
+            Some(&if_match),
         )
+        .with_context(|| format!("RustGrid also rejected the short report after: {error:#}"))
     }
 
     pub fn report_token_consumption(
@@ -1734,6 +1757,65 @@ fn query_escape(value: &str) -> String {
     escaped
 }
 
+/// RustGrid rejects a run's `error_message` or `output_summary` longer than this
+/// many bytes.
+pub const RUN_UPDATE_MESSAGE_MAX_BYTES: usize = 5_000;
+
+/// Caps a run message at [`RUN_UPDATE_MESSAGE_MAX_BYTES`] on a character
+/// boundary, keeping its start (what failed) and its end (the final errors).
+fn bound_run_message(message: &str) -> String {
+    let max = RUN_UPDATE_MESSAGE_MAX_BYTES;
+    if message.len() <= max {
+        return message.to_owned();
+    }
+    let marker = |omitted: usize| {
+        format!("\n… {omitted} bytes omitted; full output in the run's audit log …\n")
+    };
+    // The real omitted count has no more digits than the whole length.
+    let budget = max.saturating_sub(marker(message.len()).len());
+    let mut head = budget / 2;
+    while !message.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = message.len() - (budget - budget / 2);
+    while !message.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!(
+        "{}{}{}",
+        &message[..head],
+        marker(tail - head),
+        &message[tail..]
+    )
+}
+
+/// The fixed report sent when RustGrid rejects a run's full message.
+fn short_run_message(status: AgentRunStatus) -> &'static str {
+    match status {
+        AgentRunStatus::Failed => {
+            "Run failed; the full error is in the worker log and the run's audit log."
+        }
+        AgentRunStatus::Cancelled => {
+            "Run cancelled; the full reason is in the worker log and the run's audit log."
+        }
+        AgentRunStatus::Succeeded => {
+            "Run succeeded; the full summary is in the worker log and the run's audit log."
+        }
+    }
+}
+
+/// RustGrid refused the update's content, so sending it again cannot succeed.
+fn is_rejected_run_update(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<HttpFailure>().is_some_and(|failure| {
+        matches!(
+            failure.status,
+            StatusCode::BAD_REQUEST
+                | StatusCode::PAYLOAD_TOO_LARGE
+                | StatusCode::UNPROCESSABLE_ENTITY
+        )
+    })
+}
+
 /// `metadata` goes into the run's free-form metadata object, which older RustGrid
 /// backends accept unchanged.
 fn run_update_body(
@@ -1742,7 +1824,7 @@ fn run_update_body(
     metadata: Option<Value>,
 ) -> Value {
     let status = status.as_str();
-    let message = message.map(|value| truncate(value, 20_000));
+    let message = message.map(bound_run_message);
     let mut body = json!({"status": status});
     if status == "failed" {
         body["error_message"] = json!(message.as_deref());
@@ -2025,6 +2107,141 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(events.next_sequence, 7);
+    }
+
+    #[test]
+    fn long_run_messages_keep_their_start_and_end_within_the_limit() {
+        let mut message = String::from("first line: gate `cargo xtask ci-gate` failed\n");
+        let mut line = 0;
+        while message.len() < 200_000 {
+            message.push_str(&format!("ligne {line}: erreur — résultat inattendu ✗\n"));
+            line += 1;
+        }
+        message.push_str("last line: error: could not compile `rustgrid` ✗");
+
+        let bounded = bound_run_message(&message);
+        assert!(
+            bounded.len() <= RUN_UPDATE_MESSAGE_MAX_BYTES,
+            "{}",
+            bounded.len()
+        );
+        assert!(bounded.starts_with("first line: gate `cargo xtask ci-gate` failed\n"));
+        assert!(bounded.ends_with("last line: error: could not compile `rustgrid` ✗"));
+        assert!(bounded.contains(" bytes omitted; full output in the run's audit log …\n"));
+
+        let body = run_update_body(AgentRunStatus::Failed, Some(&message), None);
+        assert_eq!(body["error_message"], bounded.as_str());
+        let body = run_update_body(AgentRunStatus::Succeeded, Some(&message), None);
+        assert_eq!(body["output_summary"], bounded.as_str());
+    }
+
+    #[test]
+    fn run_messages_under_the_limit_are_sent_unchanged() {
+        let message = "é".repeat(RUN_UPDATE_MESSAGE_MAX_BYTES / 2);
+        assert_eq!(bound_run_message(&message), message);
+        let body = run_update_body(AgentRunStatus::Failed, Some(&message), None);
+        assert_eq!(body["error_message"], message.as_str());
+    }
+
+    #[test]
+    fn a_rejected_failure_report_is_retried_with_a_short_message() {
+        let rejected = r#"{"code":"bad_request","error":"validation failed: __all__: error_message_too_long"}"#;
+        let accepted = r#"{"id":"run-1","ticket_id":"t-1","row_version":8}"#;
+        let (client, requests) = run_server(vec![
+            ("400 Bad Request", rejected.into()),
+            ("200 OK", accepted.into()),
+        ]);
+
+        let run = client
+            .update_run(
+                "run-1",
+                7,
+                AgentRunStatus::Failed,
+                Some("validation is still failing"),
+                Some(json!({"failure_kind": "validation"})),
+            )
+            .unwrap();
+        assert_eq!(run.row_version, 8);
+
+        let first = requests.recv().unwrap();
+        assert!(first.starts_with("PATCH /agent-runs/run-1 "), "{first}");
+        assert!(first.contains("validation is still failing"), "{first}");
+        let retry = requests.recv().unwrap();
+        assert!(retry.starts_with("PATCH /agent-runs/run-1 "), "{retry}");
+        assert!(
+            retry.contains("if-match: \"agent-runs:run-1:7\""),
+            "{retry}"
+        );
+        assert!(
+            retry.contains("idempotency-key: run-status-run-1-failed-7-short"),
+            "{retry}"
+        );
+        let body: Value = serde_json::from_str(&retry[retry.find('{').unwrap()..]).unwrap();
+        assert_eq!(body["status"], "failed");
+        assert_eq!(
+            body["error_message"],
+            "Run failed; the full error is in the worker log and the run's audit log."
+        );
+        assert_eq!(body["metadata"]["failure_kind"], "validation");
+    }
+
+    #[test]
+    fn a_run_update_that_is_not_a_validation_error_is_not_retried_with_a_short_message() {
+        let (client, requests) = run_server(vec![(
+            "409 Conflict",
+            r#"{"code":"conflict","error":"row version mismatch"}"#.into(),
+        )]);
+        let error = client
+            .update_run("run-1", 7, AgentRunStatus::Failed, Some("failed"), None)
+            .unwrap_err();
+        assert!(is_conflict(&error), "{error:#}");
+        requests.recv().unwrap();
+        assert!(requests.try_recv().is_err());
+    }
+
+    /// Answers each request with the next response and sends each request's
+    /// line, lowercase headers and body.
+    fn run_server(
+        responses: Vec<(&'static str, String)>,
+    ) -> (RustGridClient, std::sync::mpsc::Receiver<String>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for (status, body) in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    let lower = header.to_ascii_lowercase();
+                    if let Some(value) = lower.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    request.push_str(&lower);
+                }
+                let mut payload = vec![0; length];
+                reader.read_exact(&mut payload).unwrap();
+                request.push_str(&String::from_utf8(payload).unwrap());
+                let _ = sender.send(request);
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (RustGridClient::for_tests(&url), receiver)
     }
 
     #[test]
