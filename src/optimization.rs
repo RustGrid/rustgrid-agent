@@ -166,7 +166,8 @@ fn normalize_output(output: &str) -> String {
         .join("\n")
 }
 
-fn strip_ansi(value: &str) -> String {
+/// Removes ANSI escape sequences (colours, cursor moves) from command output.
+pub(crate) fn strip_ansi(value: &str) -> String {
     let mut output = String::with_capacity(value.len());
     let mut chars = value.chars().peekable();
     while let Some(character) = chars.next() {

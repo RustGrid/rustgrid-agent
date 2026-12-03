@@ -78,6 +78,9 @@ Semantic Versioning.
   limit, keeping the start and end of the output with an omission marker
   between them, and a terminal update RustGrid still rejects as invalid (400,
   413 or 422) is sent once more with a short fixed message. (AGENT-35)
+- A repository gate that fails on a missing tool is now recognised when the tool
+  colours its output (cargo's `error: no such command`), so it is reported
+  instead of blocking the run. (AGENT-36)
 
 ## 1.17.0 - 2026-12-02
 

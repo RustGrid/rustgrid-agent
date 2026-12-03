@@ -106,6 +106,7 @@ pub(crate) fn skipped_parts(output: &str) -> Vec<String> {
         "not available",
     ];
     let mut parts = Vec::new();
+    let output = crate::optimization::strip_ansi(output);
     for line in output.lines() {
         let line = line.trim();
         let lower = line.to_ascii_lowercase();
@@ -129,6 +130,8 @@ pub(crate) fn skipped_parts(output: &str) -> Vec<String> {
 /// service such as Postgres. Such a failure is reported, but does not block
 /// the run: the agent cannot fix the sandbox. Every other failure blocks.
 pub(crate) fn unavailable_reason(output: &str) -> Option<String> {
+    // Tools such as cargo colour their `error:` prefix, which would hide it.
+    let output = crate::optimization::strip_ansi(output);
     for line in output.lines() {
         let line = line.trim();
         let lower = line.to_ascii_lowercase();
@@ -308,5 +311,34 @@ mod tests {
             None
         );
         assert_eq!(unavailable_reason("Diff in src/lib.rs at line 3"), None);
+    }
+
+    #[test]
+    fn coloured_gate_output_is_recognized() {
+        // cargo colours its `error` prefix when colour is forced (AGENT-36).
+        assert_eq!(
+            unavailable_reason(
+                "==> SQLx metadata\n\u{1b}[1m\u{1b}[91merror\u{1b}[0m: no such command: `sqlx`\nstep failed: SQLx metadata"
+            )
+            .as_deref(),
+            Some("the sandbox has no `cargo sqlx`")
+        );
+        assert_eq!(
+            unavailable_reason("\u{1b}[31msh: cargo-nextest: command not found\u{1b}[0m")
+                .as_deref(),
+            Some("a command the gate needs is missing: sh: cargo-nextest: command not found")
+        );
+        assert_eq!(
+            skipped_parts(
+                "\u{1b}[33mSKIPPED\u{1b}[0m: integration tests (Postgres is not available)\n"
+            ),
+            vec!["SKIPPED: integration tests (Postgres is not available)"]
+        );
+        assert_eq!(
+            unavailable_reason(
+                "\u{1b}[1m\u{1b}[91merror[E0425]\u{1b}[0m: cannot find value `x` in this scope"
+            ),
+            None
+        );
     }
 }
