@@ -19,6 +19,7 @@ use crate::{
     command,
     config::AppContext,
     executor::{ExecutionHandle, Executor, RunCommand},
+    gate_tools::{self, GatePlan},
     git::Repo,
     lifecycle::{RunPhase, StepStatus},
     manifest::{CODEX_GATEWAY_TOKEN_ENV, ExecutionManifest, codex_gateway_args},
@@ -35,6 +36,9 @@ use crate::{
 const AGENT_IDLE_ATTEMPTS: u32 = 3;
 const DEPENDENCY_INSTALL_ATTEMPTS: u32 = 3;
 const RUST_TOOLCHAIN_TIMEOUT: Duration = Duration::from_secs(1_800);
+/// Each of the backend gate's tools; sqlx-cli builds from source.
+const GATE_TOOL_TIMEOUT: Duration = Duration::from_secs(900);
+const POSTGRES_START_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) const VALIDATION_REPAIR_ATTEMPTS: u32 = 3;
 
 pub(crate) struct ImplementationContext<'a> {
@@ -517,6 +521,276 @@ pub(crate) fn bootstrap_playwright(
         })),
     )?;
     Ok(Some(playwright::UNAVAILABLE_NOTE))
+}
+
+/// What [`prepare_ci_gate`] set up for one run of `cargo xtask ci-gate`.
+#[derive(Debug, Default)]
+pub(crate) struct CiGatePreparation {
+    /// `TEST_DATABASE_URL`, `DATABASE_URL` and `TEST_DB_PER_PROCESS` once
+    /// Postgres is up and migrated, plus the host tool cache.
+    pub environment: Vec<(String, String)>,
+    /// Each part that could not be prepared, and why, for the pull request.
+    pub unprepared: Vec<String>,
+    pub postgres_started: bool,
+}
+
+/// Installs the pinned tools of the repository's CI workflow and starts a
+/// migrated, disposable Postgres before `cargo xtask ci-gate` runs. A part
+/// that cannot be prepared is reported and the gate still runs: the parts
+/// that need it are then treated as unavailable, as before.
+pub(crate) fn prepare_ci_gate(
+    app: &AppContext,
+    reporter: &dyn PreparationLog,
+    repo: &Repo,
+    running: &AtomicBool,
+    environment_allowlist: &[String],
+    executor: &Executor,
+    executor_handle: &ExecutionHandle,
+) -> Result<CiGatePreparation> {
+    const STEP: &str = "ci_gate_tools";
+    let mut preparation = CiGatePreparation::default();
+    if !app.config.provision_gate_tools {
+        reporter.step(
+            STEP,
+            StepStatus::Completed,
+            "Skipped the backend gate's tools and Postgres because provision_gate_tools is off",
+            Some(json!({"provision_gate_tools": false})),
+        )?;
+        return Ok(preparation);
+    }
+    let mut unprepared = |part: &str, reason: &str| {
+        preparation
+            .unprepared
+            .push(gate_tools::unprepared_part(part, reason));
+    };
+    if app.config.max_workspace_bytes < gate_tools::MIN_WORKSPACE_BYTES {
+        unprepared(
+            "The backend gate's tools and Postgres",
+            &format!(
+                "max_workspace_bytes is below the {} bytes the gate's test and coverage builds need",
+                gate_tools::MIN_WORKSPACE_BYTES
+            ),
+        );
+    }
+    let plan = GatePlan::read(&repo.root);
+    if plan.is_none() {
+        unprepared(
+            "The backend gate's tools and Postgres",
+            &format!("{} was not found", gate_tools::WORKFLOW),
+        );
+    }
+    let (Some(plan), true) = (
+        plan,
+        app.config.max_workspace_bytes >= gate_tools::MIN_WORKSPACE_BYTES,
+    ) else {
+        reporter.step(
+            STEP,
+            StepStatus::Failed,
+            "Could not prepare the backend gate's tools and Postgres",
+            Some(json!({"unprepared": preparation.unprepared})),
+        )?;
+        return Ok(preparation);
+    };
+
+    let mut environment = Vec::new();
+    if executor.runs_on_host() {
+        let cache = gate_tools::cache_path(&app.workspace_root);
+        if std::fs::create_dir_all(&cache).is_ok() {
+            environment.push((
+                gate_tools::CACHE_ENV.to_owned(),
+                cache.display().to_string(),
+            ));
+        }
+    }
+    let run = |script: &str, environment: &[(String, String)], timeout: Duration| {
+        let output = executor.captured(
+            executor_handle,
+            &gate_tools::shell(script),
+            RunCommand {
+                args: &[],
+                cwd: &repo.root,
+                stdin_text: None,
+                running,
+                timeout,
+                idle_timeout: None,
+                output_is_activity: None,
+                max_output_bytes: app.config.max_command_output_bytes as usize,
+                environment_allowlist,
+                extra_environment: environment,
+                limits: Some(child_limits(app, timeout)),
+                max_workspace_bytes: app.config.max_workspace_bytes,
+                on_quiet: None,
+            },
+        );
+        Ok(match output {
+            Ok(output) => (
+                output.status.success(),
+                output.status.code(),
+                combine_output(&output.stdout, &output.stderr),
+            ),
+            // The workspace limit stops the run instead of skipping a part.
+            Err(error) if error.is::<crate::workspace::WorkspaceLimitExceeded>() => {
+                return Err(error);
+            }
+            Err(error) => (false, None, format!("{error:#}")),
+        })
+    };
+    let last_line = |output: &str| {
+        crate::optimization::strip_ansi(output)
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(|line| truncate_text(line, 200))
+            .unwrap_or_else(|| "no output".to_owned())
+    };
+
+    let started = Instant::now();
+    reporter.step(
+        STEP,
+        StepStatus::Running,
+        &format!(
+            "Installing the backend gate's pinned tools from {}",
+            gate_tools::WORKFLOW
+        ),
+        Some(json!({
+            "tools": plan
+                .tools
+                .iter()
+                .map(|tool| json!({"name": tool.name, "version": tool.version}))
+                .collect::<Vec<_>>(),
+            "postgres": plan
+                .postgres
+                .as_ref()
+                .and_then(|postgres| postgres.as_ref().ok())
+                .map(|postgres| postgres.image.clone())
+        })),
+    )?;
+    let mut sqlx_ready = false;
+    for tool in &plan.tools {
+        let reason = match &tool.script {
+            Err(reason) => reason.clone(),
+            Ok(script) => {
+                let (success, code, output) = run(script, &environment, GATE_TOOL_TIMEOUT)?;
+                if success {
+                    sqlx_ready |= tool.name == "sqlx-cli";
+                    continue;
+                }
+                if code == Some(gate_tools::CHECKSUM_MISMATCH_EXIT) {
+                    format!(
+                        "its download did not match the SHA-256 in {}, so it was refused",
+                        gate_tools::WORKFLOW
+                    )
+                } else {
+                    format!("installation failed: {}", last_line(&output))
+                }
+            }
+        };
+        let version = tool.version.as_deref().unwrap_or("unpinned");
+        unprepared(&format!("{} {version}", tool.name), &reason);
+    }
+
+    match &plan.postgres {
+        None => {}
+        Some(Err(reason)) => unprepared("Postgres", reason),
+        Some(Ok(postgres)) => {
+            let (started_ok, _, output) = run(
+                &postgres.start_command(),
+                &environment,
+                POSTGRES_START_TIMEOUT,
+            )?;
+            let mut database = environment.clone();
+            database.extend(postgres.environment());
+            let migrated = if !started_ok {
+                Err(format!(
+                    "{} could not start: {}",
+                    postgres.image,
+                    last_line(&output)
+                ))
+            } else if !plan.migrations {
+                Ok(())
+            } else if !sqlx_ready {
+                Err("its migrations need sqlx-cli, which was not installed".to_owned())
+            } else {
+                let (success, _, output) =
+                    run("cargo sqlx migrate run", &database, GATE_TOOL_TIMEOUT)?;
+                if success {
+                    Ok(())
+                } else {
+                    Err(format!("its migrations failed: {}", last_line(&output)))
+                }
+            };
+            preparation.postgres_started = started_ok;
+            match migrated {
+                Ok(()) => environment = database,
+                Err(reason) => {
+                    unprepared("Postgres", &reason);
+                    if started_ok {
+                        stop_ci_gate_postgres(
+                            app,
+                            repo,
+                            running,
+                            environment_allowlist,
+                            executor,
+                            executor_handle,
+                        );
+                        preparation.postgres_started = false;
+                    }
+                }
+            }
+        }
+    }
+    preparation.environment = environment;
+    reporter.step(
+        STEP,
+        if preparation.unprepared.is_empty() {
+            StepStatus::Completed
+        } else {
+            StepStatus::Failed
+        },
+        if preparation.unprepared.is_empty() {
+            "Prepared the backend gate's pinned tools and Postgres"
+        } else {
+            "Prepared the backend gate only in part; the gate runs without the missing parts"
+        },
+        Some(json!({
+            "unprepared": preparation.unprepared,
+            "postgres": preparation.postgres_started,
+            "duration_ms": started.elapsed().as_millis()
+        })),
+    )?;
+    Ok(preparation)
+}
+
+/// Removes the gate's disposable Postgres. Best effort: the sandbox goes with
+/// the run, and the next start replaces a leftover container.
+pub(crate) fn stop_ci_gate_postgres(
+    app: &AppContext,
+    repo: &Repo,
+    running: &AtomicBool,
+    environment_allowlist: &[String],
+    executor: &Executor,
+    executor_handle: &ExecutionHandle,
+) {
+    let _ = executor.captured(
+        executor_handle,
+        &gate_tools::shell(&gate_tools::PostgresPlan::stop_command()),
+        RunCommand {
+            args: &[],
+            cwd: &repo.root,
+            stdin_text: None,
+            running,
+            timeout: Duration::from_secs(60),
+            idle_timeout: None,
+            output_is_activity: None,
+            max_output_bytes: app.config.max_command_output_bytes as usize,
+            environment_allowlist,
+            extra_environment: &[],
+            limits: Some(child_limits(app, Duration::from_secs(60))),
+            max_workspace_bytes: app.config.max_workspace_bytes,
+            on_quiet: None,
+        },
+    );
 }
 
 pub(crate) fn dependency_bootstrap_command(
@@ -1865,7 +2139,8 @@ fn run_quality_gates(
     reporter.set_phase(RunPhase::Verifying);
     let mut outcome = QualityGateOutcome::default();
     // The repository's own full gate runs last, after every configured gate.
-    let repository_gate = repository_gate::repository_gate(&repo.root, &policy.quality_gates);
+    let repository_gate =
+        repository_gate::repository_gate(&repo.root, &policy.quality_gates, policy.timeout_seconds);
     for gate_policy in policy.quality_gates.iter().chain(repository_gate.as_ref()) {
         if !gate_policy.applies_to(&repo.root) {
             reporter.step(
@@ -1926,6 +2201,24 @@ fn run_quality_gates(
         // Playwright's browser cache and, for Rust repositories, SQLX_OFFLINE.
         let mut gate_environment = playwright_environment(app, executor, &repo.root);
         gate_environment.extend(rust_toolchain::build_environment(&repo.root));
+        // The backend gate gets its CI's pinned tools and a fresh Postgres.
+        let ci_gate = (gate_policy.id == repository_gate::REPOSITORY_GATE_ID
+            && gate_policy.command == repository_gate::CI_GATE_COMMAND)
+            .then(|| {
+                prepare_ci_gate(
+                    app,
+                    reporter,
+                    repo,
+                    running,
+                    &policy.agent.environment_allowlist,
+                    executor,
+                    executor_handle,
+                )
+            })
+            .transpose()?;
+        if let Some(preparation) = &ci_gate {
+            gate_environment.extend(preparation.environment.iter().cloned());
+        }
         let gate_total_started = Instant::now();
         let mut gate_attempt = 1u32;
         let gate = loop {
@@ -1968,6 +2261,19 @@ fn run_quality_gates(
             gate_attempt += 1;
         };
         let (gate, gate_duration) = gate;
+        if ci_gate
+            .as_ref()
+            .is_some_and(|preparation| preparation.postgres_started)
+        {
+            stop_ci_gate_postgres(
+                app,
+                repo,
+                running,
+                &policy.agent.environment_allowlist,
+                executor,
+                executor_handle,
+            );
+        }
         print_output(&gate.stdout, &gate.stderr);
         let gate_output = combine_output(&gate.stdout, &gate.stderr);
         let passed = gate.status.success();
@@ -1980,6 +2286,9 @@ fn run_quality_gates(
             let mut skips = repository_gate::skipped_parts(&gate_output);
             if let Some(reason) = &unavailable {
                 skips.insert(0, format!("the whole gate did not run: {reason}"));
+            }
+            if let Some(preparation) = ci_gate {
+                skips.extend(preparation.unprepared);
             }
             reporter.set_repository_gate_skips(skips);
         }

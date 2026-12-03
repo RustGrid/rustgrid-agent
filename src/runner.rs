@@ -1021,7 +1021,8 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
         executor_handle,
     } = execution;
     let policy = manifest.policy()?;
-    let repository_gate = repository_gate::repository_gate(&repo.root, &policy.quality_gates);
+    let repository_gate =
+        repository_gate::repository_gate(&repo.root, &policy.quality_gates, policy.timeout_seconds);
     let gate_summary = policy
         .quality_gates
         .iter()

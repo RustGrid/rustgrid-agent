@@ -14,3 +14,96 @@ ignore:
       name: tar
       type: npm
       location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+
+  # tar advisories published after AGENT-25 against every tar 7.x release and
+  # fixed only in tar 8 (8.0.0, or 8.0.2 for GHSA-7c32-79xj-j3jp). 7.5.24 is
+  # the last 7.x release, so there is no patched version npm can take: tar 8
+  # drops the Node streams npm's extraction depends on (AGENT-25). These are
+  # accepted for npm's bundled copy only (it unpacks registry tarballs during
+  # tool installs), not analysed as unreachable one by one. Remove them once
+  # npm ships with tar 8 or tar 7.x is patched.
+  - vulnerability: GHSA-mpg7-vg3p-wc3m
+    package:
+      name: tar
+      type: npm
+      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  - vulnerability: GHSA-jmj2-9c5q-vw73
+    package:
+      name: tar
+      type: npm
+      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  - vulnerability: GHSA-4pf9-5fpx-xmr6
+    package:
+      name: tar
+      type: npm
+      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  - vulnerability: GHSA-gvrf-jx37-rjv5
+    package:
+      name: tar
+      type: npm
+      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  - vulnerability: GHSA-hqgx-p3r3-2cfg
+    package:
+      name: tar
+      type: npm
+      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  - vulnerability: GHSA-3wwj-8j6r-q339
+    package:
+      name: tar
+      type: npm
+      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  - vulnerability: GHSA-6wwr-g865-f46r
+    package:
+      name: tar
+      type: npm
+      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  - vulnerability: GHSA-mhqm-9wj8-w7r4
+    package:
+      name: tar
+      type: npm
+      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  - vulnerability: GHSA-rgjp-p5j7-w36x
+    package:
+      name: tar
+      type: npm
+      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  - vulnerability: GHSA-72fp-85cc-g945
+    package:
+      name: tar
+      type: npm
+      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  - vulnerability: GHSA-7c32-79xj-j3jp
+    package:
+      name: tar
+      type: npm
+      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  - vulnerability: GHSA-wpwg-r92p-fjjh
+    package:
+      name: tar
+      type: npm
+      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  - vulnerability: GHSA-qv2w-fc3h-pm27
+    package:
+      name: tar
+      type: npm
+      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  - vulnerability: GHSA-9hmx-4f52-v64x
+    package:
+      name: tar
+      type: npm
+      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  - vulnerability: GHSA-98v3-7xjr-fg83
+    package:
+      name: tar
+      type: npm
+      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  - vulnerability: GHSA-xm6h-2993-3ch9
+    package:
+      name: tar
+      type: npm
+      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  - vulnerability: GHSA-ffhw-4r4q-5cwv
+    package:
+      name: tar
+      type: npm
+      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"

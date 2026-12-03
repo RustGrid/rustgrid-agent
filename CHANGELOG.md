@@ -7,6 +7,14 @@ Semantic Versioning.
 
 ### Added
 
+- The backend gate really runs. When a repository's gate is
+  `cargo xtask ci-gate`, the worker installs the `cargo-nextest`,
+  `cargo-llvm-cov`, `cargo-deny` and `cargo-machete` versions its
+  `ci-quality-gate.yml` pins, refusing any download whose SHA-256 does not
+  match, plus `sqlx-cli`, and starts a migrated disposable Postgres of CI's
+  image. The gate gets its own 45-minute timeout. A part that cannot be
+  prepared is named in the pull request and the gate falls back to reporting
+  what it could not run. `provision_gate_tools: false` turns it off.
 - Verification jobs. The worker advertises a `verification` capability and
   runs `verification` jobs RustGrid assigns through the same queue, lease and
   heartbeat machinery as runs: it checks out exactly the pull request's

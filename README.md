@@ -307,6 +307,7 @@ development-only local executor unless `executor` is set.
 | `max_child_memory_bytes` | `8589934592`; minimum `268435456` | Unix child address-space ceiling for local execution. |
 | `max_child_file_bytes` | `1073741824`; minimum `1048576` | Unix per-child file-size ceiling for local execution. |
 | `max_child_open_files` | `1024`; range `64..=65536` | Unix per-child open-file ceiling for local execution. |
+| `provision_gate_tools` | `true` | Install the pinned tools and start the Postgres a repository's `cargo xtask ci-gate` needs before running it. Costs time and at least 20 GiB of `max_workspace_bytes`; `false` turns it off. See [the backend gate's tools](docs/operations.md#the-backend-gates-tools-and-postgres). |
 
 Unknown JSON fields, invalid UUIDs, insecure instance URLs, empty required
 values, invalid resource sizes, and unsafe executor combinations are rejected.

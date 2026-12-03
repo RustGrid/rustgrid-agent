@@ -10,16 +10,22 @@ pub(crate) const REPOSITORY_GATE_ID: &str = "repository_gate";
 /// Used when the execution policy has no gate to take a timeout from.
 const DEFAULT_TIMEOUT_SECONDS: u64 = 1_800;
 
+/// `cargo xtask ci-gate` runs the backend's tests, coverage and ratchets,
+/// which take 20–30 minutes, so it gets its own timeout.
+pub(crate) const CI_GATE_COMMAND: &str = "cargo xtask ci-gate";
+const CI_GATE_TIMEOUT_SECONDS: u64 = 2_700;
+
 /// Most skipped parts the pull request description lists.
 const MAX_SKIPPED_PARTS: usize = 10;
 
 /// The repository's full local gate as a required quality gate, unless the
 /// execution policy already runs it. The repository declares one through a
 /// documented entry point: a `verify` package script or a `cargo xtask ci-gate`
-/// task.
+/// task. Its timeout never exceeds the run's own, `run_timeout_seconds`.
 pub(crate) fn repository_gate(
     root: &Path,
     configured: &[QualityGatePolicy],
+    run_timeout_seconds: u64,
 ) -> Option<QualityGatePolicy> {
     let command = declared_command(root)?;
     if configured
@@ -33,6 +39,12 @@ pub(crate) fn repository_gate(
         .map(|gate| gate.timeout_seconds)
         .max()
         .unwrap_or(DEFAULT_TIMEOUT_SECONDS);
+    let timeout_seconds = if command == CI_GATE_COMMAND {
+        timeout_seconds.max(CI_GATE_TIMEOUT_SECONDS)
+    } else {
+        timeout_seconds
+    }
+    .min(run_timeout_seconds);
     Some(QualityGatePolicy {
         id: REPOSITORY_GATE_ID.to_owned(),
         command,
@@ -45,7 +57,7 @@ fn declared_command(root: &Path) -> Option<String> {
     if let Some(manager) = verify_script_manager(root) {
         return Some(format!("{manager} run verify"));
     }
-    declares_xtask_ci_gate(root).then(|| "cargo xtask ci-gate".to_owned())
+    declares_xtask_ci_gate(root).then(|| CI_GATE_COMMAND.to_owned())
 }
 
 /// The package manager to run a `verify` script with, if `package.json` has one.
@@ -206,7 +218,7 @@ mod tests {
         )
         .unwrap();
 
-        let gate = repository_gate(directory.path(), &[gate("npm test", 900)]).unwrap();
+        let gate = repository_gate(directory.path(), &[gate("npm test", 900)], 7_200).unwrap();
         assert_eq!(gate.id, REPOSITORY_GATE_ID);
         assert_eq!(gate.command, "npm run verify");
         assert_eq!(gate.timeout_seconds, 900);
@@ -214,7 +226,9 @@ mod tests {
 
         std::fs::write(directory.path().join("pnpm-lock.yaml"), "").unwrap();
         assert_eq!(
-            repository_gate(directory.path(), &[]).unwrap().command,
+            repository_gate(directory.path(), &[], 7_200)
+                .unwrap()
+                .command,
             "pnpm run verify"
         );
     }
@@ -235,23 +249,29 @@ mod tests {
         )
         .unwrap();
 
+        let gate = repository_gate(directory.path(), &[gate("cargo test", 900)], 7_200).unwrap();
+        assert_eq!(gate.command, "cargo xtask ci-gate");
+        // Its own timeout, within the run's.
+        assert_eq!(gate.timeout_seconds, 2_700);
         assert_eq!(
-            repository_gate(directory.path(), &[]).unwrap().command,
-            "cargo xtask ci-gate"
+            repository_gate(directory.path(), &[], 1_200)
+                .unwrap()
+                .timeout_seconds,
+            1_200
         );
     }
 
     #[test]
     fn no_declared_gate_or_an_already_configured_one_adds_nothing() {
         let directory = tempfile::tempdir().unwrap();
-        assert!(repository_gate(directory.path(), &[]).is_none());
+        assert!(repository_gate(directory.path(), &[], 7_200).is_none());
 
         std::fs::write(
             directory.path().join("package.json"),
             r#"{"scripts":{"test":"jest"}}"#,
         )
         .unwrap();
-        assert!(repository_gate(directory.path(), &[]).is_none());
+        assert!(repository_gate(directory.path(), &[], 7_200).is_none());
 
         std::fs::write(
             directory.path().join("package.json"),
@@ -259,7 +279,12 @@ mod tests {
         )
         .unwrap();
         assert!(
-            repository_gate(directory.path(), &[gate("npm ci && npm run verify", 600)]).is_none()
+            repository_gate(
+                directory.path(),
+                &[gate("npm ci && npm run verify", 600)],
+                7_200
+            )
+            .is_none()
         );
     }
 

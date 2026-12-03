@@ -75,6 +75,10 @@ pub struct Config {
     pub max_child_file_bytes: u64,
     #[serde(default = "default_max_child_open_files")]
     pub max_child_open_files: u64,
+    /// Install the pinned tools and start the Postgres a repository's
+    /// `cargo xtask ci-gate` needs. `false` runs the gate without them.
+    #[serde(default = "default_provision_gate_tools")]
+    pub provision_gate_tools: bool,
     /// The one run a disposable hosted VM was created for. Written only by
     /// `bootstrap`; the `disposable_vm` executor refuses to start without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -357,6 +361,10 @@ fn default_max_child_memory_bytes() -> u64 {
 
 fn default_max_child_file_bytes() -> u64 {
     1024 * 1024 * 1024
+}
+
+fn default_provision_gate_tools() -> bool {
+    true
 }
 
 fn default_max_child_open_files() -> u64 {
@@ -921,6 +929,7 @@ mod tests {
             max_child_memory_bytes: 8 * 1024 * 1024 * 1024,
             max_child_file_bytes: 1024 * 1024 * 1024,
             max_child_open_files: 1024,
+            provision_gate_tools: true,
             hosted_run_id: None,
         };
         config.validate().unwrap();
