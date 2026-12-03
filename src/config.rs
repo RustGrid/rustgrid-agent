@@ -352,7 +352,9 @@ fn default_max_command_output_bytes() -> u64 {
 }
 
 fn default_max_workspace_bytes() -> u64 {
-    5 * 1024 * 1024 * 1024
+    // Room for the backend gate's test and coverage builds, so its tools are
+    // provisioned by default (`gate_tools::MIN_WORKSPACE_BYTES`).
+    20 * 1024 * 1024 * 1024
 }
 
 fn default_max_child_memory_bytes() -> u64 {

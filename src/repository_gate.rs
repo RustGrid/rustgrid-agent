@@ -136,26 +136,77 @@ pub(crate) fn skipped_parts(output: &str) -> Vec<String> {
     parts
 }
 
+/// What the worker itself provided for the gate, so a failure involving it
+/// is the change's, not the sandbox's.
+#[derive(Debug, Default)]
+pub(crate) struct Provisioned<'a> {
+    /// The worker started (and migrated) the gate's Postgres.
+    pub database: bool,
+    /// Tools the worker installed, by package name (`cargo-nextest`, `sqlx-cli`).
+    pub tools: &'a [&'a str],
+}
+
+impl Provisioned<'_> {
+    /// Whether `tool`, as a cargo subcommand (`nextest`) or a binary
+    /// (`cargo-nextest`), is one the worker installed.
+    fn installed(&self, tool: &str) -> bool {
+        let tool = tool.strip_prefix("cargo-").unwrap_or(tool);
+        self.tools.iter().any(|installed| {
+            let installed = installed.strip_prefix("cargo-").unwrap_or(installed);
+            installed == tool || installed.strip_suffix("-cli") == Some(tool)
+        })
+    }
+}
+
+/// Lines that report a failure of the change itself.
+fn reports_real_failure(lower: &str) -> bool {
+    lower.contains("test result: failed")
+        || lower.ends_with("... failed")
+        || lower.starts_with("fail ")
+        || lower.starts_with("error[e")
+        || lower.contains("panicked at")
+}
+
 /// Why the repository gate could not run in this sandbox, when its failure
 /// is about the environment rather than the change: a missing tool (`cargo
 /// sqlx` and the like, which the repository's CI installs) or an unreachable
 /// service such as Postgres. Such a failure is reported, but does not block
-/// the run: the agent cannot fix the sandbox. Every other failure blocks.
-pub(crate) fn unavailable_reason(output: &str) -> Option<String> {
+/// the run: the agent cannot fix the sandbox. Every other failure blocks,
+/// including one involving a tool or database the worker `provisioned`, and
+/// output that also reports a real failure elsewhere.
+pub(crate) fn unavailable_reason(output: &str, provisioned: &Provisioned<'_>) -> Option<String> {
     // Tools such as cargo colour their `error:` prefix, which would hide it.
     let output = crate::optimization::strip_ansi(output);
+    if output
+        .lines()
+        .any(|line| reports_real_failure(&line.trim().to_ascii_lowercase()))
+    {
+        return None;
+    }
     for line in output.lines() {
         let line = line.trim();
         let lower = line.to_ascii_lowercase();
         if let Some(rest) = lower.strip_prefix("error: no such command: ") {
             let tool = rest.trim_matches(|c: char| c == '`' || c == '\'' || c.is_whitespace());
+            if provisioned.installed(tool) {
+                continue;
+            }
             return Some(format!("the sandbox has no `cargo {tool}`"));
         }
         if lower.ends_with("command not found") || lower.contains(": not found") {
+            let mentions_installed = lower
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                .any(|word| !word.is_empty() && provisioned.installed(word));
+            if mentions_installed {
+                continue;
+            }
             return Some(format!(
                 "a command the gate needs is missing: {}",
                 bounded_line(line)
             ));
+        }
+        if provisioned.database {
+            continue;
         }
         let database =
             lower.contains("postgres") || lower.contains("database_url") || lower.contains("5432");
@@ -199,6 +250,10 @@ pub(crate) fn skipped_note(command: &str, parts: &[String]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unavailable(output: &str) -> Option<String> {
+        unavailable_reason(output, &Provisioned::default())
+    }
 
     fn gate(command: &str, timeout_seconds: u64) -> QualityGatePolicy {
         QualityGatePolicy {
@@ -310,47 +365,46 @@ mod tests {
     #[test]
     fn environmental_failures_are_recognized_and_real_ones_are_not() {
         assert_eq!(
-            unavailable_reason(
+            unavailable(
                 "==> SQLx metadata\nerror: no such command: `sqlx`\nstep failed: SQLx metadata"
             )
             .as_deref(),
             Some("the sandbox has no `cargo sqlx`")
         );
         assert!(
-            unavailable_reason("sh: cargo-nextest: command not found")
+            unavailable("sh: cargo-nextest: command not found")
                 .unwrap()
                 .starts_with("a command the gate needs is missing")
         );
-        assert!(unavailable_reason(
+        assert!(unavailable(
             "error: error communicating with database: Connection refused (os error 61) postgres://localhost:5432"
         )
         .unwrap()
         .starts_with("the sandbox has no database"));
         // Real failures still block.
         assert_eq!(
-            unavailable_reason("test port_size ... FAILED\n101 methods (max 95)"),
+            unavailable("test port_size ... FAILED\n101 methods (max 95)"),
             None
         );
         assert_eq!(
-            unavailable_reason("error[E0425]: cannot find value `x` in this scope"),
+            unavailable("error[E0425]: cannot find value `x` in this scope"),
             None
         );
-        assert_eq!(unavailable_reason("Diff in src/lib.rs at line 3"), None);
+        assert_eq!(unavailable("Diff in src/lib.rs at line 3"), None);
     }
 
     #[test]
     fn coloured_gate_output_is_recognized() {
         // cargo colours its `error` prefix when colour is forced (AGENT-36).
         assert_eq!(
-            unavailable_reason(
+            unavailable(
                 "==> SQLx metadata\n\u{1b}[1m\u{1b}[91merror\u{1b}[0m: no such command: `sqlx`\nstep failed: SQLx metadata"
             )
             .as_deref(),
             Some("the sandbox has no `cargo sqlx`")
         );
         assert_eq!(
-            unavailable_reason("\u{1b}[31msh: cargo-nextest: command not found\u{1b}[0m")
-                .as_deref(),
+            unavailable("\u{1b}[31msh: cargo-nextest: command not found\u{1b}[0m").as_deref(),
             Some("a command the gate needs is missing: sh: cargo-nextest: command not found")
         );
         assert_eq!(
@@ -360,8 +414,46 @@ mod tests {
             vec!["SKIPPED: integration tests (Postgres is not available)"]
         );
         assert_eq!(
-            unavailable_reason(
+            unavailable(
                 "\u{1b}[1m\u{1b}[91merror[E0425]\u{1b}[0m: cannot find value `x` in this scope"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn failures_involving_what_the_worker_provisioned_block() {
+        let provisioned = Provisioned {
+            database: true,
+            tools: &["cargo-nextest", "sqlx-cli"],
+        };
+        for output in [
+            "error: error communicating with database: Connection refused (os error 111) postgres://127.0.0.1:49153",
+            "\u{1b}[31merror\u{1b}[0m: could not connect to postgres: connection refused",
+            "error: no such command: `sqlx`",
+            "\u{1b}[1m\u{1b}[91merror\u{1b}[0m: no such command: `nextest`",
+            "sh: cargo-nextest: command not found",
+        ] {
+            assert_eq!(unavailable_reason(output, &provisioned), None, "{output}");
+        }
+        // A tool the worker did not install is still the sandbox's.
+        assert_eq!(
+            unavailable_reason("error: no such command: `deny`", &provisioned).as_deref(),
+            Some("the sandbox has no `cargo deny`")
+        );
+    }
+
+    #[test]
+    fn a_missing_service_does_not_hide_a_real_failure() {
+        assert_eq!(
+            unavailable(
+                "test api::creates_ticket ... FAILED\nskipping: postgres connection refused\ntest result: FAILED. 1 passed; 1 failed"
+            ),
+            None
+        );
+        assert_eq!(
+            unavailable(
+                "thread 'x' panicked at src/lib.rs:3:5\nsh: cargo-machete: command not found"
             ),
             None
         );

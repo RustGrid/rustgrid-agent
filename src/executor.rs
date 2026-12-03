@@ -707,6 +707,9 @@ impl Executor {
 /// Runs `args` as `user` through sudo. sudo resets the environment, so only
 /// the allowlisted and run-scoped variables the worker set are carried over.
 /// `umask 002` keeps files the agent writes editable by the worker's group.
+/// A `PATH` the worker sets for this command (the gate's tool directory
+/// first) is applied inside the run user's shell: sudo's `secure_path`
+/// replaces a preserved `PATH`, which would hide the gate's tools.
 fn run_as_user(
     user: &str,
     args: &[String],
@@ -732,16 +735,29 @@ fn run_as_user(
     if !preserved.is_empty() {
         wrapped.push(format!("--preserve-env={}", preserved.join(",")));
     }
+    let path = extra_environment
+        .iter()
+        .find(|(name, _)| name == "PATH")
+        .map(|(_, value)| value.clone());
     wrapped.extend([
         "--".into(),
         "/bin/sh".into(),
         "-c".into(),
-        "umask 002; exec \"$@\"".into(),
+        if path.is_some() {
+            RUN_AS_USER_WITH_PATH.into()
+        } else {
+            RUN_AS_USER.into()
+        },
         "rustgrid-run".into(),
     ]);
+    wrapped.extend(path);
     wrapped.extend_from_slice(args);
     wrapped
 }
+
+const RUN_AS_USER: &str = "umask 002; exec \"$@\"";
+/// As `RUN_AS_USER`, with `$1` as `PATH`.
+const RUN_AS_USER_WITH_PATH: &str = "umask 002; PATH=$1; export PATH; shift; exec \"$@\"";
 
 /// Variables that describe the worker's own account. `sudo -H` gives the run
 /// user its own; carrying the worker's across would point npm, git and the
@@ -1686,6 +1702,41 @@ esac
         );
         assert!(args.contains(&"--preserve-env=PATH".to_owned()), "{args:?}");
         assert!(!args.iter().any(|arg| arg.contains("HOME")), "{args:?}");
+    }
+
+    #[test]
+    fn disposable_vm_applies_the_worker_path_inside_the_run_user_shell() {
+        let args = run_as_user(
+            "rustgrid-run",
+            &["printenv".into(), "PATH".into()],
+            &[],
+            &[("PATH".into(), "/run/gate-tools/bin:/usr/bin:/bin".into())],
+        );
+        let script = args.iter().position(|arg| arg == "-c").unwrap() + 1;
+        assert_eq!(args[script], RUN_AS_USER_WITH_PATH);
+        assert_eq!(
+            &args[script + 1..],
+            [
+                "rustgrid-run",
+                "/run/gate-tools/bin:/usr/bin:/bin",
+                "printenv",
+                "PATH"
+            ]
+        );
+        // What sudo runs after `secure_path` reset PATH: the shell restores
+        // the worker's.
+        let output = std::process::Command::new("/bin/sh")
+            .args(&args[script - 1..])
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim(),
+            "/run/gate-tools/bin:/usr/bin:/bin"
+        );
+        let without = run_as_user("rustgrid-run", &["true".into()], &[], &[]);
+        assert!(without.contains(&RUN_AS_USER.to_owned()));
     }
 
     #[test]

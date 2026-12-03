@@ -128,6 +128,7 @@ impl RunWorkspace {
             if !output.status.success() {
                 bail!("git clone exited with {}: {}", output.status, output.stderr);
             }
+            record_base_commit(&root, &repo_root)?;
         }
         let repo = Repo { root: repo_root };
         let identity = manifest.repo_config()?;
@@ -137,6 +138,24 @@ impl RunWorkspace {
             repo,
             resumed,
         })
+    }
+
+    /// The CI workflow of the recorded base commit, as copied when the clone
+    /// was made. `None` when the base commit has none or nothing was recorded.
+    pub(crate) fn base_workflow(repo_root: &Path) -> Option<String> {
+        let path = repo_root.parent()?.join(BASE_WORKFLOW_FILE);
+        let workflow = fs::read_to_string(path).ok()?;
+        (workflow.len() <= crate::gate_tools::MAX_WORKFLOW_BYTES).then_some(workflow)
+    }
+
+    /// The base commit recorded when the run's clone was made, before any
+    /// agent could change its refs. `None` for a workspace that has none.
+    pub(crate) fn base_commit(repo_root: &Path) -> Option<String> {
+        let path = repo_root.parent()?.join(BASE_COMMIT_FILE);
+        let commit = fs::read_to_string(path).ok()?;
+        let commit = commit.trim();
+        (matches!(commit.len(), 40 | 64) && commit.chars().all(|c| c.is_ascii_hexdigit()))
+            .then(|| commit.to_owned())
     }
 
     pub fn journal_path(workspace_root: &Path, run_id: &str) -> Result<PathBuf> {
@@ -368,6 +387,56 @@ pub(crate) fn directory_size(path: &Path) -> Result<u64> {
     Ok(total)
 }
 
+/// Beside the clone in the run workspace, which only the worker writes.
+const BASE_COMMIT_FILE: &str = "base-commit";
+/// The base commit's CI workflow, copied beside the clone with the commit.
+const BASE_WORKFLOW_FILE: &str = "base-workflow.yml";
+
+/// Records the commit the fresh clone checked out, the base branch's tip, so
+/// later steps read the base from it rather than from refs the agent can move,
+/// and copies that commit's CI workflow beside it. The copy is what the gate's
+/// pins come from: the clone's object store is the agent's to write (a loose
+/// object at the workflow's ID wins over the packed one, and git does not
+/// re-hash on read), so reading the commit again later would trust it.
+fn record_base_commit(workspace: &Path, repo_root: &Path) -> Result<()> {
+    let commit = command::checked("git", ["rev-parse", "--verify", "HEAD^{commit}"], repo_root)?;
+    let workflow = command::capture_with_env(
+        "git",
+        [
+            "--no-replace-objects",
+            "cat-file",
+            "blob",
+            &format!("{commit}:{}", crate::gate_tools::WORKFLOW),
+        ],
+        repo_root,
+        [("GIT_NO_REPLACE_OBJECTS", "1".to_owned())],
+    )
+    .ok()
+    .filter(|output| {
+        output.status.success() && output.stdout.len() <= crate::gate_tools::MAX_WORKFLOW_BYTES
+    });
+    let workflow_path = workspace.join(BASE_WORKFLOW_FILE);
+    match workflow {
+        Some(output) => fs::write(&workflow_path, output.stdout),
+        None => match fs::remove_file(&workflow_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        },
+    }
+    .with_context(|| {
+        format!(
+            "could not record the base workflow in {}",
+            workspace.display()
+        )
+    })?;
+    fs::write(workspace.join(BASE_COMMIT_FILE), format!("{commit}\n")).with_context(|| {
+        format!(
+            "could not record the base commit in {}",
+            workspace.display()
+        )
+    })
+}
+
 pub(crate) fn validate_run_id(run_id: &str) -> Result<()> {
     if run_id.is_empty()
         || !run_id
@@ -390,6 +459,104 @@ mod tests {
     fn rejects_workspace_path_traversal() {
         assert!(RunWorkspace::journal_path(Path::new("/tmp"), "../escape").is_err());
         assert!(RunWorkspace::journal_path(Path::new("/tmp"), "run-123").is_ok());
+    }
+
+    #[test]
+    fn records_the_base_commit_outside_the_clone_before_the_agent_runs() {
+        let workspace = tempfile::tempdir().unwrap();
+        let repo_root = workspace.path().join("repo");
+        fs::create_dir(&repo_root).unwrap();
+        let git = |args: &[&str]| {
+            command::checked(
+                "git",
+                ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+                    .iter()
+                    .chain(args),
+                &repo_root,
+            )
+            .unwrap()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        assert_eq!(RunWorkspace::base_commit(&repo_root), None);
+        record_base_commit(workspace.path(), &repo_root).unwrap();
+        // The agent's later commits and moved refs do not change it.
+        git(&["commit", "-q", "--allow-empty", "-m", "agent"]);
+        let own = git(&["rev-parse", "HEAD"]);
+        git(&["update-ref", "refs/remotes/origin/main", &own]);
+        assert_eq!(RunWorkspace::base_commit(&repo_root), Some(base));
+        fs::write(workspace.path().join(BASE_COMMIT_FILE), "main\n").unwrap();
+        assert_eq!(RunWorkspace::base_commit(&repo_root), None);
+        // That base commit has no workflow, so none is recorded.
+        assert_eq!(RunWorkspace::base_workflow(&repo_root), None);
+    }
+
+    #[test]
+    fn the_base_workflow_is_copied_before_the_agent_can_forge_objects() {
+        let workspace = tempfile::tempdir().unwrap();
+        let repo_root = workspace.path().join("repo");
+        fs::create_dir(&repo_root).unwrap();
+        let git = |args: &[&str]| {
+            command::checked(
+                "git",
+                ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+                    .iter()
+                    .chain(args),
+                &repo_root,
+            )
+            .unwrap()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        let workflow = repo_root.join(crate::gate_tools::WORKFLOW);
+        fs::create_dir_all(workflow.parent().unwrap()).unwrap();
+        fs::write(&workflow, "SQLX_VERSION: 0.8.6\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "ci"]);
+        git(&["repack", "-adq"]);
+        record_base_commit(workspace.path(), &repo_root).unwrap();
+        let recorded = RunWorkspace::base_workflow(&repo_root);
+        assert_eq!(recorded.as_deref(), Some("SQLX_VERSION: 0.8.6\n"));
+
+        // The agent writes a loose object at the workflow blob's ID with
+        // other content (it wins over the packed copy and git does not re-hash
+        // it on read), commits its own pins and moves the refs.
+        let blob = git(&[
+            "rev-parse",
+            &format!("HEAD:{}", crate::gate_tools::WORKFLOW),
+        ]);
+        let forged = b"SQLX_VERSION: 6.6.6\n";
+        let mut object = format!("blob {}\0", forged.len()).into_bytes();
+        object.extend_from_slice(forged);
+        let loose = repo_root.join(".git/objects").join(&blob[..2]);
+        fs::create_dir_all(&loose).unwrap();
+        fs::write(loose.join(&blob[2..]), zlib_stored(&object)).unwrap();
+        fs::write(&workflow, "SQLX_VERSION: 7.7.7\n").unwrap();
+        git(&["commit", "-q", "-am", "own pins"]);
+        let own = git(&["rev-parse", "HEAD"]);
+        git(&["update-ref", "refs/remotes/origin/main", &own]);
+
+        assert_eq!(RunWorkspace::base_workflow(&repo_root), recorded);
+    }
+
+    /// `data` as a zlib stream of stored (uncompressed) blocks.
+    fn zlib_stored(data: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x78, 0x01];
+        let chunks = data.chunks(0xffff).collect::<Vec<_>>();
+        for (index, chunk) in chunks.iter().enumerate() {
+            out.push(u8::from(index + 1 == chunks.len()));
+            let len = chunk.len() as u16;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(!len).to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+        let (mut a, mut b) = (1u32, 0u32);
+        for byte in data {
+            a = (a + u32::from(*byte)) % 65521;
+            b = (b + a) % 65521;
+        }
+        out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+        out
     }
 
     #[test]
