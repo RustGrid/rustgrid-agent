@@ -1,9 +1,10 @@
 //! Tools and services the backend's own gate (`cargo xtask ci-gate`) needs,
 //! provisioned in the sandbox the way the repository's CI provisions them.
 //!
-//! The pinned versions and SHA-256s come from the CI workflow on the base
-//! branch (`CARGO_*_VERSION` and `CARGO_*_SHA256`), never from the worker or
-//! the pull request's head, which the agent edits. Each download, and each
+//! The pinned versions and SHA-256s come from the CI workflow at the base
+//! commit the worker recorded before the agent ran (`CARGO_*_VERSION` and
+//! `CARGO_*_SHA256`), never from the worker, the pull request's head or the
+//! clone's refs, which the agent can edit. Each download, and each
 //! cached archive on every use, is refused unless its checksum matches. When
 //! the workflow runs a Postgres service, a disposable container of the same
 //! official or digest-pinned image is started under a name and host port of
@@ -16,6 +17,10 @@ use std::path::{Path, PathBuf};
 pub(crate) const WORKFLOW: &str = ".github/workflows/ci-quality-gate.yml";
 /// Preparation scripts cache tools here; never exposed to the gate itself.
 pub(crate) const CACHE_ENV: &str = "RUSTGRID_GATE_TOOLS_CACHE";
+/// Preparation scripts install tools here; a host-run gate gets it on `PATH`.
+pub(crate) const BIN_ENV: &str = "RUSTGRID_GATE_TOOLS_BIN";
+/// The line of [`PostgresPlan::start_command`]'s output that carries the port.
+const PORT_MARKER: &str = "RUSTGRID_PG_PORT=";
 /// Largest workflow file the worker reads.
 const MAX_WORKFLOW_BYTES: usize = 256 * 1024;
 /// Exit code of an install script whose download did not match its checksum.
@@ -99,14 +104,15 @@ pub(crate) fn postgres_container() -> String {
     )
 }
 
-/// The host port Docker chose, from the last line of [`PostgresPlan::start_command`]'s
-/// output (`docker port`, such as `127.0.0.1:49153`).
+/// The host port Docker chose, from the marker line of
+/// [`PostgresPlan::start_command`]'s output (`RUSTGRID_PG_PORT=127.0.0.1:49153`).
+/// Anything else, such as `docker pull` progress, is ignored.
 pub(crate) fn published_port(output: &str) -> Option<u16> {
     output
         .lines()
         .rev()
-        .map(str::trim)
-        .find(|line| !line.is_empty())?
+        .find_map(|line| line.trim().strip_prefix(PORT_MARKER))?
+        .trim()
         .rsplit(':')
         .next()?
         .parse()
@@ -133,7 +139,9 @@ impl PostgresPlan {
     }
 
     /// Starts a fresh container on a random loopback port, waits until it
-    /// accepts connections and prints the port Docker chose.
+    /// accepts connections and prints the port Docker chose after
+    /// [`PORT_MARKER`]. `docker run`'s own output, such as the progress of
+    /// pulling the image, is shown only when it fails.
     pub(crate) fn start_command(&self, container: &str) -> String {
         let Self {
             image,
@@ -144,9 +152,11 @@ impl PostgresPlan {
         format!(
             "set -eu\n\
              docker rm -f {container} >/dev/null 2>&1 || true\n\
-             docker run -d --name {container} -e POSTGRES_USER={user} -e POSTGRES_PASSWORD={password} -e POSTGRES_DB={database} -p 127.0.0.1::5432 {image} >/dev/null\n\
+             log=\"$(mktemp)\"\n\
+             if ! docker run -d --name {container} -e POSTGRES_USER={user} -e POSTGRES_PASSWORD={password} -e POSTGRES_DB={database} -p 127.0.0.1::5432 {image} >/dev/null 2>\"$log\"; then cat \"$log\" >&2; rm -f \"$log\"; exit 1; fi\n\
+             rm -f \"$log\"\n\
              for _ in $(seq 1 60); do\n\
-             \x20 if docker exec {container} pg_isready -h 127.0.0.1 -U {user} -d {database} >/dev/null 2>&1; then docker port {container} 5432/tcp | head -n 1; exit 0; fi\n\
+             \x20 if docker exec {container} pg_isready -h 127.0.0.1 -U {user} -d {database} >/dev/null 2>&1; then echo \"{PORT_MARKER}$(docker port {container} 5432/tcp | head -n 1)\"; exit 0; fi\n\
              \x20 sleep 1\n\
              done\n\
              echo 'Postgres did not accept connections within 60 seconds' >&2\n\
@@ -172,12 +182,28 @@ pub(crate) struct GatePlan {
 
 impl GatePlan {
     /// The plan for a repository whose gate is `cargo xtask ci-gate`, read
-    /// from the base branch's workflow (`git show <base>:<WORKFLOW>`) so the
-    /// pull request cannot choose its own pins. `None` when the base branch
+    /// from the workflow at `base_commit`, the base commit the worker recorded
+    /// before the agent ran, so neither the pull request nor a moved ref or a
+    /// `git replace` in the clone chooses the pins. `None` when that commit
     /// has no usable workflow.
-    pub(crate) fn read(root: &Path, base: &str) -> Option<Self> {
-        let output =
-            crate::command::capture("git", ["show", &format!("{base}:{WORKFLOW}")], root).ok()?;
+    pub(crate) fn read(root: &Path, base_commit: &str) -> Option<Self> {
+        if !base_commit.chars().all(|c| c.is_ascii_hexdigit())
+            || !matches!(base_commit.len(), 40 | 64)
+        {
+            return None;
+        }
+        let output = crate::command::capture_with_env(
+            "git",
+            [
+                "--no-replace-objects",
+                "cat-file",
+                "blob",
+                &format!("{base_commit}:{WORKFLOW}"),
+            ],
+            root,
+            [("GIT_NO_REPLACE_OBJECTS", "1".to_owned())],
+        )
+        .ok()?;
         if !output.status.success() || output.stdout.len() > MAX_WORKFLOW_BYTES {
             return None;
         }
@@ -293,13 +319,13 @@ fn prebuilt_install(tool: &PrebuiltTool, values: &HashMap<String, String>) -> To
 fn cache_line(name: &str, key: &str) -> String {
     format!(
         "cache=\"${{{CACHE_ENV}:-$HOME/.cache/rustgrid-gate-tools}}/{name}/{key}\"\n\
-         bin=\"${{CARGO_HOME:-$HOME/.cargo}}/bin\"\n\
+         bin=\"${{{BIN_ENV}:-${{CARGO_HOME:-$HOME/.cargo}}/bin}}\"\n\
          mkdir -p \"$bin\"\n"
     )
 }
 
-/// Downloads, verifies and caches one release archive, then puts its binary on
-/// Cargo's `bin` path. The cached archive is verified again on every use, and
+/// Downloads, verifies and caches one release archive, then puts its binary in
+/// the run's tool `bin` directory ([`BIN_ENV`], or Cargo's in a sandbox). The cached archive is verified again on every use, and
 /// a cache that no longer matches is downloaded again. A download that does
 /// not match exits with [`CHECKSUM_MISMATCH_EXIT`].
 fn prebuilt_script(name: &str, version: &str, sha256: &str, url: &str, musl: bool) -> String {
@@ -336,7 +362,9 @@ fn prebuilt_script(name: &str, version: &str, sha256: &str, url: &str, musl: boo
 }
 
 /// `sqlx-cli` at the version CI installs. CI builds it from crates.io with
-/// `cargo install --locked`, so the worker does the same.
+/// `cargo install --locked`, so the worker does the same. The cache records
+/// the SHA-256s of the binaries it built, and a copy is used only when it
+/// still matches them.
 fn sqlx_install(workflow: &str, values: &HashMap<String, String>) -> ToolInstall {
     let version = values
         .get("SQLX_CLI_VERSION")
@@ -352,12 +380,24 @@ fn sqlx_install(workflow: &str, values: &HashMap<String, String>) -> ToolInstall
         Some(version) => Ok(format!(
             "set -eu\n\
              {cache}\
-             if [ ! -x \"$cache/bin/cargo-sqlx\" ]; then\n\
+             sha() {{ (sha256sum \"$1\" 2>/dev/null || shasum -a 256 \"$1\") | cut -d ' ' -f 1; }}\n\
+             hashes() {{ echo \"$(sha \"$1/sqlx\") $(sha \"$1/cargo-sqlx\")\"; }}\n\
+             tmp=\"$(mktemp -d)\"\n\
+             trap 'rm -rf \"$tmp\"' EXIT\n\
+             mkdir -p \"$tmp/bin\"\n\
+             if [ -f \"$cache/sha256\" ] && cp \"$cache/bin/sqlx\" \"$cache/bin/cargo-sqlx\" \"$tmp/bin/\" 2>/dev/null \\\n\
+             \x20 && [ \"$(hashes \"$tmp/bin\")\" = \"$(cat \"$cache/sha256\")\" ]; then\n\
+             \x20 :\n\
+             else\n\
              \x20 # Outside the repository, so its .cargo/config.toml does not apply.\n\
-             \x20 cd \"$(mktemp -d)\"\n\
-             \x20 cargo install sqlx-cli --locked --version {version} --no-default-features --features rustls,postgres --root \"$cache\"\n\
+             \x20 (cd \"$tmp\" && cargo install sqlx-cli --locked --version {version} --no-default-features --features rustls,postgres --root \"$tmp/build\")\n\
+             \x20 cp \"$tmp/build/bin/sqlx\" \"$tmp/build/bin/cargo-sqlx\" \"$tmp/bin/\"\n\
+             \x20 {{ rm -rf \"$cache.$$\" && mkdir -p \"$cache.$$/bin\" && cp \"$tmp/bin/sqlx\" \"$tmp/bin/cargo-sqlx\" \"$cache.$$/bin/\" \\\n\
+             \x20   && hashes \"$tmp/bin\" > \"$cache.$$/sha256\" && rm -rf \"$cache\" && mv \"$cache.$$\" \"$cache\"; }} || rm -rf \"$cache.$$\"\n\
              fi\n\
-             cp \"$cache/bin/sqlx\" \"$cache/bin/cargo-sqlx\" \"$bin/\"\n",
+             for tool in sqlx cargo-sqlx; do\n\
+             \x20 cp \"$tmp/bin/$tool\" \"$bin/$tool.$$\" && chmod 755 \"$bin/$tool.$$\" && mv \"$bin/$tool.$$\" \"$bin/$tool\"\n\
+             done\n",
             cache = cache_line("sqlx-cli", version),
         )),
     };
@@ -447,10 +487,24 @@ pub(crate) fn shell(script: &str) -> String {
     shlex::try_join(["sh", "-c", script]).expect("scripts contain no NUL bytes")
 }
 
-/// The tool cache of one host-run preparation: inside the run clone's `.git`
-/// directory, so it is neither shared between repositories nor committed.
-pub(crate) fn cache_path(repo_root: &Path) -> PathBuf {
-    repo_root.join(".git").join("rustgrid-gate-tools")
+/// The worker-owned tool cache of host-run preparations, shared by every run
+/// of one `owner/name` repository and outside every run clone, so no agent
+/// can write it. Each use re-verifies what it takes from it.
+pub(crate) fn cache_path(workspace_root: &Path, repository: &str) -> PathBuf {
+    repository.split('/').fold(
+        workspace_root.join(".cache").join("rustgrid-gate-tools"),
+        |path, part| path.join(crate::git::slug(part)),
+    )
+}
+
+/// The run's own tool `bin` directory for host-run executors: beside its
+/// clone in the run workspace, never the operator's `~/.cargo/bin`.
+pub(crate) fn bin_path(repo_root: &Path) -> PathBuf {
+    repo_root
+        .parent()
+        .unwrap_or(repo_root)
+        .join("gate-tools")
+        .join("bin")
 }
 
 fn is_safe_version(version: &str) -> bool {
@@ -556,16 +610,73 @@ mod tests {
             assert!(start.contains(&format!("--name {container} ")));
             // Docker picks a free host port for each container.
             assert!(start.contains("-p 127.0.0.1::5432 "));
-            assert!(start.contains(&format!("docker port {container} 5432/tcp")));
+            assert!(start.contains(&format!(
+                "echo \"{PORT_MARKER}$(docker port {container} 5432/tcp | head -n 1)\""
+            )));
+            assert!(start.contains(&format!("{} >/dev/null 2>\"$log\"", postgres.image)));
             assert_eq!(
                 PostgresPlan::stop_command(container),
                 format!("docker rm -f {container} >/dev/null 2>&1 || true")
             );
         }
-        assert_eq!(published_port("127.0.0.1:49153\n"), Some(49153));
-        assert_eq!(published_port("noise\n127.0.0.1:49154"), Some(49154));
+        assert_eq!(
+            published_port("RUSTGRID_PG_PORT=127.0.0.1:49153\n"),
+            Some(49153)
+        );
         assert_eq!(published_port(""), None);
-        assert_eq!(published_port("127.0.0.1:0"), None);
+        assert_eq!(published_port("RUSTGRID_PG_PORT=127.0.0.1:0"), None);
+        assert_eq!(published_port("RUSTGRID_PG_PORT="), None);
+    }
+
+    #[test]
+    fn reads_the_port_from_its_marker_and_ignores_docker_pull_noise() {
+        // A cold image cache: `docker pull` progress follows the port line
+        // once stdout and stderr are joined.
+        let cold = "RUSTGRID_PG_PORT=127.0.0.1:49153\n\
+                    Unable to find image 'postgres:16' locally\n\
+                    16: Pulling from library/postgres\n\
+                    Digest: sha256:0123\n\
+                    Status: Downloaded newer image for postgres:16\n";
+        assert_eq!(published_port(cold), Some(49153));
+        let alpine = "RUSTGRID_PG_PORT=127.0.0.1:49154\n\
+                      Status: Downloaded newer image for postgres:16.4-alpine\n";
+        assert_eq!(published_port(alpine), Some(49154));
+        // Without the marker, no other line is mistaken for the port.
+        assert_eq!(
+            published_port("127.0.0.1:49155\nStatus: Downloaded newer image for postgres:16\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn installs_into_the_run_bin_directory_and_verifies_the_sqlx_cache() {
+        let plan = GatePlan::parse(&workflow());
+        for tool in &plan.tools {
+            let script = tool.script.as_ref().unwrap();
+            assert!(
+                script.contains(&format!(
+                    "bin=\"${{{BIN_ENV}:-${{CARGO_HOME:-$HOME/.cargo}}/bin}}\""
+                )),
+                "{}",
+                tool.name
+            );
+        }
+        let sqlx = plan.tools[4].script.as_ref().unwrap();
+        // A cached build is used only when its recorded SHA-256s still match.
+        assert!(sqlx.contains("[ \"$(hashes \"$tmp/bin\")\" = \"$(cat \"$cache/sha256\")\" ]"));
+        assert!(sqlx.contains("hashes \"$tmp/bin\" > \"$cache.$$/sha256\""));
+        assert!(!sqlx.contains("-x \"$cache"));
+        assert!(sqlx.contains("--root \"$tmp/build\""));
+
+        let workspaces = Path::new("/srv/workspaces");
+        assert_eq!(
+            cache_path(workspaces, "RustGrid/backend"),
+            Path::new("/srv/workspaces/.cache/rustgrid-gate-tools/rustgrid/backend")
+        );
+        assert_eq!(
+            bin_path(Path::new("/srv/workspaces/run-1/repo")),
+            Path::new("/srv/workspaces/run-1/gate-tools/bin")
+        );
     }
 
     #[test]
@@ -680,47 +791,49 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_plan_from_the_base_branch_not_the_working_tree() {
+    fn reads_the_plan_from_the_recorded_base_commit_only() {
         let root = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
-            assert!(
-                std::process::Command::new("git")
-                    .args(args)
-                    .current_dir(root.path())
-                    .output()
-                    .unwrap()
-                    .status
-                    .success(),
-                "{args:?}"
-            );
+            let output = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .current_dir(root.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{args:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
         };
         git(&["init", "-q", "-b", "main"]);
-        assert!(GatePlan::read(root.path(), "main").is_none());
         std::fs::create_dir_all(root.path().join(".github/workflows")).unwrap();
         std::fs::write(root.path().join(WORKFLOW), workflow()).unwrap();
         git(&["add", "."]);
-        git(&[
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@example.com",
-            "commit",
-            "-q",
-            "-m",
-            "ci",
-        ]);
-        // The pull request's edit to the working tree does not change the pins.
+        git(&["commit", "-q", "-m", "ci"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        assert!(GatePlan::read(root.path(), "main").is_none());
+        assert!(GatePlan::read(root.path(), "--output=x").is_none());
+
+        // The agent commits its own workflow, points the base ref at it and
+        // replaces the base commit with it.
         std::fs::write(
             root.path().join(WORKFLOW),
             workflow().replace("0.9.92", "6.6.6"),
         )
         .unwrap();
-        let plan = GatePlan::read(root.path(), "main").unwrap();
+        git(&["commit", "-q", "-am", "own pins"]);
+        let own = git(&["rev-parse", "HEAD"]);
+        git(&["update-ref", "refs/remotes/origin/main", &own]);
+        git(&["replace", &base, &own]);
+        assert!(
+            git(&["show", &format!("{base}:{WORKFLOW}")]).contains("6.6.6"),
+            "the replacement is in effect for ordinary reads"
+        );
+
+        let plan = GatePlan::read(root.path(), &base).unwrap();
         assert_eq!(plan.tools[0].version.as_deref(), Some("0.9.92"));
         assert_eq!(plan.migrations, None);
         std::fs::create_dir(root.path().join("migrations")).unwrap();
         assert_eq!(
-            GatePlan::read(root.path(), "main")
+            GatePlan::read(root.path(), &base)
                 .unwrap()
                 .migrations
                 .as_deref(),

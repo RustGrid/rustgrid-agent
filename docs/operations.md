@@ -160,9 +160,10 @@ structured lifecycle events collected by a service manager.
 
 `max_workspace_bytes` caps one run's workspace: the clone, installed
 dependencies, caches the repository keeps inside it, and build output. The
-default is 5 GiB (`5368709120`). It fits most JavaScript, Python, and other
-interpreted-language repositories and keeps a runaway run from filling a small
-host disk.
+default is 20 GiB (`21474836480`), the least the backend gate's tools and
+Postgres are provisioned with. JavaScript, Python, and other
+interpreted-language repositories usually fit in 5 GiB (`5368709120`); a lower
+limit keeps a runaway run from filling a small host disk.
 
 Rust and other compiled-language repositories usually need 20–40 GiB, because
 their build output (for example Cargo's `target/` directory with debug and
@@ -338,36 +339,51 @@ sandbox the way the repository's CI does before each run of the gate:
 
 - it installs `cargo-nextest`, `cargo-llvm-cov`, `cargo-deny` and
   `cargo-machete` at the `CARGO_*_VERSION` that
-  `.github/workflows/ci-quality-gate.yml` on the base branch pins, from each
+  `.github/workflows/ci-quality-gate.yml` pins at the base commit, from each
   tool's own Linux release archive, and refuses any download, or cached
   archive on every use, whose SHA-256 is not the workflow's `CARGO_*_SHA256`.
-  The pins are never read from the pull request's head, which the agent
-  edits, and a workflow `CARGO_*_URL` is ignored;
+  The pins are read with `git --no-replace-objects cat-file` from the base
+  commit the worker recorded when it cloned the repository, before the agent
+  ran, never from the pull request's head or the clone's refs, which the
+  agent can edit, and a workflow `CARGO_*_URL` is ignored;
 - it installs `sqlx-cli` at the version the workflow installs
   (`SQLX_CLI_VERSION`, or the version on its `cargo install sqlx-cli` line),
   building it outside the repository so its `.cargo/config.toml` does not
-  apply;
+  apply, and recording the SHA-256s of the built binaries so a cached build
+  is used only while it still matches them;
 - when the workflow runs a Postgres service from the official `postgres` image
   or an image pinned by digest, it starts a disposable container of that image
   with Docker under a name of its own on a random loopback port, runs
   `cargo sqlx migrate run --source <dir>` with the workflow's `--source`
   (`migrations` by default), and sets `TEST_DATABASE_URL`, `DATABASE_URL` and
-  `TEST_DB_PER_PROCESS=1` for the gate. The container is removed after each run
+  `TEST_DB_PER_PROCESS=1` for the gate. The port is read only from a marker
+  line the start script prints, so `docker pull` output is never mistaken
+  for it. The container is removed after each run
   of the gate, also when the gate errors or the run is cancelled;
 - it sets CI's `NEXTEST_TEST_THREADS=4`, `NEXTEST_PROFILE=ci` and
   `TEST_DB_MAX_CONNECTIONS=20`.
 
 The versions always come from the repository's base branch, never from the
 worker. Tools are cached per version and checksum: in the sandbox's home
-directory, and for host-run executors inside the run clone's `.git` directory.
-The gate itself is not told where the cache is.
+directory, and for host-run executors in a worker-owned cache per repository,
+`<workspace_root>/.cache/rustgrid-gate-tools/<owner>/<name>`, outside every
+run clone and re-verified on each use. In a sandbox the tools go into its
+Cargo `bin` directory; on a host-run executor into the run's own
+`<workspace>/gate-tools/bin`, which the migrations and the gate get first on
+`PATH`, never the operator's `~/.cargo/bin`. The gate itself is not told where
+the cache is.
 
 Every preparation step and every attempt of the gate ends before the run's own
 deadline, less two minutes for reporting and cleanup. A step that no longer
 fits is reported as not prepared, and a gate that no longer fits as not run,
-instead of the run timing out mid-gate. In a Docker Sandbox, a preparation
-step that times out or is cancelled stops the run, since the sandbox is
-stopped with it; `sqlx-cli` gets 30 minutes to build.
+instead of the run timing out mid-gate. A preparation step starts only with
+its whole limit left, or ten minutes when its limit is longer. In a Docker
+Sandbox, a preparation step that times out or is cancelled stops the run,
+since the sandbox is stopped with it; on `local` and `disposable_vm` a
+timeout only leaves that part not prepared, and cancellation stops the run.
+`sqlx-cli` gets 30 minutes to build. Once the repository gate has failed in a
+run, a later attempt it has no time left for fails the run instead of being
+reported as not run, and each agent session gets only the run's time left.
 
 Migrations that fail on the fresh database are the change's failure and block
 the run like a failing gate. Any other part that cannot be prepared (a missing

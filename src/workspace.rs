@@ -128,6 +128,7 @@ impl RunWorkspace {
             if !output.status.success() {
                 bail!("git clone exited with {}: {}", output.status, output.stderr);
             }
+            record_base_commit(&root, &repo_root)?;
         }
         let repo = Repo { root: repo_root };
         let identity = manifest.repo_config()?;
@@ -137,6 +138,16 @@ impl RunWorkspace {
             repo,
             resumed,
         })
+    }
+
+    /// The base commit recorded when the run's clone was made, before any
+    /// agent could change its refs. `None` for a workspace that has none.
+    pub(crate) fn base_commit(repo_root: &Path) -> Option<String> {
+        let path = repo_root.parent()?.join(BASE_COMMIT_FILE);
+        let commit = fs::read_to_string(path).ok()?;
+        let commit = commit.trim();
+        (matches!(commit.len(), 40 | 64) && commit.chars().all(|c| c.is_ascii_hexdigit()))
+            .then(|| commit.to_owned())
     }
 
     pub fn journal_path(workspace_root: &Path, run_id: &str) -> Result<PathBuf> {
@@ -368,6 +379,21 @@ pub(crate) fn directory_size(path: &Path) -> Result<u64> {
     Ok(total)
 }
 
+/// Beside the clone in the run workspace, which only the worker writes.
+const BASE_COMMIT_FILE: &str = "base-commit";
+
+/// Records the commit the fresh clone checked out, the base branch's tip, so
+/// later steps read the base from it rather than from refs the agent can move.
+fn record_base_commit(workspace: &Path, repo_root: &Path) -> Result<()> {
+    let commit = command::checked("git", ["rev-parse", "--verify", "HEAD^{commit}"], repo_root)?;
+    fs::write(workspace.join(BASE_COMMIT_FILE), format!("{commit}\n")).with_context(|| {
+        format!(
+            "could not record the base commit in {}",
+            workspace.display()
+        )
+    })
+}
+
 pub(crate) fn validate_run_id(run_id: &str) -> Result<()> {
     if run_id.is_empty()
         || !run_id
@@ -390,6 +416,35 @@ mod tests {
     fn rejects_workspace_path_traversal() {
         assert!(RunWorkspace::journal_path(Path::new("/tmp"), "../escape").is_err());
         assert!(RunWorkspace::journal_path(Path::new("/tmp"), "run-123").is_ok());
+    }
+
+    #[test]
+    fn records_the_base_commit_outside_the_clone_before_the_agent_runs() {
+        let workspace = tempfile::tempdir().unwrap();
+        let repo_root = workspace.path().join("repo");
+        fs::create_dir(&repo_root).unwrap();
+        let git = |args: &[&str]| {
+            command::checked(
+                "git",
+                ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+                    .iter()
+                    .chain(args),
+                &repo_root,
+            )
+            .unwrap()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        assert_eq!(RunWorkspace::base_commit(&repo_root), None);
+        record_base_commit(workspace.path(), &repo_root).unwrap();
+        // The agent's later commits and moved refs do not change it.
+        git(&["commit", "-q", "--allow-empty", "-m", "agent"]);
+        let own = git(&["rev-parse", "HEAD"]);
+        git(&["update-ref", "refs/remotes/origin/main", &own]);
+        assert_eq!(RunWorkspace::base_commit(&repo_root), Some(base));
+        fs::write(workspace.path().join(BASE_COMMIT_FILE), "main\n").unwrap();
+        assert_eq!(RunWorkspace::base_commit(&repo_root), None);
     }
 
     #[test]

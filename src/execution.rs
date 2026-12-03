@@ -570,6 +570,9 @@ impl Drop for CiGatePostgres<'_> {
 const GATE_DEADLINE_MARGIN: Duration = Duration::from_secs(120);
 /// Shortest time worth starting a preparation step or a gate attempt with.
 const MIN_GATE_STEP: Duration = Duration::from_secs(30);
+/// Shortest time a preparation step starts with when its own limit is longer,
+/// so it is not started with only minutes left and then timed out.
+const MIN_PREPARATION_STEP: Duration = Duration::from_secs(600);
 
 /// The timeout for a step whose own limit is `limit`, capped at the time left
 /// before the run's `deadline` less [`GATE_DEADLINE_MARGIN`]. `None` when the
@@ -581,22 +584,42 @@ pub(crate) fn step_timeout(limit: Duration, deadline: Instant, now: Instant) -> 
     (left >= MIN_GATE_STEP).then(|| limit.min(left))
 }
 
+/// [`step_timeout`] for a preparation step: `None` unless the time left
+/// covers its whole `limit`, or [`MIN_PREPARATION_STEP`] when that is longer.
+pub(crate) fn preparation_timeout(
+    limit: Duration,
+    deadline: Instant,
+    now: Instant,
+) -> Option<Duration> {
+    step_timeout(limit, deadline, now).filter(|timeout| *timeout >= limit.min(MIN_PREPARATION_STEP))
+}
+
+/// An agent session's timeout: the run's `limit`, capped at the time left
+/// before the run started at `run_started` reaches it, and at least a second.
+fn agent_session_timeout(limit: Duration, run_started: Instant, now: Instant) -> Duration {
+    limit
+        .min((run_started + limit).saturating_duration_since(now))
+        .max(Duration::from_secs(1))
+}
+
 /// Whether a preparation command's error must stop the run rather than
 /// leave one part unprepared. A sandbox executor stops the sandbox on any
-/// command error, and a timeout or cancellation leaves nothing to carry on
-/// in, so only an ordinary error on a host-run executor is survivable.
+/// command error, and cancellation leaves nothing to carry on in. On a
+/// host-run executor an ordinary error or a timeout only leaves that part
+/// unprepared.
 fn preparation_error_is_fatal(runs_on_host: bool, cancelled: bool, error: &anyhow::Error) -> bool {
     !runs_on_host
         || cancelled
-        || command::is_timeout(error)
         || error.is::<crate::workspace::WorkspaceLimitExceeded>()
         || error
             .downcast_ref::<command::CommandFailure>()
             .is_some_and(|failure| matches!(failure, command::CommandFailure::Cancelled))
 }
 
-/// Installs the pinned tools of the base branch's CI workflow and starts a
-/// migrated, disposable Postgres before `cargo xtask ci-gate` runs. A part
+/// Installs the pinned tools of the CI workflow at `base_commit`, the base
+/// commit recorded before the agent ran, and starts a migrated, disposable
+/// Postgres before `cargo xtask ci-gate` runs. `repository` (`owner/name`)
+/// keys the host-run tool cache. A part
 /// that cannot be prepared, or no longer fits before the run's `deadline`, is
 /// reported and the gate still runs without it. Migrations that fail on the
 /// fresh database are the change's failure and returned as such.
@@ -609,12 +632,21 @@ pub(crate) fn prepare_ci_gate<'a>(
     environment_allowlist: &'a [String],
     executor: &'a Executor,
     executor_handle: &'a ExecutionHandle,
+    repository: &str,
     base: &str,
+    base_commit: Option<&str>,
     deadline: Instant,
 ) -> Result<CiGatePreparation<'a>> {
     const STEP: &str = "ci_gate_tools";
     const NO_TIME: &str = "the run has no time left for it";
-    let mut preparation = CiGatePreparation::default();
+    // CI's gate settings apply whatever else is prepared.
+    let mut preparation = CiGatePreparation {
+        environment: gate_tools::CI_ENVIRONMENT
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect(),
+        ..CiGatePreparation::default()
+    };
     if !app.config.provision_gate_tools {
         reporter.step(
             STEP,
@@ -639,12 +671,15 @@ pub(crate) fn prepare_ci_gate<'a>(
             ),
         );
     }
-    let plan = GatePlan::read(&repo.root, base);
+    let plan = base_commit.and_then(|commit| GatePlan::read(&repo.root, commit));
     if plan.is_none() {
         unprepared(
             &mut preparation,
             "The backend gate's tools and Postgres",
-            &format!("{} was not found on {base}", gate_tools::WORKFLOW),
+            &match base_commit {
+                Some(_) => format!("{} was not found on {base}", gate_tools::WORKFLOW),
+                None => "the run did not record its base commit before the agent ran".to_owned(),
+            },
         );
     }
     let (Some(plan), true) = (
@@ -660,20 +695,42 @@ pub(crate) fn prepare_ci_gate<'a>(
         return Ok(preparation);
     };
 
-    // Preparation scripts get the cache; the gate itself never sees it.
+    // Preparation scripts get the cache; the gate itself never sees it. On
+    // the host, tools go into the run's own bin directory, which the
+    // migrations and the gate get on PATH; a sandbox's own Cargo bin
+    // directory is already on it.
     let mut tool_environment = Vec::new();
     if executor.runs_on_host() {
-        let cache = gate_tools::cache_path(&repo.root);
-        if std::fs::create_dir_all(&cache).is_ok() {
-            tool_environment.push((
+        let cache = gate_tools::cache_path(&app.workspace_root, repository);
+        let bin = gate_tools::bin_path(&repo.root);
+        if let Err(error) = shared_directory(&cache).and_then(|()| shared_directory(&bin)) {
+            unprepared(
+                &mut preparation,
+                "The backend gate's tools and Postgres",
+                &format!("the worker could not create its tool directories: {error}"),
+            );
+            reporter.step(
+                STEP,
+                StepStatus::Failed,
+                "Could not prepare the backend gate's tools and Postgres",
+                Some(json!({"unprepared": preparation.unprepared})),
+            )?;
+            return Ok(preparation);
+        }
+        let path = host_gate_path(&bin, policy_allows_path(environment_allowlist));
+        tool_environment.extend([
+            (
                 gate_tools::CACHE_ENV.to_owned(),
                 cache.display().to_string(),
-            ));
-        }
+            ),
+            (gate_tools::BIN_ENV.to_owned(), bin.display().to_string()),
+            ("PATH".to_owned(), path.clone()),
+        ]);
+        preparation.environment.push(("PATH".to_owned(), path));
     }
     // `None` when the step no longer fits before the run's deadline.
     let run = |script: &str, environment: &[(String, String)], limit: Duration| {
-        let Some(timeout) = step_timeout(limit, deadline, Instant::now()) else {
+        let Some(timeout) = preparation_timeout(limit, deadline, Instant::now()) else {
             return Ok(None);
         };
         let output = executor.captured(
@@ -767,7 +824,11 @@ pub(crate) fn prepare_ci_gate<'a>(
                 }
             },
         };
-        let version = tool.version.as_deref().unwrap_or("unpinned");
+        // A version the worker refused is not repeated in the note.
+        let version = match (&tool.script, tool.version.as_deref()) {
+            (Ok(_), Some(version)) => version,
+            _ => "unpinned",
+        };
         unprepared(
             &mut preparation,
             &format!("{} {version}", tool.name),
@@ -775,10 +836,7 @@ pub(crate) fn prepare_ci_gate<'a>(
         );
     }
 
-    let mut environment = gate_tools::CI_ENVIRONMENT
-        .iter()
-        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-        .collect::<Vec<_>>();
+    let mut environment = std::mem::take(&mut preparation.environment);
     match &plan.postgres {
         None => {}
         Some(Err(reason)) => unprepared(&mut preparation, "Postgres", reason),
@@ -874,6 +932,34 @@ pub(crate) fn prepare_ci_gate<'a>(
         })),
     )?;
     Ok(preparation)
+}
+
+/// Creates a worker-owned directory that a disposable-VM run user can write.
+fn shared_directory(path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o2775))?;
+    }
+    Ok(())
+}
+
+fn policy_allows_path(environment_allowlist: &[String]) -> bool {
+    environment_allowlist
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case("PATH"))
+}
+
+/// `PATH` for host-run preparation steps and the gate: the run's tool `bin`
+/// directory first, then the `PATH` the child would otherwise get.
+fn host_gate_path(bin: &std::path::Path, inherit: bool) -> String {
+    let rest = inherit
+        .then(|| std::env::var("PATH").ok())
+        .flatten()
+        .filter(|path| !path.is_empty())
+        .unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".to_owned());
+    format!("{}:{rest}", bin.display())
 }
 
 /// Removes the gate's disposable Postgres. Best effort, and run even after
@@ -1233,6 +1319,12 @@ pub(crate) fn run_agent_prompt(
         };
         let mut agent_environment = gateway_environment;
         agent_environment.extend(rust_toolchain::build_environment(&context.repo.root));
+        // A repair session never outlasts the run: it gets the time left.
+        let agent_timeout = agent_session_timeout(
+            Duration::from_secs(policy.timeout_seconds),
+            context.reporter.run_started(),
+            Instant::now(),
+        );
         let result = context.executor.streaming(
             context.executor_handle,
             RunCommand {
@@ -1240,16 +1332,13 @@ pub(crate) fn run_agent_prompt(
                 cwd: &context.repo.root,
                 stdin_text: Some(&session_prompt),
                 running: context.running,
-                timeout: Duration::from_secs(policy.timeout_seconds),
+                timeout: agent_timeout,
                 idle_timeout: Some(policy.agent_idle_timeout()),
                 output_is_activity: Some(provider.output_is_activity()),
                 max_output_bytes: context.app.config.max_command_output_bytes as usize,
                 environment_allowlist: &policy.agent.environment_allowlist,
                 extra_environment: &agent_environment,
-                limits: Some(child_limits(
-                    context.app,
-                    Duration::from_secs(policy.timeout_seconds),
-                )),
+                limits: Some(child_limits(context.app, agent_timeout)),
                 max_workspace_bytes: context.app.config.max_workspace_bytes,
                 on_quiet: codex_usage.as_ref().map(|_| &report_codex_calls as &dyn Fn()),
             },
@@ -2158,10 +2247,10 @@ pub(crate) fn run_gates_with_repairs(
     gates: QualityGateContext<'_>,
     source: &str,
 ) -> Result<()> {
-    let mut executed = HashSet::<(String, String)>::new();
+    let mut history = GateHistory::default();
     let mut failure_repetitions = HashMap::<(String, String), u32>::new();
     for attempt in 1..=VALIDATION_REPAIR_ATTEMPTS {
-        let outcome = run_quality_gates(gates, &mut executed)?;
+        let outcome = run_quality_gates(gates, &mut history)?;
         if outcome.passed() {
             return Ok(());
         }
@@ -2234,9 +2323,38 @@ pub(crate) fn run_gates_with_repairs(
     unreachable!("bounded validation repair loop always returns")
 }
 
+/// What earlier rounds of the quality gates in this run established.
+#[derive(Default)]
+struct GateHistory {
+    /// Gate commands that passed, with the source tree they passed on.
+    executed: HashSet<(String, String)>,
+    /// The repository gate ran and did not pass in an earlier round.
+    repository_gate_failed: bool,
+}
+
+impl GateHistory {
+    /// Why a gate the run has no time left for stops the run, or `None` when
+    /// it is only reported. Only a repository gate that never failed in this
+    /// run is reported: after a failure, running out of time (for example
+    /// because the repair agent stalled) must not let the change publish.
+    fn out_of_time_error(&self, gate_id: &str, is_repository_gate: bool) -> Option<String> {
+        if !is_repository_gate {
+            Some(format!(
+                "the run has no time left for quality gate `{gate_id}`"
+            ))
+        } else if self.repository_gate_failed {
+            Some(format!(
+                "the run has no time left to run quality gate `{gate_id}` again after it failed"
+            ))
+        } else {
+            None
+        }
+    }
+}
+
 fn run_quality_gates(
     context: QualityGateContext<'_>,
-    executed: &mut HashSet<(String, String)>,
+    history: &mut GateHistory,
 ) -> Result<QualityGateOutcome> {
     let QualityGateContext {
         app,
@@ -2256,13 +2374,9 @@ fn run_quality_gates(
     // Every gate attempt and preparation step ends before the run's own
     // deadline, so the supervisor never kills the run mid-gate.
     let deadline = reporter.run_started() + Duration::from_secs(policy.timeout_seconds);
-    let base_branch = format!(
-        "origin/{}",
-        manifest
-            .default_branch
-            .as_deref()
-            .unwrap_or(&app.config.default_base_branch)
-    );
+    // The branch the run's clone checked out, whose tip was recorded then.
+    let base_branch = manifest.default_branch.as_deref().unwrap_or("main");
+    let base_commit = crate::workspace::RunWorkspace::base_commit(&repo.root);
     // The repository's own full gate runs last, after every configured gate.
     let repository_gate =
         repository_gate::repository_gate(&repo.root, &policy.quality_gates, policy.timeout_seconds);
@@ -2281,7 +2395,10 @@ fn run_quality_gates(
             continue;
         }
         let source_tree_hash = source_tree_hash(&repo.root)?;
-        if executed.contains(&(gate_policy.command.clone(), source_tree_hash.clone())) {
+        if history
+            .executed
+            .contains(&(gate_policy.command.clone(), source_tree_hash.clone()))
+        {
             reporter.step(
                 &format!("{}_duplicate_avoided", gate_policy.id),
                 StepStatus::Completed,
@@ -2338,7 +2455,9 @@ fn run_quality_gates(
                     &policy.agent.environment_allowlist,
                     executor,
                     executor_handle,
-                    &base_branch,
+                    &manifest.repository,
+                    base_branch,
+                    base_commit.as_deref(),
                     deadline,
                 )
             })
@@ -2358,11 +2477,8 @@ fn run_quality_gates(
                 "cargo sqlx migrate run failed on a fresh database before the gate ran:\n{failure}"
             ))
         } else if step_timeout(gate_limit, deadline, Instant::now()).is_none() {
-            if !is_repository_gate {
-                bail!(
-                    "the run has no time left for quality gate `{}`",
-                    gate_policy.id
-                );
+            if let Some(error) = history.out_of_time_error(&gate_policy.id, is_repository_gate) {
+                bail!(error);
             }
             GateRun::out_of_time()
         } else {
@@ -2456,8 +2572,13 @@ fn run_quality_gates(
             }
             reporter.set_repository_gate_skips(skips);
         }
+        if is_repository_gate && !passed && !gate.out_of_time {
+            history.repository_gate_failed = true;
+        }
         if passed {
-            executed.insert((gate_policy.command.clone(), source_tree_hash.clone()));
+            history
+                .executed
+                .insert((gate_policy.command.clone(), source_tree_hash.clone()));
             if !dependency_bootstrap_reused
                 && let Some((manager, canonical_command)) = dependency_bootstrap_command(&repo.root)
                 && command_starts_with_dependency_bootstrap(&gate_policy.command, manager)
@@ -2991,6 +3112,83 @@ mod tests {
     }
 
     #[test]
+    fn a_preparation_step_needs_its_time_or_ten_minutes() {
+        let now = Instant::now();
+        let deadline = now + GATE_DEADLINE_MARGIN + Duration::from_secs(5 * 60);
+        // Five minutes left: a 15-minute download does not start, a
+        // 5-minute Postgres start does.
+        assert_eq!(preparation_timeout(GATE_TOOL_TIMEOUT, deadline, now), None);
+        assert_eq!(
+            preparation_timeout(POSTGRES_START_TIMEOUT, deadline, now),
+            Some(POSTGRES_START_TIMEOUT)
+        );
+        let deadline = now + GATE_DEADLINE_MARGIN + Duration::from_secs(12 * 60);
+        assert_eq!(
+            preparation_timeout(SQLX_BUILD_TIMEOUT, deadline, now),
+            Some(Duration::from_secs(12 * 60))
+        );
+    }
+
+    #[test]
+    fn a_gate_that_failed_once_cannot_publish_by_running_out_of_time() {
+        let mut history = GateHistory::default();
+        assert_eq!(
+            history.out_of_time_error(repository_gate::REPOSITORY_GATE_ID, true),
+            None
+        );
+        assert!(history.out_of_time_error("unit", false).is_some());
+        // The first round's repository gate failed; the repair agent then
+        // used up the run's time.
+        history.repository_gate_failed = true;
+        let error = history
+            .out_of_time_error(repository_gate::REPOSITORY_GATE_ID, true)
+            .unwrap();
+        assert!(error.contains("again after it failed"), "{error}");
+    }
+
+    #[test]
+    fn an_agent_session_gets_only_the_time_left_in_the_run() {
+        let started = Instant::now();
+        let limit = Duration::from_secs(3_600);
+        assert_eq!(agent_session_timeout(limit, started, started), limit);
+        assert_eq!(
+            agent_session_timeout(limit, started, started + Duration::from_secs(3_000)),
+            Duration::from_secs(600)
+        );
+        assert_eq!(
+            agent_session_timeout(limit, started, started + Duration::from_secs(4_000)),
+            Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn host_preparations_put_the_run_bin_directory_first_on_path() {
+        let bin = std::path::Path::new("/srv/workspaces/run-1/gate-tools/bin");
+        let path = host_gate_path(bin, true);
+        assert!(
+            path.starts_with("/srv/workspaces/run-1/gate-tools/bin:"),
+            "{path}"
+        );
+        assert_eq!(
+            host_gate_path(bin, false),
+            "/srv/workspaces/run-1/gate-tools/bin:/usr/local/bin:/usr/bin:/bin"
+        );
+        assert!(policy_allows_path(&["PATH".to_owned()]));
+        assert!(!policy_allows_path(&["HOME".to_owned()]));
+        let directory = tempfile::tempdir().unwrap();
+        let shared = directory.path().join("cache/a/b");
+        shared_directory(&shared).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&shared).unwrap().permissions().mode() & 0o7777,
+                0o2775
+            );
+        }
+    }
+
+    #[test]
     fn a_preparation_timeout_in_a_sandbox_stops_the_run() {
         let timeout = anyhow::Error::from(command::CommandFailure::TimedOut { seconds: 900 });
         let cancelled = anyhow::Error::from(command::CommandFailure::Cancelled);
@@ -2999,8 +3197,9 @@ mod tests {
         // carry on in.
         assert!(preparation_error_is_fatal(false, false, &other));
         assert!(preparation_error_is_fatal(false, false, &timeout));
-        // On the host, only a timeout or cancellation is fatal.
-        assert!(preparation_error_is_fatal(true, false, &timeout));
+        // On the host (local and disposable_vm), a timeout leaves the part
+        // unprepared; only cancellation is fatal.
+        assert!(!preparation_error_is_fatal(true, false, &timeout));
         assert!(preparation_error_is_fatal(true, false, &cancelled));
         assert!(preparation_error_is_fatal(true, true, &other));
         assert!(!preparation_error_is_fatal(true, false, &other));
