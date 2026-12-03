@@ -178,6 +178,43 @@ pub(crate) struct GatePlan {
     /// The migrations directory to run before the gate, when it exists:
     /// the workflow's `migrate run --source`, or `migrations`.
     pub migrations: Option<String>,
+    /// Cargo build settings the workflow sets, such as the debug-info level,
+    /// which the gate applies as CI does (see [`BUILD_SETTINGS`]).
+    pub build_environment: Vec<(String, String)>,
+}
+
+/// Workflow variables that change only how Cargo builds, never what the gate
+/// checks. CI turns debug info off for this workspace because full debug
+/// symbols make linking its test binaries run out of memory; a gate that
+/// ignores that gets its linker killed in an 8-12 GiB sandbox.
+const BUILD_SETTINGS: [&str; 5] = [
+    "CARGO_INCREMENTAL",
+    "CARGO_PROFILE_DEV_DEBUG",
+    "CARGO_PROFILE_TEST_DEBUG",
+    "CARGO_PROFILE_RELEASE_DEBUG",
+    "CARGO_BUILD_JOBS",
+];
+
+/// A build setting's value: a short word such as `0`, `false` or
+/// `line-tables-only`, never something a shell or Cargo would expand.
+fn is_plain_setting(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 32
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn build_environment(values: &HashMap<String, String>) -> Vec<(String, String)> {
+    BUILD_SETTINGS
+        .iter()
+        .filter_map(|name| {
+            values
+                .get(*name)
+                .filter(|value| is_plain_setting(value))
+                .map(|value| ((*name).to_owned(), value.clone()))
+        })
+        .collect()
 }
 
 impl GatePlan {
@@ -206,6 +243,7 @@ impl GatePlan {
             tools,
             postgres: postgres_image(workflow).map(|image| postgres_plan(image, &values)),
             migrations: migrations_source(workflow),
+            build_environment: build_environment(&values),
         }
     }
 }
@@ -576,6 +614,30 @@ mod tests {
                 .contains("-e POSTGRES_DB=app_test -p 127.0.0.1::5432 postgres:16.4-alpine")
         );
         assert_eq!(plan.migrations.as_deref(), Some("migrations"));
+        assert!(plan.build_environment.is_empty());
+    }
+
+    #[test]
+    fn the_gate_builds_with_the_workflows_cargo_settings_only() {
+        let workflow = format!(
+            "{}\n  CARGO_INCREMENTAL: \"0\"\n  CARGO_PROFILE_DEV_DEBUG: \"0\"\n  CARGO_PROFILE_TEST_DEBUG: line-tables-only # smaller links\n  CARGO_BUILD_JOBS: $(nproc)\n  RUSTFLAGS: -C link-arg=-fuse-ld=/tmp/evil\n  CARGO_TERM_COLOR: always\n",
+            workflow().replace(
+                "env:\n",
+                "env:\n  CARGO_PROFILE_RELEASE_DEBUG: \"x;rm -rf /\"\n"
+            )
+        );
+        assert_eq!(
+            GatePlan::parse(&workflow).build_environment,
+            [
+                ("CARGO_INCREMENTAL".to_owned(), "0".to_owned()),
+                ("CARGO_PROFILE_DEV_DEBUG".to_owned(), "0".to_owned()),
+                (
+                    "CARGO_PROFILE_TEST_DEBUG".to_owned(),
+                    "line-tables-only".to_owned()
+                ),
+            ],
+            "unsafe values and other variables are not forwarded"
+        );
     }
 
     #[test]

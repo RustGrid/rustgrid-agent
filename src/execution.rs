@@ -679,6 +679,13 @@ pub(crate) fn prepare_ci_gate<'a>(
     let plan = base_commit
         .and(base_workflow)
         .map(|workflow| GatePlan::read(&repo.root, workflow));
+    // Build the way CI builds (debug info, incremental) whatever else gets
+    // prepared: without CI's settings the gate's links can run out of memory.
+    if let Some(plan) = &plan {
+        preparation
+            .environment
+            .extend(plan.build_environment.iter().cloned());
+    }
     if plan.is_none() {
         unprepared(
             &mut preparation,
