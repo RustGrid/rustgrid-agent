@@ -123,6 +123,41 @@ pub(crate) fn skipped_parts(output: &str) -> Vec<String> {
     parts
 }
 
+/// Why the repository gate could not run in this sandbox, when its failure
+/// is about the environment rather than the change: a missing tool (`cargo
+/// sqlx` and the like, which the repository's CI installs) or an unreachable
+/// service such as Postgres. Such a failure is reported, but does not block
+/// the run: the agent cannot fix the sandbox. Every other failure blocks.
+pub(crate) fn unavailable_reason(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let line = line.trim();
+        let lower = line.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("error: no such command: ") {
+            let tool = rest.trim_matches(|c: char| c == '`' || c == '\'' || c.is_whitespace());
+            return Some(format!("the sandbox has no `cargo {tool}`"));
+        }
+        if lower.ends_with("command not found") || lower.contains(": not found") {
+            return Some(format!(
+                "a command the gate needs is missing: {}",
+                bounded_line(line)
+            ));
+        }
+        let database =
+            lower.contains("postgres") || lower.contains("database_url") || lower.contains("5432");
+        let unreachable = lower.contains("connection refused")
+            || lower.contains("could not connect")
+            || lower.contains("is not set")
+            || lower.contains("no such host");
+        if database && unreachable {
+            return Some(format!(
+                "the sandbox has no database: {}",
+                bounded_line(line)
+            ));
+        }
+    }
+    None
+}
+
 fn bounded_line(line: &str) -> String {
     const MAX: usize = 200;
     if line.len() <= MAX {
@@ -242,5 +277,36 @@ mod tests {
         );
         assert!(skipped_parts("test result: ok. 3 passed\n").is_empty());
         assert!(skipped_note("npm run verify", &[]).is_none());
+    }
+
+    #[test]
+    fn environmental_failures_are_recognized_and_real_ones_are_not() {
+        assert_eq!(
+            unavailable_reason(
+                "==> SQLx metadata\nerror: no such command: `sqlx`\nstep failed: SQLx metadata"
+            )
+            .as_deref(),
+            Some("the sandbox has no `cargo sqlx`")
+        );
+        assert!(
+            unavailable_reason("sh: cargo-nextest: command not found")
+                .unwrap()
+                .starts_with("a command the gate needs is missing")
+        );
+        assert!(unavailable_reason(
+            "error: error communicating with database: Connection refused (os error 61) postgres://localhost:5432"
+        )
+        .unwrap()
+        .starts_with("the sandbox has no database"));
+        // Real failures still block.
+        assert_eq!(
+            unavailable_reason("test port_size ... FAILED\n101 methods (max 95)"),
+            None
+        );
+        assert_eq!(
+            unavailable_reason("error[E0425]: cannot find value `x` in this scope"),
+            None
+        );
+        assert_eq!(unavailable_reason("Diff in src/lib.rs at line 3"), None);
     }
 }

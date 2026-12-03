@@ -1971,8 +1971,17 @@ fn run_quality_gates(
         print_output(&gate.stdout, &gate.stderr);
         let gate_output = combine_output(&gate.stdout, &gate.stderr);
         let passed = gate.status.success();
+        // A repository gate that the sandbox cannot run (a missing tool or
+        // service) is reported, not blocking: the agent cannot fix that.
+        let unavailable = (!passed && gate_policy.id == repository_gate::REPOSITORY_GATE_ID)
+            .then(|| repository_gate::unavailable_reason(&gate_output))
+            .flatten();
         if gate_policy.id == repository_gate::REPOSITORY_GATE_ID {
-            reporter.set_repository_gate_skips(repository_gate::skipped_parts(&gate_output));
+            let mut skips = repository_gate::skipped_parts(&gate_output);
+            if let Some(reason) = &unavailable {
+                skips.insert(0, format!("the whole gate did not run: {reason}"));
+            }
+            reporter.set_repository_gate_skips(skips);
         }
         if passed {
             executed.insert((gate_policy.command.clone(), source_tree_hash.clone()));
@@ -2011,6 +2020,8 @@ fn run_quality_gates(
             },
             if passed {
                 "Quality gate passed"
+            } else if unavailable.is_some() {
+                "Repository gate could not run in this sandbox"
             } else {
                 "Quality gate failed"
             },
@@ -2026,7 +2037,7 @@ fn run_quality_gates(
                 "truncated": processed.truncated
             })),
         )?;
-        if gate_policy.required && !passed {
+        if gate_policy.required && !passed && unavailable.is_none() {
             outcome.failures.push(QualityGateFailure {
                 gate_id: gate_policy.id.clone(),
                 command: effective_command,
