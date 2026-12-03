@@ -342,10 +342,11 @@ sandbox the way the repository's CI does before each run of the gate:
   `.github/workflows/ci-quality-gate.yml` pins at the base commit, from each
   tool's own Linux release archive, and refuses any download, or cached
   archive on every use, whose SHA-256 is not the workflow's `CARGO_*_SHA256`.
-  The pins are read with `git --no-replace-objects cat-file` from the base
-  commit the worker recorded when it cloned the repository, before the agent
-  ran, never from the pull request's head or the clone's refs, which the
-  agent can edit, and a workflow `CARGO_*_URL` is ignored;
+  The pins come from a copy of that workflow the worker takes from the base
+  commit right after cloning, before the agent runs, and keeps beside the
+  clone. Nothing is read from the clone again later: its refs, replacements
+  and object store are the agent's to change. A workflow `CARGO_*_URL` is
+  ignored;
 - it installs `sqlx-cli` at the version the workflow installs
   (`SQLX_CLI_VERSION`, or the version on its `cargo install sqlx-cli` line),
   building it outside the repository so its `.cargo/config.toml` does not
@@ -370,8 +371,11 @@ directory, and for host-run executors in a worker-owned cache per repository,
 run clone and re-verified on each use. In a sandbox the tools go into its
 Cargo `bin` directory; on a host-run executor into the run's own
 `<workspace>/gate-tools/bin`, which the migrations and the gate get first on
-`PATH`, never the operator's `~/.cargo/bin`. The gate itself is not told where
-the cache is.
+`PATH`, never the operator's `~/.cargo/bin`. On `disposable_vm` that `PATH`
+is set inside the run user's shell, since sudo's `secure_path` would replace
+it. The cache and `bin` directories are writable only by the worker, except
+on `disposable_vm`, where the worker's group (the run user's) can write them
+too. The gate itself is not told where the cache is.
 
 Every preparation step and every attempt of the gate ends before the run's own
 deadline, less two minutes for reporting and cleanup. A step that no longer
@@ -383,7 +387,9 @@ since the sandbox is stopped with it; on `local` and `disposable_vm` a
 timeout only leaves that part not prepared, and cancellation stops the run.
 `sqlx-cli` gets 30 minutes to build. Once the repository gate has failed in a
 run, a later attempt it has no time left for fails the run instead of being
-reported as not run, and each agent session gets only the run's time left.
+reported as not run, a later attempt that fails for want of a tool or
+database is not excused as unavailable either, and each agent session gets
+only the run's time left.
 
 Migrations that fail on the fresh database are the change's failure and block
 the run like a failing gate. Any other part that cannot be prepared (a missing

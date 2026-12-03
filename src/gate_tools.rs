@@ -22,7 +22,7 @@ pub(crate) const BIN_ENV: &str = "RUSTGRID_GATE_TOOLS_BIN";
 /// The line of [`PostgresPlan::start_command`]'s output that carries the port.
 const PORT_MARKER: &str = "RUSTGRID_PG_PORT=";
 /// Largest workflow file the worker reads.
-const MAX_WORKFLOW_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_WORKFLOW_BYTES: usize = 256 * 1024;
 /// Exit code of an install script whose download did not match its checksum.
 pub(crate) const CHECKSUM_MISMATCH_EXIT: i32 = 86;
 /// The gate runs the whole workspace twice (tests and coverage), so it needs
@@ -181,37 +181,16 @@ pub(crate) struct GatePlan {
 }
 
 impl GatePlan {
-    /// The plan for a repository whose gate is `cargo xtask ci-gate`, read
-    /// from the workflow at `base_commit`, the base commit the worker recorded
-    /// before the agent ran, so neither the pull request nor a moved ref or a
-    /// `git replace` in the clone chooses the pins. `None` when that commit
-    /// has no usable workflow.
-    pub(crate) fn read(root: &Path, base_commit: &str) -> Option<Self> {
-        if !base_commit.chars().all(|c| c.is_ascii_hexdigit())
-            || !matches!(base_commit.len(), 40 | 64)
-        {
-            return None;
-        }
-        let output = crate::command::capture_with_env(
-            "git",
-            [
-                "--no-replace-objects",
-                "cat-file",
-                "blob",
-                &format!("{base_commit}:{WORKFLOW}"),
-            ],
-            root,
-            [("GIT_NO_REPLACE_OBJECTS", "1".to_owned())],
-        )
-        .ok()?;
-        if !output.status.success() || output.stdout.len() > MAX_WORKFLOW_BYTES {
-            return None;
-        }
-        let mut plan = Self::parse(&output.stdout);
+    /// The plan for a repository whose gate is `cargo xtask ci-gate`, from
+    /// `workflow`, the base commit's CI workflow the worker copied out of the
+    /// clone before the agent ran, so nothing the agent writes to the clone
+    /// (refs, `git replace`, forged objects) chooses the pins.
+    pub(crate) fn read(root: &Path, workflow: &str) -> Self {
+        let mut plan = Self::parse(workflow);
         plan.migrations = plan
             .migrations
             .filter(|source| is_directory(&root.join(source)));
-        Some(plan)
+        plan
     }
 
     /// The plan a workflow describes; `migrations` names the directory
@@ -791,50 +770,12 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_plan_from_the_recorded_base_commit_only() {
+    fn the_plan_checks_its_migrations_directory_in_the_clone() {
         let root = tempfile::tempdir().unwrap();
-        let git = |args: &[&str]| {
-            let output = std::process::Command::new("git")
-                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-                .args(args)
-                .current_dir(root.path())
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{args:?}");
-            String::from_utf8(output.stdout).unwrap().trim().to_owned()
-        };
-        git(&["init", "-q", "-b", "main"]);
-        std::fs::create_dir_all(root.path().join(".github/workflows")).unwrap();
-        std::fs::write(root.path().join(WORKFLOW), workflow()).unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-q", "-m", "ci"]);
-        let base = git(&["rev-parse", "HEAD"]);
-        assert!(GatePlan::read(root.path(), "main").is_none());
-        assert!(GatePlan::read(root.path(), "--output=x").is_none());
-
-        // The agent commits its own workflow, points the base ref at it and
-        // replaces the base commit with it.
-        std::fs::write(
-            root.path().join(WORKFLOW),
-            workflow().replace("0.9.92", "6.6.6"),
-        )
-        .unwrap();
-        git(&["commit", "-q", "-am", "own pins"]);
-        let own = git(&["rev-parse", "HEAD"]);
-        git(&["update-ref", "refs/remotes/origin/main", &own]);
-        git(&["replace", &base, &own]);
-        assert!(
-            git(&["show", &format!("{base}:{WORKFLOW}")]).contains("6.6.6"),
-            "the replacement is in effect for ordinary reads"
-        );
-
-        let plan = GatePlan::read(root.path(), &base).unwrap();
-        assert_eq!(plan.tools[0].version.as_deref(), Some("0.9.92"));
-        assert_eq!(plan.migrations, None);
+        assert_eq!(GatePlan::read(root.path(), &workflow()).migrations, None);
         std::fs::create_dir(root.path().join("migrations")).unwrap();
         assert_eq!(
-            GatePlan::read(root.path(), &base)
-                .unwrap()
+            GatePlan::read(root.path(), &workflow())
                 .migrations
                 .as_deref(),
             Some("migrations")

@@ -616,8 +616,8 @@ fn preparation_error_is_fatal(runs_on_host: bool, cancelled: bool, error: &anyho
             .is_some_and(|failure| matches!(failure, command::CommandFailure::Cancelled))
 }
 
-/// Installs the pinned tools of the CI workflow at `base_commit`, the base
-/// commit recorded before the agent ran, and starts a migrated, disposable
+/// Installs the pinned tools of `base_workflow`, the CI workflow of the base
+/// commit (`base_commit`) copied before the agent ran, and starts a migrated, disposable
 /// Postgres before `cargo xtask ci-gate` runs. `repository` (`owner/name`)
 /// keys the host-run tool cache. A part
 /// that cannot be prepared, or no longer fits before the run's `deadline`, is
@@ -635,6 +635,7 @@ pub(crate) fn prepare_ci_gate<'a>(
     repository: &str,
     base: &str,
     base_commit: Option<&str>,
+    base_workflow: Option<&str>,
     deadline: Instant,
 ) -> Result<CiGatePreparation<'a>> {
     const STEP: &str = "ci_gate_tools";
@@ -671,7 +672,9 @@ pub(crate) fn prepare_ci_gate<'a>(
             ),
         );
     }
-    let plan = base_commit.and_then(|commit| GatePlan::read(&repo.root, commit));
+    let plan = base_commit
+        .and(base_workflow)
+        .map(|workflow| GatePlan::read(&repo.root, workflow));
     if plan.is_none() {
         unprepared(
             &mut preparation,
@@ -703,7 +706,13 @@ pub(crate) fn prepare_ci_gate<'a>(
     if executor.runs_on_host() {
         let cache = gate_tools::cache_path(&app.workspace_root, repository);
         let bin = gate_tools::bin_path(&repo.root);
-        if let Err(error) = shared_directory(&cache).and_then(|()| shared_directory(&bin)) {
+        // Only a disposable-VM run user, in the worker's group, needs to
+        // write these; on `local` a group-writable directory first on the
+        // gate's PATH would let any user in that group plant a `cargo`.
+        let shared = matches!(executor, Executor::DisposableVm { .. });
+        if let Err(error) =
+            tool_directory(&cache, shared).and_then(|()| tool_directory(&bin, shared))
+        {
             unprepared(
                 &mut preparation,
                 "The backend gate's tools and Postgres",
@@ -934,14 +943,19 @@ pub(crate) fn prepare_ci_gate<'a>(
     Ok(preparation)
 }
 
-/// Creates a worker-owned directory that a disposable-VM run user can write.
-fn shared_directory(path: &std::path::Path) -> std::io::Result<()> {
+/// Creates a worker-owned tool directory. `shared` makes it writable by the
+/// worker's group, for a disposable-VM run user; otherwise only the worker
+/// can write it, whatever mode an earlier version left on it.
+fn tool_directory(path: &std::path::Path, shared: bool) -> std::io::Result<()> {
     std::fs::create_dir_all(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o2775))?;
+        let mode = if shared { 0o2775 } else { 0o700 };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
     }
+    #[cfg(not(unix))]
+    let _ = shared;
     Ok(())
 }
 
@@ -2328,11 +2342,31 @@ pub(crate) fn run_gates_with_repairs(
 struct GateHistory {
     /// Gate commands that passed, with the source tree they passed on.
     executed: HashSet<(String, String)>,
-    /// The repository gate ran and did not pass in an earlier round.
+    /// The repository gate ran and failed in an earlier round, for a reason
+    /// other than being unavailable.
     repository_gate_failed: bool,
 }
 
 impl GateHistory {
+    /// Records a repository gate round. Only a real failure counts: a round
+    /// that was unavailable (or out of time) blocked nothing.
+    fn record_repository_gate(
+        &mut self,
+        is_repository_gate: bool,
+        passed: bool,
+        unavailable: bool,
+    ) {
+        if is_repository_gate && !passed && !unavailable {
+            self.repository_gate_failed = true;
+        }
+    }
+
+    /// Whether a failed gate may still be reported as unavailable rather than
+    /// blocking: only the repository gate, and only before it really failed.
+    fn may_report_unavailable(&self, is_repository_gate: bool, passed: bool) -> bool {
+        !passed && is_repository_gate && !self.repository_gate_failed
+    }
+
     /// Why a gate the run has no time left for stops the run, or `None` when
     /// it is only reported. Only a repository gate that never failed in this
     /// run is reported: after a failure, running out of time (for example
@@ -2377,6 +2411,7 @@ fn run_quality_gates(
     // The branch the run's clone checked out, whose tip was recorded then.
     let base_branch = manifest.default_branch.as_deref().unwrap_or("main");
     let base_commit = crate::workspace::RunWorkspace::base_commit(&repo.root);
+    let base_workflow = crate::workspace::RunWorkspace::base_workflow(&repo.root);
     // The repository's own full gate runs last, after every configured gate.
     let repository_gate =
         repository_gate::repository_gate(&repo.root, &policy.quality_gates, policy.timeout_seconds);
@@ -2458,6 +2493,7 @@ fn run_quality_gates(
                     &manifest.repository,
                     base_branch,
                     base_commit.as_deref(),
+                    base_workflow.as_deref(),
                     deadline,
                 )
             })
@@ -2539,11 +2575,12 @@ fn run_quality_gates(
         let passed = gate.success;
         // A repository gate that the sandbox cannot run (a missing tool or
         // service the worker did not provide, or no time left) is reported,
-        // not blocking: the agent cannot fix that.
+        // not blocking: the agent cannot fix that. Not after it failed in an
+        // earlier round, though: a later round that has lost its tools or
+        // Postgres (say, to the time the repair took) proves nothing.
         let unavailable = if gate.out_of_time {
             Some("the run has no time left for it".to_owned())
-        } else if !passed
-            && is_repository_gate
+        } else if history.may_report_unavailable(is_repository_gate, passed)
             && ci_gate
                 .as_ref()
                 .is_none_or(|preparation| preparation.migration_failure.is_none())
@@ -2572,9 +2609,7 @@ fn run_quality_gates(
             }
             reporter.set_repository_gate_skips(skips);
         }
-        if is_repository_gate && !passed && !gate.out_of_time {
-            history.repository_gate_failed = true;
-        }
+        history.record_repository_gate(is_repository_gate, passed, unavailable.is_some());
         if passed {
             history
                 .executed
@@ -3147,6 +3182,25 @@ mod tests {
     }
 
     #[test]
+    fn a_gate_that_failed_once_cannot_publish_by_being_unavailable() {
+        let id = repository_gate::REPOSITORY_GATE_ID;
+        let mut history = GateHistory::default();
+        // An unavailable first round blocks nothing and is not a failure.
+        assert!(history.may_report_unavailable(true, false));
+        history.record_repository_gate(true, false, true);
+        assert!(history.may_report_unavailable(true, false));
+        assert_eq!(history.out_of_time_error(id, true), None);
+        // Other gates and passing rounds are never reported as unavailable.
+        assert!(!history.may_report_unavailable(false, false));
+        assert!(!history.may_report_unavailable(true, true));
+        // A real failure: the next round, which may have lost Postgres to the
+        // repair's time ("connection refused"), must block instead.
+        history.record_repository_gate(true, false, false);
+        assert!(!history.may_report_unavailable(true, false));
+        assert!(history.out_of_time_error(id, true).is_some());
+    }
+
+    #[test]
     fn an_agent_session_gets_only_the_time_left_in_the_run() {
         let started = Instant::now();
         let limit = Duration::from_secs(3_600);
@@ -3177,14 +3231,20 @@ mod tests {
         assert!(!policy_allows_path(&["HOME".to_owned()]));
         let directory = tempfile::tempdir().unwrap();
         let shared = directory.path().join("cache/a/b");
-        shared_directory(&shared).unwrap();
+        tool_directory(&shared, true).unwrap();
+        let private = directory.path().join("cache/a/c");
+        std::fs::create_dir_all(&private).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(&shared).unwrap().permissions().mode() & 0o7777,
-                0o2775
-            );
+            // A directory an earlier version left group-writable is tightened.
+            std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o2775)).unwrap();
+            tool_directory(&private, false).unwrap();
+            let mode = |path: &std::path::Path| {
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+            };
+            assert_eq!(mode(&shared), 0o2775);
+            assert_eq!(mode(&private), 0o700);
         }
     }
 

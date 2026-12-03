@@ -15,11 +15,15 @@ Semantic Versioning.
   image. The gate gets its own 45-minute timeout. A part that cannot be
   prepared is named in the pull request and the gate falls back to reporting
   what it could not run. `provision_gate_tools: false` turns it off.
-  The pins are read from the base commit recorded before the agent runs,
-  host runs install into a bin directory of their own and share a verified
-  tool cache per repository, the Postgres port is read from a marker line, and
-  a repository gate that failed once can no longer publish by running out of
-  time. `max_workspace_bytes` now defaults to 20 GiB. (AGENT-39)
+  The pins come from a copy of the base commit's workflow taken right after
+  cloning, before the agent runs, so nothing the agent writes to the clone
+  (refs, replacements, forged objects) chooses them. Host runs install into a
+  bin directory of their own, first on `PATH` (also under sudo on
+  `disposable_vm`), and share a verified tool cache per repository; both are
+  group-writable only on `disposable_vm`. The Postgres port is read from a
+  marker line. A repository gate that failed once can no longer publish by
+  running out of time or by being classed as unavailable in a later round.
+  `max_workspace_bytes` now defaults to 20 GiB. (AGENT-39)
 - Verification jobs. The worker advertises a `verification` capability and
   runs `verification` jobs RustGrid assigns through the same queue, lease and
   heartbeat machinery as runs: it checks out exactly the pull request's
