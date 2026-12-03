@@ -19,6 +19,7 @@ mod repository_gate;
 mod execution_protocol;
 mod executor;
 mod finalization;
+mod gate_tools;
 pub mod git;
 pub mod github;
 pub mod github_retry;

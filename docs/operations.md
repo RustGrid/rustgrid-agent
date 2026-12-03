@@ -331,6 +331,55 @@ sessions as any gate. When its output reports parts skipped because the sandbox
 lacks a service, such as Postgres for integration tests, the pull request
 description lists them.
 
+### The backend gate's tools and Postgres
+
+When the repository gate is `cargo xtask ci-gate`, the worker prepares the
+sandbox the way the repository's CI does before each run of the gate:
+
+- it installs `cargo-nextest`, `cargo-llvm-cov`, `cargo-deny` and
+  `cargo-machete` at the `CARGO_*_VERSION` that
+  `.github/workflows/ci-quality-gate.yml` pins, from each tool's Linux release
+  archive, and refuses any download whose SHA-256 is not the workflow's
+  `CARGO_*_SHA256` (a workflow `CARGO_*_URL` replaces the default archive
+  URL; `{version}` and `{target}` are filled in);
+- it installs `sqlx-cli` at the version the workflow installs
+  (`SQLX_CLI_VERSION`, or the version on its `cargo install sqlx-cli` line);
+- when the workflow runs a Postgres service, it starts a disposable container
+  of the same image with Docker, runs `cargo sqlx migrate run`, and sets
+  `TEST_DATABASE_URL`, `DATABASE_URL` and `TEST_DB_PER_PROCESS=1` for the gate.
+  The container is removed after each run of the gate.
+
+The versions always come from the repository, never from the worker. Tools are
+cached per version and checksum: in the sandbox's home directory, and for
+host-run executors under `<workspace_root>/.cache/gate-tools`.
+
+A part that cannot be prepared (a missing or malformed pin, a checksum
+mismatch, a failed download, no Docker, failed migrations) does not stop the
+run. The gate runs without it, failures caused by a missing tool or database
+are reported instead of blocking, as for any repository gate the sandbox
+cannot run, and the pull request description names the part and why, for
+example "cargo-deny 0.18.2 was not prepared (its download did not match the
+SHA-256 in .github/workflows/ci-quality-gate.yml, so it was refused)". Release
+archives are published for one CPU architecture per checksum, so on a host
+whose sandboxes are not the architecture the workflow pins, such as Apple
+silicon, the prebuilt tools are refused this way.
+
+Cost:
+
+- **Time.** The gate itself takes 20–30 minutes for the backend, so it gets its
+  own 45-minute timeout, never more than the run's own timeout. Installing the
+  tools takes a few minutes the first time in a sandbox (building `sqlx-cli`
+  is the slowest part, up to 15 minutes), and Postgres starts in seconds.
+- **Disk.** The gate builds the workspace for tests and again with coverage
+  instrumentation, so the worker prepares it only when `max_workspace_bytes` is
+  at least 20 GiB (`21474836480`); below that it reports the gate as
+  unprepared. The tools add about 200 MiB per version to the cache, and the
+  Postgres image a few hundred MiB in the sandbox.
+
+To turn it off on a worker, set `"provision_gate_tools": false` in its
+configuration and restart it. The gate then runs without the tools and
+Postgres, as the worker reports.
+
 Required validation is iterative. Local quality gates collect all required
 failures before returning normalized summaries and bounded excerpts to a new
 compact Codex repair session, with three total validation attempts. Complete
