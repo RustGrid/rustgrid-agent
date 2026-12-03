@@ -1213,6 +1213,8 @@ pub(crate) fn run_agent_prompt(
     let mut idle_attempt_limit = AGENT_IDLE_ATTEMPTS;
     let mut in_completion_handoff = false;
     let mut completion_restarts = 0u32;
+    // How the last agent process ended when it exited non-zero, for the error.
+    let mut agent_exit_status = None::<String>;
     let mut retry_of_call_id = None;
     let initial_prompt_tokens = prompt.len().div_ceil(4) as u64;
     let mut accumulated_usage = BudgetUsage {
@@ -1226,7 +1228,9 @@ pub(crate) fn run_agent_prompt(
     let ownership_override_reason = RefCell::new(None::<String>);
     let focused_validation = RefCell::new(Vec::<FocusedValidationEvidence>::new());
     let completion_ready = Cell::new(false);
-    let completion_asserted = Cell::new(false);
+    // The agent's latest completion message that declared the work complete on
+    // a committable diff; a silent handoff re-checks it against the tree.
+    let last_completion_message = RefCell::new(None::<String>);
     let completion_rejection_reported = Cell::new(false);
     let deferred_validation_reason = RefCell::new(None::<String>);
     let started = Instant::now();
@@ -1463,7 +1467,7 @@ pub(crate) fn run_agent_prompt(
                         if !readiness.missing.contains(&"committable_diff")
                             && !readiness.missing.contains(&"implementation_complete_declaration")
                         {
-                            completion_asserted.set(true);
+                            last_completion_message.replace(Some(message.clone()));
                         }
                         match completion_notice(
                             readiness.ready,
@@ -1583,7 +1587,12 @@ pub(crate) fn run_agent_prompt(
                 )?;
                 continue;
             }
-            Ok(status) => break status.success() && completion_ready.get(),
+            Ok(status) => {
+                if !status.success() {
+                    agent_exit_status = Some(status.to_string());
+                }
+                break status.success() && completion_ready.get();
+            }
             Err(error) => {
                 if let Some(control) = error.downcast_ref::<AgentControl>().cloned() {
                     match control {
@@ -1616,18 +1625,39 @@ pub(crate) fn run_agent_prompt(
                 if !command::is_idle_timeout(&error) {
                     return Err(error);
                 }
-                let changed_paths = context.repo.new_agent_paths(context.baseline)?;
-                let evidence_current = !changed_paths.is_empty()
-                    && has_current_validation(
-                        &focused_validation.borrow(),
-                        &source_tree_hash(&context.repo.root)?,
-                        &code_tree_hash(&context.repo.root)?,
-                    );
+                // A silent handoff may go no further than a handoff that exits
+                // cleanly: the agent's last completion message must pass the same
+                // readiness check against the tree as it is now. Ordinary coding
+                // sessions skip the fingerprinting and just retry.
+                let handoff_completion = if in_completion_handoff {
+                    last_completion_message.borrow().clone()
+                } else {
+                    None
+                };
+                let (changed_paths, completion_still_ready, deferred_reason) =
+                    match handoff_completion.as_deref() {
+                        Some(message) => {
+                            let changed_paths = context.repo.new_agent_paths(context.baseline)?;
+                            let readiness = completion_readiness(
+                                message,
+                                &changed_paths,
+                                &source_tree_hash(&context.repo.root)?,
+                                &code_tree_hash(&context.repo.root)?,
+                                &focused_validation.borrow(),
+                            );
+                            let deferred_reason = (readiness.validation_mode
+                                == "deferred_to_worker")
+                                .then(|| validation_reason(message))
+                                .flatten();
+                            (changed_paths, readiness.ready, deferred_reason)
+                        }
+                        None => (Vec::new(), false, None),
+                    };
                 match silent_session_action(
                     idle_attempt,
                     idle_attempt_limit,
-                    in_completion_handoff && completion_asserted.get(),
-                    evidence_current,
+                    handoff_completion.is_some(),
+                    completion_still_ready,
                 ) {
                     SilentSessionAction::Retry { attempt } => {
                         idle_attempt = attempt;
@@ -1655,6 +1685,9 @@ pub(crate) fn run_agent_prompt(
                         continue;
                     }
                     SilentSessionAction::ProceedToGates => {
+                        if deferred_reason.is_some() {
+                            deferred_validation_reason.replace(deferred_reason);
+                        }
                         context.reporter.step(
                             &format!("{step_id}_completion_handoff_silent"),
                             StepStatus::Completed,
@@ -1710,7 +1743,10 @@ pub(crate) fn run_agent_prompt(
         }
     }
     if !agent_succeeded {
-        bail!("{agent_name} exited unsuccessfully");
+        match agent_exit_status {
+            Some(status) => bail!("{agent_name} exited unsuccessfully ({status})"),
+            None => bail!("{agent_name} exited without complete delivery and validation evidence"),
+        }
     }
     if let Some(architecture) = context.manifest.architecture.as_ref() {
         let paths = context.repo.new_agent_paths(context.baseline)?;
@@ -2013,8 +2049,8 @@ enum SilentSessionAction {
     Retry {
         attempt: u32,
     },
-    /// The agent declared completion and current evidence covers the code:
-    /// the worker-owned gates decide.
+    /// The agent's last completion message still passes the readiness check a
+    /// clean exit needs: the worker-owned gates decide.
     ProceedToGates,
     /// The agent declared completion but no current evidence covers the code:
     /// stop for a person and keep the workspace.
@@ -2827,15 +2863,34 @@ impl GateRun {
     }
 }
 
-/// Endings of paths that hold only documentation: changing them cannot affect
-/// what a focused test exercised.
-const DOCUMENTATION_SUFFIXES: [&str; 5] = [".md", ".mdx", ".txt", ".adoc", "license"];
+/// Extensions of files that hold only documentation: changing them cannot
+/// affect what a focused test exercised. `.txt` is left out on purpose, since
+/// files such as `requirements.txt`, `CMakeLists.txt` and test fixtures are
+/// build or test inputs.
+const DOCUMENTATION_EXTENSIONS: [&str; 3] = ["md", "mdx", "adoc"];
+
+/// Exact file names (compared without case) that hold only documentation.
+const DOCUMENTATION_FILE_NAMES: [&str; 4] = ["license", "license.txt", "copying", "copying.txt"];
 
 fn is_documentation_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    DOCUMENTATION_SUFFIXES
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    DOCUMENTATION_FILE_NAMES.contains(&name.as_str())
+        || name
+            .rsplit_once('.')
+            .is_some_and(|(_, extension)| DOCUMENTATION_EXTENSIONS.contains(&extension))
+}
+
+/// Git pathspecs that leave out exactly the paths `is_documentation_path`
+/// accepts.
+fn documentation_exclude_pathspecs() -> impl Iterator<Item = String> {
+    DOCUMENTATION_EXTENSIONS
         .iter()
-        .any(|suffix| lower.ends_with(suffix))
+        .map(|extension| format!(":(exclude,icase,glob)**/*.{extension}"))
+        .chain(
+            DOCUMENTATION_FILE_NAMES
+                .iter()
+                .map(|name| format!(":(exclude,icase,glob)**/{name}")),
+        )
 }
 
 fn source_tree_hash(root: &std::path::Path) -> Result<String> {
@@ -2874,11 +2929,7 @@ fn tree_fingerprint(root: &std::path::Path, without_documentation: bool) -> Resu
     ];
     if without_documentation {
         diff_args.push(".".into());
-        diff_args.extend(
-            DOCUMENTATION_SUFFIXES
-                .iter()
-                .map(|suffix| format!(":(exclude,icase,glob)**/*{suffix}")),
-        );
+        diff_args.extend(documentation_exclude_pathspecs());
     }
     let diff = command::capture("git", &diff_args, root)?;
     let untracked = command::capture(
@@ -3752,6 +3803,8 @@ mod tests {
         let root = directory.path();
         std::fs::create_dir(root.join("src")).unwrap();
         std::fs::write(root.join("src/lib.rs"), "pub fn one() {}\n").unwrap();
+        std::fs::write(root.join("README.md"), "one\n").unwrap();
+        command::checked("git", ["add", "README.md"], root).unwrap();
         let evidence = vec![FocusedValidationEvidence {
             command: "cargo test --lib one".into(),
             source_tree_hash: source_tree_hash(root).unwrap(),
@@ -3769,7 +3822,7 @@ mod tests {
         };
 
         // Tracked and untracked documentation edits change only the full tree.
-        std::fs::write(root.join("tracked.txt"), "two\n").unwrap();
+        std::fs::write(root.join("README.md"), "two\n").unwrap();
         std::fs::write(root.join("CHANGELOG.md"), "# Changes\n").unwrap();
         std::fs::create_dir(root.join("docs")).unwrap();
         std::fs::write(root.join("docs/Operations.MD"), "Run it.\n").unwrap();
@@ -3779,9 +3832,9 @@ mod tests {
         );
         let changed = [
             "CHANGELOG.md".to_owned(),
+            "README.md".into(),
             "docs/Operations.MD".into(),
             "src/lib.rs".into(),
-            "tracked.txt".into(),
         ];
         let after_docs = readiness(&changed);
         assert!(after_docs.ready, "{:?}", after_docs.missing);
@@ -3802,12 +3855,96 @@ mod tests {
         let directory = initialized_source_hash_repository();
         let root = directory.path();
         let clean = code_tree_hash(root).unwrap();
-        std::fs::write(root.join("tracked.txt"), "edited\n").unwrap();
         std::fs::write(root.join("README.md"), "docs\n").unwrap();
         std::fs::write(root.join("LICENSE"), "MIT\n").unwrap();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/Guide.ADOC"), "guide\n").unwrap();
         assert_eq!(code_tree_hash(root).unwrap(), clean);
-        std::fs::write(root.join("build.rs"), "fn main() {}\n").unwrap();
-        assert_ne!(code_tree_hash(root).unwrap(), clean);
+        // Build and test inputs that merely look like documentation stay code.
+        for path in [
+            "tracked.txt",
+            "requirements.txt",
+            "src/check_license",
+            "src/license/mod.rs",
+            "notes.md/lib.rs",
+            "build.rs",
+        ] {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let before = code_tree_hash(root).unwrap();
+            std::fs::write(&file, format!("edited {path}\n")).unwrap();
+            assert_ne!(code_tree_hash(root).unwrap(), before, "{path}");
+        }
+    }
+
+    #[test]
+    fn documentation_paths_are_named_documentation_files_only() {
+        for path in [
+            "README.md",
+            "docs/a.MDX",
+            "x/Guide.adoc",
+            "LICENSE",
+            "sub/License.txt",
+            "COPYING",
+        ] {
+            assert!(is_documentation_path(path), "{path}");
+        }
+        for path in [
+            "requirements.txt",
+            "CMakeLists.txt",
+            "tests/fixtures/expected.txt",
+            "src/check_license",
+            "license.rs",
+            "notes.md/lib.rs",
+        ] {
+            assert!(!is_documentation_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_silent_handoff_needs_the_same_readiness_as_a_clean_exit() {
+        // The handoff re-checks the agent's last completion message against
+        // the current tree. Passing evidence for the code is not enough when
+        // the message itself does not report a passing or deferred validation.
+        let evidence = vec![FocusedValidationEvidence {
+            command: "cargo test focused".into(),
+            source_tree_hash: "tree-1".into(),
+            code_tree_hash: "code-1".into(),
+        }];
+        let failed = "RUSTGRID_IMPLEMENTATION_COMPLETE: YES\nRUSTGRID_FOCUSED_VALIDATION: FAILED\nRUSTGRID_AGENT_STATUS: COMPLETED";
+        assert!(
+            !completion_readiness(
+                failed,
+                &["src/lib.rs".into()],
+                "tree-1",
+                "code-1",
+                &evidence
+            )
+            .ready
+        );
+        let passed = "RUSTGRID_IMPLEMENTATION_COMPLETE: YES\nRUSTGRID_FOCUSED_VALIDATION: PASSED\nRUSTGRID_AGENT_STATUS: COMPLETED";
+        // Only documentation changed since validation: the code hash still matches.
+        assert!(
+            completion_readiness(
+                passed,
+                &["src/lib.rs".into(), "README.md".into()],
+                "tree-2",
+                "code-1",
+                &evidence
+            )
+            .ready
+        );
+        // Code changed since validation: not ready.
+        assert!(
+            !completion_readiness(
+                passed,
+                &["src/lib.rs".into()],
+                "tree-3",
+                "code-3",
+                &evidence
+            )
+            .ready
+        );
     }
 
     #[test]

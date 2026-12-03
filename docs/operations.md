@@ -140,8 +140,10 @@ the same retained workspace, up to three attempts. Exhaustion reports a
 timed-out run and leaves the sandbox recoverable by a later run attempt.
 The compact handoff that asks for missing completion evidence gets one attempt
 of its own and is never retried with the same prompt. When it stays silent
-after the agent declared the work complete, the worker continues with its own
-quality gates if focused-validation evidence still covers the code; otherwise
+after the agent declared the work complete, the worker re-checks the agent's
+last completion message against the current tree with the same readiness rules
+a clean exit uses, and continues with its own quality gates only if it passes;
+otherwise
 the run blocks for a person with a message saying the retained workspace holds
 the completed work.
 
@@ -434,7 +436,8 @@ and source-tree hash so an unchanged repair cycle cannot execute them twice.
 Successful focused-validation commands observed in the Codex event stream are
 also associated with the current source-tree hash. A later code edit
 invalidates that completion evidence; edits to documentation-only paths
-(`.md`, `.mdx`, `.txt`, `.adoc` and license files) do not. Budget, ownership,
+(`.md`, `.mdx` and `.adoc` files, and files named `LICENSE`, `LICENSE.txt`,
+`COPYING` or `COPYING.txt`) do not. Other `.txt` files count as code. Budget, ownership,
 idle, and incomplete-completion restarts receive a compact ticket-and-diff
 handoff instead of an empty continuation instruction or replayed tool history.
 Once a pull request exists, a failed required GitHub workflow starts
