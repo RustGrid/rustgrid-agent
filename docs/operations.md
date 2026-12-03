@@ -338,26 +338,44 @@ sandbox the way the repository's CI does before each run of the gate:
 
 - it installs `cargo-nextest`, `cargo-llvm-cov`, `cargo-deny` and
   `cargo-machete` at the `CARGO_*_VERSION` that
-  `.github/workflows/ci-quality-gate.yml` pins, from each tool's Linux release
-  archive, and refuses any download whose SHA-256 is not the workflow's
-  `CARGO_*_SHA256` (a workflow `CARGO_*_URL` replaces the default archive
-  URL; `{version}` and `{target}` are filled in);
+  `.github/workflows/ci-quality-gate.yml` on the base branch pins, from each
+  tool's own Linux release archive, and refuses any download, or cached
+  archive on every use, whose SHA-256 is not the workflow's `CARGO_*_SHA256`.
+  The pins are never read from the pull request's head, which the agent
+  edits, and a workflow `CARGO_*_URL` is ignored;
 - it installs `sqlx-cli` at the version the workflow installs
-  (`SQLX_CLI_VERSION`, or the version on its `cargo install sqlx-cli` line);
-- when the workflow runs a Postgres service, it starts a disposable container
-  of the same image with Docker, runs `cargo sqlx migrate run`, and sets
-  `TEST_DATABASE_URL`, `DATABASE_URL` and `TEST_DB_PER_PROCESS=1` for the gate.
-  The container is removed after each run of the gate.
+  (`SQLX_CLI_VERSION`, or the version on its `cargo install sqlx-cli` line),
+  building it outside the repository so its `.cargo/config.toml` does not
+  apply;
+- when the workflow runs a Postgres service from the official `postgres` image
+  or an image pinned by digest, it starts a disposable container of that image
+  with Docker under a name of its own on a random loopback port, runs
+  `cargo sqlx migrate run --source <dir>` with the workflow's `--source`
+  (`migrations` by default), and sets `TEST_DATABASE_URL`, `DATABASE_URL` and
+  `TEST_DB_PER_PROCESS=1` for the gate. The container is removed after each run
+  of the gate, also when the gate errors or the run is cancelled;
+- it sets CI's `NEXTEST_TEST_THREADS=4`, `NEXTEST_PROFILE=ci` and
+  `TEST_DB_MAX_CONNECTIONS=20`.
 
-The versions always come from the repository, never from the worker. Tools are
-cached per version and checksum: in the sandbox's home directory, and for
-host-run executors under `<workspace_root>/.cache/gate-tools`.
+The versions always come from the repository's base branch, never from the
+worker. Tools are cached per version and checksum: in the sandbox's home
+directory, and for host-run executors inside the run clone's `.git` directory.
+The gate itself is not told where the cache is.
 
-A part that cannot be prepared (a missing or malformed pin, a checksum
-mismatch, a failed download, no Docker, failed migrations) does not stop the
-run. The gate runs without it, failures caused by a missing tool or database
-are reported instead of blocking, as for any repository gate the sandbox
-cannot run, and the pull request description names the part and why, for
+Every preparation step and every attempt of the gate ends before the run's own
+deadline, less two minutes for reporting and cleanup. A step that no longer
+fits is reported as not prepared, and a gate that no longer fits as not run,
+instead of the run timing out mid-gate. In a Docker Sandbox, a preparation
+step that times out or is cancelled stops the run, since the sandbox is
+stopped with it; `sqlx-cli` gets 30 minutes to build.
+
+Migrations that fail on the fresh database are the change's failure and block
+the run like a failing gate. Any other part that cannot be prepared (a missing
+or malformed pin, a checksum mismatch, a failed download, no Docker) does not
+stop the run. The gate runs without it, failures caused by a missing tool or
+database the worker did not provide are reported instead of blocking, as for
+any repository gate the sandbox cannot run, unless the output also reports a
+real failure, and the pull request description names the part and why, for
 example "cargo-deny 0.18.2 was not prepared (its download did not match the
 SHA-256 in .github/workflows/ci-quality-gate.yml, so it was refused)". Release
 archives are published for one CPU architecture per checksum, so on a host

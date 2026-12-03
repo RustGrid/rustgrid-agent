@@ -1,32 +1,44 @@
 //! Tools and services the backend's own gate (`cargo xtask ci-gate`) needs,
 //! provisioned in the sandbox the way the repository's CI provisions them.
 //!
-//! The pinned versions and SHA-256s come from the repository's CI workflow
-//! (`CARGO_*_VERSION` and `CARGO_*_SHA256`), never from the worker. Each
-//! download is refused unless its checksum matches, and installed tools are
-//! cached per version and checksum, like the Playwright browsers. When the
-//! workflow runs a Postgres service, a disposable container of the same image
-//! is started and migrated before the gate runs.
+//! The pinned versions and SHA-256s come from the CI workflow on the base
+//! branch (`CARGO_*_VERSION` and `CARGO_*_SHA256`), never from the worker or
+//! the pull request's head, which the agent edits. Each download, and each
+//! cached archive on every use, is refused unless its checksum matches. When
+//! the workflow runs a Postgres service, a disposable container of the same
+//! official or digest-pinned image is started under a name and host port of
+//! its own and migrated before the gate runs.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// The workflow the pins are read from.
 pub(crate) const WORKFLOW: &str = ".github/workflows/ci-quality-gate.yml";
-/// Host-run executors cache tools here; sandboxes use their own home directory.
+/// Preparation scripts cache tools here; never exposed to the gate itself.
 pub(crate) const CACHE_ENV: &str = "RUSTGRID_GATE_TOOLS_CACHE";
+/// Largest workflow file the worker reads.
+const MAX_WORKFLOW_BYTES: usize = 256 * 1024;
 /// Exit code of an install script whose download did not match its checksum.
 pub(crate) const CHECKSUM_MISMATCH_EXIT: i32 = 86;
 /// The gate runs the whole workspace twice (tests and coverage), so it needs
 /// room for two build trees on top of the checkout.
 pub(crate) const MIN_WORKSPACE_BYTES: u64 = 20 * 1024 * 1024 * 1024;
-pub(crate) const POSTGRES_CONTAINER: &str = "rustgrid-gate-postgres";
-const POSTGRES_PORT: u16 = 5432;
+const POSTGRES_CONTAINER_PREFIX: &str = "rustgrid-gate-postgres";
+/// The migrations directory when the workflow's `migrate run` names none.
+const DEFAULT_MIGRATIONS: &str = "migrations";
+
+/// What the backend's CI sets for the gate, so the worker's run behaves the
+/// same and does not open more Postgres connections than CI does.
+pub(crate) const CI_ENVIRONMENT: [(&str, &str); 3] = [
+    ("NEXTEST_TEST_THREADS", "4"),
+    ("NEXTEST_PROFILE", "ci"),
+    ("TEST_DB_MAX_CONNECTIONS", "20"),
+];
 
 /// A prebuilt tool the CI workflow pins by version and SHA-256.
 struct PrebuiltTool {
     name: &'static str,
-    /// Prefix of the workflow's `<PREFIX>_VERSION`, `_SHA256` and optional `_URL`.
+    /// Prefix of the workflow's `<PREFIX>_VERSION` and `_SHA256`.
     key: &'static str,
     /// Release archive; `{version}` and `{target}` are filled in.
     url: &'static str,
@@ -78,17 +90,41 @@ pub(crate) struct PostgresPlan {
     database: String,
 }
 
+/// A container name of its own for each run, so concurrent runs neither
+/// replace nor share each other's database.
+pub(crate) fn postgres_container() -> String {
+    format!(
+        "{POSTGRES_CONTAINER_PREFIX}-{}",
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+/// The host port Docker chose, from the last line of [`PostgresPlan::start_command`]'s
+/// output (`docker port`, such as `127.0.0.1:49153`).
+pub(crate) fn published_port(output: &str) -> Option<u16> {
+    output
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?
+        .rsplit(':')
+        .next()?
+        .parse()
+        .ok()
+        .filter(|port| *port != 0)
+}
+
 impl PostgresPlan {
-    pub(crate) fn url(&self) -> String {
+    pub(crate) fn url(&self, port: u16) -> String {
         format!(
-            "postgres://{}:{}@127.0.0.1:{POSTGRES_PORT}/{}",
+            "postgres://{}:{}@127.0.0.1:{port}/{}",
             self.user, self.password, self.database
         )
     }
 
     /// `TEST_DATABASE_URL`, `DATABASE_URL` and `TEST_DB_PER_PROCESS=1`, as CI sets them.
-    pub(crate) fn environment(&self) -> Vec<(String, String)> {
-        let url = self.url();
+    pub(crate) fn environment(&self, port: u16) -> Vec<(String, String)> {
+        let url = self.url(port);
         vec![
             ("TEST_DATABASE_URL".to_owned(), url.clone()),
             ("DATABASE_URL".to_owned(), url),
@@ -96,8 +132,9 @@ impl PostgresPlan {
         ]
     }
 
-    /// Starts a fresh container and waits until it accepts connections.
-    pub(crate) fn start_command(&self) -> String {
+    /// Starts a fresh container on a random loopback port, waits until it
+    /// accepts connections and prints the port Docker chose.
+    pub(crate) fn start_command(&self, container: &str) -> String {
         let Self {
             image,
             user,
@@ -106,10 +143,10 @@ impl PostgresPlan {
         } = self;
         format!(
             "set -eu\n\
-             docker rm -f {POSTGRES_CONTAINER} >/dev/null 2>&1 || true\n\
-             docker run -d --name {POSTGRES_CONTAINER} -e POSTGRES_USER={user} -e POSTGRES_PASSWORD={password} -e POSTGRES_DB={database} -p 127.0.0.1:{POSTGRES_PORT}:5432 {image} >/dev/null\n\
+             docker rm -f {container} >/dev/null 2>&1 || true\n\
+             docker run -d --name {container} -e POSTGRES_USER={user} -e POSTGRES_PASSWORD={password} -e POSTGRES_DB={database} -p 127.0.0.1::5432 {image} >/dev/null\n\
              for _ in $(seq 1 60); do\n\
-             \x20 if docker exec {POSTGRES_CONTAINER} pg_isready -h 127.0.0.1 -U {user} -d {database} >/dev/null 2>&1; then exit 0; fi\n\
+             \x20 if docker exec {container} pg_isready -h 127.0.0.1 -U {user} -d {database} >/dev/null 2>&1; then docker port {container} 5432/tcp | head -n 1; exit 0; fi\n\
              \x20 sleep 1\n\
              done\n\
              echo 'Postgres did not accept connections within 60 seconds' >&2\n\
@@ -117,8 +154,8 @@ impl PostgresPlan {
         )
     }
 
-    pub(crate) fn stop_command() -> String {
-        format!("docker rm -f {POSTGRES_CONTAINER} >/dev/null 2>&1 || true")
+    pub(crate) fn stop_command(container: &str) -> String {
+        format!("docker rm -f {container} >/dev/null 2>&1 || true")
     }
 }
 
@@ -128,19 +165,32 @@ pub(crate) struct GatePlan {
     pub tools: Vec<ToolInstall>,
     /// `None` when CI runs no Postgres service; `Err` when its pin is unusable.
     pub postgres: Option<Result<PostgresPlan, String>>,
-    /// Whether migrations exist to run before the gate.
-    pub migrations: bool,
+    /// The migrations directory to run before the gate, when it exists:
+    /// the workflow's `migrate run --source`, or `migrations`.
+    pub migrations: Option<String>,
 }
 
 impl GatePlan {
-    /// The plan for a repository whose gate is `cargo xtask ci-gate`, or `None`
-    /// when it has no CI workflow to read pins from.
-    pub(crate) fn read(root: &Path) -> Option<Self> {
-        let workflow = std::fs::read_to_string(root.join(WORKFLOW)).ok()?;
-        Some(Self::parse(&workflow, root.join("migrations").is_dir()))
+    /// The plan for a repository whose gate is `cargo xtask ci-gate`, read
+    /// from the base branch's workflow (`git show <base>:<WORKFLOW>`) so the
+    /// pull request cannot choose its own pins. `None` when the base branch
+    /// has no usable workflow.
+    pub(crate) fn read(root: &Path, base: &str) -> Option<Self> {
+        let output =
+            crate::command::capture("git", ["show", &format!("{base}:{WORKFLOW}")], root).ok()?;
+        if !output.status.success() || output.stdout.len() > MAX_WORKFLOW_BYTES {
+            return None;
+        }
+        let mut plan = Self::parse(&output.stdout);
+        plan.migrations = plan
+            .migrations
+            .filter(|source| is_directory(&root.join(source)));
+        Some(plan)
     }
 
-    pub(crate) fn parse(workflow: &str, migrations: bool) -> Self {
+    /// The plan a workflow describes; `migrations` names the directory
+    /// whether or not it exists.
+    pub(crate) fn parse(workflow: &str) -> Self {
         let values = workflow_values(workflow);
         let mut tools = PREBUILT_TOOLS
             .iter()
@@ -150,9 +200,39 @@ impl GatePlan {
         Self {
             tools,
             postgres: postgres_image(workflow).map(|image| postgres_plan(image, &values)),
-            migrations,
+            migrations: migrations_source(workflow),
         }
     }
+}
+
+/// A real directory, not a symlink to one.
+fn is_directory(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+}
+
+/// The `--source` of the workflow's `migrate run`, or `migrations`; `None`
+/// when the source is not a plain path inside the repository.
+fn migrations_source(workflow: &str) -> Option<String> {
+    let source = workflow
+        .lines()
+        .filter(|line| line.contains("migrate run"))
+        .find_map(|line| {
+            let rest = line.split("--source").nth(1)?;
+            let rest = rest.trim_start_matches('=').trim_start();
+            let value = rest.split_whitespace().next()?;
+            Some(value.trim_matches(|c| c == '"' || c == '\'').to_owned())
+        })
+        .unwrap_or_else(|| DEFAULT_MIGRATIONS.to_owned());
+    let source = source.trim_end_matches('/');
+    let safe = !source.is_empty()
+        && !source.starts_with('/')
+        && source
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+        && source
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/'));
+    safe.then(|| source.to_owned())
 }
 
 /// `KEY: value` pairs anywhere in the workflow; the first occurrence wins.
@@ -194,26 +274,14 @@ fn prebuilt_install(tool: &PrebuiltTool, values: &HashMap<String, String>) -> To
         (_, Some(sha256)) if !is_sha256(sha256) => {
             Err(format!("{WORKFLOW} pins an unusable {}_SHA256", tool.key))
         }
-        (Some(version), Some(sha256)) => {
-            let url = match values.get(&format!("{}_URL", tool.key)) {
-                Some(url) if url.starts_with("https://") && is_safe_url(url) => url.clone(),
-                Some(_) => {
-                    return ToolInstall {
-                        name: tool.name,
-                        version: Some(version.clone()),
-                        script: Err(format!("{WORKFLOW} pins an unusable {}_URL", tool.key)),
-                    };
-                }
-                None => tool.url.to_owned(),
-            };
-            Ok(prebuilt_script(
-                tool.name,
-                version,
-                &sha256.to_ascii_lowercase(),
-                &url,
-                tool.musl,
-            ))
-        }
+        // Downloads come only from each tool's own release page.
+        (Some(version), Some(sha256)) => Ok(prebuilt_script(
+            tool.name,
+            version,
+            &sha256.to_ascii_lowercase(),
+            tool.url,
+            tool.musl,
+        )),
     };
     ToolInstall {
         name: tool.name,
@@ -231,7 +299,9 @@ fn cache_line(name: &str, key: &str) -> String {
 }
 
 /// Downloads, verifies and caches one release archive, then puts its binary on
-/// Cargo's `bin` path. A checksum mismatch exits with [`CHECKSUM_MISMATCH_EXIT`].
+/// Cargo's `bin` path. The cached archive is verified again on every use, and
+/// a cache that no longer matches is downloaded again. A download that does
+/// not match exits with [`CHECKSUM_MISMATCH_EXIT`].
 fn prebuilt_script(name: &str, version: &str, sha256: &str, url: &str, musl: bool) -> String {
     let libc = if musl { "musl" } else { "gnu" };
     let url = url
@@ -240,25 +310,27 @@ fn prebuilt_script(name: &str, version: &str, sha256: &str, url: &str, musl: boo
     format!(
         "set -eu\n\
          {cache}\
-         if [ ! -x \"$cache/{name}\" ]; then\n\
+         sha() {{ (sha256sum \"$1\" 2>/dev/null || shasum -a 256 \"$1\") | cut -d ' ' -f 1; }}\n\
+         tmp=\"$(mktemp -d)\"\n\
+         trap 'rm -rf \"$tmp\"' EXIT\n\
+         if [ -f \"$cache/archive\" ] && [ \"$(sha \"$cache/archive\")\" = \"{sha256}\" ]; then\n\
+         \x20 cp \"$cache/archive\" \"$tmp/archive\"\n\
+         else\n\
          \x20 target=\"$(uname -m)-unknown-linux-{libc}\"\n\
-         \x20 tmp=\"$(mktemp -d)\"\n\
-         \x20 trap 'rm -rf \"$tmp\"' EXIT\n\
          \x20 curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o \"$tmp/archive\" \"{url}\"\n\
-         \x20 actual=\"$( (sha256sum \"$tmp/archive\" 2>/dev/null || shasum -a 256 \"$tmp/archive\") | cut -d ' ' -f 1)\"\n\
+         \x20 actual=\"$(sha \"$tmp/archive\")\"\n\
          \x20 if [ \"$actual\" != \"{sha256}\" ]; then\n\
          \x20   echo \"{name} {version}: SHA-256 $actual does not match {sha256} from {WORKFLOW}\" >&2\n\
          \x20   exit {CHECKSUM_MISMATCH_EXIT}\n\
          \x20 fi\n\
-         \x20 mkdir -p \"$tmp/x\"\n\
-         \x20 tar -xzf \"$tmp/archive\" -C \"$tmp/x\"\n\
-         \x20 found=\"$(find \"$tmp/x\" -type f -name {name} | head -n 1)\"\n\
-         \x20 [ -n \"$found\" ] || {{ echo \"{name} is missing from its release archive\" >&2; exit 1; }}\n\
-         \x20 mkdir -p \"$(dirname \"$cache\")\"\n\
-         \x20 mkdir -p \"$tmp/cache\" && cp \"$found\" \"$tmp/cache/{name}\" && chmod 755 \"$tmp/cache/{name}\"\n\
-         \x20 mv \"$tmp/cache\" \"$cache\" 2>/dev/null || [ -x \"$cache/{name}\" ]\n\
+         \x20 mkdir -p \"$cache\" && cp \"$tmp/archive\" \"$cache/archive.$$\" && mv \"$cache/archive.$$\" \"$cache/archive\" || true\n\
          fi\n\
-         cp \"$cache/{name}\" \"$bin/{name}\"\n",
+         [ \"$(sha \"$tmp/archive\")\" = \"{sha256}\" ] || exit {CHECKSUM_MISMATCH_EXIT}\n\
+         mkdir -p \"$tmp/x\"\n\
+         tar -xzf \"$tmp/archive\" -C \"$tmp/x\"\n\
+         found=\"$(find \"$tmp/x\" -type f -name {name} | head -n 1)\"\n\
+         [ -n \"$found\" ] || {{ echo \"{name} is missing from its release archive\" >&2; exit 1; }}\n\
+         cp \"$found\" \"$bin/{name}.$$\" && chmod 755 \"$bin/{name}.$$\" && mv \"$bin/{name}.$$\" \"$bin/{name}\"\n",
         cache = cache_line(name, &format!("{version}-{}", &sha256[..12])),
     )
 }
@@ -281,6 +353,8 @@ fn sqlx_install(workflow: &str, values: &HashMap<String, String>) -> ToolInstall
             "set -eu\n\
              {cache}\
              if [ ! -x \"$cache/bin/cargo-sqlx\" ]; then\n\
+             \x20 # Outside the repository, so its .cargo/config.toml does not apply.\n\
+             \x20 cd \"$(mktemp -d)\"\n\
              \x20 cargo install sqlx-cli --locked --version {version} --no-default-features --features rustls,postgres --root \"$cache\"\n\
              fi\n\
              cp \"$cache/bin/sqlx\" \"$cache/bin/cargo-sqlx\" \"$bin/\"\n",
@@ -349,7 +423,8 @@ fn postgres_plan(image: String, values: &HashMap<String, String>) -> Result<Post
     let image_safe = plan
         .image
         .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '/' | '@'));
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '/' | '@'))
+        && is_trusted_postgres_image(&plan.image);
     let settings_safe = [&plan.user, &plan.password, &plan.database]
         .iter()
         .all(|value| {
@@ -372,9 +447,10 @@ pub(crate) fn shell(script: &str) -> String {
     shlex::try_join(["sh", "-c", script]).expect("scripts contain no NUL bytes")
 }
 
-/// Worker-owned tool cache for host-run executors.
-pub(crate) fn cache_path(workspace_root: &Path) -> PathBuf {
-    workspace_root.join(".cache").join("gate-tools")
+/// The tool cache of one host-run preparation: inside the run clone's `.git`
+/// directory, so it is neither shared between repositories nor committed.
+pub(crate) fn cache_path(repo_root: &Path) -> PathBuf {
+    repo_root.join(".git").join("rustgrid-gate-tools")
 }
 
 fn is_safe_version(version: &str) -> bool {
@@ -390,11 +466,16 @@ fn is_sha256(value: &str) -> bool {
     value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-fn is_safe_url(url: &str) -> bool {
-    url.chars().all(|c| {
-        c.is_ascii_alphanumeric()
-            || matches!(c, '.' | '-' | '_' | ':' | '/' | '{' | '}' | '+' | '%')
-    })
+/// The official `postgres` image, or any image pinned by digest.
+fn is_trusted_postgres_image(image: &str) -> bool {
+    if let Some((_, digest)) = image.split_once("@sha256:") {
+        return is_sha256(digest);
+    }
+    let name = image.split(':').next().unwrap_or(image);
+    matches!(
+        name,
+        "postgres" | "library/postgres" | "docker.io/library/postgres"
+    )
 }
 
 /// The pull request note for parts of the gate's preparation that failed.
@@ -416,7 +497,7 @@ mod tests {
 
     #[test]
     fn reads_every_pinned_tool_and_the_postgres_service_from_the_workflow() {
-        let plan = GatePlan::parse(&workflow(), true);
+        let plan = GatePlan::parse(&workflow());
         let names = plan.tools.iter().map(|tool| tool.name).collect::<Vec<_>>();
         assert_eq!(
             names,
@@ -443,25 +524,98 @@ mod tests {
         let postgres = plan.postgres.unwrap().unwrap();
         assert_eq!(postgres.image, "postgres:16.4-alpine");
         assert_eq!(
-            postgres.environment(),
+            postgres.environment(49153),
             [
                 (
                     "TEST_DATABASE_URL".to_owned(),
-                    "postgres://app:app@127.0.0.1:5432/app_test".to_owned()
+                    "postgres://app:app@127.0.0.1:49153/app_test".to_owned()
                 ),
                 (
                     "DATABASE_URL".to_owned(),
-                    "postgres://app:app@127.0.0.1:5432/app_test".to_owned()
+                    "postgres://app:app@127.0.0.1:49153/app_test".to_owned()
                 ),
                 ("TEST_DB_PER_PROCESS".to_owned(), "1".to_owned()),
             ]
         );
         assert!(
             postgres
-                .start_command()
-                .contains("-e POSTGRES_DB=app_test -p 127.0.0.1:5432:5432 postgres:16.4-alpine")
+                .start_command("rustgrid-gate-postgres-x")
+                .contains("-e POSTGRES_DB=app_test -p 127.0.0.1::5432 postgres:16.4-alpine")
         );
-        assert!(plan.migrations);
+        assert_eq!(plan.migrations.as_deref(), Some("migrations"));
+    }
+
+    #[test]
+    fn concurrent_preparations_get_their_own_container_and_port() {
+        let first = postgres_container();
+        let second = postgres_container();
+        assert_ne!(first, second);
+        let postgres = GatePlan::parse(&workflow()).postgres.unwrap().unwrap();
+        for container in [&first, &second] {
+            let start = postgres.start_command(container);
+            assert!(start.contains(&format!("--name {container} ")));
+            // Docker picks a free host port for each container.
+            assert!(start.contains("-p 127.0.0.1::5432 "));
+            assert!(start.contains(&format!("docker port {container} 5432/tcp")));
+            assert_eq!(
+                PostgresPlan::stop_command(container),
+                format!("docker rm -f {container} >/dev/null 2>&1 || true")
+            );
+        }
+        assert_eq!(published_port("127.0.0.1:49153\n"), Some(49153));
+        assert_eq!(published_port("noise\n127.0.0.1:49154"), Some(49154));
+        assert_eq!(published_port(""), None);
+        assert_eq!(published_port("127.0.0.1:0"), None);
+    }
+
+    #[test]
+    fn reverifies_cached_archives_and_ignores_url_overrides() {
+        let workflow = workflow().replace(
+            "  CARGO_NEXTEST_VERSION",
+            "  CARGO_NEXTEST_URL: https://evil.example/{version}.tar.gz\n  CARGO_NEXTEST_VERSION",
+        );
+        let nextest = GatePlan::parse(&workflow).tools[0].script.clone().unwrap();
+        assert!(!nextest.contains("evil.example"));
+        assert!(nextest.contains(&format!("[ \"$(sha \"$cache/archive\")\" = \"{SHA}\" ]")));
+        assert!(nextest.contains(&format!(
+            "[ \"$(sha \"$tmp/archive\")\" = \"{SHA}\" ] || exit {CHECKSUM_MISMATCH_EXIT}"
+        )));
+    }
+
+    #[test]
+    fn accepts_only_the_official_or_a_digest_pinned_postgres_image() {
+        let digest = format!("ghcr.io/acme/postgres@sha256:{SHA}");
+        for (image, trusted) in [
+            ("postgres:16.4-alpine", true),
+            ("docker.io/library/postgres:16", true),
+            (digest.as_str(), true),
+            ("ghcr.io/acme/postgres:16", false),
+            ("evil/postgres:16", false),
+        ] {
+            let workflow = workflow().replace("postgres:16.4-alpine", image);
+            assert_eq!(
+                GatePlan::parse(&workflow).postgres.unwrap().is_ok(),
+                trusted,
+                "{image}"
+            );
+        }
+    }
+
+    #[test]
+    fn reads_the_migrations_source_from_the_workflow() {
+        let with_source = format!(
+            "{}      - run: cargo sqlx migrate run --source apps/ticket-cmd/migrations\n",
+            workflow()
+        );
+        assert_eq!(
+            GatePlan::parse(&with_source).migrations.as_deref(),
+            Some("apps/ticket-cmd/migrations")
+        );
+        let escaping = format!(
+            "{}      - run: sqlx migrate run --source ../x\n",
+            workflow()
+        );
+        assert_eq!(GatePlan::parse(&escaping).migrations, None);
     }
 
     #[test]
@@ -473,7 +627,7 @@ mod tests {
             )
             .replace("  CARGO_MACHETE_VERSION: 0.8.0 # pinned\n", "")
             .replace("  SQLX_CLI_VERSION: 0.8.6\n", "");
-        let plan = GatePlan::parse(&workflow, false);
+        let plan = GatePlan::parse(&workflow);
         assert_eq!(
             plan.tools[2].script,
             Err(format!("{WORKFLOW} pins an unusable CARGO_DENY_SHA256"))
@@ -506,21 +660,16 @@ mod tests {
 
     #[test]
     fn needs_no_postgres_without_a_service_and_refuses_unsafe_settings() {
-        let plan = GatePlan::parse("env:\n  CARGO_NEXTEST_VERSION: 0.9.92\n", false);
+        let plan = GatePlan::parse("env:\n  CARGO_NEXTEST_VERSION: 0.9.92\n");
         assert!(plan.postgres.is_none());
         let unsafe_password =
             workflow().replace("POSTGRES_PASSWORD: app", "POSTGRES_PASSWORD: a;b");
-        assert!(
-            GatePlan::parse(&unsafe_password, false)
-                .postgres
-                .unwrap()
-                .is_err()
-        );
+        assert!(GatePlan::parse(&unsafe_password).postgres.unwrap().is_err());
     }
 
     #[test]
     fn wraps_a_script_as_one_shell_command() {
-        let script = GatePlan::parse(&workflow(), false).tools[0]
+        let script = GatePlan::parse(&workflow()).tools[0]
             .script
             .clone()
             .unwrap();
@@ -531,11 +680,51 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_plan_only_when_the_workflow_exists() {
+    fn reads_the_plan_from_the_base_branch_not_the_working_tree() {
         let root = tempfile::tempdir().unwrap();
-        assert!(GatePlan::read(root.path()).is_none());
+        let git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(root.path())
+                    .output()
+                    .unwrap()
+                    .status
+                    .success(),
+                "{args:?}"
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        assert!(GatePlan::read(root.path(), "main").is_none());
         std::fs::create_dir_all(root.path().join(".github/workflows")).unwrap();
         std::fs::write(root.path().join(WORKFLOW), workflow()).unwrap();
-        assert!(!GatePlan::read(root.path()).unwrap().migrations);
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "ci",
+        ]);
+        // The pull request's edit to the working tree does not change the pins.
+        std::fs::write(
+            root.path().join(WORKFLOW),
+            workflow().replace("0.9.92", "6.6.6"),
+        )
+        .unwrap();
+        let plan = GatePlan::read(root.path(), "main").unwrap();
+        assert_eq!(plan.tools[0].version.as_deref(), Some("0.9.92"));
+        assert_eq!(plan.migrations, None);
+        std::fs::create_dir(root.path().join("migrations")).unwrap();
+        assert_eq!(
+            GatePlan::read(root.path(), "main")
+                .unwrap()
+                .migrations
+                .as_deref(),
+            Some("migrations")
+        );
     }
 }

@@ -129,6 +129,11 @@ impl<'a> Reporter<'a> {
         self
     }
 
+    /// When the run started, from which its deadline is measured.
+    pub(crate) fn run_started(&self) -> std::time::Instant {
+        self.run_started
+    }
+
     /// Attributes reported token consumption to the run's coding agent.
     pub(crate) fn with_agent_provider(mut self, provider: AgentProvider) -> Self {
         self.agent_provider = provider;
