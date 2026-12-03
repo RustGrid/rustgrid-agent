@@ -11,6 +11,9 @@ use crate::{error::redact_diagnostic, trace::redact::redact};
 pub(crate) const STDERR_TAIL_LINES: usize = 50;
 /// Bounds each kept stderr line, so one huge line cannot fill the details.
 const MAX_STDERR_LINE_CHARS: usize = 2_000;
+/// Bounds the whole kept tail in bytes. RustGrid rejects event data over
+/// 256 KiB, and JSON escaping can multiply control characters several times.
+const MAX_STDERR_TAIL_BYTES: usize = 16 * 1024;
 
 /// Why the agent process exited non-zero, where the exit or its output shows it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -85,15 +88,11 @@ impl AgentProcessExit {
             .map(str::trim)
             .filter(|message| !message.is_empty())
             .map(redact_line);
-        let evidence = match &provider_error {
-            Some(message) => format!("{message}\n{stderr_tail}"),
-            None => stderr_tail.clone(),
-        };
         Self {
             agent: agent.to_owned(),
             exit_code,
             signal,
-            cause: classify(exit_code, signal, &evidence),
+            cause: classify(exit_code, signal, provider_error.as_deref(), &stderr_tail),
             stderr_tail,
             provider_error,
         }
@@ -160,22 +159,44 @@ impl fmt::Display for AgentProcessExit {
 
 impl Error for AgentProcessExit {}
 
-/// The last `lines` lines of `stderr`, each bounded, with secrets redacted.
+/// The last `lines` lines of `stderr` with secrets redacted, each line and the
+/// whole tail bounded. The whole output is redacted before it is cut into
+/// lines, so a secret spanning lines (a PEM private key) is removed whole
+/// rather than line by line.
 pub(crate) fn stderr_tail(stderr: &str, lines: usize) -> String {
-    let kept = stderr
+    let redacted = redact_diagnostic(redact(stderr));
+    let kept = redacted
         .lines()
         .filter(|line| !line.trim().is_empty())
         .collect::<Vec<_>>();
     let start = kept.len().saturating_sub(lines);
-    kept[start..]
+    let tail = kept[start..]
         .iter()
-        .map(|line| redact_line(line))
+        .map(|line| bound_line(line))
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    bound_tail(tail)
+}
+
+/// Keeps the end of `tail` within [`MAX_STDERR_TAIL_BYTES`], since the
+/// details travel in a RustGrid event with its own size limit.
+fn bound_tail(tail: String) -> String {
+    if tail.len() <= MAX_STDERR_TAIL_BYTES {
+        return tail;
+    }
+    let mut start = tail.len() - MAX_STDERR_TAIL_BYTES;
+    while !tail.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("…[truncated] {}", &tail[start..])
 }
 
 fn redact_line(line: &str) -> String {
-    let redacted = redact_diagnostic(redact(line));
+    bound_line(&redact_diagnostic(redact(line)))
+}
+
+fn bound_line(line: &str) -> String {
+    let redacted = line.to_owned();
     if redacted.chars().count() <= MAX_STDERR_LINE_CHARS {
         return redacted;
     }
@@ -207,15 +228,30 @@ pub(crate) fn provider_error_from_line(line: &str) -> Option<String> {
     }
 }
 
-/// Classifies a non-zero exit by its signal, exit code, and the agent's output.
+/// Classifies a non-zero exit. The exit itself (signal, exit code) decides
+/// first. Then the error the agent reported as its final event: rate limits
+/// count only there, since an agent logs and retries transient 429s and
+/// overload notices on stderr while it runs. Out-of-credits and
+/// out-of-memory messages count wherever they appear. A "timed out" message
+/// alone is not a timeout: tools and MCP servers print it for their own,
+/// unrelated timeouts.
 pub(crate) fn classify(
     exit_code: Option<i32>,
     signal: Option<i32>,
-    evidence: &str,
+    provider_error: Option<&str>,
+    stderr: &str,
 ) -> AgentExitCause {
-    let text = evidence.to_ascii_lowercase();
-    let mentions = |needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
-    if mentions(&[
+    if signal == Some(SIGKILL) || exit_code == Some(128 + SIGKILL) {
+        return AgentExitCause::KilledBySandbox;
+    }
+    if exit_code == Some(124) {
+        return AgentExitCause::Timeout;
+    }
+    let reported = provider_error.unwrap_or_default().to_ascii_lowercase();
+    let output = stderr.to_ascii_lowercase();
+    let mentions =
+        |text: &str, needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
+    const OUT_OF_CREDITS: &[&str] = &[
         "credit balance",
         "insufficient credit",
         "out of credits",
@@ -223,36 +259,30 @@ pub(crate) fn classify(
         "exceeded your current quota",
         "billing_error",
         "payment required",
-    ]) {
+    ];
+    if mentions(&reported, OUT_OF_CREDITS) || mentions(&output, OUT_OF_CREDITS) {
         return AgentExitCause::OutOfCredits;
     }
-    if mentions(&[
-        "rate limit",
-        "rate_limit",
-        "ratelimit",
-        "too many requests",
-        "status 429",
-        "status: 429",
-        "\"status\":429",
-        "overloaded",
-    ]) {
+    if mentions(
+        &reported,
+        &[
+            "rate limit",
+            "rate_limit",
+            "ratelimit",
+            "too many requests",
+            "status 429",
+            "status: 429",
+            "\"status\":429",
+            "overloaded",
+        ],
+    ) {
         return AgentExitCause::RateLimited;
     }
-    if signal == Some(SIGKILL)
-        || exit_code == Some(128 + SIGKILL)
-        || mentions(&["out of memory", "oom-kill", "oom killer", "oomkilled"])
-    {
+    if mentions(
+        &output,
+        &["out of memory", "oom-kill", "oom killer", "oomkilled"],
+    ) {
         return AgentExitCause::KilledBySandbox;
-    }
-    if exit_code == Some(124)
-        || mentions(&[
-            "timed out",
-            "etimedout",
-            "request timeout",
-            "deadline exceeded",
-        ])
-    {
-        return AgentExitCause::Timeout;
     }
     AgentExitCause::Unrecognized
 }
@@ -317,34 +347,95 @@ mod tests {
 
     #[test]
     fn classifies_recognizable_causes() {
-        let cause = |code, signal, text: &str| classify(code, signal, text);
+        let cause = |code, signal, reported: Option<&str>, stderr: &str| {
+            classify(code, signal, reported, stderr)
+        };
         assert_eq!(
-            cause(Some(1), None, "API Error: Credit balance is too low"),
+            cause(Some(1), None, None, "API Error: Credit balance is too low"),
             AgentExitCause::OutOfCredits
         );
         assert_eq!(
-            cause(Some(1), None, "429 Too Many Requests: rate_limit_error"),
+            cause(
+                Some(1),
+                None,
+                Some("429 Too Many Requests: rate_limit_error"),
+                ""
+            ),
             AgentExitCause::RateLimited
         );
         assert_eq!(
-            cause(Some(1), None, "{\"type\":\"overloaded_error\"}"),
+            cause(Some(1), None, Some("{\"type\":\"overloaded_error\"}"), ""),
             AgentExitCause::RateLimited
         );
-        assert_eq!(cause(None, Some(9), ""), AgentExitCause::KilledBySandbox);
-        assert_eq!(cause(Some(137), None, ""), AgentExitCause::KilledBySandbox);
         assert_eq!(
-            cause(Some(1), None, "fatal: JavaScript heap out of memory"),
+            cause(None, Some(9), None, ""),
             AgentExitCause::KilledBySandbox
         );
-        assert_eq!(cause(Some(124), None, ""), AgentExitCause::Timeout);
         assert_eq!(
-            cause(Some(1), None, "Error: Request timed out."),
-            AgentExitCause::Timeout
+            cause(Some(137), None, None, ""),
+            AgentExitCause::KilledBySandbox
         );
         assert_eq!(
-            cause(Some(1), None, "TypeError: undefined is not a function"),
+            cause(Some(1), None, None, "fatal: JavaScript heap out of memory"),
+            AgentExitCause::KilledBySandbox
+        );
+        assert_eq!(cause(Some(124), None, None, ""), AgentExitCause::Timeout);
+        assert_eq!(
+            cause(
+                Some(1),
+                None,
+                None,
+                "TypeError: undefined is not a function"
+            ),
             AgentExitCause::Unrecognized
         );
+    }
+
+    #[test]
+    fn stale_or_unrelated_messages_do_not_decide_the_cause() {
+        // The kill decides, whatever was retried on stderr earlier.
+        assert_eq!(
+            classify(None, Some(9), None, "429 Too Many Requests; retrying in 2s"),
+            AgentExitCause::KilledBySandbox
+        );
+        // A retried 429 on stderr is not why the process failed.
+        assert_eq!(
+            classify(
+                Some(1),
+                None,
+                None,
+                "API error 429 rate_limit_error, retrying"
+            ),
+            AgentExitCause::Unrecognized
+        );
+        // An MCP server's startup timeout is not the agent timing out.
+        assert_eq!(
+            classify(Some(1), None, None, "MCP server github: startup timed out"),
+            AgentExitCause::Unrecognized
+        );
+    }
+
+    #[test]
+    fn redacts_gateway_tokens_and_whole_private_keys() {
+        let token = format!("rgmg_{}", "aB3_-x".repeat(8));
+        let key_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC".repeat(2);
+        let stderr = format!(
+            "Invalid token {token}\nx-api-key: {token}\n{{ 'x-api-key': '{token}' }}\n-----BEGIN PRIVATE KEY-----\n{key_body}\n{key_body}\n-----END PRIVATE KEY-----\nexiting"
+        );
+        let tail = stderr_tail(&stderr, STDERR_TAIL_LINES);
+        assert!(!tail.contains("aB3_"), "{tail}");
+        assert!(!tail.contains("x-aB3"), "{tail}");
+        assert!(!tail.contains(&key_body), "{tail}");
+        assert!(tail.contains("exiting"));
+    }
+
+    #[test]
+    fn the_tail_stays_within_its_byte_budget() {
+        let stderr = "\u{1b}[31m\u{e9}".repeat(1_000) + "\nend of output";
+        let tail = stderr_tail(&(stderr.clone() + "\n").repeat(60), STDERR_TAIL_LINES);
+        assert!(tail.len() <= MAX_STDERR_TAIL_BYTES + "…[truncated] ".len());
+        assert!(tail.ends_with("end of output"));
+        assert!(tail.starts_with("…[truncated] "));
     }
 
     #[test]

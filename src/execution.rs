@@ -1374,8 +1374,13 @@ pub(crate) fn run_agent_prompt(
                 on_quiet: codex_usage.as_ref().map(|_| &report_codex_calls as &dyn Fn()),
             },
             |raw_line| {
+                // Only an error the stream ends on explains the exit: an agent
+                // that keeps producing events after a transient error (a
+                // retried 429, a reconnect) recovered from it.
                 if let Some(message) = provider_error_from_line(raw_line) {
                     last_provider_error.replace(Some(message));
+                } else if raw_line.trim_start().starts_with('{') {
+                    last_provider_error.replace(None);
                 }
                 for line in stream.translate(raw_line) {
                 let line = line.as_str();
@@ -1573,10 +1578,34 @@ pub(crate) fn run_agent_prompt(
         let delta = telemetry.take_legacy_delta();
         context.reporter.record_token_consumption_delta(delta)?;
         context.reporter.flush_telemetry();
+        // A process that exited non-zero after declaring completion may have
+        // kept editing, or been killed mid-write, so its earlier completion
+        // counts only if the last completion message still passes the same
+        // readiness check against the tree as it is now.
+        let completion_holds = |exit_succeeded: bool| -> Result<bool> {
+            if !completion_ready.get() {
+                return Ok(false);
+            }
+            if exit_succeeded {
+                return Ok(true);
+            }
+            let Some(message) = last_completion_message.borrow().clone() else {
+                return Ok(false);
+            };
+            let changed_paths = context.repo.new_agent_paths(context.baseline)?;
+            Ok(completion_readiness(
+                &message,
+                &changed_paths,
+                &source_tree_hash(&context.repo.root)?,
+                &code_tree_hash(&context.repo.root)?,
+                &focused_validation.borrow(),
+            )
+            .ready)
+        };
         match result {
             Ok(exit) => match exited_session_action(
                 exit.status.success(),
-                completion_ready.get(),
+                completion_holds(exit.status.success())?,
                 escalation_signal.borrow().is_some(),
                 completion_restarts,
             ) {

@@ -1203,7 +1203,7 @@ mod tests {
         );
 
         let rate_limited = ExecutionFailure::from_anyhow(anyhow::Error::new(
-            AgentProcessExit::from_parts("Codex", Some(1), None, "429 Too Many Requests", None),
+            AgentProcessExit::from_parts("Codex", Some(1), None, "", Some("429 Too Many Requests")),
         ));
         assert!(rate_limited.retryable());
         assert_eq!(rate_limited.terminal_outcome(), TerminalOutcome::Failed);
