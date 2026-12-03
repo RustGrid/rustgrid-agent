@@ -34,6 +34,8 @@ use crate::{
 };
 
 const AGENT_IDLE_ATTEMPTS: u32 = 3;
+/// A completion handoff that stays silent is not retried with the same prompt.
+const COMPLETION_HANDOFF_IDLE_ATTEMPTS: u32 = 1;
 const DEPENDENCY_INSTALL_ATTEMPTS: u32 = 3;
 const RUST_TOOLCHAIN_TIMEOUT: Duration = Duration::from_secs(1_800);
 /// Each of the backend gate's prebuilt tools, and its migrations.
@@ -93,6 +95,8 @@ pub(crate) struct AgentContext<'a> {
 struct FocusedValidationEvidence {
     command: String,
     source_tree_hash: String,
+    /// The tree without documentation-only paths; see [`code_tree_hash`].
+    code_tree_hash: String,
 }
 
 #[derive(Debug)]
@@ -1204,7 +1208,10 @@ pub(crate) fn run_agent_prompt(
     let escalation_signal = RefCell::new(None);
     let agent_args = policy.agent_args(externally_isolated, image_paths);
     let mut agent_sessions = 0u32;
-    let mut idle_retries = 0u32;
+    // Idle attempts are counted per phase: the completion handoff gets its own.
+    let mut idle_attempt = 1u32;
+    let mut idle_attempt_limit = AGENT_IDLE_ATTEMPTS;
+    let mut in_completion_handoff = false;
     let mut completion_restarts = 0u32;
     let mut retry_of_call_id = None;
     let initial_prompt_tokens = prompt.len().div_ceil(4) as u64;
@@ -1219,6 +1226,7 @@ pub(crate) fn run_agent_prompt(
     let ownership_override_reason = RefCell::new(None::<String>);
     let focused_validation = RefCell::new(Vec::<FocusedValidationEvidence>::new());
     let completion_ready = Cell::new(false);
+    let completion_asserted = Cell::new(false);
     let completion_rejection_reported = Cell::new(false);
     let deferred_validation_reason = RefCell::new(None::<String>);
     let started = Instant::now();
@@ -1409,6 +1417,7 @@ pub(crate) fn run_agent_prompt(
                     let evidence = FocusedValidationEvidence {
                         command: command.clone(),
                         source_tree_hash: source_tree_hash.clone(),
+                        code_tree_hash: code_tree_hash(&context.repo.root)?,
                     };
                     if !focused_validation.borrow().contains(&evidence) {
                         focused_validation.borrow_mut().push(evidence);
@@ -1448,8 +1457,14 @@ pub(crate) fn run_agent_prompt(
                             &message,
                             &changed_paths,
                             &tree_hash,
+                            &code_tree_hash(&context.repo.root)?,
                             &focused_validation.borrow(),
                         );
+                        if !readiness.missing.contains(&"committable_diff")
+                            && !readiness.missing.contains(&"implementation_complete_declaration")
+                        {
+                            completion_asserted.set(true);
+                        }
                         match completion_notice(
                             readiness.ready,
                             &completion_ready,
@@ -1557,6 +1572,9 @@ pub(crate) fn run_agent_prompt(
                     &focused_validation.borrow(),
                     accumulated_usage,
                 )?;
+                idle_attempt = 1;
+                idle_attempt_limit = COMPLETION_HANDOFF_IDLE_ATTEMPTS;
+                in_completion_handoff = true;
                 context.reporter.step(
                     &format!("{step_id}_completion_retry"),
                     StepStatus::Running,
@@ -1595,34 +1613,71 @@ pub(crate) fn run_agent_prompt(
                     }
                     continue;
                 }
-                if command::is_idle_timeout(&error) && idle_retries + 1 < AGENT_IDLE_ATTEMPTS {
-                    idle_retries = idle_retries.saturating_add(1);
-                    let delay = Duration::from_secs(u64::from(idle_retries) * 2);
-                    context.reporter.step(
-                        &format!("{step_id}_idle_retry"),
-                        StepStatus::Running,
-                        &format!(
-                            "{agent_name} stopped producing output; restarting ephemeral attempt {} of {} in {}s",
-                            agent_sessions + 1,
-                            AGENT_IDLE_ATTEMPTS,
-                            delay.as_secs()
-                        ),
-                        Some(json!({
-                            "attempt": agent_sessions + 1,
-                            "max_attempts": AGENT_IDLE_ATTEMPTS,
-                            "idle_timeout_seconds": policy.agent_idle_timeout().as_secs()
-                        })),
-                    )?;
-                    thread::sleep(delay);
-                    session_prompt = compact_handoff_prompt(
-                        context,
-                        &constrained_prompt(false),
-                        &focused_validation.borrow(),
-                        accumulated_usage,
-                    )?;
-                    continue;
+                if !command::is_idle_timeout(&error) {
+                    return Err(error);
                 }
-                return Err(error);
+                let changed_paths = context.repo.new_agent_paths(context.baseline)?;
+                let evidence_current = !changed_paths.is_empty()
+                    && has_current_validation(
+                        &focused_validation.borrow(),
+                        &source_tree_hash(&context.repo.root)?,
+                        &code_tree_hash(&context.repo.root)?,
+                    );
+                match silent_session_action(
+                    idle_attempt,
+                    idle_attempt_limit,
+                    in_completion_handoff && completion_asserted.get(),
+                    evidence_current,
+                ) {
+                    SilentSessionAction::Retry { attempt } => {
+                        idle_attempt = attempt;
+                        let delay = Duration::from_secs(u64::from(attempt - 1) * 2);
+                        context.reporter.step(
+                            &format!("{step_id}_idle_retry"),
+                            StepStatus::Running,
+                            &format!(
+                                "{agent_name} stopped producing output; restarting ephemeral attempt {attempt} of {idle_attempt_limit} in {}s",
+                                delay.as_secs()
+                            ),
+                            Some(json!({
+                                "attempt": attempt,
+                                "max_attempts": idle_attempt_limit,
+                                "idle_timeout_seconds": policy.agent_idle_timeout().as_secs()
+                            })),
+                        )?;
+                        thread::sleep(delay);
+                        session_prompt = compact_handoff_prompt(
+                            context,
+                            &constrained_prompt(false),
+                            &focused_validation.borrow(),
+                            accumulated_usage,
+                        )?;
+                        continue;
+                    }
+                    SilentSessionAction::ProceedToGates => {
+                        context.reporter.step(
+                            &format!("{step_id}_completion_handoff_silent"),
+                            StepStatus::Completed,
+                            &format!("{agent_name} declared the work complete and its completion handoff produced no output; continuing with runner-owned quality gates"),
+                            Some(json!({
+                                "idle_timeout_seconds": policy.agent_idle_timeout().as_secs(),
+                                "changed_paths": changed_paths,
+                                "action": "worker_gates"
+                            })),
+                        )?;
+                        break true;
+                    }
+                    SilentSessionAction::RetainCompletedWork => {
+                        return Err(RunFailure::HumanIntervention {
+                            action: format!(
+                                "{agent_name} declared the implementation complete, but its completion handoff produced no output for {} seconds and no current focused validation covers the change. The retained workspace holds the completed work: review it and recover it from there, or run the ticket again with metadata.resume_from_run_id",
+                                policy.agent_idle_timeout().as_secs()
+                            ),
+                        }
+                        .into());
+                    }
+                    SilentSessionAction::Fail => return Err(error),
+                }
             }
         }
     };
@@ -1940,6 +1995,58 @@ enum CompletionNotice {
     None,
 }
 
+/// Whether passing evidence covers the current tree. Evidence stays current when
+/// every path changed since it was recorded is documentation-only.
+fn has_current_validation(
+    focused_validation: &[FocusedValidationEvidence],
+    source_tree_hash: &str,
+    code_tree_hash: &str,
+) -> bool {
+    focused_validation.iter().any(|evidence| {
+        evidence.source_tree_hash == source_tree_hash || evidence.code_tree_hash == code_tree_hash
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SilentSessionAction {
+    /// Start another session with this attempt number.
+    Retry {
+        attempt: u32,
+    },
+    /// The agent declared completion and current evidence covers the code:
+    /// the worker-owned gates decide.
+    ProceedToGates,
+    /// The agent declared completion but no current evidence covers the code:
+    /// stop for a person and keep the workspace.
+    RetainCompletedWork,
+    Fail,
+}
+
+/// What to do after a session produced no output for the idle timeout.
+fn silent_session_action(
+    attempt: u32,
+    max_attempts: u32,
+    completion_asserted_before_handoff: bool,
+    evidence_current: bool,
+) -> SilentSessionAction {
+    if let Some(attempt) = next_idle_attempt(attempt, max_attempts) {
+        SilentSessionAction::Retry { attempt }
+    } else if !completion_asserted_before_handoff {
+        SilentSessionAction::Fail
+    } else if evidence_current {
+        SilentSessionAction::ProceedToGates
+    } else {
+        SilentSessionAction::RetainCompletedWork
+    }
+}
+
+/// The attempt number of the session to start after an idle timeout, or `None`
+/// when the phase has used all of its `max_attempts`. The result never
+/// exceeds `max_attempts`.
+fn next_idle_attempt(current_attempt: u32, max_attempts: u32) -> Option<u32> {
+    (current_attempt < max_attempts).then(|| current_attempt.saturating_add(1))
+}
+
 fn completion_notice(
     readiness: bool,
     completion_ready: &Cell<bool>,
@@ -1962,6 +2069,7 @@ fn completion_readiness(
     message: &str,
     changed_paths: &[String],
     source_tree_hash: &str,
+    code_tree_hash: &str,
     focused_validation: &[FocusedValidationEvidence],
 ) -> CompletionReadiness {
     let normalized = message.to_ascii_uppercase();
@@ -1982,18 +2090,10 @@ fn completion_readiness(
             .strip_prefix("RUSTGRID_VALIDATION_REASON:")
             .is_some_and(|reason| !reason.trim().is_empty())
     });
-    let current_validation = focused_validation
-        .iter()
-        .any(|evidence| evidence.source_tree_hash == source_tree_hash);
-    let not_applicable_allowed = !changed_paths.is_empty()
-        && changed_paths.iter().all(|path| {
-            let lower = path.to_ascii_lowercase();
-            lower.ends_with(".md")
-                || lower.ends_with(".mdx")
-                || lower.ends_with(".txt")
-                || lower.ends_with(".adoc")
-                || lower.ends_with("license")
-        });
+    let current_validation =
+        has_current_validation(focused_validation, source_tree_hash, code_tree_hash);
+    let not_applicable_allowed =
+        !changed_paths.is_empty() && changed_paths.iter().all(|path| is_documentation_path(path));
     let validation_ready = (validation_passed && current_validation)
         || (validation_not_applicable && validation_reason && not_applicable_allowed)
         || (validation_deferred && validation_reason);
@@ -2727,7 +2827,28 @@ impl GateRun {
     }
 }
 
+/// Endings of paths that hold only documentation: changing them cannot affect
+/// what a focused test exercised.
+const DOCUMENTATION_SUFFIXES: [&str; 5] = [".md", ".mdx", ".txt", ".adoc", "license"];
+
+fn is_documentation_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    DOCUMENTATION_SUFFIXES
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+}
+
 fn source_tree_hash(root: &std::path::Path) -> Result<String> {
+    tree_fingerprint(root, false)
+}
+
+/// The source-tree fingerprint with documentation-only paths left out, so
+/// focused-validation evidence survives later README or CHANGELOG edits.
+fn code_tree_hash(root: &std::path::Path) -> Result<String> {
+    tree_fingerprint(root, true)
+}
+
+fn tree_fingerprint(root: &std::path::Path, without_documentation: bool) -> Result<String> {
     fn append_field(digest: &mut Sha256, name: &str, value: &[u8]) {
         digest.update((name.len() as u64).to_be_bytes());
         digest.update(name.as_bytes());
@@ -2745,7 +2866,21 @@ fn source_tree_hash(root: &std::path::Path) -> Result<String> {
             .to_string_lossy()
             .into_owned()
     };
-    let diff = command::capture("git", ["diff", "--binary", "HEAD", "--"], root)?;
+    let mut diff_args = vec![
+        "diff".to_owned(),
+        "--binary".into(),
+        "HEAD".into(),
+        "--".into(),
+    ];
+    if without_documentation {
+        diff_args.push(".".into());
+        diff_args.extend(
+            DOCUMENTATION_SUFFIXES
+                .iter()
+                .map(|suffix| format!(":(exclude,icase,glob)**/*{suffix}")),
+        );
+    }
+    let diff = command::capture("git", &diff_args, root)?;
     let untracked = command::capture(
         "git",
         ["ls-files", "--others", "--exclude-standard", "-z"],
@@ -2762,6 +2897,7 @@ fn source_tree_hash(root: &std::path::Path) -> Result<String> {
         .stdout
         .split('\0')
         .filter(|value| !value.is_empty())
+        .filter(|value| !(without_documentation && is_documentation_path(value)))
         .collect::<Vec<_>>();
     untracked_paths.sort_unstable();
     for relative in untracked_paths {
@@ -3558,9 +3694,25 @@ mod tests {
         let evidence = vec![FocusedValidationEvidence {
             command: "npm test -- TicketDetailPage".into(),
             source_tree_hash: "tree-1".into(),
+            code_tree_hash: "code-1".into(),
         }];
-        assert!(completion_readiness(message, &["src/nav.tsx".into()], "tree-1", &evidence).ready);
-        let stale = completion_readiness(message, &["src/nav.tsx".into()], "tree-2", &evidence);
+        assert!(
+            completion_readiness(
+                message,
+                &["src/nav.tsx".into()],
+                "tree-1",
+                "code-1",
+                &evidence
+            )
+            .ready
+        );
+        let stale = completion_readiness(
+            message,
+            &["src/nav.tsx".into()],
+            "tree-2",
+            "code-2",
+            &evidence,
+        );
         assert!(!stale.ready);
         assert!(
             stale
@@ -3568,10 +3720,137 @@ mod tests {
                 .contains(&"current_focused_validation_or_not_applicable_reason")
         );
         let no_validation = "RUSTGRID_IMPLEMENTATION_COMPLETE: YES\nRUSTGRID_FOCUSED_VALIDATION: NOT_APPLICABLE\nRUSTGRID_VALIDATION_REASON: copy-only documentation change\nRUSTGRID_AGENT_STATUS: COMPLETED";
-        assert!(completion_readiness(no_validation, &["README.md".into()], "tree-2", &[]).ready);
-        assert!(!completion_readiness(no_validation, &["src/nav.tsx".into()], "tree-2", &[]).ready);
+        assert!(
+            completion_readiness(
+                no_validation,
+                &["README.md".into()],
+                "tree-2",
+                "code-2",
+                &[]
+            )
+            .ready
+        );
+        assert!(
+            !completion_readiness(
+                no_validation,
+                &["src/nav.tsx".into()],
+                "tree-2",
+                "code-2",
+                &[]
+            )
+            .ready
+        );
         let deferred = "RUSTGRID_IMPLEMENTATION_COMPLETE: YES\nRUSTGRID_FOCUSED_VALIDATION: DEFERRED_TO_WORKER\nRUSTGRID_VALIDATION_REASON: repository exposes only the authoritative full gate\nRUSTGRID_AGENT_STATUS: COMPLETED";
-        assert!(completion_readiness(deferred, &["src/nav.tsx".into()], "tree-2", &[]).ready);
+        assert!(
+            completion_readiness(deferred, &["src/nav.tsx".into()], "tree-2", "code-2", &[]).ready
+        );
+    }
+
+    #[test]
+    fn documentation_edits_after_focused_validation_keep_the_evidence_current() {
+        let directory = initialized_source_hash_repository();
+        let root = directory.path();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn one() {}\n").unwrap();
+        let evidence = vec![FocusedValidationEvidence {
+            command: "cargo test --lib one".into(),
+            source_tree_hash: source_tree_hash(root).unwrap(),
+            code_tree_hash: code_tree_hash(root).unwrap(),
+        }];
+        let message = "RUSTGRID_IMPLEMENTATION_COMPLETE: YES\nRUSTGRID_FOCUSED_VALIDATION: PASSED\nRUSTGRID_AGENT_STATUS: COMPLETED";
+        let readiness = |changed: &[String]| {
+            completion_readiness(
+                message,
+                changed,
+                &source_tree_hash(root).unwrap(),
+                &code_tree_hash(root).unwrap(),
+                &evidence,
+            )
+        };
+
+        // Tracked and untracked documentation edits change only the full tree.
+        std::fs::write(root.join("tracked.txt"), "two\n").unwrap();
+        std::fs::write(root.join("CHANGELOG.md"), "# Changes\n").unwrap();
+        std::fs::create_dir(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/Operations.MD"), "Run it.\n").unwrap();
+        assert_ne!(
+            source_tree_hash(root).unwrap(),
+            evidence[0].source_tree_hash
+        );
+        let changed = [
+            "CHANGELOG.md".to_owned(),
+            "docs/Operations.MD".into(),
+            "src/lib.rs".into(),
+            "tracked.txt".into(),
+        ];
+        let after_docs = readiness(&changed);
+        assert!(after_docs.ready, "{:?}", after_docs.missing);
+        assert_eq!(after_docs.validation_mode, "focused_passed");
+
+        std::fs::write(root.join("src/lib.rs"), "pub fn two() {}\n").unwrap();
+        let after_code = readiness(&changed);
+        assert!(!after_code.ready);
+        assert!(
+            after_code
+                .missing
+                .contains(&"current_focused_validation_or_not_applicable_reason")
+        );
+    }
+
+    #[test]
+    fn code_tree_hash_ignores_only_documentation_paths() {
+        let directory = initialized_source_hash_repository();
+        let root = directory.path();
+        let clean = code_tree_hash(root).unwrap();
+        std::fs::write(root.join("tracked.txt"), "edited\n").unwrap();
+        std::fs::write(root.join("README.md"), "docs\n").unwrap();
+        std::fs::write(root.join("LICENSE"), "MIT\n").unwrap();
+        assert_eq!(code_tree_hash(root).unwrap(), clean);
+        std::fs::write(root.join("build.rs"), "fn main() {}\n").unwrap();
+        assert_ne!(code_tree_hash(root).unwrap(), clean);
+    }
+
+    #[test]
+    fn idle_retry_attempts_never_exceed_their_maximum() {
+        for max_attempts in 1..=AGENT_IDLE_ATTEMPTS {
+            let mut attempt = 1;
+            let mut sessions = 1;
+            while let Some(next) = next_idle_attempt(attempt, max_attempts) {
+                assert!(next <= max_attempts, "attempt {next} of {max_attempts}");
+                attempt = next;
+                sessions += 1;
+            }
+            assert_eq!(sessions, max_attempts);
+        }
+        // An attempt counter already past its bound is never retried again.
+        assert_eq!(next_idle_attempt(4, AGENT_IDLE_ATTEMPTS), None);
+    }
+
+    #[test]
+    fn a_silent_completion_handoff_ends_after_one_idle_timeout() {
+        // The coding session gets its own bounded retries.
+        assert_eq!(
+            silent_session_action(1, AGENT_IDLE_ATTEMPTS, false, false),
+            SilentSessionAction::Retry { attempt: 2 }
+        );
+        assert_eq!(
+            silent_session_action(AGENT_IDLE_ATTEMPTS, AGENT_IDLE_ATTEMPTS, false, false),
+            SilentSessionAction::Fail
+        );
+        // The handoff starts at attempt 1 of its own single attempt, whatever
+        // the coding session used, and is not retried with the same prompt.
+        assert_eq!(
+            silent_session_action(1, COMPLETION_HANDOFF_IDLE_ATTEMPTS, true, true),
+            SilentSessionAction::ProceedToGates
+        );
+        assert_eq!(
+            silent_session_action(1, COMPLETION_HANDOFF_IDLE_ATTEMPTS, true, false),
+            SilentSessionAction::RetainCompletedWork
+        );
+        assert_eq!(
+            silent_session_action(1, COMPLETION_HANDOFF_IDLE_ATTEMPTS, false, true),
+            SilentSessionAction::Fail
+        );
     }
 
     #[test]
