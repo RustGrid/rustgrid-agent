@@ -3,7 +3,7 @@
 All notable changes to rustgrid-agent are documented here. The project follows
 Semantic Versioning.
 
-## 1.18.0 - 2026-12-03
+## 1.18.0 - 2026-12-04
 
 ### Added
 
