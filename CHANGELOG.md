@@ -98,6 +98,23 @@ Semantic Versioning.
 - A repository gate that fails on a missing tool is now recognised when the tool
   colours its output (cargo's `error: no such command`), so it is reported
   instead of blocking the run. (AGENT-36)
+- Editing only documentation after a focused validation no longer makes the
+  validation stale. Evidence also records the source tree without `.md`,
+  `.mdx` and `.adoc` files and files named `LICENSE` or `COPYING`, and stays
+  current while only those change; a code edit, including a `.txt` file,
+  still invalidates it. (AGENT-40)
+- The idle retry message no longer reads "attempt 4 of 3". Idle attempts are
+  counted per phase, the count never exceeds its maximum, and the compact
+  handoff that asks for completion evidence gets a single attempt of its own
+  instead of being retried with the same prompt. (AGENT-40)
+- Finished work is no longer thrown away when that handoff stays silent. If
+  the agent's last completion message still passes the same readiness check
+  a clean exit needs, the worker runs its quality gates and publishes;
+  otherwise the run blocks with a message that the retained workspace holds
+  the completed work, instead of a bare idle timeout. (AGENT-40)
+- When the agent process exits with an error, the run's error now names its
+  exit status instead of the generic "an unclassified local worker operation
+  failed", and a clean exit without completion evidence says so. (AGENT-40)
 
 ## 1.17.0 - 2026-12-02
 
