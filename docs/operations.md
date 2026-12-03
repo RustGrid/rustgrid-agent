@@ -371,6 +371,12 @@ sandbox the way the repository's CI does before each run of the gate:
   of the gate, also when the gate errors or the run is cancelled;
 - it sets CI's `NEXTEST_TEST_THREADS=4`, `NEXTEST_PROFILE=ci` and
   `TEST_DB_MAX_CONNECTIONS=20`.
+- it builds with the Cargo settings the workflow sets: `CARGO_INCREMENTAL`,
+  `CARGO_PROFILE_DEV_DEBUG`, `CARGO_PROFILE_TEST_DEBUG`,
+  `CARGO_PROFILE_RELEASE_DEBUG` and `CARGO_BUILD_JOBS`, when their values are
+  plain words such as `0` or `line-tables-only`. CI turns debug info off
+  because full debug symbols make linking the test binaries run out of
+  memory, and so does the gate. No other workflow variable is forwarded.
 
 The versions always come from the repository's base branch, never from the
 worker. Tools are cached per version and checksum: in the sandbox's home
