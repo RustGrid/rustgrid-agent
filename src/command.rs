@@ -450,9 +450,17 @@ where
         },
         on_line,
     )
+    .map(|exit| exit.status)
 }
 
-pub fn streaming_args<F>(execution: StreamingCommand<'_>, mut on_line: F) -> Result<ExitStatus>
+/// How a streamed command ended, with its stderr for diagnosing a failure.
+#[derive(Debug)]
+pub struct StreamedExit {
+    pub status: ExitStatus,
+    pub stderr: String,
+}
+
+pub fn streaming_args<F>(execution: StreamingCommand<'_>, mut on_line: F) -> Result<StreamedExit>
 where
     F: FnMut(&str) -> Result<()>,
 {
@@ -600,10 +608,11 @@ where
         }
         .into());
     }
-    if !stderr.bytes.is_empty() {
-        eprint!("{}", String::from_utf8_lossy(&stderr.bytes));
+    let stderr = String::from_utf8_lossy(&stderr.bytes).into_owned();
+    if !stderr.is_empty() {
+        eprint!("{stderr}");
     }
-    Ok(status)
+    Ok(StreamedExit { status, stderr })
 }
 
 enum StreamMessage {
@@ -1090,7 +1099,7 @@ mod tests {
         let quiet_calls = std::cell::Cell::new(0u32);
         let lines = std::cell::RefCell::new(Vec::new());
         let on_quiet = || quiet_calls.set(quiet_calls.get() + 1);
-        let status = streaming_args(
+        let exit = streaming_args(
             StreamingCommand {
                 args: &args,
                 cwd: Path::new("."),
@@ -1115,7 +1124,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(status.success());
+        assert!(exit.status.success());
         let lines = lines.into_inner();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0], ("started".to_owned(), 0));
@@ -1123,6 +1132,37 @@ mod tests {
             lines[1].1 >= 2,
             "the silent second should be reported as quiet: {lines:?}"
         );
+    }
+
+    #[test]
+    fn streaming_commands_return_their_exit_status_and_stderr() {
+        let running = AtomicBool::new(true);
+        let args = [
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "printf 'out\\n'; printf 'boom\\n' >&2; exit 3".to_owned(),
+        ];
+        let exit = streaming_args(
+            StreamingCommand {
+                args: &args,
+                cwd: Path::new("."),
+                stdin_text: None,
+                running: &running,
+                timeout: Duration::from_secs(10),
+                idle_timeout: None,
+                output_is_activity: None,
+                max_output_bytes: 1024 * 1024,
+                environment_allowlist: None,
+                extra_environment: &[],
+                limits: None,
+                on_quiet: None,
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+
+        assert_eq!(exit.status.code(), Some(3));
+        assert_eq!(exit.stderr, "boom\n");
     }
 
     #[test]

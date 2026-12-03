@@ -3,7 +3,6 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    process::ExitStatus,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -485,7 +484,7 @@ impl Executor {
         handle: &ExecutionHandle,
         request: RunCommand<'_>,
         on_line: F,
-    ) -> Result<ExitStatus>
+    ) -> Result<command::StreamedExit>
     where
         F: FnMut(&str) -> Result<()>,
     {
@@ -1252,6 +1251,7 @@ fn parse_sbx_version(output: &str) -> Option<(u64, u64, u64)> {
 mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
 
     fn sbx_output(code: i32, stdout: &str, stderr: &str) -> CommandOutput {
         CommandOutput {

@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     agent::{AgentProvider, AgentStream},
+    agent_exit::{AgentProcessExit, provider_error_from_line},
     api::{self, AgentRun, ModelGatewayToken, RustGridClient, Ticket},
     architecture::{PlanVerdict, escalation_from_feedback},
     codex_usage::CodexUsageReceiver,
@@ -1214,7 +1215,10 @@ pub(crate) fn run_agent_prompt(
     let mut in_completion_handoff = false;
     let mut completion_restarts = 0u32;
     // How the last agent process ended when it exited non-zero, for the error.
-    let mut agent_exit_status = None::<String>;
+    let mut agent_exit = None::<AgentProcessExit>;
+    // The last error the agent reported in its event stream, to classify a
+    // non-zero exit.
+    let last_provider_error = RefCell::new(None::<String>);
     let mut retry_of_call_id = None;
     let initial_prompt_tokens = prompt.len().div_ceil(4) as u64;
     let mut accumulated_usage = BudgetUsage {
@@ -1351,6 +1355,7 @@ pub(crate) fn run_agent_prompt(
             context.reporter.run_started(),
             Instant::now(),
         );
+        last_provider_error.replace(None);
         let result = context.executor.streaming(
             context.executor_handle,
             RunCommand {
@@ -1369,6 +1374,9 @@ pub(crate) fn run_agent_prompt(
                 on_quiet: codex_usage.as_ref().map(|_| &report_codex_calls as &dyn Fn()),
             },
             |raw_line| {
+                if let Some(message) = provider_error_from_line(raw_line) {
+                    last_provider_error.replace(Some(message));
+                }
                 for line in stream.translate(raw_line) {
                 let line = line.as_str();
                 if let Some((receiver, _)) = &codex_usage {
@@ -1543,7 +1551,7 @@ pub(crate) fn run_agent_prompt(
             },
         );
         let outcome = match &result {
-            Ok(status) if status.success() => SessionOutcome::Succeeded,
+            Ok(exit) if exit.status.success() => SessionOutcome::Succeeded,
             Ok(_) => SessionOutcome::Failed,
             Err(error) if command::is_timeout(error) || command::is_idle_timeout(error) => {
                 SessionOutcome::Timeout
@@ -1566,33 +1574,72 @@ pub(crate) fn run_agent_prompt(
         context.reporter.record_token_consumption_delta(delta)?;
         context.reporter.flush_telemetry();
         match result {
-            Ok(status) if status.success() && completion_ready.get() => break true,
-            Ok(status) if status.success() && escalation_signal.borrow().is_some() => break true,
-            Ok(status) if status.success() && completion_restarts < 1 => {
-                completion_restarts = completion_restarts.saturating_add(1);
-                session_prompt = compact_handoff_prompt(
-                    context,
-                    "The previous session exited without complete delivery evidence. Inspect the existing implementation, resolve anything incomplete, perform one focused validation when applicable, and return the required structured completion lines.",
-                    &focused_validation.borrow(),
-                    accumulated_usage,
-                )?;
-                idle_attempt = 1;
-                idle_attempt_limit = COMPLETION_HANDOFF_IDLE_ATTEMPTS;
-                in_completion_handoff = true;
-                context.reporter.step(
-                    &format!("{step_id}_completion_retry"),
-                    StepStatus::Running,
-                    "Restarting once with a compact handoff to obtain complete delivery evidence",
-                    Some(json!({"agent_sessions_completed": agent_sessions})),
-                )?;
-                continue;
-            }
-            Ok(status) => {
-                if !status.success() {
-                    agent_exit_status = Some(status.to_string());
+            Ok(exit) => match exited_session_action(
+                exit.status.success(),
+                completion_ready.get(),
+                escalation_signal.borrow().is_some(),
+                completion_restarts,
+            ) {
+                ExitedSessionAction::ProceedToGates => break true,
+                ExitedSessionAction::ProceedDespiteFailedExit => {
+                    let exit = AgentProcessExit::new(
+                        agent_name,
+                        exit.status,
+                        &exit.stderr,
+                        last_provider_error.borrow().as_deref(),
+                    );
+                    eprintln!("[warning] {}", exit.log_message());
+                    context.reporter.step(
+                        &format!("{step_id}_exit_after_completion"),
+                        StepStatus::Completed,
+                        &format!(
+                            "{agent_name} exited with {} after completing; continuing with runner-owned quality gates",
+                            exit.exit_code.map_or_else(
+                                || exit.exit_description(),
+                                |code| format!("code {code}")
+                            )
+                        ),
+                        Some(json!({
+                            "severity": "warning",
+                            "action": "worker_gates",
+                            "exit": exit.details()
+                        })),
+                    )?;
+                    break true;
                 }
-                break status.success() && completion_ready.get();
-            }
+                ExitedSessionAction::RestartForEvidence => {
+                    completion_restarts = completion_restarts.saturating_add(1);
+                    session_prompt = compact_handoff_prompt(
+                        context,
+                        "The previous session exited without complete delivery evidence. Inspect the existing implementation, resolve anything incomplete, perform one focused validation when applicable, and return the required structured completion lines.",
+                        &focused_validation.borrow(),
+                        accumulated_usage,
+                    )?;
+                    idle_attempt = 1;
+                    idle_attempt_limit = COMPLETION_HANDOFF_IDLE_ATTEMPTS;
+                    in_completion_handoff = true;
+                    context.reporter.step(
+                        &format!("{step_id}_completion_retry"),
+                        StepStatus::Running,
+                        "Restarting once with a compact handoff to obtain complete delivery evidence",
+                        Some(json!({"agent_sessions_completed": agent_sessions})),
+                    )?;
+                    continue;
+                }
+                ExitedSessionAction::Fail => {
+                    if !exit.status.success() {
+                        let exit = AgentProcessExit::new(
+                            agent_name,
+                            exit.status,
+                            &exit.stderr,
+                            last_provider_error.borrow().as_deref(),
+                        );
+                        eprintln!("[warning] {}", exit.log_message());
+                        agent_exit = Some(exit);
+                    }
+                    break false;
+                }
+            },
             Err(error) => {
                 if let Some(control) = error.downcast_ref::<AgentControl>().cloned() {
                     match control {
@@ -1743,8 +1790,8 @@ pub(crate) fn run_agent_prompt(
         }
     }
     if !agent_succeeded {
-        match agent_exit_status {
-            Some(status) => bail!("{agent_name} exited unsuccessfully ({status})"),
+        match agent_exit {
+            Some(exit) => return Err(exit.into()),
             None => bail!("{agent_name} exited without complete delivery and validation evidence"),
         }
     }
@@ -2041,6 +2088,35 @@ fn has_current_validation(
     focused_validation.iter().any(|evidence| {
         evidence.source_tree_hash == source_tree_hash || evidence.code_tree_hash == code_tree_hash
     })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExitedSessionAction {
+    /// The session exited cleanly with complete evidence or an escalation.
+    ProceedToGates,
+    /// The agent supplied complete delivery and validation evidence before
+    /// its process exited non-zero: keep the work, warn, and let the gates
+    /// decide whether it is published.
+    ProceedDespiteFailedExit,
+    /// A clean exit without complete evidence gets one compact restart.
+    RestartForEvidence,
+    Fail,
+}
+
+/// What to do after an agent session's process exited.
+fn exited_session_action(
+    exit_succeeded: bool,
+    completion_ready: bool,
+    escalation_requested: bool,
+    completion_restarts: u32,
+) -> ExitedSessionAction {
+    match (exit_succeeded, completion_ready) {
+        (true, true) => ExitedSessionAction::ProceedToGates,
+        (false, true) => ExitedSessionAction::ProceedDespiteFailedExit,
+        (true, false) if escalation_requested => ExitedSessionAction::ProceedToGates,
+        (true, false) if completion_restarts < 1 => ExitedSessionAction::RestartForEvidence,
+        _ => ExitedSessionAction::Fail,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3987,6 +4063,44 @@ mod tests {
         assert_eq!(
             silent_session_action(1, COMPLETION_HANDOFF_IDLE_ATTEMPTS, false, true),
             SilentSessionAction::Fail
+        );
+    }
+
+    #[test]
+    fn a_completed_agent_that_exits_non_zero_continues_to_the_gates() {
+        assert_eq!(
+            exited_session_action(true, true, false, 0),
+            ExitedSessionAction::ProceedToGates
+        );
+        // ADD-567: complete evidence, then a failing exit.
+        assert_eq!(
+            exited_session_action(false, true, false, 0),
+            ExitedSessionAction::ProceedDespiteFailedExit
+        );
+        assert_eq!(
+            exited_session_action(false, true, false, 1),
+            ExitedSessionAction::ProceedDespiteFailedExit
+        );
+        // Without completion evidence a failing exit still fails the run.
+        assert_eq!(
+            exited_session_action(false, false, false, 0),
+            ExitedSessionAction::Fail
+        );
+        assert_eq!(
+            exited_session_action(false, false, true, 0),
+            ExitedSessionAction::Fail
+        );
+        assert_eq!(
+            exited_session_action(true, false, true, 1),
+            ExitedSessionAction::ProceedToGates
+        );
+        assert_eq!(
+            exited_session_action(true, false, false, 0),
+            ExitedSessionAction::RestartForEvidence
+        );
+        assert_eq!(
+            exited_session_action(true, false, false, 1),
+            ExitedSessionAction::Fail
         );
     }
 
