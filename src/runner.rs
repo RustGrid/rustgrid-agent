@@ -1399,6 +1399,9 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
                     failure.into(),
                 ));
             }
+            // A gate killed for lack of memory stops the run for an operator
+            // while the pull request stays open: link it, as for a check
+            // that needs attention.
             run_gates_with_repairs(
                 &codex,
                 QualityGateContext {
@@ -1414,7 +1417,17 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
                     executor_handle,
                 },
                 "CI repair local quality gates",
-            )?;
+            )
+            .map_err(|error| {
+                if matches!(
+                    error.downcast_ref::<RunFailure>(),
+                    Some(RunFailure::GateOutOfMemory { .. })
+                ) {
+                    attach_pull_request_for_attention(api, ticket, run, &pr, error)
+                } else {
+                    error
+                }
+            })?;
             let paths = repo.new_agent_paths(&baseline)?;
             if paths.is_empty() {
                 reporter.step(

@@ -2906,11 +2906,14 @@ fn run_quality_gates(
         let is_repository_gate = gate_policy.id == repository_gate::REPOSITORY_GATE_ID;
         let gate_limit = Duration::from_secs(gate_policy.timeout_seconds);
         let gate_total_started = Instant::now();
+        // The gate's whole budget: transient and out-of-memory retries share
+        // its timeout rather than each starting a fresh one.
+        let budget_end = gate_total_started + gate_limit;
         let run_gate = |extra_environment: &[(String, String)]| -> Result<GateRun> {
             let mut gate_attempt = 1u32;
             loop {
-                let timeout =
-                    step_timeout(gate_limit, deadline, Instant::now()).unwrap_or(MIN_GATE_STEP);
+                let timeout = gate_attempt_timeout(budget_end, deadline, Instant::now())
+                    .unwrap_or(MIN_GATE_STEP);
                 let gate_started = Instant::now();
                 let gate = executor.captured(
                     executor_handle,
@@ -2936,7 +2939,7 @@ fn run_quality_gates(
                 if gate.status.success()
                     || gate_attempt >= 3
                     || !is_transient_gate_failure(&output)
-                    || step_timeout(gate_limit, deadline, Instant::now() + delay).is_none()
+                    || gate_attempt_timeout(budget_end, deadline, Instant::now() + delay).is_none()
                 {
                     return Ok(GateRun::from_output(gate, gate_started.elapsed()));
                 }
@@ -2951,8 +2954,8 @@ fn run_quality_gates(
                 gate_attempt += 1;
             }
         };
-        // Set when the gate was killed for lack of memory, again on the retry
-        // with fewer build jobs: the run stops once the gate is reported.
+        // Set when a required gate was killed for lack of memory and no retry
+        // with fewer build jobs passed: the run stops once it is reported.
         let mut out_of_memory = None;
         let gate = if let Some(failure) = ci_gate
             .as_ref()
@@ -2967,65 +2970,19 @@ fn run_quality_gates(
             }
             GateRun::out_of_time()
         } else {
-            let gate = run_gate(&gate_environment)?;
-            if gate.killed_for_memory() {
-                // The sandbox ran out of memory: no code change fixes that, so
-                // retry once with fewer build jobs instead of a repair session.
-                let cpus = sandbox.map_or_else(
-                    || {
-                        thread::available_parallelism()
-                            .map_or(2, |cpus| u16::try_from(cpus.get()).unwrap_or(u16::MAX))
-                    },
-                    |resources| resources.cpus,
-                );
-                let jobs =
-                    gate_memory::reduced_build_jobs(cpus, build_jobs_setting(&gate_environment));
-                let message = format!(
-                    "Quality gate was killed for lack of memory (infrastructure, not a code failure); retrying once with {}={jobs}",
-                    gate_memory::BUILD_JOBS_VARIABLE
-                );
-                eprintln!("[warning] {message}");
-                reporter.log(&format!(
-                    "{message}\n{}",
-                    combine_output(&gate.stdout, &gate.stderr)
-                ))?;
-                reporter.step(
-                    &format!("{}_out_of_memory_retry", gate_policy.id),
-                    StepStatus::Running,
-                    &message,
-                    Some(json!({
-                        "gate_id": gate_policy.id,
-                        "classification": "infrastructure",
-                        "cause": "out_of_memory",
-                        "build_jobs": jobs,
-                        "sandbox_memory_bytes": sandbox.map(|resources| resources.memory_bytes),
-                        "sandbox_cpus": sandbox.map(|resources| resources.cpus),
-                    })),
-                )?;
-                let failure = RunFailure::GateOutOfMemory {
-                    gate_id: gate_policy.id.clone(),
-                    build_jobs: jobs,
-                    sandbox,
-                };
-                if step_timeout(gate_limit, deadline, Instant::now()).is_none() {
-                    out_of_memory = Some(failure);
-                    gate
-                } else {
-                    let mut retry_environment = gate_environment.clone();
-                    retry_environment.retain(|(name, _)| name != gate_memory::BUILD_JOBS_VARIABLE);
-                    retry_environment.push((
-                        gate_memory::BUILD_JOBS_VARIABLE.to_owned(),
-                        jobs.to_string(),
-                    ));
-                    let retry = run_gate(&retry_environment)?;
-                    if retry.killed_for_memory() {
-                        out_of_memory = Some(failure);
-                    }
-                    retry
-                }
-            } else {
-                gate
-            }
+            let checked = run_gate_with_memory_retry(
+                reporter,
+                &gate_policy.id,
+                &gate_environment,
+                sandbox,
+                GateBudget {
+                    end: budget_end,
+                    deadline,
+                },
+                run_gate,
+            )?;
+            out_of_memory = checked.out_of_memory;
+            checked.gate
         };
         let gate_duration = gate.duration;
         let database_provisioned = ci_gate
@@ -3128,8 +3085,12 @@ fn run_quality_gates(
             },
             if passed {
                 "Quality gate passed"
-            } else if out_of_memory.is_some() {
-                "Quality gate was killed for lack of memory again; the sandbox needs more memory"
+            } else if let Some(RunFailure::GateOutOfMemory { build_jobs, .. }) = &out_of_memory {
+                if build_jobs.is_some() {
+                    "Quality gate was killed for lack of memory again on the retry with fewer build jobs; the sandbox needs more memory"
+                } else {
+                    "Quality gate was killed for lack of memory; no time left to retry with fewer build jobs"
+                }
             } else if unavailable.is_some() {
                 "Repository gate could not run in this sandbox"
             } else {
@@ -3148,24 +3109,212 @@ fn run_quality_gates(
                 "out_of_memory": out_of_memory.is_some()
             })),
         )?;
-        // Never a repair session: the agent cannot give the sandbox memory.
-        if let Some(failure) = out_of_memory
-            && gate_policy.required
-        {
-            return Err(failure.into());
-        }
-        if gate_policy.required && !passed && unavailable.is_none() {
-            outcome.failures.push(QualityGateFailure {
+        record_gate_result(
+            &mut outcome,
+            gate_policy.required,
+            passed,
+            unavailable.is_some(),
+            out_of_memory,
+            || QualityGateFailure {
                 gate_id: gate_policy.id.clone(),
                 command: effective_command,
                 status: gate.status.clone(),
                 output: processed.model_summary,
-            });
-        }
+            },
+        )?;
     }
 
     reporter.set_phase(RunPhase::Publishing);
     Ok(outcome)
+}
+
+/// Records how a gate ended. A required gate killed for lack of memory stops
+/// the run, never a repair session: the agent cannot give the sandbox
+/// memory. Any other failure of a required gate that ran is left for repair.
+fn record_gate_result(
+    outcome: &mut QualityGateOutcome,
+    required: bool,
+    passed: bool,
+    unavailable: bool,
+    out_of_memory: Option<RunFailure>,
+    failure: impl FnOnce() -> QualityGateFailure,
+) -> Result<()> {
+    if let Some(stop) = out_of_memory
+        && required
+    {
+        return Err(stop.into());
+    }
+    if required && !passed && !unavailable {
+        outcome.failures.push(failure());
+    }
+    Ok(())
+}
+
+/// Where a quality gate's progress goes: the run's reporter, or a recorder
+/// in tests.
+trait GateProgress {
+    fn log(&self, message: &str) -> Result<()>;
+    fn step(
+        &self,
+        name: &str,
+        status: StepStatus,
+        message: &str,
+        metadata: Option<serde_json::Value>,
+    ) -> Result<()>;
+}
+
+impl GateProgress for Reporter<'_> {
+    fn log(&self, message: &str) -> Result<()> {
+        Reporter::log(self, message)
+    }
+
+    fn step(
+        &self,
+        name: &str,
+        status: StepStatus,
+        message: &str,
+        metadata: Option<serde_json::Value>,
+    ) -> Result<()> {
+        Reporter::step(self, name, status, message, metadata)
+    }
+}
+
+/// The time one gate may take: its own timeout, which ends at `end`, and
+/// the run's `deadline`.
+#[derive(Clone, Copy)]
+struct GateBudget {
+    end: Instant,
+    deadline: Instant,
+}
+
+/// The timeout for a gate attempt starting at `now`: what is left of the
+/// gate's own timeout, which ends at `budget_end`, capped by the run's
+/// `deadline` as [`step_timeout`] does. `None` when either has no time left.
+fn gate_attempt_timeout(budget_end: Instant, deadline: Instant, now: Instant) -> Option<Duration> {
+    let left = budget_end.saturating_duration_since(now);
+    if left.is_zero() {
+        return None;
+    }
+    step_timeout(left, deadline, now)
+}
+
+/// A gate's last run, and why the run must stop for an operator, if it must.
+struct MemoryCheckedGate {
+    gate: GateRun,
+    /// The gate was killed for lack of memory, and either the retry with
+    /// fewer build jobs was too, or no time was left for it.
+    out_of_memory: Option<RunFailure>,
+}
+
+/// Runs a gate, and once more with fewer build jobs if the sandbox killed it
+/// for lack of memory: no code change fixes that, so it is not left for a
+/// repair session. The retry gets what is left of the gate's own timeout,
+/// never a fresh one. `run_gate` runs the gate with an environment;
+/// `environment` is the first run's, whose `CARGO_BUILD_JOBS` (from the
+/// sandbox or the workflow) the retry replaces.
+fn run_gate_with_memory_retry(
+    progress: &dyn GateProgress,
+    gate_id: &str,
+    environment: &[(String, String)],
+    sandbox: Option<gate_memory::SandboxResources>,
+    budget: GateBudget,
+    mut run_gate: impl FnMut(&[(String, String)]) -> Result<GateRun>,
+) -> Result<MemoryCheckedGate> {
+    let gate = run_gate(environment)?;
+    if !gate.killed_for_memory() {
+        return Ok(MemoryCheckedGate {
+            gate,
+            out_of_memory: None,
+        });
+    }
+    let cpus = sandbox.map_or_else(
+        || {
+            thread::available_parallelism()
+                .map_or(2, |cpus| u16::try_from(cpus.get()).unwrap_or(u16::MAX))
+        },
+        |resources| resources.cpus,
+    );
+    let jobs = gate_memory::reduced_build_jobs(cpus, build_jobs_setting(environment));
+    let retry_step = format!("{gate_id}_out_of_memory_retry");
+    let details = |retried: bool| {
+        json!({
+            "gate_id": gate_id,
+            "classification": "infrastructure",
+            "cause": "out_of_memory",
+            "retried": retried,
+            "build_jobs": retried.then_some(jobs),
+            "sandbox_memory_bytes": sandbox.map(|resources| resources.memory_bytes),
+            "sandbox_cpus": sandbox.map(|resources| resources.cpus),
+        })
+    };
+    let output = combine_output(&gate.stdout, &gate.stderr);
+    // A retry with less than a useful attempt's time left would only time out.
+    let retry_fits = gate_attempt_timeout(budget.end, budget.deadline, Instant::now())
+        .is_some_and(|timeout| timeout >= MIN_GATE_STEP);
+    if !retry_fits {
+        let message = "Quality gate was killed for lack of memory (infrastructure, not a code failure); no time left to retry with fewer build jobs";
+        eprintln!("[warning] {message}");
+        progress.log(&format!("{message}\n{output}"))?;
+        progress.step(
+            &retry_step,
+            StepStatus::Failed,
+            message,
+            Some(details(false)),
+        )?;
+        return Ok(MemoryCheckedGate {
+            gate,
+            out_of_memory: Some(RunFailure::GateOutOfMemory {
+                gate_id: gate_id.to_owned(),
+                build_jobs: None,
+                sandbox,
+            }),
+        });
+    }
+    let setting = format!("{}={jobs}", gate_memory::BUILD_JOBS_VARIABLE);
+    let message = format!(
+        "Quality gate was killed for lack of memory (infrastructure, not a code failure); retrying once with {setting}"
+    );
+    eprintln!("[warning] {message}");
+    progress.log(&format!("{message}\n{output}"))?;
+    progress.step(
+        &retry_step,
+        StepStatus::Running,
+        &message,
+        Some(details(true)),
+    )?;
+    let mut retry_environment = environment.to_vec();
+    retry_environment.retain(|(name, _)| name != gate_memory::BUILD_JOBS_VARIABLE);
+    retry_environment.push((
+        gate_memory::BUILD_JOBS_VARIABLE.to_owned(),
+        jobs.to_string(),
+    ));
+    let retry = run_gate(&retry_environment)?;
+    let killed_again = retry.killed_for_memory();
+    let (status, message) = if retry.success {
+        (
+            StepStatus::Completed,
+            format!("Quality gate passed on the retry with {setting}"),
+        )
+    } else if killed_again {
+        (
+            StepStatus::Failed,
+            format!("Quality gate was killed for lack of memory again with {setting}"),
+        )
+    } else {
+        (
+            StepStatus::Failed,
+            format!("Quality gate ran with {setting} and failed on its code"),
+        )
+    };
+    progress.step(&retry_step, status, &message, Some(details(true)))?;
+    Ok(MemoryCheckedGate {
+        out_of_memory: killed_again.then(|| RunFailure::GateOutOfMemory {
+            gate_id: gate_id.to_owned(),
+            build_jobs: Some(jobs),
+            sandbox,
+        }),
+        gate: retry,
+    })
 }
 
 /// How one quality gate ended.
@@ -3738,6 +3887,291 @@ mod tests {
         let failing_test = run("echo 'test result: FAILED. 1 passed; 1 failed' >&2; exit 101");
         assert!(!failing_test.killed_for_memory());
         assert!(!run("true").killed_for_memory());
+    }
+
+    /// Records a gate's progress instead of reporting it.
+    #[derive(Default)]
+    struct RecordedProgress {
+        steps: RefCell<Vec<(String, &'static str, String, serde_json::Value)>>,
+    }
+
+    impl GateProgress for RecordedProgress {
+        fn log(&self, _message: &str) -> Result<()> {
+            Ok(())
+        }
+
+        fn step(
+            &self,
+            name: &str,
+            status: StepStatus,
+            message: &str,
+            metadata: Option<serde_json::Value>,
+        ) -> Result<()> {
+            self.steps.borrow_mut().push((
+                name.to_owned(),
+                status.as_str(),
+                message.to_owned(),
+                metadata.unwrap_or_default(),
+            ));
+            Ok(())
+        }
+    }
+
+    fn finished_gate(code: i32, output: &str) -> GateRun {
+        GateRun {
+            stdout: output.to_owned(),
+            stderr: String::new(),
+            success: code == 0,
+            code: Some(code),
+            status: format!("exit status: {code}"),
+            signal: None,
+            duration: Duration::from_secs(1),
+            out_of_time: false,
+        }
+    }
+
+    const OOM_LINKER: &str = "collect2: fatal error: ld terminated with signal 9 [Killed]\n";
+
+    fn budget(gate_left: Duration) -> GateBudget {
+        let now = Instant::now();
+        GateBudget {
+            end: now + gate_left,
+            deadline: now + Duration::from_secs(3600),
+        }
+    }
+
+    /// Runs the memory-checked gate, answering each run with the next of
+    /// `results`, and returns it with each run's environment.
+    fn memory_checked(
+        progress: &RecordedProgress,
+        budget: GateBudget,
+        results: Vec<GateRun>,
+    ) -> (MemoryCheckedGate, Vec<Vec<(String, String)>>) {
+        // The sandbox's jobs, then the workflow's, which wins on the first run.
+        let environment = [
+            ("CARGO_BUILD_JOBS".to_owned(), "3".to_owned()),
+            ("SQLX_OFFLINE".to_owned(), "true".to_owned()),
+            ("CARGO_BUILD_JOBS".to_owned(), "4".to_owned()),
+        ];
+        let mut results = results.into_iter();
+        let mut environments = Vec::new();
+        let checked = run_gate_with_memory_retry(
+            progress,
+            "repository_gate",
+            &environment,
+            Some(gate_memory::SandboxResources {
+                cpus: 4,
+                memory_bytes: 8 * 1024 * 1024 * 1024,
+            }),
+            budget,
+            |environment| {
+                environments.push(environment.to_vec());
+                Ok(results.next().expect("no more gate runs expected"))
+            },
+        )
+        .unwrap();
+        (checked, environments)
+    }
+
+    fn record(checked: MemoryCheckedGate) -> (Result<()>, QualityGateOutcome) {
+        let mut outcome = QualityGateOutcome::default();
+        let passed = checked.gate.success;
+        let result = record_gate_result(
+            &mut outcome,
+            true,
+            passed,
+            false,
+            checked.out_of_memory,
+            || QualityGateFailure {
+                gate_id: "repository_gate".into(),
+                command: "cargo test".into(),
+                status: checked.gate.status.clone(),
+                output: checked.gate.stderr.clone(),
+            },
+        );
+        (result, outcome)
+    }
+
+    #[test]
+    fn a_gate_killed_for_memory_passes_on_a_retry_with_fewer_build_jobs() {
+        let progress = RecordedProgress::default();
+        let (checked, environments) = memory_checked(
+            &progress,
+            budget(Duration::from_secs(600)),
+            vec![finished_gate(137, ""), finished_gate(0, "test result: ok")],
+        );
+        assert_eq!(environments.len(), 2);
+        // The first run keeps the workflow's setting; the retry replaces
+        // every CARGO_BUILD_JOBS with fewer jobs than the workflow's 4.
+        assert_eq!(build_jobs_setting(&environments[0]), Some(4));
+        let retry_jobs: Vec<_> = environments[1]
+            .iter()
+            .filter(|(name, _)| name == "CARGO_BUILD_JOBS")
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(retry_jobs, ["2"]);
+        assert!(environments[1].contains(&("SQLX_OFFLINE".to_owned(), "true".to_owned())));
+        assert!(checked.gate.success && checked.out_of_memory.is_none());
+        let steps = progress.steps.borrow();
+        let retry_steps: Vec<_> = steps
+            .iter()
+            .map(|(name, status, _, _)| (name.as_str(), *status))
+            .collect();
+        assert_eq!(
+            retry_steps,
+            [
+                ("repository_gate_out_of_memory_retry", "running"),
+                ("repository_gate_out_of_memory_retry", "completed")
+            ]
+        );
+        assert_eq!(steps[0].3["build_jobs"], 2);
+        assert_eq!(steps[0].3["retried"], true);
+        drop(steps);
+        // The run goes on.
+        let (result, outcome) = record(checked);
+        assert!(result.is_ok() && outcome.passed());
+    }
+
+    #[test]
+    fn a_gate_killed_for_memory_twice_stops_the_run_without_a_repair() {
+        let progress = RecordedProgress::default();
+        let (checked, environments) = memory_checked(
+            &progress,
+            budget(Duration::from_secs(600)),
+            vec![
+                finished_gate(101, OOM_LINKER),
+                finished_gate(101, OOM_LINKER),
+            ],
+        );
+        assert_eq!(environments.len(), 2);
+        assert!(matches!(
+            &checked.out_of_memory,
+            Some(RunFailure::GateOutOfMemory {
+                build_jobs: Some(2),
+                ..
+            })
+        ));
+        assert_eq!(progress.steps.borrow()[1].1, "failed");
+        let (result, outcome) = record(checked);
+        let error = result.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<RunFailure>(),
+            Some(RunFailure::GateOutOfMemory { .. })
+        ));
+        assert!(
+            error
+                .to_string()
+                .contains("again on a retry with CARGO_BUILD_JOBS=2")
+        );
+        assert!(outcome.failures.is_empty(), "no repair session");
+    }
+
+    #[test]
+    fn a_retry_that_fails_on_its_code_is_left_for_repair() {
+        let progress = RecordedProgress::default();
+        let (checked, _) = memory_checked(
+            &progress,
+            budget(Duration::from_secs(600)),
+            vec![
+                finished_gate(137, ""),
+                finished_gate(101, "test foo ... FAILED\n"),
+            ],
+        );
+        assert!(checked.out_of_memory.is_none());
+        assert_eq!(progress.steps.borrow()[1].1, "failed");
+        let (result, outcome) = record(checked);
+        assert!(result.is_ok());
+        assert_eq!(outcome.failures.len(), 1);
+    }
+
+    #[test]
+    fn a_gate_killed_for_memory_with_no_time_left_says_no_retry_ran() {
+        // Neither the gate's own timeout nor the run's deadline leaves room.
+        let now = Instant::now();
+        for budget in [
+            budget(Duration::from_secs(5)),
+            GateBudget {
+                end: now + Duration::from_secs(600),
+                deadline: now + GATE_DEADLINE_MARGIN + Duration::from_secs(5),
+            },
+        ] {
+            let progress = RecordedProgress::default();
+            let (checked, environments) =
+                memory_checked(&progress, budget, vec![finished_gate(137, "")]);
+            assert_eq!(environments.len(), 1, "no retry ran");
+            assert!(matches!(
+                &checked.out_of_memory,
+                Some(RunFailure::GateOutOfMemory {
+                    build_jobs: None,
+                    ..
+                })
+            ));
+            let steps = progress.steps.borrow();
+            assert_eq!(steps.len(), 1);
+            assert_eq!(steps[0].1, "failed");
+            assert!(
+                steps[0].2.contains("no time left to retry"),
+                "{}",
+                steps[0].2
+            );
+            assert_eq!(steps[0].3["retried"], false);
+            assert!(steps[0].3["build_jobs"].is_null());
+            drop(steps);
+            let (result, outcome) = record(checked);
+            let message = result.unwrap_err().to_string();
+            assert!(
+                message.contains("no time left to retry with fewer build jobs"),
+                "{message}"
+            );
+            assert!(!message.contains("CARGO_BUILD_JOBS="), "{message}");
+            assert!(outcome.failures.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_ordinary_gate_failure_runs_once_and_is_left_for_repair() {
+        let progress = RecordedProgress::default();
+        let output = "test gate_memory::tests::a_gate_process_killed_by_sigkill_is_out_of_memory ... ok\ntest foo ... FAILED\n";
+        let (checked, environments) = memory_checked(
+            &progress,
+            budget(Duration::from_secs(600)),
+            vec![finished_gate(101, output)],
+        );
+        assert_eq!(environments.len(), 1);
+        assert!(checked.out_of_memory.is_none());
+        assert!(progress.steps.borrow().is_empty());
+        let (result, outcome) = record(checked);
+        assert!(result.is_ok());
+        assert_eq!(outcome.failures.len(), 1);
+    }
+
+    #[test]
+    fn gate_attempts_share_the_gate_timeout() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(3600);
+        assert_eq!(
+            gate_attempt_timeout(now + Duration::from_secs(600), deadline, now),
+            Some(Duration::from_secs(600))
+        );
+        // A later attempt gets only what is left of it.
+        assert_eq!(
+            gate_attempt_timeout(
+                now + Duration::from_secs(600),
+                deadline,
+                now + Duration::from_secs(400)
+            ),
+            Some(Duration::from_secs(200))
+        );
+        assert_eq!(gate_attempt_timeout(now, deadline, now), None);
+        // The run's deadline still caps it.
+        assert_eq!(
+            gate_attempt_timeout(
+                now + Duration::from_secs(600),
+                now + GATE_DEADLINE_MARGIN + Duration::from_secs(60),
+                now
+            ),
+            Some(Duration::from_secs(60))
+        );
     }
 
     #[test]
