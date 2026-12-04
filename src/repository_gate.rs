@@ -6,6 +6,8 @@ use std::path::Path;
 use crate::manifest::QualityGatePolicy;
 
 pub(crate) const REPOSITORY_GATE_ID: &str = "repository_gate";
+/// The `not_run` check for the parts of the repository gate that did not run.
+pub(crate) const PARTIAL_GATE_ID: &str = "repository_gate_partial";
 
 /// Used when the execution policy has no gate to take a timeout from.
 const DEFAULT_TIMEOUT_SECONDS: u64 = 1_800;
