@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::credentials::{CredentialSource, CredentialStore};
+use crate::gate_memory::{MEMORY_PER_BUILD_JOB, SandboxResources, format_memory};
 
 pub const DEFAULT_INSTANCE_URL: &str = "https://app.rustgrid.com";
 pub const DEFAULT_API_URL: &str = "https://app.rustgrid.com/api/v1";
@@ -208,7 +209,59 @@ impl ExecutorConfig {
         }
         Ok(())
     }
+
+    /// The CPUs and memory each run sandbox gets, when the executor sets them.
+    pub(crate) fn sandbox_resources(&self) -> Option<SandboxResources> {
+        let Self::DockerSandbox { cpus, memory, .. } = self else {
+            return None;
+        };
+        Some(SandboxResources {
+            cpus: *cpus,
+            memory_bytes: parse_binary_size(memory).ok()?,
+        })
+    }
+
+    /// Startup warnings about sandbox memory: all concurrent sandboxes
+    /// together take more than [`HOST_MEMORY_WARNING_PERCENT`] of the host's
+    /// memory, or one sandbox has less than one large Rust link needs.
+    pub(crate) fn memory_warnings(&self, max_concurrency: usize) -> Vec<String> {
+        let Self::DockerSandbox {
+            memory,
+            capacity_memory,
+            ..
+        } = self
+        else {
+            return Vec::new();
+        };
+        let (Ok(memory_bytes), Ok(capacity_bytes)) = (
+            parse_binary_size(memory),
+            parse_binary_size(capacity_memory),
+        ) else {
+            return Vec::new();
+        };
+        let mut warnings = Vec::new();
+        let required = memory_bytes.saturating_mul(max_concurrency as u64);
+        if u128::from(required) * 100
+            > u128::from(capacity_bytes) * u128::from(HOST_MEMORY_WARNING_PERCENT)
+        {
+            warnings.push(format!(
+                "max_concurrency ({max_concurrency}) × executor.memory ({memory}) is {}, more than {HOST_MEMORY_WARNING_PERCENT}% of executor.capacity_memory ({capacity_memory}); the host may run out of memory while several runs build at once. Lower max_concurrency or executor.memory.",
+                format_memory(required)
+            ));
+        }
+        if memory_bytes < MEMORY_PER_BUILD_JOB {
+            warnings.push(format!(
+                "executor.memory ({memory}) is less than the {} a single link of a large Rust test binary needs; Rust repository gates may be killed for lack of memory. Raise executor.memory.",
+                format_memory(MEMORY_PER_BUILD_JOB)
+            ));
+        }
+        warnings
+    }
 }
+
+/// Share of the host's memory (`capacity_memory`) that all concurrent
+/// sandboxes may take before startup warns.
+const HOST_MEMORY_WARNING_PERCENT: u8 = 85;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1001,6 +1054,38 @@ mod tests {
         };
         pinned.validate_production(2).unwrap();
         assert!(pinned.validate_production(3).is_err());
+    }
+
+    #[test]
+    fn warns_when_concurrent_sandboxes_nearly_fill_host_memory() {
+        let sandbox = |memory: &str, capacity_memory: &str| ExecutorConfig::DockerSandbox {
+            command: "sbx".into(),
+            template: format!("example@sha256:{}", "a".repeat(64)),
+            codex_version: "0.144.4".into(),
+            claude_template: None,
+            claude_version: None,
+            cpus: 4,
+            memory: memory.into(),
+            capacity_cpus: 16,
+            capacity_memory: capacity_memory.into(),
+        };
+        // 3 × 8 GiB of a 26 GiB host is 92%: allowed, but warned about.
+        let warnings = sandbox("8g", "26g").memory_warnings(3);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("max_concurrency (3) × executor.memory (8g) is 24 GiB"));
+        assert!(warnings[0].contains("85%"));
+        assert!(sandbox("8g", "32g").memory_warnings(3).is_empty());
+        let small = sandbox("2g", "32g").memory_warnings(1);
+        assert_eq!(small.len(), 1);
+        assert!(small[0].contains("executor.memory (2g)"));
+        assert!(ExecutorConfig::Local.memory_warnings(1).is_empty());
+        assert_eq!(
+            sandbox("8g", "32g").sandbox_resources(),
+            Some(SandboxResources {
+                cpus: 4,
+                memory_bytes: 8 * 1024 * 1024 * 1024
+            })
+        );
     }
 
     #[test]

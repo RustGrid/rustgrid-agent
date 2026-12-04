@@ -20,6 +20,7 @@ mod repository_gate;
 mod execution_protocol;
 mod executor;
 mod finalization;
+pub mod gate_memory;
 mod gate_tools;
 pub mod git;
 pub mod github;

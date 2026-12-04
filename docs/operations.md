@@ -202,6 +202,33 @@ in the `run_failed` step details (`max_workspace_bytes`, and `workspace_bytes`
 when the worker measured it), and the failure's telemetry code is
 `resource_limit_exceeded`.
 
+## Sandbox memory
+
+Each run sandbox gets `executor.memory`. Linking large Rust test binaries with
+debug info takes about 2.5 GiB per parallel build job, so the worker sets
+`CARGO_BUILD_JOBS` for every quality gate to fit the sandbox's memory, between
+one and `executor.cpus` (3 jobs for the default 4 CPUs and 8 GiB). A
+`CARGO_BUILD_JOBS` from the repository's CI workflow takes precedence.
+
+When a gate is killed for lack of memory, the worker treats it as an
+infrastructure failure, not a code failure, and does not send the coding agent
+back to fix it. It recognizes this when the gate exits from SIGKILL (or exit
+code 137), or its output shows a process killed by signal 9 (for example
+`ld terminated with signal 9 [Killed]`), `Killed`, `out of memory`, or the OOM
+killer. It retries the gate once with `CARGO_BUILD_JOBS` set to half the
+sandbox's CPUs, and below the jobs the first try used (at least one). If that is killed too, the run stops, the ticket is blocked, and
+the workspace is kept. The message names `executor.memory` and how much memory
+and how many CPUs the sandbox had. The `run_failed` step details carry
+`classification: infrastructure`, `cause: out_of_memory`, and the failure's
+`metadata.failure_kind` is `resource_limit`. Raise `executor.memory` (with
+`executor.capacity_memory` if the host has room) or lower `max_concurrency`,
+restart the worker, and run the ticket again.
+
+At startup `serve` warns when `max_concurrency × executor.memory` is more than
+85% of `executor.capacity_memory`. Several runs building at once can then run
+the host out of memory. It also warns when `executor.memory` is below the 2.5
+GiB one large Rust link needs.
+
 ### Retained workspaces
 
 Each run's workspace is a directory under `workspace_root`:

@@ -20,6 +20,7 @@ use crate::{
     command,
     config::AppContext,
     executor::{ExecutionHandle, Executor, RunCommand},
+    gate_memory,
     gate_tools::{self, GatePlan},
     git::Repo,
     lifecycle::{RunPhase, StepStatus},
@@ -2890,26 +2891,23 @@ fn run_quality_gates(
                 )
             })
             .transpose()?;
+        // Build jobs whose links fit in the sandbox's memory. The workflow's
+        // own environment, added next, may set them instead.
+        let sandbox = app.config.executor.sandbox_resources();
+        if let Some(resources) = sandbox {
+            gate_environment.push((
+                gate_memory::BUILD_JOBS_VARIABLE.to_owned(),
+                gate_memory::build_jobs(resources).to_string(),
+            ));
+        }
         if let Some(preparation) = &ci_gate {
             gate_environment.extend(preparation.environment.iter().cloned());
         }
         let is_repository_gate = gate_policy.id == repository_gate::REPOSITORY_GATE_ID;
         let gate_limit = Duration::from_secs(gate_policy.timeout_seconds);
         let gate_total_started = Instant::now();
-        let mut gate_attempt = 1u32;
-        let gate = if let Some(failure) = ci_gate
-            .as_ref()
-            .and_then(|preparation| preparation.migration_failure.as_ref())
-        {
-            GateRun::failed(format!(
-                "cargo sqlx migrate run failed on a fresh database before the gate ran:\n{failure}"
-            ))
-        } else if step_timeout(gate_limit, deadline, Instant::now()).is_none() {
-            if let Some(error) = history.out_of_time_error(&gate_policy.id, is_repository_gate) {
-                bail!(error);
-            }
-            GateRun::out_of_time()
-        } else {
+        let run_gate = |extra_environment: &[(String, String)]| -> Result<GateRun> {
+            let mut gate_attempt = 1u32;
             loop {
                 let timeout =
                     step_timeout(gate_limit, deadline, Instant::now()).unwrap_or(MIN_GATE_STEP);
@@ -2927,7 +2925,7 @@ fn run_quality_gates(
                         output_is_activity: None,
                         max_output_bytes: app.config.max_command_output_bytes as usize,
                         environment_allowlist: &policy.agent.environment_allowlist,
-                        extra_environment: &gate_environment,
+                        extra_environment,
                         limits: Some(child_limits(app, timeout)),
                         max_workspace_bytes: app.config.max_workspace_bytes,
                         on_quiet: None,
@@ -2940,7 +2938,7 @@ fn run_quality_gates(
                     || !is_transient_gate_failure(&output)
                     || step_timeout(gate_limit, deadline, Instant::now() + delay).is_none()
                 {
-                    break GateRun::from_output(gate, gate_started.elapsed());
+                    return Ok(GateRun::from_output(gate, gate_started.elapsed()));
                 }
                 let message = format!(
                     "Quality gate hit a transient network failure; retrying attempt {} of 3 in {}s",
@@ -2951,6 +2949,82 @@ fn run_quality_gates(
                 reporter.log(&format!("{message}\n{output}"))?;
                 thread::sleep(delay);
                 gate_attempt += 1;
+            }
+        };
+        // Set when the gate was killed for lack of memory, again on the retry
+        // with fewer build jobs: the run stops once the gate is reported.
+        let mut out_of_memory = None;
+        let gate = if let Some(failure) = ci_gate
+            .as_ref()
+            .and_then(|preparation| preparation.migration_failure.as_ref())
+        {
+            GateRun::failed(format!(
+                "cargo sqlx migrate run failed on a fresh database before the gate ran:\n{failure}"
+            ))
+        } else if step_timeout(gate_limit, deadline, Instant::now()).is_none() {
+            if let Some(error) = history.out_of_time_error(&gate_policy.id, is_repository_gate) {
+                bail!(error);
+            }
+            GateRun::out_of_time()
+        } else {
+            let gate = run_gate(&gate_environment)?;
+            if gate.killed_for_memory() {
+                // The sandbox ran out of memory: no code change fixes that, so
+                // retry once with fewer build jobs instead of a repair session.
+                let cpus = sandbox.map_or_else(
+                    || {
+                        thread::available_parallelism()
+                            .map_or(2, |cpus| u16::try_from(cpus.get()).unwrap_or(u16::MAX))
+                    },
+                    |resources| resources.cpus,
+                );
+                let jobs =
+                    gate_memory::reduced_build_jobs(cpus, build_jobs_setting(&gate_environment));
+                let message = format!(
+                    "Quality gate was killed for lack of memory (infrastructure, not a code failure); retrying once with {}={jobs}",
+                    gate_memory::BUILD_JOBS_VARIABLE
+                );
+                eprintln!("[warning] {message}");
+                reporter.log(&format!(
+                    "{message}\n{}",
+                    combine_output(&gate.stdout, &gate.stderr)
+                ))?;
+                reporter.step(
+                    &format!("{}_out_of_memory_retry", gate_policy.id),
+                    StepStatus::Running,
+                    &message,
+                    Some(json!({
+                        "gate_id": gate_policy.id,
+                        "classification": "infrastructure",
+                        "cause": "out_of_memory",
+                        "build_jobs": jobs,
+                        "sandbox_memory_bytes": sandbox.map(|resources| resources.memory_bytes),
+                        "sandbox_cpus": sandbox.map(|resources| resources.cpus),
+                    })),
+                )?;
+                let failure = RunFailure::GateOutOfMemory {
+                    gate_id: gate_policy.id.clone(),
+                    build_jobs: jobs,
+                    sandbox,
+                };
+                if step_timeout(gate_limit, deadline, Instant::now()).is_none() {
+                    out_of_memory = Some(failure);
+                    gate
+                } else {
+                    let mut retry_environment = gate_environment.clone();
+                    retry_environment.retain(|(name, _)| name != gate_memory::BUILD_JOBS_VARIABLE);
+                    retry_environment.push((
+                        gate_memory::BUILD_JOBS_VARIABLE.to_owned(),
+                        jobs.to_string(),
+                    ));
+                    let retry = run_gate(&retry_environment)?;
+                    if retry.killed_for_memory() {
+                        out_of_memory = Some(failure);
+                    }
+                    retry
+                }
+            } else {
+                gate
             }
         };
         let gate_duration = gate.duration;
@@ -2972,7 +3046,8 @@ fn run_quality_gates(
         // Postgres (say, to the time the repair took) proves nothing.
         let unavailable = if gate.out_of_time {
             Some("the run has no time left for it".to_owned())
-        } else if history.may_report_unavailable(is_repository_gate, passed)
+        } else if out_of_memory.is_none()
+            && history.may_report_unavailable(is_repository_gate, passed)
             && ci_gate
                 .as_ref()
                 .is_none_or(|preparation| preparation.migration_failure.is_none())
@@ -3053,6 +3128,8 @@ fn run_quality_gates(
             },
             if passed {
                 "Quality gate passed"
+            } else if out_of_memory.is_some() {
+                "Quality gate was killed for lack of memory again; the sandbox needs more memory"
             } else if unavailable.is_some() {
                 "Repository gate could not run in this sandbox"
             } else {
@@ -3067,9 +3144,16 @@ fn run_quality_gates(
                 "model_characters": processed.model_characters,
                 "duration_ms": gate_total_started.elapsed().as_millis(),
                 "output_mode": processed.mode,
-                "truncated": processed.truncated
+                "truncated": processed.truncated,
+                "out_of_memory": out_of_memory.is_some()
             })),
         )?;
+        // Never a repair session: the agent cannot give the sandbox memory.
+        if let Some(failure) = out_of_memory
+            && gate_policy.required
+        {
+            return Err(failure.into());
+        }
         if gate_policy.required && !passed && unavailable.is_none() {
             outcome.failures.push(QualityGateFailure {
                 gate_id: gate_policy.id.clone(),
@@ -3091,6 +3175,8 @@ struct GateRun {
     success: bool,
     code: Option<i32>,
     status: String,
+    /// The signal that ended the gate's process, if one did.
+    signal: Option<i32>,
     duration: Duration,
     /// The repository gate did not run: the run had no time left for it.
     out_of_time: bool,
@@ -3101,6 +3187,7 @@ impl GateRun {
         Self {
             success: output.status.success(),
             code: output.status.code(),
+            signal: exit_signal(&output.status),
             status: output.status.to_string(),
             stdout: output.stdout,
             stderr: output.stderr,
@@ -3116,10 +3203,22 @@ impl GateRun {
             stderr: output,
             success: false,
             code: None,
+            signal: None,
             status: "failed before the gate ran".to_owned(),
             duration: Duration::ZERO,
             out_of_time: false,
         }
+    }
+
+    /// Whether the gate failed because it, or a process it ran, was killed
+    /// for lack of memory.
+    fn killed_for_memory(&self) -> bool {
+        !self.success
+            && gate_memory::killed_for_memory(
+                self.signal,
+                self.code,
+                &combine_output(&self.stdout, &self.stderr),
+            )
     }
 
     fn out_of_time() -> Self {
@@ -3129,6 +3228,25 @@ impl GateRun {
             ..Self::failed(String::new())
         }
     }
+}
+
+#[cfg(unix)]
+fn exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
+    std::os::unix::process::ExitStatusExt::signal(status)
+}
+
+#[cfg(not(unix))]
+fn exit_signal(_status: &std::process::ExitStatus) -> Option<i32> {
+    None
+}
+
+/// The `CARGO_BUILD_JOBS` a gate ran with: the last value its environment sets.
+fn build_jobs_setting(environment: &[(String, String)]) -> Option<u64> {
+    environment
+        .iter()
+        .rev()
+        .find(|(name, _)| name == gate_memory::BUILD_JOBS_VARIABLE)
+        .and_then(|(_, value)| value.trim().parse().ok())
 }
 
 /// Extensions of files that hold only documentation: changing them cannot
@@ -3592,6 +3710,45 @@ mod tests {
         assert_eq!(step_timeout(limit, now, now + Duration::from_secs(1)), None);
         let reported = GateRun::out_of_time();
         assert!(reported.out_of_time && !reported.success);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_gate_killed_by_sigkill_or_a_linker_kill_is_out_of_memory() {
+        let run = |script: &str| {
+            let output = std::process::Command::new("sh")
+                .args(["-c", script])
+                .output()
+                .unwrap();
+            GateRun::from_output(
+                command::CommandOutput {
+                    status: output.status,
+                    stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                },
+                Duration::ZERO,
+            )
+        };
+        let killed = run("kill -9 $$");
+        assert_eq!(killed.signal, Some(9));
+        assert!(killed.killed_for_memory());
+        let linker =
+            run("echo 'collect2: fatal error: ld terminated with signal 9 [Killed]' >&2; exit 101");
+        assert!(linker.killed_for_memory());
+        let failing_test = run("echo 'test result: FAILED. 1 passed; 1 failed' >&2; exit 101");
+        assert!(!failing_test.killed_for_memory());
+        assert!(!run("true").killed_for_memory());
+    }
+
+    #[test]
+    fn the_last_build_jobs_setting_wins() {
+        let environment = [
+            ("CARGO_BUILD_JOBS".to_owned(), "3".to_owned()),
+            ("SQLX_OFFLINE".to_owned(), "true".to_owned()),
+            ("CARGO_BUILD_JOBS".to_owned(), "2".to_owned()),
+        ];
+        assert_eq!(build_jobs_setting(&environment), Some(2));
+        assert_eq!(build_jobs_setting(&environment[1..2]), None);
     }
 
     #[test]

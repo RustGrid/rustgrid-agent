@@ -7,6 +7,15 @@ Semantic Versioning.
 
 ### Fixed
 
+- A quality gate killed for lack of memory (`ld terminated with signal 9
+  [Killed]`, `out of memory`, or a gate process that exits from SIGKILL) is an
+  infrastructure failure, not a code failure, and no longer sends the coding
+  agent back. The worker retries the gate once with `CARGO_BUILD_JOBS` set to
+  half the sandbox's CPUs. If it is killed again, the run stops for a person
+  with a message naming `executor.memory` and what the sandbox had, and the
+  workspace is kept. Gates now get a `CARGO_BUILD_JOBS` sized to the sandbox's
+  memory, and `serve` warns at startup when `max_concurrency × executor.memory`
+  is more than 85% of `executor.capacity_memory`. (AGENT-41)
 - A cancelled CI job no longer fails a finished run. A required check that was
   cancelled, timed out, never started, went stale, or failed without a log
   (including a 404/410 from GitHub's job-log endpoint) no longer starts the

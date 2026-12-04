@@ -634,6 +634,12 @@ impl ExecutionFailure {
                         retryable: true,
                     })
                 }
+                RunFailure::GateOutOfMemory { .. } => {
+                    ExecutionFailureKind::Infrastructure(InfrastructureError {
+                        component: "sandbox".into(),
+                        retryable: false,
+                    })
+                }
                 RunFailure::PolicyViolation { .. } => {
                     ExecutionFailureKind::Manifest(ManifestError::InvalidPolicy)
                 }
@@ -649,10 +655,20 @@ impl ExecutionFailure {
                 | RunFailure::CiRepairDeclinedCodeFailure { .. } => FailureKind::HumanIntervention,
                 RunFailure::MergeConflict { .. } => FailureKind::MergeConflict,
                 RunFailure::RequiredCheckNeedsAttention { .. } => FailureKind::CiNeedsAttention,
+                RunFailure::GateOutOfMemory { .. } => FailureKind::ResourceLimit,
                 _ => FailureKind::Other,
             };
-            return Self::with_safe_source(kind, error.to_string(), failure.to_string())
-                .with_failure_kind(failure_kind);
+            let failure_details = gate_out_of_memory_details(failure);
+            return Self {
+                extra: failure_details.map(|details| {
+                    Box::new(FailureExtras {
+                        details: Some(details),
+                        ..FailureExtras::default()
+                    })
+                }),
+                ..Self::with_safe_source(kind, error.to_string(), failure.to_string())
+                    .with_failure_kind(failure_kind)
+            };
         }
         if let Some(failure) = error.downcast_ref::<crate::manifest::ManifestValidationError>() {
             return Self::with_safe_source(
@@ -707,6 +723,28 @@ impl ExecutionFailure {
             "an unclassified local worker operation failed",
         )
     }
+}
+
+/// The failure step's details for a gate killed for lack of memory: its
+/// classification, the setting to change and what the sandbox had.
+fn gate_out_of_memory_details(failure: &RunFailure) -> Option<serde_json::Value> {
+    let RunFailure::GateOutOfMemory {
+        gate_id,
+        build_jobs,
+        sandbox,
+    } = failure
+    else {
+        return None;
+    };
+    Some(serde_json::json!({
+        "classification": "infrastructure",
+        "cause": "out_of_memory",
+        "gate_id": gate_id,
+        "setting": "executor.memory",
+        "sandbox_memory_bytes": sandbox.map(|sandbox| sandbox.memory_bytes),
+        "sandbox_cpus": sandbox.map(|sandbox| sandbox.cpus),
+        "build_jobs": build_jobs,
+    }))
 }
 
 fn workspace_limit_message(limit_bytes: u64, config_path: Option<&Path>) -> String {
@@ -1244,6 +1282,37 @@ mod tests {
             message.contains("the agent process failed without a recognizable cause"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn a_gate_out_of_memory_is_infrastructure_and_names_executor_memory() {
+        let failure = ExecutionFailure::from_anyhow(
+            RunFailure::GateOutOfMemory {
+                gate_id: "repository_gate".into(),
+                build_jobs: 2,
+                sandbox: Some(crate::gate_memory::SandboxResources {
+                    cpus: 4,
+                    memory_bytes: 8 * 1024 * 1024 * 1024,
+                }),
+            }
+            .into(),
+        );
+        assert_eq!(failure.terminal_outcome(), TerminalOutcome::Blocked);
+        assert!(!failure.retryable());
+        assert_eq!(
+            failure.telemetry_code(),
+            TelemetryErrorCode::LocalInfrastructureFailed
+        );
+        assert_eq!(failure.failure_kind(), FailureKind::ResourceLimit);
+        let details = failure.diagnostic_details().unwrap();
+        assert_eq!(details["classification"], "infrastructure");
+        assert_eq!(details["cause"], "out_of_memory");
+        assert_eq!(details["setting"], "executor.memory");
+        assert_eq!(details["sandbox_memory_bytes"], 8u64 * 1024 * 1024 * 1024);
+        let message = format!("{:#}", anyhow::Error::new(failure));
+        assert!(message.contains("not a code failure"), "{message}");
+        assert!(message.contains("`executor.memory`"), "{message}");
+        assert!(message.contains("8 GiB"), "{message}");
     }
 
     #[test]

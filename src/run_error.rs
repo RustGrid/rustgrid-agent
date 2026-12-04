@@ -45,6 +45,16 @@ pub enum RunFailure {
         attempts: u32,
         diagnostics: String,
     },
+    /// A required quality gate was killed for lack of memory, and again on
+    /// the retry with fewer build jobs. The sandbox, not the code, is at
+    /// fault, so no coding agent attempt is spent on it.
+    GateOutOfMemory {
+        gate_id: String,
+        /// `CARGO_BUILD_JOBS` on the retry that also ran out of memory.
+        build_jobs: u64,
+        /// The sandbox's CPUs and memory, when the executor sets them.
+        sandbox: Option<crate::gate_memory::SandboxResources>,
+    },
     InfrastructureTransient {
         detail: String,
     },
@@ -97,6 +107,28 @@ impl std::fmt::Display for RunFailure {
                 formatter,
                 "validation is still failing after {attempts} coding agent attempt(s):\n{diagnostics}"
             ),
+            Self::GateOutOfMemory {
+                gate_id,
+                build_jobs,
+                sandbox,
+            } => {
+                write!(
+                    formatter,
+                    "quality gate `{gate_id}` was killed for lack of memory, again on a retry with CARGO_BUILD_JOBS={build_jobs}. This is an infrastructure failure (sandbox out of memory), not a code failure. "
+                )?;
+                match sandbox {
+                    Some(sandbox) => write!(
+                        formatter,
+                        "The run sandbox had {} of memory (executor.memory) and {} CPU(s). Raise `executor.memory` in the worker configuration, with `executor.capacity_memory` if the host has room, or lower `max_concurrency`; then restart the worker and run the ticket again. The workspace is kept.",
+                        crate::gate_memory::format_memory(sandbox.memory_bytes),
+                        sandbox.cpus
+                    ),
+                    None => write!(
+                        formatter,
+                        "Give the machine that runs the gate more memory (`executor.memory` in the worker configuration for a Docker Sandbox worker), then run the ticket again. The workspace is kept."
+                    ),
+                }
+            }
             Self::InfrastructureTransient { detail } => {
                 write!(
                     formatter,
@@ -155,6 +187,7 @@ pub fn classify(error: &anyhow::Error) -> RunErrorKind {
             RunFailure::RequiredCheckNeedsAttention { .. } => RunErrorKind::HumanBlocked,
             RunFailure::CiRepairDeclinedCodeFailure { .. } => RunErrorKind::HumanBlocked,
             RunFailure::ValidationRepairsExhausted { .. } => RunErrorKind::HumanBlocked,
+            RunFailure::GateOutOfMemory { .. } => RunErrorKind::HumanBlocked,
             RunFailure::InfrastructureTransient { .. } => RunErrorKind::Transient,
             RunFailure::HumanIntervention { .. } => RunErrorKind::HumanBlocked,
             RunFailure::PolicyViolation { .. } => RunErrorKind::PolicyViolation,
@@ -212,6 +245,17 @@ mod tests {
                 &RunFailure::RequiredCheckNeedsAttention {
                     check: "CI".into(),
                     detail: "It was cancelled again after a rerun.".into(),
+                }
+                .into()
+            ),
+            RunErrorKind::HumanBlocked
+        );
+        assert_eq!(
+            classify(
+                &RunFailure::GateOutOfMemory {
+                    gate_id: "repository_gate".into(),
+                    build_jobs: 2,
+                    sandbox: None,
                 }
                 .into()
             ),

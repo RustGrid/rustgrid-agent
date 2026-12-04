@@ -637,6 +637,11 @@ run and login boundaries used by the client.
   `max_workspace_bytes`. Raise it in the configuration file the message names,
   restart the worker, and run the ticket again. See
   [workspace sizing](docs/operations.md#workspace-sizing).
+- **A run blocks with "quality gate … was killed for lack of memory":** the
+  run sandbox ran out of memory while building or testing; the code is not at
+  fault. Raise `executor.memory` (and `executor.capacity_memory` if the host
+  has room) or lower `max_concurrency`, restart the worker, and run the ticket
+  again. See [sandbox memory](docs/operations.md#sandbox-memory).
 - **A run fails after changing code:** inspect the retained workspace and final
   diagnostics. Required local gates and GitHub workflows receive bounded repair
   attempts before the ticket is blocked.
