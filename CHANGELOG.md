@@ -7,8 +7,28 @@ Semantic Versioning.
 
 ### Fixed
 
+- A failing quality gate is no longer taken for one killed for lack of memory
+  because its output mentions a kill. Only whole, tool-specific lines count
+  (the linker driver's `terminated with signal 9 [Killed]`, Cargo's
+  `process didn't exit successfully: … (signal: 9, SIGKILL: kill)`, the
+  kernel's `Memory cgroup out of memory: Killed process`, the shell's
+  `<pid> Killed` at the start of a line, and cargo-nextest's `SIGKILL [...]`
+  status line or `(test aborted with signal 9: SIGKILL)`), besides the gate
+  itself exiting from SIGKILL. Before, a
+  passing test named like `…_killed_by_sigkill_…`, a panic message quoting
+  `signal: 9 (SIGKILL)`, or a compiler error quoting `"out of memory"` made any
+  failing gate look killed, so the run blocked asking for more memory instead
+  of repairing the code; this repository's own tests did that. When no time is
+  left to retry with fewer build jobs, the run still stops, and now says that
+  no retry ran. The retry gets what is left of the gate's timeout instead of a
+  fresh one, starts only with at least as much time left as the killed run
+  took, and if it still runs out of time the run stops as out of memory rather
+  than as a generic timeout. Transient-network retries of a gate now share the
+  gate's timeout too, and are not started with less than 30 seconds of it
+  left. The retry step is completed or failed, and an out-of-memory stop
+  during a CI repair keeps the pull request linked. (AGENT-41)
 - A quality gate killed for lack of memory (`ld terminated with signal 9
-  [Killed]`, `out of memory`, or a gate process that exits from SIGKILL) is an
+  [Killed]`, or a gate process that exits from SIGKILL) is an
   infrastructure failure, not a code failure, and no longer sends the coding
   agent back. The worker retries the gate once with `CARGO_BUILD_JOBS` set to
   half the sandbox's CPUs. If it is killed again, the run stops for a person

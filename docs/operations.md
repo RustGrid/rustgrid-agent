@@ -212,17 +212,54 @@ one and `executor.cpus` (3 jobs for the default 4 CPUs and 8 GiB). A
 
 When a gate is killed for lack of memory, the worker treats it as an
 infrastructure failure, not a code failure, and does not send the coding agent
-back to fix it. It recognizes this when the gate exits from SIGKILL (or exit
-code 137), or its output shows a process killed by signal 9 (for example
-`ld terminated with signal 9 [Killed]`), `Killed`, `out of memory`, or the OOM
-killer. It retries the gate once with `CARGO_BUILD_JOBS` set to half the
-sandbox's CPUs, and below the jobs the first try used (at least one). If that is killed too, the run stops, the ticket is blocked, and
-the workspace is kept. The message names `executor.memory` and how much memory
-and how many CPUs the sandbox had. The `run_failed` step details carry
-`classification: infrastructure`, `cause: out_of_memory`, and the failure's
-`metadata.failure_kind` is `resource_limit`. Raise `executor.memory` (with
-`executor.capacity_memory` if the host has room) or lower `max_concurrency`,
-restart the worker, and run the ticket again.
+back to fix it. It recognizes this when the gate itself exits from SIGKILL (or
+exit code 137), or when a whole line of its output is one of these reports:
+
+- the compiler driver's: `collect2: fatal error: ld terminated with signal 9
+  [Killed]` (also as a rustc `= note:` line), `cc: fatal error: Killed signal
+  terminated program cc1`, `clang: error: unable to execute command: Killed`;
+- rustc's ``error: linking with `cc` failed: signal: 9 (SIGKILL)``;
+- Cargo's ``process didn't exit successfully: `…` (signal: 9, SIGKILL: kill)``,
+  on an `error:` line or right after `Caused by:`. This covers rustc, a build
+  script, or a test binary the kernel killed while it ran;
+- cargo-nextest's, for a test process it ran: the status line
+  `SIGKILL [   0.007s] (2/2) crate::it test_name` (also in its summary) or
+  `(test aborted with signal 9: SIGKILL)`. Its own timeouts (`TIMEOUT [...]`)
+  do not count;
+- the kernel's `Memory cgroup out of memory: Killed process …` or `Out of
+  memory: Killed process …`, alone or after a dmesg timestamp or a journal
+  `kernel:` prefix;
+- the shell's `Killed` alone on a line, or `bash: line 1: 4242 Killed …`, at
+  the start of the line (an indented `Killed` in a test's captured output does
+  not count).
+
+The same words elsewhere do not count: test names (`cargo test` lists every
+passing one), a test's panic message (a test whose own child exited with
+`signal: 9 (SIGKILL)`), `Cannot allocate memory` from a test or from the
+worker's own `max_child_memory_bytes` limit, and source lines quoted in
+compiler errors.
+
+The worker retries the gate once with `CARGO_BUILD_JOBS` set to half the
+sandbox's CPUs, and below the jobs the first try used (at least one); this
+replaces a value from the CI workflow for the retry only. The retry gets what
+is left of the gate's own timeout, not a fresh one, and never runs past the
+run's deadline. It starts only if at least as much time is left as the killed
+run took (and at least 30 seconds); a retry that still runs out of that time
+stops the run as out of memory, not as a timeout. Transient-network retries
+share the gate's timeout the same way, and one starts only with at least 30
+seconds of it left; otherwise the gate's failure is reported as it is. The
+`<gate>_out_of_memory_retry` step completes when the retry passes and fails
+otherwise. If the retry is killed too, runs out of time, or no time is left
+for one (the message says which), the run stops, the ticket is blocked, and the
+workspace is kept. A retry that fails on its code goes to the coding agent as
+usual. The message names `executor.memory` and how much memory and how many
+CPUs the sandbox had. The `run_failed` step details carry
+`classification: infrastructure`, `cause: out_of_memory`, `retried`,
+`retry_outcome` (`killed_again`, `timed_out` or `not_run`), and the
+failure's `metadata.failure_kind` is `resource_limit`. When this happens while
+repairing CI, the open pull request stays linked to the run. Raise
+`executor.memory` (with `executor.capacity_memory` if the host has room) or
+lower `max_concurrency`, restart the worker, and run the ticket again.
 
 At startup `serve` warns when `max_concurrency × executor.memory` is more than
 85% of `executor.capacity_memory`. Several runs building at once can then run
