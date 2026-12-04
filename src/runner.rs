@@ -23,9 +23,10 @@ use crate::{
     conflicts::{merge_conflict_failure, resolve_base_conflict},
     coordinator::CoordinatorHealth,
     execution::{
-        AgentContext, ImplementationContext, PreparationPolicy, QualityGateContext,
-        UnvalidatedChange, bootstrap_dependencies, bootstrap_playwright, implement_and_commit,
-        prepare_rust_toolchain, run_agent_prompt, run_gates_with_repairs, short_sha,
+        AgentContext, CiRepairOutcome, ImplementationContext, PreparationPolicy,
+        QualityGateContext, UnvalidatedChange, bootstrap_dependencies, bootstrap_playwright,
+        implement_and_commit, prepare_rust_toolchain, run_ci_repair_prompt, run_gates_with_repairs,
+        short_sha,
     },
     executor::{ExecutionHandle, Executor, SANDBOX_PREPARE_TIMEOUT_SECONDS},
     finalization::finalize,
@@ -33,7 +34,7 @@ use crate::{
         BaseRebase, ReconciledCommit, ReconciliationKind, RemoteBranchMoved, Repo,
         choose_run_branch,
     },
-    github::GitHubClient,
+    github::{CiFailureClass, GitHubClient},
     github_retry,
     journal::{RecoveryPlan, RunJournal},
     lifecycle::{RunPhase, StepStatus, TicketStatus, WorkerStatus},
@@ -44,7 +45,8 @@ use crate::{
     outcome::{RunOutcome, RunSummary},
     playwright, prompt,
     publishing::{
-        WorkflowRequirements, print_summary, pull_request_body, wait_for_required_workflows,
+        CiRerunRecord, CiRerunRequester, WorkflowRequirements, print_summary, pull_request_body,
+        wait_for_required_workflows,
     },
     reporting::{Reporter, console_event},
     repository_gate,
@@ -1266,8 +1268,15 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
     if !required_workflows.is_empty() {
         let repo_config = manifest.repo_config()?;
         let mut repair_attempt = 0u32;
+        // Every rerun RustGrid was asked for during this run, so a required
+        // workflow is rerun at most once per commit across repeated waits.
+        let mut ci_reruns = CiRerunRecord::default();
+        let rerun_requester = CiRerunRequester {
+            api,
+            run_id: &run.id,
+        };
         loop {
-            let failure = match wait_for_required_workflows(
+            let (check, failure, class) = match wait_for_required_workflows(
                 &tokens,
                 WorkflowRequirements {
                     repo: &repo_config,
@@ -1275,16 +1284,27 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
                     commit: &commit,
                     required: &required_workflows,
                     timeout: Duration::from_secs(policy.timeout_seconds),
+                    branch: &branch,
+                    pull_request: pr.number,
                 },
+                &rerun_requester,
+                &mut ci_reruns,
                 running,
                 reporter,
             ) {
                 Ok(()) => break,
                 Err(error) => match error.downcast_ref::<RunFailure>() {
                     Some(RunFailure::RequiredWorkflowFailed {
+                        check,
                         diagnostics,
                         repairable: true,
-                    }) => diagnostics.clone(),
+                        class,
+                    }) => (check.clone(), diagnostics.clone(), *class),
+                    Some(RunFailure::RequiredCheckNeedsAttention { .. }) => {
+                        return Err(attach_pull_request_for_attention(
+                            api, ticket, run, &pr, error,
+                        ));
+                    }
                     _ => return Err(error),
                 },
             };
@@ -1327,24 +1347,58 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
                 &repo.root,
             )?
             .stdout;
-            let repair_prompt = format!(
-                "This is a compact CI repair session for {} - {}. Fix only the required CI failure below in the existing workspace. Do not repeat broad discovery, reinstall dependencies, run full repository gates, commit, push, or open a pull request; the worker owns deterministic validation and publication. Run at most one focused diagnostic, inspect the diff, and finish.\n\nChanged files: {}\n\nCI failure summary:\n{}\n\nCurrent bounded diff:\n{}",
-                ticket.key,
-                ticket.title,
-                changed.into_iter().collect::<Vec<_>>().join(", "),
-                bounded_text(&failure, 20_000),
-                bounded_text(&diff, 20_000),
+            let repair_prompt = ci_repair_prompt(
+                ticket,
+                &check,
+                &changed.into_iter().collect::<Vec<_>>(),
+                &failure,
+                &diff,
             );
-            run_agent_prompt(
+            let outcome = run_ci_repair_prompt(
                 &codex,
                 &repair_prompt,
-                &[],
                 &format!(
                     "ci_repair_{repair_attempt}_{}",
                     codex.manifest.policy()?.agent.provider.as_str()
                 ),
                 "Running coding agent CI repair",
             )?;
+            if let CiRepairOutcome::NoChangeNeeded { summary } = outcome {
+                let failure = no_change_needed_failure(class, &check, &commit, &summary);
+                let code_failure =
+                    matches!(failure, RunFailure::CiRepairDeclinedCodeFailure { .. });
+                reporter.step(
+                    &format!("ci_repair_{repair_attempt}"),
+                    if code_failure {
+                        StepStatus::Failed
+                    } else {
+                        StepStatus::Completed
+                    },
+                    &if code_failure {
+                        format!(
+                            "The coding agent declared no change needed for a code failure of required check {check}; stopping for a person"
+                        )
+                    } else {
+                        format!(
+                            "No change needed: the coding agent found nothing to fix for required check {check}"
+                        )
+                    },
+                    Some(json!({
+                        "attempt": repair_attempt,
+                        "outcome": "no_change_needed",
+                        "check": check,
+                        "summary": summary,
+                        "commit": commit
+                    })),
+                )?;
+                return Err(attach_pull_request_for_attention(
+                    api,
+                    ticket,
+                    run,
+                    &pr,
+                    failure.into(),
+                ));
+            }
             run_gates_with_repairs(
                 &codex,
                 QualityGateContext {
@@ -1455,6 +1509,68 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
     };
     print_summary(&summary, &gate_summary);
     Ok(summary)
+}
+
+/// How a CI repair that declared `RUSTGRID_CI_REPAIR: NO_CHANGE_NEEDED` ends.
+/// A check that ran and failed with a log (a code failure) still has an
+/// unexplained failure, so the run is blocked for a person; for an
+/// infrastructure failure the pull request stays open and the check needs a look.
+fn no_change_needed_failure(
+    class: CiFailureClass,
+    check: &str,
+    commit: &str,
+    summary: &str,
+) -> RunFailure {
+    match class {
+        CiFailureClass::Code => RunFailure::CiRepairDeclinedCodeFailure {
+            check: check.to_owned(),
+            commit: short_sha(commit).to_owned(),
+            summary: summary.to_owned(),
+        },
+        CiFailureClass::Infrastructure | CiFailureClass::Other => {
+            RunFailure::RequiredCheckNeedsAttention {
+                check: check.to_owned(),
+                detail: format!(
+                    "It failed on commit {} with no code failure, and the coding agent found nothing to fix: {summary}",
+                    short_sha(commit)
+                ),
+            }
+        }
+    }
+}
+
+/// The prompt of a compact CI repair session for one failed required check.
+fn ci_repair_prompt(
+    ticket: &Ticket,
+    check: &str,
+    changed: &[String],
+    failure: &str,
+    diff: &str,
+) -> String {
+    format!(
+        "This is a compact CI repair session for {} - {}. Fix only the failure of required CI check {check} below in the existing workspace. Do not repeat broad discovery, reinstall dependencies, run full repository gates, commit, push, or open a pull request; the worker owns deterministic validation and publication. Run at most one focused diagnostic, inspect the diff, and finish.\n\nIf the branch already contains the fix or the failure needs no code change, change nothing and end with `RUSTGRID_CI_REPAIR: NO_CHANGE_NEEDED`, a one-sentence reason, and `RUSTGRID_AGENT_STATUS: COMPLETED`. Otherwise end with `RUSTGRID_IMPLEMENTATION_COMPLETE: YES`, then `RUSTGRID_FOCUSED_VALIDATION: PASSED` after a successful focused command, or `DEFERRED_TO_WORKER` with `RUSTGRID_VALIDATION_REASON: <reason>`, and `RUSTGRID_AGENT_STATUS: COMPLETED`.\n\nChanged files: {}\n\nCI failure summary:\n{}\n\nCurrent bounded diff:\n{}",
+        ticket.key,
+        ticket.title,
+        changed.join(", "),
+        bounded_text(failure, 20_000),
+        bounded_text(diff, 20_000),
+    )
+}
+
+/// Attaches the open pull request to the ticket before a run stops for a person
+/// over a required check its code is not known to have broken, so the ticket
+/// still leads to the pull request. Returns `error` for the run to fail with.
+fn attach_pull_request_for_attention(
+    api: &RustGridClient,
+    ticket: &Ticket,
+    run: &AgentRun,
+    pr: &crate::github::PullRequest,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    if let Err(attach_error) = api.attach_pr(&ticket.id, &run.id, &pr.html_url, pr.number) {
+        eprintln!("[warning] could not attach the pull request to RustGrid: {attach_error:#}");
+    }
+    error
 }
 
 pub fn watch(
@@ -1869,6 +1985,61 @@ fn model_gateway_hosts(uses_model_gateway: bool, api_url: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_no_change_ci_repair_ends_by_the_failure_class() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        // The explicit line on an infrastructure failure: the pull request
+        // waits for review and a person looks at the check.
+        let failure = no_change_needed_failure(
+            CiFailureClass::Infrastructure,
+            "CI",
+            commit,
+            "The job was cancelled; no test failed.",
+        );
+        assert!(matches!(
+            &failure,
+            RunFailure::RequiredCheckNeedsAttention { check, detail }
+                if check == "CI" && detail.contains("no code failure")
+        ));
+        let failure = crate::error::ExecutionFailure::from_anyhow(failure.into());
+        assert_eq!(
+            failure.failure_kind(),
+            crate::error::FailureKind::CiNeedsAttention
+        );
+        // The explicit line on a code failure: the run is blocked, with its own message.
+        let failure =
+            no_change_needed_failure(CiFailureClass::Code, "CI", commit, "The test is flaky.");
+        assert!(matches!(
+            failure,
+            RunFailure::CiRepairDeclinedCodeFailure { .. }
+        ));
+        let message = failure.to_string();
+        assert!(message.contains("required GitHub check CI failed on commit 0123456789ab"));
+        assert!(message.contains("said no change is needed: The test is flaky."));
+        let error: anyhow::Error = failure.into();
+        assert_eq!(classify(&error), RunErrorKind::HumanBlocked);
+        let failure = crate::error::ExecutionFailure::from_anyhow(error);
+        assert_eq!(
+            failure.failure_kind(),
+            crate::error::FailureKind::HumanIntervention
+        );
+    }
+
+    #[test]
+    fn the_ci_repair_prompt_asks_for_the_explicit_no_change_line() {
+        let ticket: Ticket = serde_json::from_value(json!({
+            "id": "t-1",
+            "key": "RG-1",
+            "title": "Fix",
+            "status": "in_progress"
+        }))
+        .unwrap();
+        let prompt = ci_repair_prompt(&ticket, "CI", &[], "failure", "");
+        assert!(
+            prompt.contains("change nothing and end with `RUSTGRID_CI_REPAIR: NO_CHANGE_NEEDED`")
+        );
+    }
 
     #[test]
     fn only_gateway_runs_open_the_rustgrid_gateway_host() {

@@ -196,6 +196,9 @@ pub enum FailureKind {
     ResourceLimit,
     /// The change conflicts with newer changes on the base branch.
     MergeConflict,
+    /// The pull request is open but a required check is red for a reason no
+    /// code change addresses; a person looks at the check.
+    CiNeedsAttention,
     Other,
 }
 
@@ -206,6 +209,7 @@ impl FailureKind {
             Self::HumanIntervention => "human_intervention",
             Self::ResourceLimit => "resource_limit",
             Self::MergeConflict => "merge_conflict",
+            Self::CiNeedsAttention => "ci_needs_attention",
             Self::Other => "other",
         }
     }
@@ -621,6 +625,8 @@ impl ExecutionFailure {
                     })
                 }
                 RunFailure::ValidationRepairsExhausted { .. }
+                | RunFailure::RequiredCheckNeedsAttention { .. }
+                | RunFailure::CiRepairDeclinedCodeFailure { .. }
                 | RunFailure::HumanIntervention { .. } => ExecutionFailureKind::HumanBlocked,
                 RunFailure::InfrastructureTransient { .. } => {
                     ExecutionFailureKind::Infrastructure(InfrastructureError {
@@ -639,8 +645,10 @@ impl ExecutionFailure {
                 }),
             };
             let failure_kind = match failure {
-                RunFailure::HumanIntervention { .. } => FailureKind::HumanIntervention,
+                RunFailure::HumanIntervention { .. }
+                | RunFailure::CiRepairDeclinedCodeFailure { .. } => FailureKind::HumanIntervention,
                 RunFailure::MergeConflict { .. } => FailureKind::MergeConflict,
+                RunFailure::RequiredCheckNeedsAttention { .. } => FailureKind::CiNeedsAttention,
                 _ => FailureKind::Other,
             };
             return Self::with_safe_source(kind, error.to_string(), failure.to_string())

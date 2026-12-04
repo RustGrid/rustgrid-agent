@@ -19,8 +19,27 @@ pub enum RunFailure {
         seconds: u64,
     },
     RequiredWorkflowFailed {
+        /// The required workflow or check name.
+        check: String,
         diagnostics: String,
         repairable: bool,
+        /// Why it failed; decides what a "no change needed" repair means.
+        class: crate::github::CiFailureClass,
+    },
+    /// A required check is still red on an open pull request whose code is not
+    /// known to be at fault: it failed for a CI infrastructure reason and a
+    /// rerun did not make it pass, or the coding agent found nothing to fix.
+    RequiredCheckNeedsAttention {
+        check: String,
+        detail: String,
+    },
+    /// A required check failed with a code failure (it ran and failed with a
+    /// log), but the CI repair session changed nothing and declared no change
+    /// needed. The failure is unexplained, so a person takes over.
+    CiRepairDeclinedCodeFailure {
+        check: String,
+        commit: String,
+        summary: String,
     },
     ValidationRepairsExhausted {
         attempts: u32,
@@ -57,6 +76,20 @@ impl std::fmt::Display for RunFailure {
             Self::RequiredWorkflowFailed { diagnostics, .. } => {
                 write!(formatter, "required GitHub workflow failed:\n{diagnostics}")
             }
+            Self::RequiredCheckNeedsAttention { check, detail } => write!(
+                formatter,
+                "required GitHub check {check} needs attention: {} The pull request stays open; check {check} on GitHub, rerun it if needed, and review the pull request.",
+                detail.trim_end()
+            ),
+            Self::CiRepairDeclinedCodeFailure {
+                check,
+                commit,
+                summary,
+            } => write!(
+                formatter,
+                "required GitHub check {check} failed on commit {commit} with a test or build failure, but the coding agent changed nothing and said no change is needed: {} A person needs to look at the failing check before the agent can continue.",
+                summary.trim_end()
+            ),
             Self::ValidationRepairsExhausted {
                 attempts,
                 diagnostics,
@@ -119,6 +152,8 @@ pub fn classify(error: &anyhow::Error) -> RunErrorKind {
         return match failure {
             RunFailure::RequiredWorkflowsTimedOut { .. } => RunErrorKind::TimedOut,
             RunFailure::RequiredWorkflowFailed { .. } => RunErrorKind::ExternalPermanent,
+            RunFailure::RequiredCheckNeedsAttention { .. } => RunErrorKind::HumanBlocked,
+            RunFailure::CiRepairDeclinedCodeFailure { .. } => RunErrorKind::HumanBlocked,
             RunFailure::ValidationRepairsExhausted { .. } => RunErrorKind::HumanBlocked,
             RunFailure::InfrastructureTransient { .. } => RunErrorKind::Transient,
             RunFailure::HumanIntervention { .. } => RunErrorKind::HumanBlocked,
@@ -167,6 +202,16 @@ mod tests {
                 &RunFailure::ValidationRepairsExhausted {
                     attempts: 3,
                     diagnostics: "CI still fails".into(),
+                }
+                .into()
+            ),
+            RunErrorKind::HumanBlocked
+        );
+        assert_eq!(
+            classify(
+                &RunFailure::RequiredCheckNeedsAttention {
+                    check: "CI".into(),
+                    detail: "It was cancelled again after a rerun.".into(),
                 }
                 .into()
             ),

@@ -3,6 +3,31 @@
 All notable changes to rustgrid-agent are documented here. The project follows
 Semantic Versioning.
 
+## Unreleased
+
+### Fixed
+
+- A cancelled CI job no longer fails a finished run. A required check that was
+  cancelled, timed out, never started, went stale, or failed without a log
+  (including a 404/410 from GitHub's job-log endpoint) no longer starts the
+  coding agent. The worker asks RustGrid to rerun its failed jobs once per
+  commit (`POST /agent-runs/{run_id}/ci-reruns`), because the run's GitHub token
+  only reads Actions. It checks first that the pull request's head is still its
+  commit and that the run is from its own branch. If the rerun is still red for
+  an infrastructure reason, if RustGrid refuses or does not support the rerun,
+  or if the pull request head moved, the run stops for a person and names the
+  check. The pull request stays open and the ticket goes to `awaiting_review`
+  (`failure_kind: ci_needs_attention`), not `blocked`. A real test failure
+  after a rerun goes back to the coding agent, within the usual repair limit.
+  This needs a RustGrid with RUSTGRID-87. With an older RustGrid (which answers
+  `404`), a cancelled required check goes to a person without a rerun.
+  (AGENT-42)
+- A CI repair ends as "no change needed" only with the explicit
+  `RUSTGRID_CI_REPAIR: NO_CHANGE_NEEDED` line. A bare completion with an empty
+  diff goes through the usual evidence checks and the remaining repair
+  attempts. Declaring no change needed for a real test failure blocks the run
+  for a person. (AGENT-42)
+
 ## 1.18.0 - 2026-12-04
 
 ### Added

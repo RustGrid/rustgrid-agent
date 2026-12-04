@@ -83,6 +83,9 @@ const WORKERS: &str = "agent-workers";
 const RUNS: &str = "agent-runs";
 const STANDARD_RETRY_POLICY: RetryPolicy = RetryPolicy::new(6, 250, 30_000);
 const GITHUB_TOKEN_RETRY_POLICY: RetryPolicy = RetryPolicy::new(8, 1_000, 30_000);
+/// A CI rerun request is retried on the worker's next poll, so it only rides
+/// out a brief hiccup here rather than holding the poll.
+const CI_RERUN_RETRY_POLICY: RetryPolicy = RetryPolicy::new(2, 500, 2_000);
 /// For calls a person is waiting on, such as linking an IDE session.
 const QUICK_RETRY_POLICY: RetryPolicy = RetryPolicy::new(2, 250, 1_000);
 /// For reads made while a person waits on a hook with a hard time limit.
@@ -1285,6 +1288,29 @@ impl RustGridClient {
         )
     }
 
+    /// Asks RustGrid to rerun the failed jobs of a workflow run on the run's
+    /// pull request (RUSTGRID-87). The run's GitHub token only reads Actions,
+    /// so the backend makes the rerun and records it once per commit.
+    pub(crate) fn request_ci_rerun(
+        &self,
+        run_id: &str,
+        workflow_run_id: u64,
+        head_sha: &str,
+    ) -> CiRerunAnswer {
+        let result = self.send_value_with_policy(
+            Method::POST,
+            &format!("{RUNS}/{run_id}/ci-reruns"),
+            Some(json!({"workflow_run_id": workflow_run_id, "head_sha": head_sha})),
+            Some(&format!("ci-rerun-{run_id}-{workflow_run_id}-{head_sha}")),
+            None,
+            CI_RERUN_RETRY_POLICY,
+        );
+        match result {
+            Ok(_) => CiRerunAnswer::Requested,
+            Err(failure) => ci_rerun_answer(&failure.into()),
+        }
+    }
+
     pub fn attach_pr(&self, ticket_id: &str, run_id: &str, url: &str, number: u64) -> Result<()> {
         let body = json!({
             "kind": "github_pr",
@@ -1634,6 +1660,68 @@ pub(crate) fn typed_control_plane_error(
             }
         },
     )
+}
+
+/// RustGrid's answer to a CI rerun request.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum CiRerunAnswer {
+    /// `202`: a rerun is requested or already in progress.
+    Requested,
+    /// `409 ci_rerun_already_requested`: this commit's run was already rerun.
+    AlreadyRequested,
+    /// `409 ci_rerun_stale_head`: the pull request's head moved.
+    StaleHead,
+    /// Any other `409`: RustGrid will not rerun it, for the reason `code` names.
+    Refused { code: String },
+    /// `429`/`5xx`, a response marked retryable, or a network error: no
+    /// decision yet; ask again on the next poll.
+    RetryLater { detail: String },
+    /// `404` (a RustGrid without the endpoint), `403` or another refusal.
+    Unavailable { status: Option<u16>, detail: String },
+}
+
+/// Classifies a failed CI rerun request by its typed control-plane error and
+/// RustGrid's error code.
+pub(crate) fn ci_rerun_answer(error: &anyhow::Error) -> CiRerunAnswer {
+    let detail = format!("{error:#}");
+    let Some(failure) = error.downcast_ref::<HttpFailure>() else {
+        return CiRerunAnswer::Unavailable {
+            status: None,
+            detail,
+        };
+    };
+    if response_marked_retryable(&failure.body)
+        || (failure.status == StatusCode::CONFLICT && is_idempotency_busy_body(&failure.body))
+    {
+        return CiRerunAnswer::RetryLater { detail };
+    }
+    match typed_control_plane_error(error) {
+        Some(crate::error::ControlPlaneError::Retryable { .. }) => {
+            CiRerunAnswer::RetryLater { detail }
+        }
+        _ if failure.status == StatusCode::CONFLICT => match failure.error_code.as_deref() {
+            Some("ci_rerun_already_requested") => CiRerunAnswer::AlreadyRequested,
+            Some("ci_rerun_stale_head") => CiRerunAnswer::StaleHead,
+            code => CiRerunAnswer::Refused {
+                code: code.unwrap_or("unknown").to_owned(),
+            },
+        },
+        _ => CiRerunAnswer::Unavailable {
+            status: Some(failure.status.as_u16()),
+            detail,
+        },
+    }
+}
+
+/// Whether an error body says the request may succeed if sent again.
+fn response_marked_retryable(body: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    [value.get("retryable"), value.pointer("/error/retryable")]
+        .into_iter()
+        .flatten()
+        .any(|flag| flag.as_bool() == Some(true))
 }
 
 fn is_idle_stream_timeout(error: &std::io::Error) -> bool {
@@ -2242,6 +2330,66 @@ mod tests {
             }
         });
         (RustGridClient::for_tests(&url), receiver)
+    }
+
+    #[test]
+    fn ci_rerun_requests_name_the_commit_and_read_rustgrids_answer() {
+        const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+        let (client, requests) = run_server(vec![(
+            "202 Accepted",
+            r#"{"status":"requested","workflow_run_id":11}"#.into(),
+        )]);
+        assert_eq!(
+            client.request_ci_rerun("run-1", 11, SHA),
+            CiRerunAnswer::Requested
+        );
+        let request = requests.recv().unwrap();
+        assert!(request.starts_with("POST /agent-runs/run-1/ci-reruns "));
+        assert!(request.contains(&format!("idempotency-key: ci-rerun-run-1-11-{SHA}")));
+        assert!(request.contains(&format!(r#"{{"head_sha":"{SHA}","workflow_run_id":11}}"#)));
+
+        for (status, body, expected) in [
+            (
+                "409 Conflict",
+                r#"{"code":"ci_rerun_already_requested"}"#,
+                CiRerunAnswer::AlreadyRequested,
+            ),
+            (
+                "409 Conflict",
+                r#"{"error":{"code":"ci_rerun_stale_head"}}"#,
+                CiRerunAnswer::StaleHead,
+            ),
+            (
+                "409 Conflict",
+                r#"{"code":"ci_rerun_failed"}"#,
+                CiRerunAnswer::Refused {
+                    code: "ci_rerun_failed".into(),
+                },
+            ),
+        ] {
+            let (client, _) = run_server(vec![(status, body.into())]);
+            assert_eq!(
+                client.request_ci_rerun("run-1", 11, SHA),
+                expected,
+                "{body}"
+            );
+        }
+        for (status, code) in [("404 Not Found", 404), ("403 Forbidden", 403)] {
+            let (client, _) = run_server(vec![(status, r#"{"code":"x"}"#.into())]);
+            assert!(matches!(
+                client.request_ci_rerun("run-1", 11, SHA),
+                CiRerunAnswer::Unavailable { status: Some(answered), .. } if answered == code
+            ));
+        }
+        // A refusal RustGrid marks retryable is no decision either.
+        let (client, _) = run_server(vec![(
+            "409 Conflict",
+            r#"{"code":"ci_rerun_unavailable","retryable":true}"#.into(),
+        )]);
+        assert!(matches!(
+            client.request_ci_rerun("run-1", 11, SHA),
+            CiRerunAnswer::RetryLater { .. }
+        ));
     }
 
     #[test]

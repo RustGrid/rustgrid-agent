@@ -524,14 +524,31 @@ impl<'a> Reporter<'a> {
             .downcast_ref::<crate::error::ExecutionFailure>()
             .and_then(crate::error::ExecutionFailure::diagnostic_details);
         let step_result = self.step("run_failed", StepStatus::Failed, &message, details);
-        let comment_result = self.api.create_comment(
-            self.ticket_id,
-            &format!(
-                "⛔ **RustGrid Agent blocked**\n\n{message}\n\nHuman intervention is required before the agent can continue."
-            ),
-            &format!("agent-comment-{}-blocked", self.run_id),
-        );
-        let ticket_result = self.settle_unsuccessful_ticket(TicketStatus::Blocked);
+        // The pull request is open and only CI needs a look: the ticket waits for
+        // review rather than claiming the work is blocked.
+        let ci_needs_attention = needs_ci_attention(error);
+        let comment_result = if ci_needs_attention {
+            self.api.create_comment(
+                self.ticket_id,
+                &format!(
+                    "⚠️ **RustGrid Agent needs attention**\n\n{message}\n\nThe pull request is open for review; only its required CI needs a person's attention."
+                ),
+                &format!("agent-comment-{}-needs-attention", self.run_id),
+            )
+        } else {
+            self.api.create_comment(
+                self.ticket_id,
+                &format!(
+                    "⛔ **RustGrid Agent blocked**\n\n{message}\n\nHuman intervention is required before the agent can continue."
+                ),
+                &format!("agent-comment-{}-blocked", self.run_id),
+            )
+        };
+        let ticket_result = self.settle_unsuccessful_ticket(if ci_needs_attention {
+            TicketStatus::AwaitingReview
+        } else {
+            TicketStatus::Blocked
+        });
         let update_result = self.update_run_with_metadata(
             AgentRunStatus::Failed,
             Some(&message),
@@ -541,7 +558,7 @@ impl<'a> Reporter<'a> {
             ("report failed step", step_result),
             ("mark RustGrid run failed", update_result),
             ("append blocked ticket comment", comment_result),
-            ("mark ticket blocked", ticket_result),
+            ("settle ticket status", ticket_result),
         ] {
             if let Err(error) = result {
                 eprintln!("[warning] could not {context}: {error:#}");
@@ -618,13 +635,28 @@ fn unsuccessful_ticket_status(
     initial: Option<&str>,
     otherwise: TicketStatus,
 ) -> String {
-    if !current.is_some_and(is_stage_status) {
+    // A ticket whose pull request is open belongs in review, whatever stage it shows.
+    if otherwise == TicketStatus::AwaitingReview || !current.is_some_and(is_stage_status) {
         return otherwise.as_str().to_owned();
     }
     initial
         .filter(|status| !is_stage_status(status))
         .unwrap_or(TicketStatus::InProgress.as_str())
         .to_owned()
+}
+
+/// Whether the run stopped only because a required check on its open pull
+/// request needs a person, not because the work itself is blocked.
+fn needs_ci_attention(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<ExecutionFailure>()
+            .is_some_and(|failure| failure.failure_kind() == FailureKind::CiNeedsAttention)
+            || matches!(
+                cause.downcast_ref::<RunFailure>(),
+                Some(RunFailure::RequiredCheckNeedsAttention { .. })
+            )
+    })
 }
 
 /// `metadata.failure_kind` (and `external_service` or `conflicted_files`) for a failed
@@ -716,6 +748,43 @@ mod tests {
             unsuccessful_ticket_status(None, Some("todo"), TicketStatus::Todo),
             "todo"
         );
+        assert_eq!(
+            unsuccessful_ticket_status(
+                Some("pr_opened"),
+                Some("todo"),
+                TicketStatus::AwaitingReview
+            ),
+            "awaiting_review"
+        );
+    }
+
+    #[test]
+    fn only_ci_infrastructure_failures_keep_the_ticket_in_review() {
+        let attention = || {
+            anyhow::Error::new(RunFailure::RequiredCheckNeedsAttention {
+                check: "CI".into(),
+                detail:
+                    "It still concluded as cancelled after the worker reran its failed jobs once."
+                        .into(),
+            })
+        };
+        assert!(needs_ci_attention(&attention()));
+        assert!(needs_ci_attention(&anyhow::Error::new(
+            ExecutionFailure::from_anyhow(attention())
+        )));
+        // A code failure the agent declined to change is blocked, not in review.
+        assert!(!needs_ci_attention(&anyhow::Error::new(
+            RunFailure::CiRepairDeclinedCodeFailure {
+                check: "CI".into(),
+                commit: "0123456789ab".into(),
+                summary: "nothing to fix".into(),
+            }
+        )));
+        assert!(!needs_ci_attention(&anyhow::Error::new(
+            RunFailure::HumanIntervention {
+                action: "approve access".into()
+            }
+        )));
     }
 
     #[test]
