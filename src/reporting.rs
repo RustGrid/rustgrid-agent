@@ -772,6 +772,14 @@ mod tests {
         assert!(needs_ci_attention(&anyhow::Error::new(
             ExecutionFailure::from_anyhow(attention())
         )));
+        // A code failure the agent declined to change is blocked, not in review.
+        assert!(!needs_ci_attention(&anyhow::Error::new(
+            RunFailure::CiRepairDeclinedCodeFailure {
+                check: "CI".into(),
+                commit: "0123456789ab".into(),
+                summary: "nothing to fix".into(),
+            }
+        )));
         assert!(!needs_ci_attention(&anyhow::Error::new(
             RunFailure::HumanIntervention {
                 action: "approve access".into()

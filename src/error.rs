@@ -626,6 +626,7 @@ impl ExecutionFailure {
                 }
                 RunFailure::ValidationRepairsExhausted { .. }
                 | RunFailure::RequiredCheckNeedsAttention { .. }
+                | RunFailure::CiRepairDeclinedCodeFailure { .. }
                 | RunFailure::HumanIntervention { .. } => ExecutionFailureKind::HumanBlocked,
                 RunFailure::InfrastructureTransient { .. } => {
                     ExecutionFailureKind::Infrastructure(InfrastructureError {
@@ -644,7 +645,8 @@ impl ExecutionFailure {
                 }),
             };
             let failure_kind = match failure {
-                RunFailure::HumanIntervention { .. } => FailureKind::HumanIntervention,
+                RunFailure::HumanIntervention { .. }
+                | RunFailure::CiRepairDeclinedCodeFailure { .. } => FailureKind::HumanIntervention,
                 RunFailure::MergeConflict { .. } => FailureKind::MergeConflict,
                 RunFailure::RequiredCheckNeedsAttention { .. } => FailureKind::CiNeedsAttention,
                 _ => FailureKind::Other,

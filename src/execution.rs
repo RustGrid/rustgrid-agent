@@ -2327,15 +2327,15 @@ fn completion_notice(
 }
 
 /// Whether a CI repair's completion says the failure needed no change: the
-/// tree has no new diff and the agent declared the work complete, or said
-/// explicitly that nothing needed fixing.
+/// tree has no new diff and the agent wrote the explicit
+/// `RUSTGRID_CI_REPAIR: NO_CHANGE_NEEDED` line. A plain completion with an empty
+/// diff is not enough; it goes through the usual evidence check, so an agent
+/// that gives up on a real failure does not end the repair loop.
 fn declares_no_change_needed(message: &str, changed_paths: &[String]) -> bool {
     changed_paths.is_empty()
-        && message.to_ascii_uppercase().lines().any(|line| {
-            matches!(
-                line.trim(),
-                "RUSTGRID_CI_REPAIR: NO_CHANGE_NEEDED" | "RUSTGRID_IMPLEMENTATION_COMPLETE: YES"
-            )
+        && message.lines().any(|line| {
+            line.trim()
+                .eq_ignore_ascii_case("RUSTGRID_CI_REPAIR: NO_CHANGE_NEEDED")
         })
 }
 
@@ -4008,28 +4008,25 @@ mod tests {
     }
 
     #[test]
-    fn a_ci_repair_that_changes_nothing_ends_as_no_change_needed() {
+    fn only_the_explicit_line_ends_a_ci_repair_as_no_change_needed() {
         // AGENT-34: the fix was already committed and the agent changed nothing.
-        let completed = "The AGENT-34 fix was already in commit d4e29fe; made no further changes.\nRUSTGRID_IMPLEMENTATION_COMPLETE: YES\nRUSTGRID_FOCUSED_VALIDATION: PASSED\nRUSTGRID_AGENT_STATUS: COMPLETED";
-        assert!(declares_no_change_needed(completed, &[]));
         let explicit = "rustgrid_ci_repair: no_change_needed\nThe job was cancelled; no test failed.\nRUSTGRID_AGENT_STATUS: COMPLETED";
         assert!(declares_no_change_needed(explicit, &[]));
-        // A repair that changed files goes through the usual evidence check.
-        assert!(!declares_no_change_needed(
-            completed,
-            &["src/lib.rs".into()]
-        ));
-        // Without either declaration the completion is incomplete, not "no change".
-        assert!(!declares_no_change_needed(
-            "RUSTGRID_AGENT_STATUS: COMPLETED",
-            &[]
-        ));
-        // The coding session's readiness still rejects the same message.
+        // A bare completion with an empty diff is not "no change needed": it
+        // goes through the usual evidence check and the remaining repairs.
+        let completed = "The AGENT-34 fix was already in commit d4e29fe; made no further changes.\nRUSTGRID_IMPLEMENTATION_COMPLETE: YES\nRUSTGRID_FOCUSED_VALIDATION: PASSED\nRUSTGRID_AGENT_STATUS: COMPLETED";
+        assert!(!declares_no_change_needed(completed, &[]));
         assert!(
             completion_readiness(completed, &[], "tree", "code", &[])
                 .missing
                 .contains(&"committable_diff")
         );
+        // A repair that changed files goes through the usual evidence check.
+        assert!(!declares_no_change_needed(explicit, &["src/lib.rs".into()]));
+        assert!(!declares_no_change_needed(
+            "RUSTGRID_AGENT_STATUS: COMPLETED",
+            &[]
+        ));
         assert_eq!(
             no_change_summary(completed),
             "The AGENT-34 fix was already in commit d4e29fe; made no further changes."

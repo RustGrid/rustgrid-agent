@@ -54,6 +54,28 @@ pub struct WorkflowRun {
     pub created_at: Option<String>,
     #[serde(default)]
     pub updated_at: Option<String>,
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    #[serde(default)]
+    pub head_branch: Option<String>,
+    #[serde(default)]
+    pub head_repository: Option<RepositoryRef>,
+}
+
+/// The repository a workflow run's head commit came from.
+#[derive(Debug, Deserialize)]
+pub struct RepositoryRef {
+    pub full_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PullRequestDetails {
+    head: PullRequestHead,
+}
+
+#[derive(Debug, Deserialize)]
+struct PullRequestHead {
+    sha: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -96,7 +118,8 @@ pub struct WorkflowFailure {
 #[derive(Debug)]
 pub struct FailedJob {
     pub conclusion: Option<CheckConclusion>,
-    /// False only when GitHub returned the job's log and it was empty.
+    /// False when GitHub returned the job's log empty, or answered 404/410
+    /// for it: the job never ran far enough to write one.
     pub has_log: bool,
 }
 
@@ -411,9 +434,10 @@ impl GitHubClient {
         let mut truncated = false;
         for job in jobs.into_iter().filter(job_needs_diagnostics) {
             let log = self.job_log(repo, job.id);
-            // Only a log GitHub returned empty shows the job never ran; one it
-            // could not return says nothing either way.
-            let has_log = !matches!(&log, Ok(log) if log.trim().is_empty());
+            // A log GitHub returned empty, or has none of (404/410), shows the
+            // job never ran; one it could not return says nothing either way.
+            let has_log = !matches!(&log, Ok(None))
+                && !matches!(&log, Ok(Some(log)) if log.trim().is_empty());
             if !truncated {
                 diagnostics.push_str(&format!(
                     "\n\nJob {} concluded as {}.",
@@ -437,11 +461,12 @@ impl GitHubClient {
                     diagnostics.push_str(&format!(" Failed steps: {}.", failed_steps.join(", ")));
                 }
                 match &log {
-                    Ok(log) if !log.trim().is_empty() => {
+                    Ok(Some(log)) if !log.trim().is_empty() => {
                         diagnostics.push_str("\nLog tail:\n");
                         diagnostics.push_str(log_tail(log, 12_000));
                     }
-                    Ok(_) => diagnostics.push_str(" It produced no log."),
+                    Ok(Some(_)) => diagnostics.push_str(" It produced no log."),
+                    Ok(None) => diagnostics.push_str(" GitHub has no log for it."),
                     Err(error) => diagnostics.push_str(&format!(
                         " Log retrieval was unavailable: {}.",
                         truncate(&format!("{error:#}"), 500)
@@ -464,21 +489,23 @@ impl GitHubClient {
         })
     }
 
-    /// Reruns the failed jobs of a workflow run as a new attempt of the same run.
-    pub fn rerun_failed_jobs(&self, repo: &RepoConfig, run_id: u64) -> Result<()> {
+    /// The commit a pull request's head points at now.
+    pub fn pull_request_head_sha(&self, repo: &RepoConfig, number: u64) -> Result<String> {
         let url = format!(
-            "{}/repos/{}/{}/actions/runs/{run_id}/rerun-failed-jobs",
+            "{}/repos/{}/{}/pulls/{number}",
             self.api_base_url, repo.owner, repo.name
         );
-        let response = self.send_with_retry("rerun failed workflow jobs", || {
+        let response = self.send_with_retry("read pull request", || {
             self.http
-                .post(&url)
+                .get(&url)
                 .bearer_auth(self.token.as_str())
                 .header("Accept", "application/vnd.github+json")
                 .header("X-GitHub-Api-Version", "2022-11-28")
         })?;
-        read_response("rerun failed workflow jobs", response)?;
-        Ok(())
+        let text = read_response("read pull request", response)?;
+        let details: PullRequestDetails =
+            serde_json::from_str(&text).context("GitHub returned an invalid pull request")?;
+        Ok(details.head.sha)
     }
 
     fn workflow_jobs(&self, repo: &RepoConfig, run_id: u64) -> Result<Vec<WorkflowJob>> {
@@ -516,7 +543,9 @@ impl GitHubClient {
         bail!("GitHub workflow-job pagination exceeded 2,000 results")
     }
 
-    fn job_log(&self, repo: &RepoConfig, job_id: u64) -> Result<String> {
+    /// The job's log, or `None` when GitHub has none (404 or 410): a job that
+    /// never started has no log to download.
+    fn job_log(&self, repo: &RepoConfig, job_id: u64) -> Result<Option<String>> {
         let url = format!(
             "{}/repos/{}/{}/actions/jobs/{job_id}/logs",
             self.api_base_url, repo.owner, repo.name
@@ -529,6 +558,9 @@ impl GitHubClient {
                 .header("X-GitHub-Api-Version", "2022-11-28")
         })?;
         let status = response.status();
+        if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
+            return Ok(None);
+        }
         let bytes = response
             .bytes()
             .context("could not read GitHub workflow-job log")?;
@@ -538,7 +570,7 @@ impl GitHubClient {
                 truncate(&String::from_utf8_lossy(&bytes), 2_000)
             );
         }
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
     }
 
     /// One attempt; the caller retries classified failures with `github_retry`.
@@ -673,13 +705,12 @@ fn job_needs_diagnostics(job: &WorkflowJob) -> bool {
             .is_none_or(|conclusion| !conclusion.is_success() && !conclusion.did_not_run())
 }
 
+/// A scripted GitHub API for tests in this crate.
 #[cfg(test)]
-mod tests {
-    use super::*;
-
+pub(crate) mod test_support {
     /// Serves the scripted responses in order, one per connection, and records each
     /// request line. `None` when the sandbox forbids binding a local port.
-    fn scripted_github(
+    pub(crate) fn scripted_github(
         responses: Vec<String>,
     ) -> Option<(String, std::sync::mpsc::Receiver<String>)> {
         use std::io::{Read, Write};
@@ -727,12 +758,18 @@ mod tests {
         Some((format!("http://{address}"), receiver))
     }
 
-    fn http_response(status: &str, headers: &str, body: &str) -> String {
+    pub(crate) fn http_response(status: &str, headers: &str, body: &str) -> String {
         format!(
             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{http_response, scripted_github};
+    use super::*;
 
     #[test]
     fn pull_request_creation_retries_502_and_honours_retry_after_on_429() {
@@ -809,6 +846,62 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("401 Unauthorized"));
         assert_eq!(requests.try_iter().count(), 1);
+    }
+
+    #[test]
+    fn a_job_log_github_no_longer_has_counts_as_no_log() {
+        let run: WorkflowRun = serde_json::from_value(json!({
+            "id": 11,
+            "name": "CI",
+            "path": ".github/workflows/ci.yml",
+            "status": "completed",
+            "conclusion": "failure",
+            "run_attempt": 1
+        }))
+        .unwrap();
+        let repo = RepoConfig {
+            owner: "o".into(),
+            name: "r".into(),
+        };
+        let jobs = json!({"jobs": [{
+            "id": 21,
+            "name": "test",
+            "status": "completed",
+            "conclusion": "failure",
+            "steps": []
+        }]})
+        .to_string();
+        for status in ["404 Not Found", "410 Gone"] {
+            let Some((url, _requests)) = scripted_github(vec![
+                http_response("200 OK", "", &jobs),
+                http_response(status, "", r#"{"message":"Not Found"}"#),
+            ]) else {
+                return;
+            };
+            let failure = GitHubClient::new("token", &url)
+                .unwrap()
+                .workflow_failure_diagnostics(&repo, &run)
+                .unwrap();
+            assert_eq!(failure.class, CiFailureClass::Infrastructure, "{status}");
+            assert!(failure.diagnostics.contains("GitHub has no log for it."));
+        }
+        // Any other log error says nothing about the job: it stays a code failure.
+        let Some((url, _requests)) = scripted_github(vec![
+            http_response("200 OK", "", &jobs),
+            http_response("401 Unauthorized", "", r#"{"message":"Bad credentials"}"#),
+        ]) else {
+            return;
+        };
+        let failure = GitHubClient::new("token", &url)
+            .unwrap()
+            .workflow_failure_diagnostics(&repo, &run)
+            .unwrap();
+        assert_eq!(failure.class, CiFailureClass::Code);
+        assert!(
+            failure
+                .diagnostics
+                .contains("Log retrieval was unavailable")
+        );
     }
 
     #[test]

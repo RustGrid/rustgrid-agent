@@ -293,7 +293,7 @@ for a GitHub outage, `merge_conflict` (with `metadata.conflicted_files`) for a
 conflict with the base branch the agent could not resolve, `human_intervention`
 for architecture escalations and other human hand-offs, `resource_limit` for the
 workspace size limit, `ci_needs_attention` when an open pull request's required
-check needs a person (see above), and `other` otherwise.
+check needs a person (see the CI repair section below), and `other` otherwise.
 
 A run that ends failed or cancelled never leaves its ticket in a stage status.
 The terminal ticket update re-reads the ticket; if it shows
@@ -464,16 +464,53 @@ loss do not masquerade as code-repair iterations.
 
 Only a real failure, a job that ran and failed with a log, starts a repair. A
 required workflow whose failed jobs were `cancelled`, `timed_out`,
-`startup_failure` or `stale`, or failed without a log, has its failed jobs
-rerun once (`POST /actions/runs/{id}/rerun-failed-jobs`) with no agent session,
-and the worker waits for the new attempt. When a check is still not green after
-that rerun, or it cannot be rerun, the run stops with a message naming the check:
-the pull request stays open and attached, and the ticket goes to
-`awaiting_review` with a "needs attention" comment instead of `blocked`. A CI
-repair session in which the agent changes nothing and says nothing needs fixing
-(`RUSTGRID_CI_REPAIR: NO_CHANGE_NEEDED`, or a completion with no new diff) ends
-as "no change needed". The worker then checks CI again and stops for a person
-the same way if it is still red.
+`startup_failure` or `stale`, or failed without a log (an empty log, or 404/410
+from GitHub's job-log endpoint), is an infrastructure failure: no agent session
+starts. The run's GitHub token only reads Actions (`actions: read`), so the
+worker does not rerun the workflow itself. It asks RustGrid to, with
+`POST /api/v1/agent-runs/{run_id}/ci-reruns` and the body
+`{"workflow_run_id": <id>, "head_sha": "<commit>"}`, authenticated as the
+worker. Before asking, it checks that the pull request's head is still the
+commit and that the workflow run belongs to the worker's branch in this
+repository, not a fork. RustGrid checks again and reruns the failed jobs.
+
+- `202`: the worker waits for the workflow run's new attempt. If it passes, the
+  run continues. If it fails with a real failure (a log and conclusion
+  `failure`), the coding agent repairs it, within the usual three CI repair
+  attempts. If it fails again for an infrastructure reason, or no new attempt
+  appears within five minutes, or the wait times out while only the rerun is
+  open, the run stops for a person.
+- `409 ci_rerun_already_requested`: treated as already rerun. RustGrid records
+  one rerun per commit, which keeps the "once per commit" rule across worker
+  restarts. Within a run, the worker also records each rerun by commit and
+  workflow run, and treats a workflow run at `run_attempt` 2 or later on its own
+  commit as already rerun.
+- `409 ci_rerun_stale_head`, or a pull request head that the worker sees has
+  moved: the worker stops waiting on the old commit and the run stops for a
+  person, who reviews the pull request at its new head.
+- Any other `409` (`ci_rerun_not_applicable`, `ci_rerun_failed`,
+  `ci_rerun_unavailable`), `403`, `404` or another `4xx`: the run stops for a
+  person, with a message that names the check and RustGrid's answer.
+- `503`, `429`, another `5xx`, a response marked `retryable`, or a network
+  error: no decision. The worker asks again on its next poll and does not count
+  it as the rerun.
+
+The backend rerun needs a RustGrid with RUSTGRID-87. An older RustGrid answers
+`404`, so a cancelled or never-started required check goes straight to a
+person. It is never rerun in a loop or reported as a code failure.
+
+Stopping for a person over CI keeps the pull request open and attached, and
+moves the ticket to `awaiting_review` with a "needs attention" comment
+(`failure_kind: ci_needs_attention`) instead of `blocked`.
+
+A CI repair session ends as "no change needed" only when the agent changes
+nothing and writes the explicit `RUSTGRID_CI_REPAIR: NO_CHANGE_NEEDED` line; the
+repair prompt asks for it. A plain `RUSTGRID_IMPLEMENTATION_COMPLETE: YES` with
+an empty diff is not enough. It goes through the usual evidence checks, the
+completion restart and the remaining repair attempts. A repair is only started
+for a real failure, so when the agent declares no change needed for one, the
+run ends `blocked` (`failure_kind: human_intervention`), with a message that the
+agent changed nothing for a failing check.
 
 After a process restart, the worker first lists actively leased runs assigned to
 its worker ID across every project in the tenant and resumes up to its configured
