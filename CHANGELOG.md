@@ -3,10 +3,18 @@
 All notable changes to rustgrid-agent are documented here. The project follows
 Semantic Versioning.
 
-## Unreleased
+## 1.18.1 - 2026-12-04
 
 ### Fixed
 
+- The backend gate gets its pinned tools on `aarch64` sandboxes, such as Docker
+  Sandboxes on Apple Silicon. The worker reads an architecture-specific
+  checksum (`CARGO_*_SHA256_AARCH64`) next to the `x86_64` one
+  (`CARGO_*_SHA256`), downloads the build for the sandbox's architecture, and
+  checks it against that pin. A tool with no pin for the architecture is
+  reported as "no aarch64 checksum pinned for …" instead of a checksum
+  mismatch. A gate that ran only in part also shows on the ticket as a
+  `not_run` quality-gate check, so it no longer looks like a pass. (AGENT-43)
 - A failing quality gate is no longer taken for one killed for lack of memory
   because its output mentions a kill. Only whole, tool-specific lines count
   (the linker driver's `terminated with signal 9 [Killed]`, Cargo's
