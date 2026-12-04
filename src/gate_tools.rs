@@ -3,7 +3,8 @@
 //!
 //! The pinned versions and SHA-256s come from the CI workflow at the base
 //! commit the worker recorded before the agent ran (`CARGO_*_VERSION` and
-//! `CARGO_*_SHA256`), never from the worker, the pull request's head or the
+//! `CARGO_*_SHA256`, plus `CARGO_*_SHA256_AARCH64` for aarch64 sandboxes),
+//! never from the worker, the pull request's head or the
 //! clone's refs, which the agent can edit. Each download, and each
 //! cached archive on every use, is refused unless its checksum matches. When
 //! the workflow runs a Postgres service, a disposable container of the same
@@ -25,6 +26,13 @@ const PORT_MARKER: &str = "RUSTGRID_PG_PORT=";
 pub(crate) const MAX_WORKFLOW_BYTES: usize = 256 * 1024;
 /// Exit code of an install script whose download did not match its checksum.
 pub(crate) const CHECKSUM_MISMATCH_EXIT: i32 = 86;
+/// Exit code of an install script with no checksum pinned for the sandbox's
+/// architecture; its last line of output names the architecture and tool.
+pub(crate) const NO_ARCH_PIN_EXIT: i32 = 87;
+/// The architectures the workflow can pin, with the suffix of their
+/// `<PREFIX>_SHA256` variable. `CARGO_*_SHA256` is the x86_64 build that
+/// GitHub's runners use.
+const ARCHITECTURES: [(&str, &str); 2] = [("x86_64", ""), ("aarch64", "_AARCH64")];
 /// The gate runs the whole workspace twice (tests and coverage), so it needs
 /// room for two build trees on top of the checkout.
 pub(crate) const MIN_WORKSPACE_BYTES: u64 = 20 * 1024 * 1024 * 1024;
@@ -369,9 +377,54 @@ fn workflow_values(workflow: &str) -> HashMap<String, String> {
     values
 }
 
+/// The checksum pinned for each architecture in [`ARCHITECTURES`] that the
+/// workflow pins, or why one of them is unusable.
+fn architecture_pins(
+    key: &str,
+    values: &HashMap<String, String>,
+) -> Result<Vec<(&'static str, String)>, String> {
+    let mut pins = Vec::new();
+    for (arch, suffix) in ARCHITECTURES {
+        let name = format!("{key}_SHA256{suffix}");
+        match values.get(&name) {
+            None => {}
+            Some(sha256) if is_sha256(sha256) => pins.push((arch, sha256.to_ascii_lowercase())),
+            Some(_) => return Err(format!("{WORKFLOW} pins an unusable {name}")),
+        }
+    }
+    Ok(pins)
+}
+
+/// The architecture `uname -m` reports, as release targets name it.
+fn normalized_arch(machine: &str) -> &str {
+    match machine {
+        "amd64" => "x86_64",
+        "arm64" => "aarch64",
+        other => other,
+    }
+}
+
+/// The checksum pinned for `machine`, or why there is none.
+fn pin_for_arch<'a>(
+    name: &str,
+    pins: &'a [(&'static str, String)],
+    machine: &str,
+) -> Result<&'a str, String> {
+    let arch = normalized_arch(machine);
+    pins.iter()
+        .find(|(pinned, _)| *pinned == arch)
+        .map(|(_, sha256)| sha256.as_str())
+        .ok_or_else(|| no_pin_message(arch, name))
+}
+
+fn no_pin_message(arch: &str, name: &str) -> String {
+    format!("no {arch} checksum pinned for {name} in {WORKFLOW}")
+}
+
 fn prebuilt_install(tool: &PrebuiltTool, values: &HashMap<String, String>) -> ToolInstall {
     let version = values.get(&format!("{}_VERSION", tool.key)).cloned();
     let sha256 = values.get(&format!("{}_SHA256", tool.key));
+    let pins = architecture_pins(tool.key, values);
     let script = match (&version, sha256) {
         (None, _) | (_, None) => Err(format!(
             "{WORKFLOW} does not pin {}_VERSION and {}_SHA256",
@@ -380,17 +433,10 @@ fn prebuilt_install(tool: &PrebuiltTool, values: &HashMap<String, String>) -> To
         (Some(version), _) if !is_safe_version(version) => {
             Err(format!("{WORKFLOW} pins an unusable {}_VERSION", tool.key))
         }
-        (_, Some(sha256)) if !is_sha256(sha256) => {
-            Err(format!("{WORKFLOW} pins an unusable {}_SHA256", tool.key))
-        }
         // Downloads come only from each tool's own release page.
-        (Some(version), Some(sha256)) => Ok(prebuilt_script(
-            tool.name,
-            version,
-            &sha256.to_ascii_lowercase(),
-            tool.url,
-            tool.musl,
-        )),
+        (Some(version), Some(_)) => {
+            pins.map(|pins| prebuilt_script(tool.name, version, &pins, tool.url, tool.musl))
+        }
     };
     ToolInstall {
         name: tool.name,
@@ -407,17 +453,44 @@ fn cache_line(name: &str, key: &str) -> String {
     )
 }
 
-/// Downloads, verifies and caches one release archive, then puts its binary in
+/// Picks the build and checksum for the sandbox's architecture from `pins`
+/// (exiting with [`NO_ARCH_PIN_EXIT`] when it has none), then downloads,
+/// verifies and caches one release archive, and puts its binary in
 /// the run's tool `bin` directory ([`BIN_ENV`], or Cargo's in a sandbox). The cached archive is verified again on every use, and
 /// a cache that no longer matches is downloaded again. A download that does
 /// not match exits with [`CHECKSUM_MISMATCH_EXIT`].
-fn prebuilt_script(name: &str, version: &str, sha256: &str, url: &str, musl: bool) -> String {
+fn prebuilt_script(
+    name: &str,
+    version: &str,
+    pins: &[(&'static str, String)],
+    url: &str,
+    musl: bool,
+) -> String {
     let libc = if musl { "musl" } else { "gnu" };
     let url = url
         .replace("{version}", version)
         .replace("{target}", "${target}");
+    let cases = ARCHITECTURES
+        .iter()
+        .filter_map(|(arch, _)| {
+            let sha256 = pin_for_arch(name, pins, arch).ok()?;
+            Some(format!("\x20 {arch}) sha256={sha256} ;;\n"))
+        })
+        .collect::<String>();
+    let sha256 = "$sha256";
     format!(
         "set -eu\n\
+         arch=\"$(uname -m)\"\n\
+         case \"$arch\" in amd64) arch=x86_64 ;; arm64) arch=aarch64 ;; esac\n\
+         sha256=\n\
+         case \"$arch\" in\n\
+         {cases}\
+         esac\n\
+         if [ -z \"$sha256\" ]; then\n\
+         \x20 echo \"{no_pin}\" >&2\n\
+         \x20 exit {NO_ARCH_PIN_EXIT}\n\
+         fi\n\
+         short=\"$(printf '%s' \"$sha256\" | cut -c 1-12)\"\n\
          {cache}\
          sha() {{ (sha256sum \"$1\" 2>/dev/null || shasum -a 256 \"$1\") | cut -d ' ' -f 1; }}\n\
          tmp=\"$(mktemp -d)\"\n\
@@ -425,7 +498,7 @@ fn prebuilt_script(name: &str, version: &str, sha256: &str, url: &str, musl: boo
          if [ -f \"$cache/archive\" ] && [ \"$(sha \"$cache/archive\")\" = \"{sha256}\" ]; then\n\
          \x20 cp \"$cache/archive\" \"$tmp/archive\"\n\
          else\n\
-         \x20 target=\"$(uname -m)-unknown-linux-{libc}\"\n\
+         \x20 target=\"$arch-unknown-linux-{libc}\"\n\
          \x20 curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o \"$tmp/archive\" \"{url}\"\n\
          \x20 actual=\"$(sha \"$tmp/archive\")\"\n\
          \x20 if [ \"$actual\" != \"{sha256}\" ]; then\n\
@@ -440,7 +513,8 @@ fn prebuilt_script(name: &str, version: &str, sha256: &str, url: &str, musl: boo
          found=\"$(find \"$tmp/x\" -type f -name {name} | head -n 1)\"\n\
          [ -n \"$found\" ] || {{ echo \"{name} is missing from its release archive\" >&2; exit 1; }}\n\
          cp \"$found\" \"$bin/{name}.$$\" && chmod 755 \"$bin/{name}.$$\" && mv \"$bin/{name}.$$\" \"$bin/{name}\"\n",
-        cache = cache_line(name, &format!("{version}-{}", &sha256[..12])),
+        no_pin = no_pin_message("$arch", name),
+        cache = cache_line(name, &format!("{version}-$short")),
     )
 }
 
@@ -653,9 +727,16 @@ mod tests {
         assert!(nextest.contains(
             "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.92/cargo-nextest-0.9.92-${target}.tar.gz"
         ));
-        assert!(nextest.contains(&format!("!= \"{SHA}\"")));
+        assert!(nextest.contains(&format!("  x86_64) sha256={SHA} ;;\n")));
+        assert!(!nextest.contains("aarch64) sha256="));
+        assert!(nextest.contains("!= \"$sha256\""));
         assert!(nextest.contains(&format!("exit {CHECKSUM_MISMATCH_EXIT}")));
-        assert!(nextest.contains("/cargo-nextest/0.9.92-0123456789ab\""));
+        assert!(nextest.contains(&format!("exit {NO_ARCH_PIN_EXIT}")));
+        assert!(nextest.contains(&format!(
+            "no $arch checksum pinned for cargo-nextest in {WORKFLOW}"
+        )));
+        assert!(nextest.contains("target=\"$arch-unknown-linux-gnu\""));
+        assert!(nextest.contains("/cargo-nextest/0.9.92-$short\""));
         let sqlx = plan.tools[4].script.as_ref().unwrap();
         assert!(sqlx.contains("cargo install sqlx-cli --locked --version 0.8.6"));
         let postgres = plan.postgres.unwrap().unwrap();
@@ -796,10 +877,64 @@ mod tests {
         );
         let nextest = GatePlan::parse(&workflow).tools[0].script.clone().unwrap();
         assert!(!nextest.contains("evil.example"));
-        assert!(nextest.contains(&format!("[ \"$(sha \"$cache/archive\")\" = \"{SHA}\" ]")));
+        assert!(nextest.contains("[ \"$(sha \"$cache/archive\")\" = \"$sha256\" ]"));
         assert!(nextest.contains(&format!(
-            "[ \"$(sha \"$tmp/archive\")\" = \"{SHA}\" ] || exit {CHECKSUM_MISMATCH_EXIT}"
+            "[ \"$(sha \"$tmp/archive\")\" = \"$sha256\" ] || exit {CHECKSUM_MISMATCH_EXIT}"
         )));
+    }
+
+    #[test]
+    fn chooses_the_pin_for_each_architecture() {
+        const AARCH64: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let workflow = workflow().replace(
+            "  CARGO_LLVM_COV_VERSION",
+            &format!("  CARGO_NEXTEST_SHA256_AARCH64: {AARCH64}\n  CARGO_LLVM_COV_VERSION"),
+        );
+        let values = workflow_values(&workflow);
+        let pins = architecture_pins("CARGO_NEXTEST", &values).unwrap();
+        for (machine, expected) in [
+            ("x86_64", SHA),
+            ("amd64", SHA),
+            ("aarch64", AARCH64),
+            ("arm64", AARCH64),
+        ] {
+            assert_eq!(
+                pin_for_arch("cargo-nextest", &pins, machine),
+                Ok(expected),
+                "{machine}"
+            );
+        }
+        let nextest = GatePlan::parse(&workflow).tools[0].script.clone().unwrap();
+        assert!(nextest.contains(&format!("  x86_64) sha256={SHA} ;;\n")));
+        assert!(nextest.contains(&format!("  aarch64) sha256={AARCH64} ;;\n")));
+    }
+
+    #[test]
+    fn names_the_tool_with_no_pin_for_the_architecture() {
+        let values = workflow_values(&workflow());
+        let pins = architecture_pins("CARGO_MACHETE", &values).unwrap();
+        assert_eq!(
+            pin_for_arch("cargo-machete", &pins, "aarch64"),
+            Err(format!(
+                "no aarch64 checksum pinned for cargo-machete in {WORKFLOW}"
+            ))
+        );
+        assert_eq!(
+            pin_for_arch("cargo-machete", &pins, "riscv64"),
+            Err(format!(
+                "no riscv64 checksum pinned for cargo-machete in {WORKFLOW}"
+            ))
+        );
+        let malformed = workflow().replace(
+            "  CARGO_DENY_VERSION",
+            "  CARGO_DENY_SHA256_AARCH64: nope\n  CARGO_DENY_VERSION",
+        );
+        assert_eq!(
+            GatePlan::parse(&malformed).tools[2].script,
+            Err(format!(
+                "{WORKFLOW} pins an unusable CARGO_DENY_SHA256_AARCH64"
+            ))
+        );
     }
 
     #[test]

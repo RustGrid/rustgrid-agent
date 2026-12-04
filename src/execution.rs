@@ -842,6 +842,8 @@ pub(crate) fn prepare_ci_gate<'a>(
                     "its download did not match the SHA-256 in {}, so it was refused",
                     gate_tools::WORKFLOW
                 ),
+                // The script's last line names the architecture and tool.
+                Some((false, Some(gate_tools::NO_ARCH_PIN_EXIT), output)) => last_line(&output),
                 Some((false, _, output)) => {
                     format!("installation failed: {}", last_line(&output))
                 }
@@ -2849,15 +2851,16 @@ fn run_quality_gates(
         } else {
             None
         };
+        let mut skips = Vec::new();
         if is_repository_gate {
-            let mut skips = repository_gate::skipped_parts(&gate_output);
+            skips = repository_gate::skipped_parts(&gate_output);
             if let Some(reason) = &unavailable {
                 skips.insert(0, format!("the whole gate did not run: {reason}"));
             }
             if let Some(preparation) = ci_gate {
                 skips.extend(preparation.unprepared);
             }
-            reporter.set_repository_gate_skips(skips);
+            reporter.set_repository_gate_skips(skips.clone());
         }
         history.record_repository_gate(is_repository_gate, passed, unavailable.is_some());
         if passed {
@@ -2890,6 +2893,17 @@ fn run_quality_gates(
             passed,
             &gate_output,
         )?;
+        // A gate that ran only in part must not look like a pass: the parts
+        // it skipped show on the ticket as `not_run`.
+        if let Some(note) = repository_gate::skipped_note(&effective_command, &skips) {
+            api.report_quality_gate_not_run(
+                &ticket.id,
+                &run.id,
+                repository_gate::PARTIAL_GATE_ID,
+                "Repository gate (parts not run)",
+                &note,
+            )?;
+        }
         reporter.step(
             &gate_policy.id,
             if passed {
