@@ -73,6 +73,69 @@ pub struct WorkflowStep {
     pub conclusion: Option<CheckConclusion>,
 }
 
+/// Why a required workflow did not pass, which decides what the worker does next.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CiFailureClass {
+    /// The work ran and failed: the coding agent can repair it.
+    Code,
+    /// Cancelled, timed out, never started or failed without a log: no code
+    /// change fixes it, a rerun may.
+    Infrastructure,
+    /// Neither: a person decides.
+    Other,
+}
+
+/// A failed required workflow: diagnostics for people and the agent, and its class.
+#[derive(Debug)]
+pub struct WorkflowFailure {
+    pub diagnostics: String,
+    pub class: CiFailureClass,
+}
+
+/// A job of a failed workflow run that did not pass.
+#[derive(Debug)]
+pub struct FailedJob {
+    pub conclusion: Option<CheckConclusion>,
+    /// False only when GitHub returned the job's log and it was empty.
+    pub has_log: bool,
+}
+
+/// Classifies a failed workflow by its jobs, or by its own conclusion when it
+/// has no failed jobs (or is a plain check run). One job that really failed
+/// makes it a code failure, since a repair is then needed whatever else happened.
+pub fn classify_ci_failure(
+    run_conclusion: Option<&CheckConclusion>,
+    failed_jobs: &[FailedJob],
+) -> CiFailureClass {
+    if failed_jobs.is_empty() {
+        return match run_conclusion {
+            Some(conclusion) if conclusion.is_repairable_failure() => CiFailureClass::Code,
+            Some(conclusion) if conclusion.is_infrastructure_failure() => {
+                CiFailureClass::Infrastructure
+            }
+            _ => CiFailureClass::Other,
+        };
+    }
+    let infrastructure = |job: &FailedJob| match &job.conclusion {
+        Some(conclusion) if conclusion.is_infrastructure_failure() => true,
+        Some(CheckConclusion::Failure) | None => !job.has_log,
+        Some(_) => false,
+    };
+    if failed_jobs.iter().any(|job| {
+        job.has_log
+            && job
+                .conclusion
+                .as_ref()
+                .is_some_and(CheckConclusion::is_repairable_failure)
+    }) {
+        CiFailureClass::Code
+    } else if failed_jobs.iter().all(infrastructure) {
+        CiFailureClass::Infrastructure
+    } else {
+        CiFailureClass::Other
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum CheckStatus {
     Queued,
@@ -109,6 +172,8 @@ pub enum CheckConclusion {
     Skipped,
     Neutral,
     TimedOut,
+    StartupFailure,
+    Stale,
     Unknown(String),
 }
 
@@ -123,8 +188,19 @@ impl CheckConclusion {
         matches!(self, Self::Skipped | Self::Neutral)
     }
 
+    /// Only a real failure is worth a coding agent's repair: the work ran and
+    /// something in it failed.
     pub const fn is_repairable_failure(&self) -> bool {
-        matches!(self, Self::Failure | Self::TimedOut)
+        matches!(self, Self::Failure)
+    }
+
+    /// The work was cancelled, ran out of time, never started or went stale:
+    /// a CI infrastructure problem that a rerun, not a code change, addresses.
+    pub const fn is_infrastructure_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::Cancelled | Self::TimedOut | Self::StartupFailure | Self::Stale
+        )
     }
 
     pub fn as_str(&self) -> &str {
@@ -135,6 +211,8 @@ impl CheckConclusion {
             Self::Skipped => "skipped",
             Self::Neutral => "neutral",
             Self::TimedOut => "timed_out",
+            Self::StartupFailure => "startup_failure",
+            Self::Stale => "stale",
             Self::Unknown(value) => value,
         }
     }
@@ -152,6 +230,8 @@ impl<'de> Deserialize<'de> for CheckConclusion {
             "skipped" => Self::Skipped,
             "neutral" => Self::Neutral,
             "timed_out" => Self::TimedOut,
+            "startup_failure" => Self::StartupFailure,
+            "stale" => Self::Stale,
             value => Self::Unknown(value.to_owned()),
         })
     }
@@ -316,7 +396,7 @@ impl GitHubClient {
         &self,
         repo: &RepoConfig,
         run: &WorkflowRun,
-    ) -> Result<String> {
+    ) -> Result<WorkflowFailure> {
         let jobs = self.workflow_jobs(repo, run.id)?;
         let mut diagnostics = format!(
             "Workflow {} (run {}, attempt {}) concluded as {}.",
@@ -327,46 +407,78 @@ impl GitHubClient {
                 .as_ref()
                 .map_or("unknown", CheckConclusion::as_str)
         );
+        let mut failed_jobs = Vec::new();
+        let mut truncated = false;
         for job in jobs.into_iter().filter(job_needs_diagnostics) {
-            diagnostics.push_str(&format!(
-                "\n\nJob {} concluded as {}.",
-                job.name,
-                job.conclusion
-                    .as_ref()
-                    .map_or("unknown", CheckConclusion::as_str)
-            ));
-            let failed_steps = job
-                .steps
-                .iter()
-                .filter(|step| {
-                    step.status.is_completed()
-                        && step.conclusion.as_ref().is_none_or(|conclusion| {
-                            !conclusion.is_success() && !conclusion.did_not_run()
-                        })
-                })
-                .map(|step| step.name.as_str())
-                .collect::<Vec<_>>();
-            if !failed_steps.is_empty() {
-                diagnostics.push_str(&format!(" Failed steps: {}.", failed_steps.join(", ")));
-            }
-            match self.job_log(repo, job.id) {
-                Ok(log) if !log.trim().is_empty() => {
-                    diagnostics.push_str("\nLog tail:\n");
-                    diagnostics.push_str(log_tail(&log, 12_000));
+            let log = self.job_log(repo, job.id);
+            // Only a log GitHub returned empty shows the job never ran; one it
+            // could not return says nothing either way.
+            let has_log = !matches!(&log, Ok(log) if log.trim().is_empty());
+            if !truncated {
+                diagnostics.push_str(&format!(
+                    "\n\nJob {} concluded as {}.",
+                    job.name,
+                    job.conclusion
+                        .as_ref()
+                        .map_or("unknown", CheckConclusion::as_str)
+                ));
+                let failed_steps = job
+                    .steps
+                    .iter()
+                    .filter(|step| {
+                        step.status.is_completed()
+                            && step.conclusion.as_ref().is_none_or(|conclusion| {
+                                !conclusion.is_success() && !conclusion.did_not_run()
+                            })
+                    })
+                    .map(|step| step.name.as_str())
+                    .collect::<Vec<_>>();
+                if !failed_steps.is_empty() {
+                    diagnostics.push_str(&format!(" Failed steps: {}.", failed_steps.join(", ")));
                 }
-                Ok(_) => {}
-                Err(error) => diagnostics.push_str(&format!(
-                    " Log retrieval was unavailable: {}.",
-                    truncate(&format!("{error:#}"), 500)
-                )),
+                match &log {
+                    Ok(log) if !log.trim().is_empty() => {
+                        diagnostics.push_str("\nLog tail:\n");
+                        diagnostics.push_str(log_tail(log, 12_000));
+                    }
+                    Ok(_) => diagnostics.push_str(" It produced no log."),
+                    Err(error) => diagnostics.push_str(&format!(
+                        " Log retrieval was unavailable: {}.",
+                        truncate(&format!("{error:#}"), 500)
+                    )),
+                }
+                if diagnostics.len() >= 20_000 {
+                    diagnostics.truncate(floor_char_boundary(&diagnostics, 20_000));
+                    diagnostics.push_str("\n...[diagnostics truncated]");
+                    truncated = true;
+                }
             }
-            if diagnostics.len() >= 20_000 {
-                diagnostics.truncate(floor_char_boundary(&diagnostics, 20_000));
-                diagnostics.push_str("\n...[diagnostics truncated]");
-                break;
-            }
+            failed_jobs.push(FailedJob {
+                conclusion: job.conclusion,
+                has_log,
+            });
         }
-        Ok(diagnostics)
+        Ok(WorkflowFailure {
+            diagnostics,
+            class: classify_ci_failure(run.conclusion.as_ref(), &failed_jobs),
+        })
+    }
+
+    /// Reruns the failed jobs of a workflow run as a new attempt of the same run.
+    pub fn rerun_failed_jobs(&self, repo: &RepoConfig, run_id: u64) -> Result<()> {
+        let url = format!(
+            "{}/repos/{}/{}/actions/runs/{run_id}/rerun-failed-jobs",
+            self.api_base_url, repo.owner, repo.name
+        );
+        let response = self.send_with_retry("rerun failed workflow jobs", || {
+            self.http
+                .post(&url)
+                .bearer_auth(self.token.as_str())
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+        })?;
+        read_response("rerun failed workflow jobs", response)?;
+        Ok(())
     }
 
     fn workflow_jobs(&self, repo: &RepoConfig, run_id: u64) -> Result<Vec<WorkflowJob>> {
@@ -726,9 +838,104 @@ mod tests {
     #[test]
     fn only_code_failures_enter_the_repair_loop() {
         assert!(CheckConclusion::Failure.is_repairable_failure());
-        assert!(CheckConclusion::TimedOut.is_repairable_failure());
+        assert!(!CheckConclusion::TimedOut.is_repairable_failure());
         assert!(!CheckConclusion::Cancelled.is_repairable_failure());
         assert!(!CheckConclusion::Skipped.is_repairable_failure());
+    }
+
+    #[test]
+    fn cancelled_timed_out_unstarted_and_stale_conclusions_are_infrastructure() {
+        for (raw, expected) in [
+            ("cancelled", true),
+            ("timed_out", true),
+            ("startup_failure", true),
+            ("stale", true),
+            ("failure", false),
+            ("success", false),
+            ("skipped", false),
+            ("action_required", false),
+        ] {
+            let conclusion: CheckConclusion =
+                serde_json::from_value(serde_json::json!(raw)).unwrap();
+            assert_eq!(conclusion.as_str(), raw);
+            assert_eq!(conclusion.is_infrastructure_failure(), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn classifies_failed_workflows_by_their_jobs() {
+        let job = |conclusion, has_log| FailedJob {
+            conclusion: Some(conclusion),
+            has_log,
+        };
+        // AGENT-34: the macOS job was cancelled after 15 minutes with no log.
+        assert_eq!(
+            classify_ci_failure(
+                Some(&CheckConclusion::Failure),
+                &[job(CheckConclusion::Cancelled, false)]
+            ),
+            CiFailureClass::Infrastructure
+        );
+        assert_eq!(
+            classify_ci_failure(
+                Some(&CheckConclusion::Failure),
+                &[job(CheckConclusion::TimedOut, true)]
+            ),
+            CiFailureClass::Infrastructure
+        );
+        assert_eq!(
+            classify_ci_failure(
+                Some(&CheckConclusion::Failure),
+                &[job(CheckConclusion::Failure, false)]
+            ),
+            CiFailureClass::Infrastructure,
+            "a failed job without a log never ran"
+        );
+        assert_eq!(
+            classify_ci_failure(
+                Some(&CheckConclusion::Failure),
+                &[job(CheckConclusion::Failure, true)]
+            ),
+            CiFailureClass::Code
+        );
+        assert_eq!(
+            classify_ci_failure(
+                Some(&CheckConclusion::Failure),
+                &[
+                    job(CheckConclusion::Cancelled, false),
+                    job(CheckConclusion::Failure, true)
+                ]
+            ),
+            CiFailureClass::Code,
+            "a real test failure still needs a repair"
+        );
+        assert_eq!(
+            classify_ci_failure(
+                Some(&CheckConclusion::Failure),
+                &[job(
+                    CheckConclusion::Unknown("action_required".into()),
+                    true
+                )]
+            ),
+            CiFailureClass::Other
+        );
+    }
+
+    #[test]
+    fn classifies_failed_workflows_without_jobs_by_their_conclusion() {
+        assert_eq!(
+            classify_ci_failure(Some(&CheckConclusion::Cancelled), &[]),
+            CiFailureClass::Infrastructure
+        );
+        assert_eq!(
+            classify_ci_failure(Some(&CheckConclusion::TimedOut), &[]),
+            CiFailureClass::Infrastructure
+        );
+        assert_eq!(
+            classify_ci_failure(Some(&CheckConclusion::Failure), &[]),
+            CiFailureClass::Code
+        );
+        assert_eq!(classify_ci_failure(None, &[]), CiFailureClass::Other);
     }
 
     #[test]

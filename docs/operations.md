@@ -292,7 +292,8 @@ Every failed run's `PATCH /agent-runs/{run_id}` sets `metadata.failure_kind`:
 for a GitHub outage, `merge_conflict` (with `metadata.conflicted_files`) for a
 conflict with the base branch the agent could not resolve, `human_intervention`
 for architecture escalations and other human hand-offs, `resource_limit` for the
-workspace size limit, and `other` otherwise.
+workspace size limit, `ci_needs_attention` when an open pull request's required
+check needs a person (see above), and `other` otherwise.
 
 A run that ends failed or cancelled never leaves its ticket in a stage status.
 The terminal ticket update re-reads the ticket; if it shows
@@ -460,6 +461,19 @@ gates, commits the repair, pushes the existing branch, and waits on the new SHA.
 If the final attempt still fails, the ticket is marked blocked and the sandbox
 is retained for human inspection. Workflow timeouts, cancellation, and lease
 loss do not masquerade as code-repair iterations.
+
+Only a real failure, a job that ran and failed with a log, starts a repair. A
+required workflow whose failed jobs were `cancelled`, `timed_out`,
+`startup_failure` or `stale`, or failed without a log, has its failed jobs
+rerun once (`POST /actions/runs/{id}/rerun-failed-jobs`) with no agent session,
+and the worker waits for the new attempt. When a check is still not green after
+that rerun, or it cannot be rerun, the run stops with a message naming the check:
+the pull request stays open and attached, and the ticket goes to
+`awaiting_review` with a "needs attention" comment instead of `blocked`. A CI
+repair session in which the agent changes nothing and says nothing needs fixing
+(`RUSTGRID_CI_REPAIR: NO_CHANGE_NEEDED`, or a completion with no new diff) ends
+as "no change needed". The worker then checks CI again and stops for a person
+the same way if it is still red.
 
 After a process restart, the worker first lists actively leased runs assigned to
 its worker ID across every project in the tenant and resumes up to its configured

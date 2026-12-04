@@ -3,6 +3,19 @@
 All notable changes to rustgrid-agent are documented here. The project follows
 Semantic Versioning.
 
+## Unreleased
+
+### Fixed
+
+- A cancelled CI job or a no-change CI repair no longer fails a finished run.
+  Required checks that were cancelled, timed out, never started, went stale or
+  failed without a log get their failed jobs rerun once, with no agent
+  session. A CI repair in which the agent changes nothing ends as "no change
+  needed". If CI is still red after either one, the run stops for a person and
+  names the check. The pull request stays open and the ticket goes to
+  `awaiting_review` (`failure_kind: ci_needs_attention`), not `blocked`.
+  (AGENT-42)
+
 ## 1.18.0 - 2026-12-04
 
 ### Added

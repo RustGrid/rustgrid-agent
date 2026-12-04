@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::Duration,
@@ -10,7 +11,10 @@ use serde_json::json;
 use crate::{
     api::Ticket,
     config::RepoConfig,
-    github::{CheckConclusion, CheckRun, CheckStatus, GitHubClient, WorkflowRun},
+    github::{
+        CheckConclusion, CheckRun, CheckStatus, CiFailureClass, GitHubClient, WorkflowFailure,
+        WorkflowRun, classify_ci_failure,
+    },
     github_retry,
     lifecycle::StepStatus,
     outcome::RunSummary,
@@ -48,6 +52,9 @@ pub(crate) fn wait_for_required_workflows(
         Some(json!({"required": requirements.required})),
     )?;
     let started = std::time::Instant::now();
+    // The workflow-run attempt each requirement was at when the worker reran its
+    // failed jobs. Each requirement is rerun at most once per commit.
+    let mut reruns = HashMap::<&str, u64>::new();
     loop {
         if !running.load(Ordering::SeqCst) {
             bail!("required workflow wait cancelled");
@@ -95,6 +102,14 @@ pub(crate) fn wait_for_required_workflows(
             let state = workflow
                 .map(|run| (&run.status, run.conclusion.as_ref()))
                 .or_else(|| check.map(|check| (&check.status, check.conclusion.as_ref())));
+            let rerun_attempt = reruns.get(name.as_str()).copied();
+            // GitHub shows the rerun's new attempt shortly after accepting it.
+            if rerun_attempt.is_some_and(|attempt| {
+                workflow.is_none_or(|workflow| workflow.run_attempt <= attempt)
+            }) {
+                all_passed = false;
+                continue;
+            }
             match requirement_outcome(state, discovery_closed) {
                 RequirementOutcome::Passed => {}
                 RequirementOutcome::NotRun => not_run.push(name.as_str()),
@@ -106,20 +121,82 @@ pub(crate) fn wait_for_required_workflows(
                         "Required GitHub workflow {name} concluded as {}.",
                         conclusion.map_or("unknown", |value| value.as_str())
                     );
-                    let diagnostics = if let Some(workflow) = workflow {
+                    let failure = if let Some(workflow) = workflow {
                         github
                             .workflow_failure_diagnostics(requirements.repo, workflow)
-                            .unwrap_or(fallback)
-                    } else if let Some(check) = check {
-                        format!("{fallback} Check run id: {}.", check.id)
+                            .unwrap_or_else(|_| WorkflowFailure {
+                                diagnostics: fallback,
+                                class: classify_ci_failure(conclusion, &[]),
+                            })
                     } else {
-                        fallback
+                        WorkflowFailure {
+                            diagnostics: match check {
+                                Some(check) => format!("{fallback} Check run id: {}.", check.id),
+                                None => fallback,
+                            },
+                            class: classify_ci_failure(conclusion, &[]),
+                        }
                     };
-                    return Err(RunFailure::RequiredWorkflowFailed {
-                        diagnostics,
-                        repairable: conclusion.is_some_and(|value| value.is_repairable_failure()),
+                    match failed_requirement_action(
+                        failure.class,
+                        rerun_attempt.is_some(),
+                        workflow.is_some(),
+                    ) {
+                        FailedRequirementAction::Repair => {
+                            return Err(RunFailure::RequiredWorkflowFailed {
+                                check: name.clone(),
+                                diagnostics: failure.diagnostics,
+                                repairable: true,
+                            }
+                            .into());
+                        }
+                        FailedRequirementAction::Fail => {
+                            return Err(RunFailure::RequiredWorkflowFailed {
+                                check: name.clone(),
+                                diagnostics: failure.diagnostics,
+                                repairable: false,
+                            }
+                            .into());
+                        }
+                        FailedRequirementAction::NeedsAttention => {
+                            return Err(RunFailure::RequiredCheckNeedsAttention {
+                                check: name.clone(),
+                                detail: needs_attention_detail(rerun_attempt.is_some(), conclusion),
+                            }
+                            .into());
+                        }
+                        FailedRequirementAction::Rerun => {
+                            let workflow = workflow.expect("only a workflow run is rerun");
+                            reporter.step(
+                                "required_workflows_rerun",
+                                StepStatus::Running,
+                                &format!(
+                                    "Required check {name} was {} with no code failure; rerunning its failed jobs once instead of starting the coding agent",
+                                    conclusion.map_or("unknown", |value| value.as_str())
+                                ),
+                                Some(json!({
+                                    "check": name,
+                                    "workflow_run_id": workflow.id,
+                                    "run_attempt": workflow.run_attempt,
+                                    "conclusion": conclusion.map(CheckConclusion::as_str)
+                                })),
+                            )?;
+                            if let Err(error) =
+                                github.rerun_failed_jobs(requirements.repo, workflow.id)
+                            {
+                                return Err(RunFailure::RequiredCheckNeedsAttention {
+                                    check: name.clone(),
+                                    detail: format!(
+                                        "It was {} with no code failure, and the worker could not rerun its failed jobs: {error:#}.",
+                                        conclusion.map_or("unknown", |value| value.as_str())
+                                    ),
+                                }
+                                .into());
+                            }
+                            reruns.insert(name.as_str(), workflow.run_attempt);
+                            all_passed = false;
+                        }
                     }
-                    .into());
                 }
             }
         }
@@ -135,6 +212,12 @@ pub(crate) fn wait_for_required_workflows(
                 message.push_str(&format!(
                     "; skipped {} that never ran on this commit",
                     absent.join(", ")
+                ));
+            }
+            if !reruns.is_empty() {
+                message.push_str(&format!(
+                    " after rerunning {}",
+                    reruns.keys().copied().collect::<Vec<_>>().join(", ")
                 ));
             }
             reporter.step(
@@ -189,6 +272,45 @@ fn requirement_outcome(
         Some(_) => RequirementOutcome::Pending,
         None if discovery_closed => RequirementOutcome::Absent,
         None => RequirementOutcome::Pending,
+    }
+}
+
+/// What the worker does about a required check that did not pass.
+#[derive(Debug, Eq, PartialEq)]
+enum FailedRequirementAction {
+    /// The coding agent repairs the code.
+    Repair,
+    /// Rerun the workflow run's failed jobs once and wait for the new attempt.
+    Rerun,
+    /// The pull request stays open; a person looks at the check.
+    NeedsAttention,
+    /// Fail the run.
+    Fail,
+}
+
+fn failed_requirement_action(
+    class: CiFailureClass,
+    already_rerun: bool,
+    is_workflow_run: bool,
+) -> FailedRequirementAction {
+    match class {
+        // A rerun is for infrastructure: whatever it shows, a person decides next.
+        _ if already_rerun => FailedRequirementAction::NeedsAttention,
+        CiFailureClass::Code => FailedRequirementAction::Repair,
+        CiFailureClass::Infrastructure if is_workflow_run => FailedRequirementAction::Rerun,
+        CiFailureClass::Infrastructure => FailedRequirementAction::NeedsAttention,
+        CiFailureClass::Other => FailedRequirementAction::Fail,
+    }
+}
+
+fn needs_attention_detail(already_rerun: bool, conclusion: Option<&CheckConclusion>) -> String {
+    let conclusion = conclusion.map_or("unknown", CheckConclusion::as_str);
+    if already_rerun {
+        format!("It still concluded as {conclusion} after the worker reran its failed jobs once.")
+    } else {
+        format!(
+            "It concluded as {conclusion} with no code failure, and it is not a GitHub Actions workflow run the worker can rerun."
+        )
     }
 }
 
@@ -299,6 +421,41 @@ pub(crate) fn print_summary(summary: &RunSummary, gate: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn infrastructure_failures_are_rerun_once_instead_of_repaired() {
+        use FailedRequirementAction::*;
+        assert_eq!(
+            failed_requirement_action(CiFailureClass::Infrastructure, false, true),
+            Rerun
+        );
+        assert_eq!(
+            failed_requirement_action(CiFailureClass::Infrastructure, true, true),
+            NeedsAttention
+        );
+        assert_eq!(
+            failed_requirement_action(CiFailureClass::Infrastructure, false, false),
+            NeedsAttention,
+            "a plain check run cannot be rerun through Actions"
+        );
+        assert_eq!(
+            failed_requirement_action(CiFailureClass::Code, false, true),
+            Repair
+        );
+        assert_eq!(
+            failed_requirement_action(CiFailureClass::Code, true, true),
+            NeedsAttention,
+            "a check still red after its rerun goes to a person"
+        );
+        assert_eq!(
+            failed_requirement_action(CiFailureClass::Other, false, true),
+            Fail
+        );
+        assert!(
+            needs_attention_detail(true, Some(&CheckConclusion::Cancelled))
+                .contains("still concluded as cancelled after the worker reran")
+        );
+    }
 
     #[test]
     fn pull_request_body_marks_the_stale_branch() {

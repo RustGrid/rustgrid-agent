@@ -1187,6 +1187,23 @@ impl std::fmt::Display for AgentControl {
 
 impl std::error::Error for AgentControl {}
 
+/// What an agent session is for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AgentSessionKind {
+    Coding,
+    /// Repairs a failed required CI check on an already published change.
+    CiRepair,
+}
+
+/// How a CI repair session ended.
+#[derive(Debug)]
+pub(crate) enum CiRepairOutcome {
+    /// The agent delivered with the usual evidence; the worker gates and commits it.
+    Delivered,
+    /// The agent found nothing to fix and changed nothing.
+    NoChangeNeeded { summary: String },
+}
+
 pub(crate) fn run_agent_prompt(
     context: &AgentContext<'_>,
     prompt: &str,
@@ -1194,6 +1211,56 @@ pub(crate) fn run_agent_prompt(
     step_id: &str,
     message: &str,
 ) -> Result<Option<UnvalidatedChange>> {
+    match run_agent_session(
+        context,
+        prompt,
+        image_paths,
+        step_id,
+        message,
+        AgentSessionKind::Coding,
+    )? {
+        AgentSession::Delivered(unvalidated) => Ok(unvalidated),
+        // Only CI repair sessions accept a completion without a diff.
+        AgentSession::NoChangeNeeded { .. } => Ok(None),
+    }
+}
+
+/// Runs a CI repair session. Unlike a coding session, it may end with no
+/// change when the agent finds the failure needs none.
+pub(crate) fn run_ci_repair_prompt(
+    context: &AgentContext<'_>,
+    prompt: &str,
+    step_id: &str,
+    message: &str,
+) -> Result<CiRepairOutcome> {
+    Ok(
+        match run_agent_session(
+            context,
+            prompt,
+            &[],
+            step_id,
+            message,
+            AgentSessionKind::CiRepair,
+        )? {
+            AgentSession::Delivered(_) => CiRepairOutcome::Delivered,
+            AgentSession::NoChangeNeeded { summary } => CiRepairOutcome::NoChangeNeeded { summary },
+        },
+    )
+}
+
+enum AgentSession {
+    Delivered(Option<UnvalidatedChange>),
+    NoChangeNeeded { summary: String },
+}
+
+fn run_agent_session(
+    context: &AgentContext<'_>,
+    prompt: &str,
+    image_paths: &[PathBuf],
+    step_id: &str,
+    message: &str,
+    kind: AgentSessionKind,
+) -> Result<AgentSession> {
     let policy = context.manifest.policy()?;
     let provider = policy.agent.provider;
     let agent_name = provider.display_name();
@@ -1247,6 +1314,8 @@ pub(crate) fn run_agent_prompt(
     // a committable diff; a silent handoff re-checks it against the tree.
     let last_completion_message = RefCell::new(None::<String>);
     let completion_rejection_reported = Cell::new(false);
+    // A CI repair's completion that changed nothing and found nothing to fix.
+    let no_change_declared = RefCell::new(None::<String>);
     let deferred_validation_reason = RefCell::new(None::<String>);
     let started = Instant::now();
     let mut session_prompt = prompt.to_owned();
@@ -1480,6 +1549,25 @@ pub(crate) fn run_agent_prompt(
                     }
                     if is_completion_feedback(&message) {
                         let changed_paths = context.repo.new_agent_paths(context.baseline)?;
+                        if kind == AgentSessionKind::CiRepair
+                            && declares_no_change_needed(&message, &changed_paths)
+                        {
+                            if no_change_declared.replace(Some(message.clone())).is_none() {
+                                completion_ready.set(true);
+                                context.reporter.step(
+                                    &format!("{step_id}_no_change_needed"),
+                                    StepStatus::Completed,
+                                    &format!("{agent_name} found nothing to fix and changed nothing"),
+                                    Some(json!({"outcome": "no_change_needed"})),
+                                )?;
+                            }
+                            continue;
+                        }
+                        // A later completion with a diff replaces an earlier
+                        // no-change one and needs the usual evidence.
+                        if no_change_declared.take().is_some() {
+                            completion_ready.set(false);
+                        }
                         let tree_hash = source_tree_hash(&context.repo.root)?;
                         let readiness = completion_readiness(
                             &message,
@@ -1599,6 +1687,9 @@ pub(crate) fn run_agent_prompt(
             }
             if exit_succeeded {
                 return Ok(true);
+            }
+            if no_change_declared.borrow().is_some() {
+                return Ok(context.repo.new_agent_paths(context.baseline)?.is_empty());
             }
             let Some(message) = last_completion_message.borrow().clone() else {
                 return Ok(false);
@@ -1835,6 +1926,24 @@ pub(crate) fn run_agent_prompt(
             None => bail!("{agent_name} exited without complete delivery and validation evidence"),
         }
     }
+    if let Some(message) = no_change_declared.into_inner()
+        && context.repo.new_agent_paths(context.baseline)?.is_empty()
+    {
+        context.reporter.step(
+            step_id,
+            StepStatus::Completed,
+            &format!("{agent_name} CI repair finished: no change needed"),
+            Some(json!({
+                "outcome": "no_change_needed",
+                "usage": accumulated_usage,
+                "agent_sessions": agent_sessions,
+                "duration_ms": started.elapsed().as_millis()
+            })),
+        )?;
+        return Ok(AgentSession::NoChangeNeeded {
+            summary: no_change_summary(&message),
+        });
+    }
     if let Some(architecture) = context.manifest.architecture.as_ref() {
         let paths = context.repo.new_agent_paths(context.baseline)?;
         let verdict = architecture.check_paths(paths.iter().map(String::as_str));
@@ -1863,7 +1972,7 @@ pub(crate) fn run_agent_prompt(
         })),
     )?;
     let Some(reason) = deferred_validation_reason.into_inner() else {
-        return Ok(None);
+        return Ok(AgentSession::Delivered(None));
     };
     let changed_paths = context.repo.new_agent_paths(context.baseline)?;
     let gates = policy
@@ -1873,7 +1982,7 @@ pub(crate) fn run_agent_prompt(
         .collect::<Vec<_>>();
     let uncovered_paths = uncovered_by_gates(&changed_paths, &gates);
     if uncovered_paths.is_empty() {
-        return Ok(None);
+        return Ok(AgentSession::Delivered(None));
     }
     let unvalidated = UnvalidatedChange {
         reason,
@@ -1890,7 +1999,7 @@ pub(crate) fn run_agent_prompt(
             "quality_gates": policy.quality_gates.iter().map(|gate| &gate.command).collect::<Vec<_>>()
         })),
     )?;
-    Ok(Some(unvalidated))
+    Ok(AgentSession::Delivered(Some(unvalidated)))
 }
 
 /// Obtains a run-scoped RustGrid model gateway token for one agent session and
@@ -2215,6 +2324,37 @@ fn completion_notice(
     } else {
         CompletionNotice::NotReady
     }
+}
+
+/// Whether a CI repair's completion says the failure needed no change: the
+/// tree has no new diff and the agent declared the work complete, or said
+/// explicitly that nothing needed fixing.
+fn declares_no_change_needed(message: &str, changed_paths: &[String]) -> bool {
+    changed_paths.is_empty()
+        && message.to_ascii_uppercase().lines().any(|line| {
+            matches!(
+                line.trim(),
+                "RUSTGRID_CI_REPAIR: NO_CHANGE_NEEDED" | "RUSTGRID_IMPLEMENTATION_COMPLETE: YES"
+            )
+        })
+}
+
+/// The agent's own words from a no-change completion, without the protocol lines.
+fn no_change_summary(message: &str) -> String {
+    let summary = message
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.to_ascii_uppercase().starts_with("RUSTGRID_"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if summary.is_empty() {
+        return "The coding agent found nothing to fix.".to_owned();
+    }
+    let mut end = summary.len().min(1_000);
+    while !summary.is_char_boundary(end) {
+        end -= 1;
+    }
+    summary[..end].to_owned()
 }
 
 fn completion_readiness(
@@ -3865,6 +4005,39 @@ mod tests {
         );
         assert_eq!(successful_focused_validation_command(failed, &gates), None);
         assert_eq!(successful_focused_validation_command(full, &gates), None);
+    }
+
+    #[test]
+    fn a_ci_repair_that_changes_nothing_ends_as_no_change_needed() {
+        // AGENT-34: the fix was already committed and the agent changed nothing.
+        let completed = "The AGENT-34 fix was already in commit d4e29fe; made no further changes.\nRUSTGRID_IMPLEMENTATION_COMPLETE: YES\nRUSTGRID_FOCUSED_VALIDATION: PASSED\nRUSTGRID_AGENT_STATUS: COMPLETED";
+        assert!(declares_no_change_needed(completed, &[]));
+        let explicit = "rustgrid_ci_repair: no_change_needed\nThe job was cancelled; no test failed.\nRUSTGRID_AGENT_STATUS: COMPLETED";
+        assert!(declares_no_change_needed(explicit, &[]));
+        // A repair that changed files goes through the usual evidence check.
+        assert!(!declares_no_change_needed(
+            completed,
+            &["src/lib.rs".into()]
+        ));
+        // Without either declaration the completion is incomplete, not "no change".
+        assert!(!declares_no_change_needed(
+            "RUSTGRID_AGENT_STATUS: COMPLETED",
+            &[]
+        ));
+        // The coding session's readiness still rejects the same message.
+        assert!(
+            completion_readiness(completed, &[], "tree", "code", &[])
+                .missing
+                .contains(&"committable_diff")
+        );
+        assert_eq!(
+            no_change_summary(completed),
+            "The AGENT-34 fix was already in commit d4e29fe; made no further changes."
+        );
+        assert_eq!(
+            no_change_summary("RUSTGRID_CI_REPAIR: NO_CHANGE_NEEDED"),
+            "The coding agent found nothing to fix."
+        );
     }
 
     #[test]
