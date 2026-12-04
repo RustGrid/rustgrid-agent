@@ -730,7 +730,7 @@ impl ExecutionFailure {
 fn gate_out_of_memory_details(failure: &RunFailure) -> Option<serde_json::Value> {
     let RunFailure::GateOutOfMemory {
         gate_id,
-        build_jobs,
+        retry,
         sandbox,
     } = failure
     else {
@@ -743,8 +743,9 @@ fn gate_out_of_memory_details(failure: &RunFailure) -> Option<serde_json::Value>
         "setting": "executor.memory",
         "sandbox_memory_bytes": sandbox.map(|sandbox| sandbox.memory_bytes),
         "sandbox_cpus": sandbox.map(|sandbox| sandbox.cpus),
-        "retried": build_jobs.is_some(),
-        "build_jobs": build_jobs,
+        "retried": retry.build_jobs().is_some(),
+        "retry_outcome": retry.as_str(),
+        "build_jobs": retry.build_jobs(),
     }))
 }
 
@@ -1290,7 +1291,7 @@ mod tests {
         let failure = ExecutionFailure::from_anyhow(
             RunFailure::GateOutOfMemory {
                 gate_id: "repository_gate".into(),
-                build_jobs: Some(2),
+                retry: crate::gate_memory::OutOfMemoryRetry::KilledAgain { build_jobs: 2 },
                 sandbox: Some(crate::gate_memory::SandboxResources {
                     cpus: 4,
                     memory_bytes: 8 * 1024 * 1024 * 1024,

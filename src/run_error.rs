@@ -46,14 +46,14 @@ pub enum RunFailure {
         diagnostics: String,
     },
     /// A required quality gate was killed for lack of memory, and again on
-    /// the retry with fewer build jobs, or with no time left for that retry.
+    /// the retry with fewer build jobs, or that retry ran out of time or had
+    /// no time to start.
     /// The sandbox, not the code, is at fault, so no coding agent attempt is
     /// spent on it.
     GateOutOfMemory {
         gate_id: String,
-        /// `CARGO_BUILD_JOBS` on the retry that also ran out of memory;
-        /// `None` when no time was left to retry.
-        build_jobs: Option<u64>,
+        /// What came of the retry with fewer build jobs.
+        retry: crate::gate_memory::OutOfMemoryRetry,
         /// The sandbox's CPUs and memory, when the executor sets them.
         sandbox: Option<crate::gate_memory::SandboxResources>,
     },
@@ -111,19 +111,14 @@ impl std::fmt::Display for RunFailure {
             ),
             Self::GateOutOfMemory {
                 gate_id,
-                build_jobs,
+                retry,
                 sandbox,
             } => {
-                match build_jobs {
-                    Some(build_jobs) => write!(
-                        formatter,
-                        "quality gate `{gate_id}` was killed for lack of memory, again on a retry with CARGO_BUILD_JOBS={build_jobs}. "
-                    )?,
-                    None => write!(
-                        formatter,
-                        "quality gate `{gate_id}` was killed for lack of memory; no time left to retry with fewer build jobs. "
-                    )?,
-                }
+                write!(
+                    formatter,
+                    "quality gate `{gate_id}` was killed for lack of memory{}. ",
+                    retry.describe()
+                )?;
                 write!(
                     formatter,
                     "This is an infrastructure failure (sandbox out of memory), not a code failure. "
@@ -266,7 +261,7 @@ mod tests {
             classify(
                 &RunFailure::GateOutOfMemory {
                     gate_id: "repository_gate".into(),
-                    build_jobs: Some(2),
+                    retry: crate::gate_memory::OutOfMemoryRetry::KilledAgain { build_jobs: 2 },
                     sandbox: None,
                 }
                 .into()

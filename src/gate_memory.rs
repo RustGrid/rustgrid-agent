@@ -19,6 +19,50 @@ pub struct SandboxResources {
     pub memory_bytes: u64,
 }
 
+/// What came of the retry with fewer build jobs after a gate was killed for
+/// lack of memory, when the run stops for it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutOfMemoryRetry {
+    /// No time was left to start it.
+    NotRun,
+    /// It ran with `build_jobs` and was killed for lack of memory too.
+    KilledAgain { build_jobs: u64 },
+    /// It ran with `build_jobs` and ran out of the gate's time.
+    TimedOut { build_jobs: u64 },
+}
+
+impl OutOfMemoryRetry {
+    /// `CARGO_BUILD_JOBS` on the retry, when one ran.
+    pub fn build_jobs(self) -> Option<u64> {
+        match self {
+            Self::NotRun => None,
+            Self::KilledAgain { build_jobs } | Self::TimedOut { build_jobs } => Some(build_jobs),
+        }
+    }
+
+    /// `not_run`, `killed_again` or `timed_out`, for step details.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotRun => "not_run",
+            Self::KilledAgain { .. } => "killed_again",
+            Self::TimedOut { .. } => "timed_out",
+        }
+    }
+
+    /// What happened, after "quality gate `X` was killed for lack of memory".
+    pub fn describe(self) -> String {
+        match self {
+            Self::NotRun => "; no time left to retry with fewer build jobs".to_owned(),
+            Self::KilledAgain { build_jobs } => {
+                format!(", again on a retry with {BUILD_JOBS_VARIABLE}={build_jobs}")
+            }
+            Self::TimedOut { build_jobs } => format!(
+                "; the retry with {BUILD_JOBS_VARIABLE}={build_jobs} ran out of the gate's time"
+            ),
+        }
+    }
+}
+
 const SIGKILL: i32 = 9;
 
 /// Whether a failed gate was killed for lack of memory rather than failing on
@@ -35,12 +79,13 @@ pub(crate) fn killed_for_memory(signal: Option<i32>, code: Option<i32>, output: 
         return true;
     }
     let mut after_caused_by = false;
-    output.lines().any(|line| {
-        let line = line.trim();
+    output.lines().any(|raw_line| {
+        let line = raw_line.trim();
         let killed = linker_killed(line)
             || cargo_child_killed(line, after_caused_by)
+            || nextest_test_killed(line)
             || kernel_killed(line)
-            || shell_killed(line);
+            || shell_killed(raw_line.trim_end());
         if !line.is_empty() {
             after_caused_by = line == "Caused by:";
         }
@@ -106,12 +151,30 @@ fn kernel_killed(line: &str) -> bool {
     })
 }
 
+/// cargo-nextest, which runs each test in its own process, when that process
+/// died from SIGKILL: the status line `     SIGKILL [   0.007s] (2/2) crate::it
+/// test_name` (also repeated in the summary) and, under its captured output,
+/// `(test aborted with signal 9: SIGKILL)`. nextest's own timeouts show as
+/// `TIMEOUT [...]` and are not a kill for memory.
+fn nextest_test_killed(line: &str) -> bool {
+    if line == "(test aborted with signal 9: SIGKILL)" {
+        return true;
+    }
+    line.strip_prefix("SIGKILL [")
+        .and_then(|rest| rest.split_once("s]"))
+        .is_some_and(|(duration, _)| duration.trim().parse::<f64>().is_ok())
+}
+
 /// A shell reporting a killed child: `Killed` alone, or
 /// `bash: line 1: 4242 Killed  cargo test` (a script's
 /// `./gate.sh: line 3: 4242 Killed …`, or `4242 Killed …` from an interactive
 /// shell). The word elsewhere (a test named `process_killed`, "the job was
-/// Killed by the user") is not it.
+/// Killed by the user") is not it. The shell writes at the start of the line:
+/// an indented `Killed`, as in a test's captured output, is not it either.
 fn shell_killed(line: &str) -> bool {
+    if line.starts_with(char::is_whitespace) {
+        return false;
+    }
     let words: Vec<&str> = line.split_whitespace().collect();
     if words == ["Killed"] {
         return true;
@@ -242,6 +305,70 @@ mod tests {
         ));
         assert!(killed_for_memory(None, Some(1), "4242 Killed cargo test"));
         assert!(killed_for_memory(None, Some(1), "Compiling foo\nKilled\n"));
+    }
+
+    /// Captured from cargo-nextest 0.9.120 (`--color never`) on a crate whose
+    /// test SIGKILLs its own process; nextest exits with 100.
+    const NEXTEST_SIGKILL: &str =
+        "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.21s
+────────────
+ Nextest run ID a4e27011-593f-43ea-afa1-7317f090a0eb with nextest profile: default
+    Starting 2 tests across 2 binaries
+        PASS [   0.006s] (1/2) victim::it passes
+     SIGKILL [   0.007s] (2/2) victim::it dies_by_sigkill
+  stdout ───
+
+    running 1 test
+
+    (test aborted with signal 9: SIGKILL)
+
+  Cancelling due to test failure:\x20
+────────────
+     Summary [   0.008s] 2 tests run: 1 passed, 1 failed, 0 skipped
+     SIGKILL [   0.007s] (2/2) victim::it dies_by_sigkill
+error: test run failed
+";
+
+    #[test]
+    fn a_nextest_test_killed_by_sigkill_is_out_of_memory() {
+        assert!(killed_for_memory(None, Some(100), NEXTEST_SIGKILL));
+        // Either line alone is enough.
+        let status_only: String = NEXTEST_SIGKILL
+            .lines()
+            .filter(|line| !line.contains("test aborted"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert!(killed_for_memory(None, Some(100), &status_only));
+        assert!(killed_for_memory(
+            None,
+            Some(100),
+            "    (test aborted with signal 9: SIGKILL)\n"
+        ));
+        assert!(killed_for_memory(
+            None,
+            Some(100),
+            "     SIGKILL [1234.567s] (9/9) backend::it a_slow_test\n"
+        ));
+    }
+
+    #[test]
+    fn nextest_failures_and_timeouts_are_not_out_of_memory() {
+        let output = "    Starting 3 tests across 1 binary
+        PASS [   0.006s] (1/3) gate::it a_gate_killed_by_sigkill_is_out_of_memory
+     TIMEOUT [  60.003s] (2/3) gate::it hangs_forever
+        FAIL [   0.010s] (3/3) gate::it asserts
+  stdout ───
+
+    running 1 test
+    child exited with signal: 9 (SIGKILL)
+    Killed
+    test asserts ... FAILED
+
+────────────
+     Summary [  60.012s] 3 tests run: 1 passed, 2 failed, 0 skipped
+error: test run failed
+";
+        assert!(!killed_for_memory(None, Some(100), output));
     }
 
     #[test]

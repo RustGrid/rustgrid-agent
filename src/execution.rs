@@ -2939,7 +2939,7 @@ fn run_quality_gates(
                 if gate.status.success()
                     || gate_attempt >= 3
                     || !is_transient_gate_failure(&output)
-                    || gate_attempt_timeout(budget_end, deadline, Instant::now() + delay).is_none()
+                    || !retry_fits(budget_end, deadline, Instant::now() + delay, MIN_GATE_STEP)
                 {
                     return Ok(GateRun::from_output(gate, gate_started.elapsed()));
                 }
@@ -3085,11 +3085,11 @@ fn run_quality_gates(
             },
             if passed {
                 "Quality gate passed"
-            } else if let Some(RunFailure::GateOutOfMemory { build_jobs, .. }) = &out_of_memory {
-                if build_jobs.is_some() {
-                    "Quality gate was killed for lack of memory again on the retry with fewer build jobs; the sandbox needs more memory"
-                } else {
-                    "Quality gate was killed for lack of memory; no time left to retry with fewer build jobs"
+            } else if let Some(RunFailure::GateOutOfMemory { retry, .. }) = &out_of_memory {
+                match retry {
+                    gate_memory::OutOfMemoryRetry::KilledAgain { .. } => "Quality gate was killed for lack of memory again on the retry with fewer build jobs; the sandbox needs more memory",
+                    gate_memory::OutOfMemoryRetry::TimedOut { .. } => "Quality gate was killed for lack of memory, and the retry with fewer build jobs ran out of the gate's time",
+                    gate_memory::OutOfMemoryRetry::NotRun => "Quality gate was killed for lack of memory; no time left to retry with fewer build jobs",
                 }
             } else if unavailable.is_some() {
                 "Repository gate could not run in this sandbox"
@@ -3198,6 +3198,13 @@ fn gate_attempt_timeout(budget_end: Instant, deadline: Instant, now: Instant) ->
     step_timeout(left, deadline, now)
 }
 
+/// Whether a retry starting at `now` gets at least `floor` of the gate's
+/// remaining budget (and the run's time), so it is not started only to time
+/// out.
+fn retry_fits(budget_end: Instant, deadline: Instant, now: Instant, floor: Duration) -> bool {
+    gate_attempt_timeout(budget_end, deadline, now).is_some_and(|timeout| timeout >= floor)
+}
+
 /// A gate's last run, and why the run must stop for an operator, if it must.
 struct MemoryCheckedGate {
     gate: GateRun,
@@ -3248,10 +3255,17 @@ fn run_gate_with_memory_retry(
         })
     };
     let output = combine_output(&gate.stdout, &gate.stderr);
-    // A retry with less than a useful attempt's time left would only time out.
-    let retry_fits = gate_attempt_timeout(budget.end, budget.deadline, Instant::now())
-        .is_some_and(|timeout| timeout >= MIN_GATE_STEP);
-    if !retry_fits {
+    let out_of_memory = |retry| {
+        Some(RunFailure::GateOutOfMemory {
+            gate_id: gate_id.to_owned(),
+            retry,
+            sandbox,
+        })
+    };
+    // With fewer jobs the retry is no faster than the run that was killed:
+    // starting it with less time left than that run took would only time out.
+    let floor = MIN_GATE_STEP.max(gate.duration);
+    if !retry_fits(budget.end, budget.deadline, Instant::now(), floor) {
         let message = "Quality gate was killed for lack of memory (infrastructure, not a code failure); no time left to retry with fewer build jobs";
         eprintln!("[warning] {message}");
         progress.log(&format!("{message}\n{output}"))?;
@@ -3263,11 +3277,7 @@ fn run_gate_with_memory_retry(
         )?;
         return Ok(MemoryCheckedGate {
             gate,
-            out_of_memory: Some(RunFailure::GateOutOfMemory {
-                gate_id: gate_id.to_owned(),
-                build_jobs: None,
-                sandbox,
-            }),
+            out_of_memory: out_of_memory(gate_memory::OutOfMemoryRetry::NotRun),
         });
     }
     let setting = format!("{}={jobs}", gate_memory::BUILD_JOBS_VARIABLE);
@@ -3288,7 +3298,30 @@ fn run_gate_with_memory_retry(
         gate_memory::BUILD_JOBS_VARIABLE.to_owned(),
         jobs.to_string(),
     ));
-    let retry = run_gate(&retry_environment)?;
+    let retry = match run_gate(&retry_environment) {
+        Ok(retry) => retry,
+        // Still the sandbox's memory, not the code: keep that classification
+        // rather than ending the run as a generic timeout.
+        Err(error) if command::is_timeout(&error) => {
+            let message =
+                format!("Quality gate retry with {setting} ran out of the gate's time: {error:#}");
+            eprintln!("[warning] {message}");
+            progress.log(&message)?;
+            progress.step(
+                &retry_step,
+                StepStatus::Failed,
+                &message,
+                Some(details(true)),
+            )?;
+            return Ok(MemoryCheckedGate {
+                gate,
+                out_of_memory: out_of_memory(gate_memory::OutOfMemoryRetry::TimedOut {
+                    build_jobs: jobs,
+                }),
+            });
+        }
+        Err(error) => return Err(error),
+    };
     let killed_again = retry.killed_for_memory();
     let (status, message) = if retry.success {
         (
@@ -3308,11 +3341,11 @@ fn run_gate_with_memory_retry(
     };
     progress.step(&retry_step, status, &message, Some(details(true)))?;
     Ok(MemoryCheckedGate {
-        out_of_memory: killed_again.then(|| RunFailure::GateOutOfMemory {
-            gate_id: gate_id.to_owned(),
-            build_jobs: Some(jobs),
-            sandbox,
-        }),
+        out_of_memory: if killed_again {
+            out_of_memory(gate_memory::OutOfMemoryRetry::KilledAgain { build_jobs: jobs })
+        } else {
+            None
+        },
         gate: retry,
     })
 }
@@ -3947,6 +3980,15 @@ mod tests {
         budget: GateBudget,
         results: Vec<GateRun>,
     ) -> (MemoryCheckedGate, Vec<Vec<(String, String)>>) {
+        memory_checked_with(progress, budget, results.into_iter().map(Ok).collect())
+    }
+
+    /// [`memory_checked`], where a gate run may also fail, as on a timeout.
+    fn memory_checked_with(
+        progress: &RecordedProgress,
+        budget: GateBudget,
+        results: Vec<Result<GateRun>>,
+    ) -> (MemoryCheckedGate, Vec<Vec<(String, String)>>) {
         // The sandbox's jobs, then the workflow's, which wins on the first run.
         let environment = [
             ("CARGO_BUILD_JOBS".to_owned(), "3".to_owned()),
@@ -3966,7 +4008,7 @@ mod tests {
             budget,
             |environment| {
                 environments.push(environment.to_vec());
-                Ok(results.next().expect("no more gate runs expected"))
+                results.next().expect("no more gate runs expected")
             },
         )
         .unwrap();
@@ -4047,7 +4089,7 @@ mod tests {
         assert!(matches!(
             &checked.out_of_memory,
             Some(RunFailure::GateOutOfMemory {
-                build_jobs: Some(2),
+                retry: gate_memory::OutOfMemoryRetry::KilledAgain { build_jobs: 2 },
                 ..
             })
         ));
@@ -4102,7 +4144,7 @@ mod tests {
             assert!(matches!(
                 &checked.out_of_memory,
                 Some(RunFailure::GateOutOfMemory {
-                    build_jobs: None,
+                    retry: gate_memory::OutOfMemoryRetry::NotRun,
                     ..
                 })
             ));
@@ -4126,6 +4168,81 @@ mod tests {
             assert!(!message.contains("CARGO_BUILD_JOBS="), "{message}");
             assert!(outcome.failures.is_empty());
         }
+    }
+
+    #[test]
+    fn a_retry_that_runs_out_of_time_still_stops_for_memory() {
+        let progress = RecordedProgress::default();
+        let (checked, environments) = memory_checked_with(
+            &progress,
+            budget(Duration::from_secs(600)),
+            vec![
+                Ok(finished_gate(137, "")),
+                Err(command::CommandFailure::TimedOut { seconds: 599 }.into()),
+            ],
+        );
+        assert_eq!(environments.len(), 2);
+        assert!(matches!(
+            &checked.out_of_memory,
+            Some(RunFailure::GateOutOfMemory {
+                retry: gate_memory::OutOfMemoryRetry::TimedOut { build_jobs: 2 },
+                ..
+            })
+        ));
+        let steps = progress.steps.borrow();
+        assert_eq!(
+            steps.iter().map(|step| step.1).collect::<Vec<_>>(),
+            ["running", "failed"]
+        );
+        assert!(
+            steps[1].2.contains("ran out of the gate's time"),
+            "{}",
+            steps[1].2
+        );
+        drop(steps);
+        let (result, outcome) = record(checked);
+        let message = result.unwrap_err().to_string();
+        assert!(
+            message.contains("the retry with CARGO_BUILD_JOBS=2 ran out of the gate's time"),
+            "{message}"
+        );
+        assert!(outcome.failures.is_empty());
+    }
+
+    #[test]
+    fn no_retry_starts_with_less_time_left_than_the_killed_run_took() {
+        let progress = RecordedProgress::default();
+        let mut killed = finished_gate(137, "");
+        killed.duration = Duration::from_secs(900);
+        let (checked, environments) =
+            memory_checked(&progress, budget(Duration::from_secs(600)), vec![killed]);
+        assert_eq!(environments.len(), 1);
+        assert!(matches!(
+            &checked.out_of_memory,
+            Some(RunFailure::GateOutOfMemory {
+                retry: gate_memory::OutOfMemoryRetry::NotRun,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn no_transient_retry_starts_when_the_gate_budget_is_nearly_spent() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(3600);
+        assert!(retry_fits(
+            now + Duration::from_secs(600),
+            deadline,
+            now,
+            MIN_GATE_STEP
+        ));
+        assert!(!retry_fits(
+            now + Duration::from_secs(10),
+            deadline,
+            now,
+            MIN_GATE_STEP
+        ));
+        assert!(!retry_fits(now, deadline, now, MIN_GATE_STEP));
     }
 
     #[test]
