@@ -1916,6 +1916,13 @@ fn serve_impl(context: &AppContext, interval: Duration, exit_after_run: bool) ->
         .config
         .executor
         .validate_production(context.config.max_concurrency)?;
+    for warning in context
+        .config
+        .executor
+        .memory_warnings(context.config.max_concurrency)
+    {
+        eprintln!("[warning] {warning}");
+    }
     Executor::from_config(&context.config.executor).preflight(&context.workspace_root)?;
     watch_impl(context, interval, false, exit_after_run)
 }
