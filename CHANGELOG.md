@@ -3,7 +3,7 @@
 All notable changes to rustgrid-agent are documented here. The project follows
 Semantic Versioning.
 
-## Unreleased
+## 1.18.0 - 2026-12-04
 
 ### Added
 
@@ -37,16 +37,31 @@ Semantic Versioning.
   failed check. `rustgrid-agent verify --repository owner/name --sha <sha> --
   <command>...` runs the same flow locally and prints the result. (AGENT-29)
 
+- A conflict when rebasing onto the latest base branch no longer fails the run.
+  The worker keeps the rebase in progress, gives the agent the conflicted files
+  and the base commits that touched them, and asks it to keep both sides'
+  intent, renumbering a colliding migration after the base's highest. It then
+  continues the rebase, re-runs the quality gates and publishes. Each attempt is
+  a run step, with at most two per run. An unresolved conflict aborts the
+  rebase, keeps the workspace and commits, and fails the run with
+  `metadata.failure_kind = "merge_conflict"`, `metadata.conflicted_files` and a
+  short message without git's output or `hint:` lines. (AGENT-30)
+- When the repository declares a full local gate, a `verify` package script or
+  `cargo xtask ci-gate`, the worker runs it as the last required quality gate
+  before publishing, and the pull request lists parts it skipped for lack of a
+  service such as Postgres. (AGENT-30)
+
 ### Changed
 
 - When the agent process exits unsuccessfully, the run's failure step and the
   worker log record its exit code or signal and the last 50 lines of its
-  stderr, secrets redacted. The failure is classified by its cause (out of
-  credits, rate limited, killed by the sandbox, timeout) instead of as an
-  unclassified worker failure. An agent that had already reported complete
-  delivery and validation evidence before exiting non-zero no longer fails the
-  run: a warning step records "exited with code N after completing" and
-  the quality gates decide whether the change is published. (AGENT-34)
+  stderr (at most 16 KiB), secrets redacted. The failure is classified by its
+  cause (out of credits, rate limited, killed by the sandbox, timeout) instead
+  of as an unclassified worker failure. An agent that had already reported
+  complete delivery and validation evidence, still current for the tree,
+  before exiting non-zero no longer fails the run: a warning step records
+  "exited with code N after completing" and the quality gates decide whether
+  the change is published. (AGENT-34)
 - Publication survives GitHub hiccups. Git push and fetch against `origin` and
   pull-request lookup and creation classify GitHub errors as transient (5xx,
   429, rate-limited 403, connection resets, timeouts, DNS failures, and Git
@@ -72,26 +87,11 @@ Semantic Versioning.
   The exact byte counts stay in the `run_failed` step details. (AGENT-27)
 - At startup the worker logs the total size of retained run workspaces when it
   exceeds `max_workspace_bytes`, with steps to remove them. (AGENT-27)
-- `README.md` and `docs/operations.md` explain workspace sizing: why the
-  default is 5 GiB, that Rust and other compiled-language repositories usually
-  need 20–40 GiB, that the limit applies per run, and how to clean up retained
-  workspaces safely. The default is unchanged. (AGENT-27)
-
-### Added
-
-- A conflict when rebasing onto the latest base branch no longer fails the run.
-  The worker keeps the rebase in progress, gives the agent the conflicted files
-  and the base commits that touched them, and asks it to keep both sides'
-  intent, renumbering a colliding migration after the base's highest. It then
-  continues the rebase, re-runs the quality gates and publishes. Each attempt is
-  a run step, with at most two per run. An unresolved conflict aborts the
-  rebase, keeps the workspace and commits, and fails the run with
-  `metadata.failure_kind = "merge_conflict"`, `metadata.conflicted_files` and a
-  short message without git's output or `hint:` lines. (AGENT-30)
-- When the repository declares a full local gate, a `verify` package script or
-  `cargo xtask ci-gate`, the worker runs it as the last required quality gate
-  before publishing, and the pull request lists parts it skipped for lack of a
-  service such as Postgres. (AGENT-30)
+- `README.md` and `docs/operations.md` explain workspace sizing: that Rust
+  and other compiled-language repositories usually need 20–40 GiB, that
+  interpreted-language repositories usually fit in 5 GiB, that the limit
+  applies per run, and how to clean up retained workspaces safely.
+  (AGENT-27)
 
 ### Fixed
 
@@ -131,6 +131,17 @@ Semantic Versioning.
 - When the agent process exits with an error, the run's error now names its
   exit status instead of the generic "an unclassified local worker operation
   failed", and a clean exit without completion evidence says so. (AGENT-40)
+
+### Security
+
+- Secret redaction also covers RustGrid model gateway tokens (`rgmg_…`), and
+  prefixed tokens whose body contains `_` are redacted whole instead of being
+  cut short at the underscore. A worker's stderr tail is redacted as a whole,
+  so a private key spanning several lines is removed entirely. (AGENT-34)
+- The backend gate never takes from its workflow the variables that choose
+  which programs run (`PATH`, loader, compiler, linker, runner and wrapper
+  settings, toolchains, registries, Git and GitHub), nor non-literal values.
+  (AGENT-41)
 
 ## 1.17.0 - 2026-12-02
 
