@@ -210,21 +210,33 @@ fn typed_rejection(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
-/// Calls RustGrid until it answers, or once for `watch --once`. `None` means
-/// the watcher was stopped while waiting.
+/// Calls RustGrid until it answers, or once for `watch --once`, giving up
+/// after `give_up_after` when set (a hosted worker that never connects should
+/// not wait forever). `None` means the watcher was stopped while waiting.
 fn watcher_call<T>(
     once: bool,
     outage: &mut ControlPlaneOutage,
     clock: std::time::Instant,
     running: &AtomicBool,
     operation: &str,
+    give_up_after: Option<Duration>,
     call: impl FnMut() -> Result<T>,
 ) -> Result<Option<T>> {
     if once {
         let mut call = call;
         return call().map(Some).map_err(typed_rejection);
     }
-    retry_until_available(outage, clock, running, operation, call)
+    retry_until_available(outage, clock, running, operation, give_up_after, call)
+}
+
+/// Outage state per kind of watcher call, so one endpoint answering does not
+/// reset another's backoff, and each logs its own outage once.
+#[derive(Default)]
+struct WatcherOutages {
+    heartbeat: ControlPlaneOutage,
+    listing: ControlPlaneOutage,
+    stream: ControlPlaneOutage,
+    replay: ControlPlaneOutage,
 }
 
 fn run_ticket_with_worker(
@@ -1671,7 +1683,10 @@ fn watch_impl(
     } else {
         api.clone().with_single_attempts()
     };
-    let mut outage = ControlPlaneOutage::new();
+    let mut outages = WatcherOutages::default();
+    // A hosted worker gives up on a RustGrid it cannot reach at all, as it
+    // gives up on an assignment that never comes.
+    let startup_limit = exit_after_run.then_some(HOSTED_ASSIGNMENT_WAIT);
     let running = Arc::new(AtomicBool::new(true));
     let signal = Arc::clone(&running);
     ctrlc::set_handler(move || {
@@ -1686,10 +1701,11 @@ fn watch_impl(
     };
     let Some(()) = watcher_call(
         once,
-        &mut outage,
+        &mut outages.heartbeat,
         started_at,
         &running,
         "worker heartbeat",
+        startup_limit,
         || {
             control
                 .heartbeat(worker_id)
@@ -1709,10 +1725,11 @@ fn watch_impl(
 
     let Some(active_work) = watcher_call(
         once,
-        &mut outage,
+        &mut outages.listing,
         started_at,
         &running,
         "active-run recovery",
+        startup_limit,
         || control.assigned_work(&worker.id),
     )?
     else {
@@ -1799,10 +1816,11 @@ fn watch_impl(
     let mut fatal: Option<anyhow::Error> = None;
     let mut queue_sequence = match watcher_call(
         once,
-        &mut outage,
+        &mut outages.replay,
         started_at,
         &running,
         "queue replay",
+        startup_limit,
         || control.queue_events(&worker.id, 0),
     ) {
         Ok(events) => events.map_or(0, |events| events.next_sequence),
@@ -1845,8 +1863,9 @@ fn watch_impl(
             WorkerStatus::Busy
         };
         // An outage pauses new claims; finished runs are still reaped above.
-        match control_plane_step(
-            &mut outage,
+        match watcher_step(
+            once,
+            &mut outages.heartbeat,
             started_at,
             &running,
             "worker heartbeat",
@@ -1870,7 +1889,7 @@ fn watch_impl(
         let mut assigned = 0usize;
         let work = match watcher_step(
             once,
-            &mut outage,
+            &mut outages.listing,
             started_at,
             &running,
             "assigned-run listing",
@@ -1978,8 +1997,9 @@ fn watch_impl(
                     if is_transient_control_plane_error(&error)
                         || worker_credential_rejection(&error).is_some() =>
                 {
-                    if let Err(error) = control_plane_step::<()>(
-                        &mut outage,
+                    if let Err(error) = watcher_step::<()>(
+                        once,
+                        &mut outages.stream,
                         started_at,
                         &running,
                         "queue stream",
@@ -2010,7 +2030,14 @@ fn watch_impl(
             };
             // A failed replay keeps its cursor; the active-run listing above
             // stays the source of truth for assignments.
-            match control_plane_step(&mut outage, started_at, &running, "queue replay", replay) {
+            match watcher_step(
+                once,
+                &mut outages.replay,
+                started_at,
+                &running,
+                "queue replay",
+                replay,
+            ) {
                 Ok(Some(events)) => queue_sequence = events.next_sequence,
                 Ok(None) => {}
                 Err(error) => {
