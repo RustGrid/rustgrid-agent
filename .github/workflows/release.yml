@@ -483,7 +483,20 @@ jobs:
                 summary "Deployment \`${deployment}\` is ACTIVE."
                 exit 0
                 ;;
-              ERROR|CANCELED|SUPERSEDED)
+              SUPERSEDED)
+                # A newer deployment (for example a backend deploy) replaced
+                # this one and carries the current spec. Follow it instead of
+                # restoring, which would undo that change too.
+                next="$(api "${DO_API}/apps/${DO_APP_ID}/deployments?per_page=1" | jq -r '.deployments[0].id // empty')"
+                if [[ -z "${next}" || "${next}" == "${deployment}" ]]; then
+                  summary "Deployment \`${deployment}\` was superseded and no newer deployment was found; check the app by hand."
+                  echo "Deployment ${deployment} was superseded" >&2
+                  exit 1
+                fi
+                echo "Deployment ${deployment} was superseded by ${next}; following it."
+                deployment="${next}"
+                ;;
+              ERROR|CANCELED)
                 summary "Deployment \`${deployment}\` ended in ${phase}; the previous deployment keeps serving. $(restore)"
                 echo "Deployment ${deployment} ended in ${phase}" >&2
                 exit 1
