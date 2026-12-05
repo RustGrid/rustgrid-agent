@@ -8,24 +8,27 @@ Semantic Versioning.
 ### Fixed
 
 - A temporary RustGrid outage no longer stops `serve`. On a `5xx`, `429`,
-  timeout or connection failure, the heartbeat, assigned-run listing and queue
-  replay, and connecting at startup, are retried indefinitely with backoff from
-  1 to 60 seconds and jitter. One `RustGrid unavailable since …; retrying` line
-  is logged at most once a minute, and another when RustGrid is reachable
-  again. Before, the queue replay gave up after 6 attempts and the process
-  exited. (AGENT-47)
-- A run keeps working while lease renewal fails, instead of stopping once
-  renewal had failed for about the length of the lease. When RustGrid answers
-  again the run continues, or stops as lease-lost if RustGrid expired the claim
-  meanwhile. (AGENT-47)
+  timeout or connection failure, the heartbeat, assigned-run listing, queue
+  stream and queue replay, and connecting at startup, are retried indefinitely
+  with backoff from 1 to 60 seconds and jitter, per kind of call. One
+  `RustGrid unavailable since …; retrying` line is logged when a call becomes
+  unavailable (at most once a minute), and another when it is reachable again.
+  SIGTERM or Ctrl-C stops the waiting at once. A hosted worker
+  (`--exit-after-run`) still gives up at startup after 5 minutes. Other
+  answers, such as a `404` or an unreadable response, still exit. Before, the
+  queue replay gave up after 6 attempts and the process exited. (AGENT-47)
+- Runs in flight ride out short blips: lease renewal is retried every
+  heartbeat while the last confirmed lease is inside its safety window, as
+  before; a `401` or `403` on the lease now stops the run. (AGENT-47)
 
 ### Changed
 
 - `serve` and `watch` exit with status 3 and a `[fatal]` message when RustGrid
   refuses the worker's credential (`401`, or `403` on the worker's own
   endpoints), after cancelling active runs. The example systemd unit no longer
-  restarts on that status and stops after five failed starts in ten minutes.
-  An example launchd agent is in `packaging/launchd`. (AGENT-47)
+  restarts on that status and otherwise never stops restarting. An example
+  launchd agent, with a `PATH` that finds Homebrew tools, is in
+  `packaging/launchd`. (AGENT-47)
 
 ## 1.18.1 - 2026-12-04
 

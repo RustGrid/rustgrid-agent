@@ -427,7 +427,8 @@ sequence in event data, and retries once only when the event was not accepted.
 ## Lease failure semantics
 
 `POST /agent-runs/{run_id}/lease` continues to use the existing lease contract.
-`404` and `409` mean ownership is lost. Transient failures are tolerated only
+`404` and `409` mean ownership is lost, and so do `401` and `403`: the worker
+can no longer act on the run. Transient failures are tolerated only
 while the last confirmed lease remains safely inside its expiry window. When
 ownership is lost or becomes uncertain, the worker cancels local commands and
 does not publish a terminal run or ticket mutation.

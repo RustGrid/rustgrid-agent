@@ -4,7 +4,11 @@
   Example launchd agent for `rustgrid-agent serve` on macOS.
 
   Copy to ~/Library/LaunchAgents/com.rustgrid.agent.plist, replace
-  /Users/YOU with the worker account's home, then load it:
+  /Users/YOU with the worker account's home, and point ProgramArguments at
+  the installed binary (`command -v rustgrid-agent`: /opt/homebrew/bin on
+  Apple silicon, /usr/local/bin on Intel). launchd starts agents with a bare
+  PATH, so EnvironmentVariables adds the Homebrew directories where docker,
+  gh and the agent CLIs live. Then load it:
 
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rustgrid.agent.plist
 
@@ -22,6 +26,11 @@
     <string>/opt/homebrew/bin/rustgrid-agent</string>
     <string>serve</string>
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
   <key>WorkingDirectory</key>
   <string>/Users/YOU</string>
   <key>RunAtLoad</key>

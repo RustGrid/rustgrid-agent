@@ -8,7 +8,10 @@ use std::{
 use anyhow::Result;
 
 use crate::{
-    api::worker_credential_rejection, reporting::console_event, shutdown, telemetry::now_rfc3339,
+    api::{is_transient_control_plane_error, worker_credential_rejection},
+    reporting::console_event,
+    shutdown,
+    telemetry::now_rfc3339,
 };
 
 /// Wait before the first retry while RustGrid is unavailable.
@@ -16,8 +19,11 @@ const OUTAGE_FIRST_DELAY: Duration = Duration::from_secs(1);
 /// Longest wait between attempts while RustGrid is unavailable.
 const OUTAGE_MAX_DELAY: Duration = Duration::from_secs(60);
 /// The worker logs an outage at most once per this interval, also when
-/// RustGrid flaps or only some calls fail.
+/// RustGrid flaps.
 const OUTAGE_LOG_INTERVAL: Duration = Duration::from_secs(60);
+/// Longest wait between attempts while a drain is in progress, so the worker
+/// notices its last run finishing and stops soon after.
+const DRAIN_MAX_DELAY: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CoordinatorState {
@@ -31,14 +37,12 @@ pub enum CoordinatorState {
 #[derive(Debug)]
 pub struct CoordinatorHealth {
     state: CoordinatorState,
-    consecutive_failures: u32,
 }
 
 impl CoordinatorHealth {
     pub fn starting() -> Self {
         Self {
             state: CoordinatorState::Starting,
-            consecutive_failures: 0,
         }
     }
 
@@ -53,19 +57,16 @@ impl CoordinatorHealth {
         ) {
             self.state = CoordinatorState::Healthy;
         }
-        self.consecutive_failures = 0;
     }
 
-    pub fn record_transient_failure(&mut self) -> Duration {
+    /// Marks the coordinator degraded; the wait is [`ControlPlaneOutage`]'s.
+    pub fn record_transient_failure(&mut self) {
         if !matches!(
             self.state,
             CoordinatorState::Draining | CoordinatorState::Stopped
         ) {
             self.state = CoordinatorState::Degraded;
         }
-        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        let exponent = self.consecutive_failures.saturating_sub(1).min(6);
-        Duration::from_millis(250 * (1u64 << exponent))
     }
 
     pub fn start_draining(&mut self) {
@@ -194,15 +195,38 @@ fn jitter_sample() -> u64 {
     uuid::Uuid::new_v4().as_u128() as u64
 }
 
-/// Handles the result of one watcher call to RustGrid. A refused worker
-/// credential ends the watcher with [`crate::error::WorkerCredentialRejected`].
-/// Any other failure is treated as an outage: it is logged at most once a
-/// minute, the backoff is waited out (ending early if `running` clears or
-/// shutdown is requested), and `None` tells the caller to try again.
+/// Handles the result of one watcher call to RustGrid.
+///
+/// - A refused worker credential ends the watcher with
+///   [`crate::error::WorkerCredentialRejected`].
+/// - A transient failure (a `5xx`, a `429`, a timeout or a connection
+///   failure) is an outage: it is logged at most once a minute, the backoff is
+///   waited out (ending early if `running` clears, shutdown is requested or a
+///   drain begins), and `None` tells the caller to try again.
+/// - Any other failure, such as a `404` from a deleted worker or a response
+///   the worker cannot read, is returned: retrying cannot fix it.
 pub fn control_plane_step<T>(
     outage: &mut ControlPlaneOutage,
     clock: Instant,
     running: &AtomicBool,
+    operation: &str,
+    result: Result<T>,
+) -> Result<Option<T>> {
+    step_with(
+        outage,
+        clock,
+        running,
+        &shutdown::drain_requested,
+        operation,
+        result,
+    )
+}
+
+fn step_with<T>(
+    outage: &mut ControlPlaneOutage,
+    clock: Instant,
+    running: &AtomicBool,
+    draining: &dyn Fn() -> bool,
     operation: &str,
     result: Result<T>,
 ) -> Result<Option<T>> {
@@ -217,6 +241,9 @@ pub fn control_plane_step<T>(
             if let Some(rejected) = worker_credential_rejection(&error) {
                 return Err(anyhow::Error::new(rejected));
             }
+            if !is_transient_control_plane_error(&error) {
+                return Err(error);
+            }
             let retry =
                 outage.record_failure(clock.elapsed(), operation, &format_args!("{error:#}"));
             if let Some(line) = retry.log {
@@ -225,32 +252,78 @@ pub fn control_plane_step<T>(
                     retry.delay.as_secs_f64()
                 );
             }
-            wait_unless_stopped(running, retry.delay);
+            let delay = if draining() {
+                retry.delay.min(DRAIN_MAX_DELAY)
+            } else {
+                retry.delay
+            };
+            wait_unless_stopped(running, draining, delay);
             Ok(None)
         }
     }
 }
 
-/// Calls RustGrid until it answers, through an outage of any length. Returns
-/// `None` when `running` clears or shutdown is requested first.
+/// Calls RustGrid until it answers, through an outage of any length, or
+/// until `give_up_after` (on `clock`) when one is set. Returns `None` when
+/// `running` clears, shutdown is requested or a drain begins first.
 pub fn retry_until_available<T>(
     outage: &mut ControlPlaneOutage,
     clock: Instant,
     running: &AtomicBool,
     operation: &str,
+    give_up_after: Option<Duration>,
+    call: impl FnMut() -> Result<T>,
+) -> Result<Option<T>> {
+    retry_with(
+        outage,
+        clock,
+        running,
+        &shutdown::drain_requested,
+        operation,
+        give_up_after,
+        call,
+    )
+}
+
+fn retry_with<T>(
+    outage: &mut ControlPlaneOutage,
+    clock: Instant,
+    running: &AtomicBool,
+    draining: &dyn Fn() -> bool,
+    operation: &str,
+    give_up_after: Option<Duration>,
     mut call: impl FnMut() -> Result<T>,
 ) -> Result<Option<T>> {
-    while running.load(Ordering::SeqCst) && !shutdown::requested() {
-        if let Some(value) = control_plane_step(outage, clock, running, operation, call())? {
+    while running.load(Ordering::SeqCst) && !shutdown::requested() && !draining() {
+        let result = match (call(), give_up_after) {
+            (Err(error), Some(limit))
+                if clock.elapsed() >= limit
+                    && is_transient_control_plane_error(&error)
+                    && worker_credential_rejection(&error).is_none() =>
+            {
+                return Err(error.context(format!(
+                    "RustGrid stayed unavailable for {}s; {operation} gave up",
+                    clock.elapsed().as_secs()
+                )));
+            }
+            (result, _) => result,
+        };
+        if let Some(value) = step_with(outage, clock, running, draining, operation, result)? {
             return Ok(Some(value));
         }
     }
     Ok(None)
 }
 
-fn wait_unless_stopped(running: &AtomicBool, delay: Duration) {
+/// Sleeps for `delay`, waking early when `running` clears, shutdown is
+/// requested, or a drain (SIGTERM) begins during the wait.
+fn wait_unless_stopped(running: &AtomicBool, draining: &dyn Fn() -> bool, delay: Duration) {
+    let draining_already = draining();
     let deadline = Instant::now() + delay;
-    while running.load(Ordering::SeqCst) && !shutdown::requested() {
+    while running.load(Ordering::SeqCst)
+        && !shutdown::requested()
+        && (draining_already || !draining())
+    {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return;
@@ -264,19 +337,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn transient_failures_degrade_and_back_off() {
+    fn transient_failures_degrade_until_a_success() {
         let mut health = CoordinatorHealth::starting();
         health.record_success();
         assert_eq!(health.state(), CoordinatorState::Healthy);
-        assert_eq!(
-            health.record_transient_failure(),
-            Duration::from_millis(250)
-        );
+        health.record_transient_failure();
         assert_eq!(health.state(), CoordinatorState::Degraded);
-        assert_eq!(
-            health.record_transient_failure(),
-            Duration::from_millis(500)
-        );
+        health.record_transient_failure();
+        assert_eq!(health.state(), CoordinatorState::Degraded);
         health.record_success();
         assert_eq!(health.state(), CoordinatorState::Healthy);
     }
@@ -410,11 +478,15 @@ mod tests {
         let client = crate::api::RustGridClient::for_tests(&address).with_single_attempts();
         let running = AtomicBool::new(true);
         let mut outage = test_outage();
-        let answered =
-            retry_until_available(&mut outage, Instant::now(), &running, "heartbeat", || {
-                client.heartbeat("w-1")
-            })
-            .unwrap();
+        let answered = retry_until_available(
+            &mut outage,
+            Instant::now(),
+            &running,
+            "heartbeat",
+            None,
+            || client.heartbeat("w-1"),
+        )
+        .unwrap();
         assert_eq!(answered, Some(()));
         assert_eq!(server.join().unwrap(), 19);
         assert!(!outage.is_unavailable());
@@ -433,6 +505,7 @@ mod tests {
             Instant::now(),
             &running,
             "queue replay",
+            None,
             || client.queue_events("w-1", 7),
         )
         .unwrap()
@@ -457,6 +530,7 @@ mod tests {
                 Instant::now(),
                 &running,
                 "heartbeat",
+                None,
                 || client.heartbeat("w-1"),
             )
             .unwrap_err();
@@ -482,16 +556,151 @@ mod tests {
             Instant::now(),
             &running,
             "heartbeat",
+            None,
             || {
                 calls += 1;
                 if calls == 3 {
                     running.store(false, Ordering::SeqCst);
                 }
-                Err(anyhow::anyhow!("connection refused"))
+                Err(connection_refused())
             },
         )
         .unwrap();
         assert_eq!(answered, None);
         assert_eq!(calls, 3);
+    }
+
+    fn connection_refused() -> anyhow::Error {
+        anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+    }
+
+    #[test]
+    fn a_missing_worker_or_an_unreadable_answer_ends_the_watcher() {
+        for (status, body) in [
+            (404, r#"{"error":{"code":"not_found"}}"#),
+            (422, r#"{"error":{"code":"invalid"}}"#),
+            (200, "not json"),
+        ] {
+            let Some((address, server)) = mock_rustgrid(vec![(status, body)]) else {
+                return;
+            };
+            let client = crate::api::RustGridClient::for_tests(&address).with_single_attempts();
+            let running = AtomicBool::new(true);
+            let result = retry_until_available(
+                &mut test_outage(),
+                Instant::now(),
+                &running,
+                "queue replay",
+                None,
+                || client.queue_events("w-1", 0),
+            );
+            assert!(result.is_err(), "{status} {body} is not an outage");
+            assert_eq!(server.join().unwrap(), 1, "{status} is not retried");
+        }
+    }
+
+    #[test]
+    fn a_503_is_retried_until_rustgrid_answers() {
+        let mut responses = vec![(503, r#"{"error":"unavailable"}"#); 3];
+        responses.push((200, "{}"));
+        let Some((address, server)) = mock_rustgrid(responses) else {
+            return;
+        };
+        let client = crate::api::RustGridClient::for_tests(&address).with_single_attempts();
+        let running = AtomicBool::new(true);
+        let answered = retry_until_available(
+            &mut test_outage(),
+            Instant::now(),
+            &running,
+            "heartbeat",
+            None,
+            || client.heartbeat("w-1"),
+        )
+        .unwrap();
+        assert_eq!(answered, Some(()));
+        assert_eq!(server.join().unwrap(), 4);
+    }
+
+    #[test]
+    fn a_drain_during_an_outage_stops_retrying_promptly() {
+        let running = AtomicBool::new(true);
+        let draining = AtomicBool::new(false);
+        let started = Instant::now();
+        let mut calls = 0;
+        // Long waits, so only the drain can end the retrying quickly.
+        let mut outage =
+            ControlPlaneOutage::with_delays(Duration::from_secs(30), Duration::from_secs(60));
+        let answered: Option<()> = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(100));
+                draining.store(true, Ordering::SeqCst);
+            });
+            retry_with(
+                &mut outage,
+                Instant::now(),
+                &running,
+                &|| draining.load(Ordering::SeqCst),
+                "heartbeat",
+                None,
+                || {
+                    calls += 1;
+                    Err(connection_refused())
+                },
+            )
+            .unwrap()
+        });
+        assert_eq!(answered, None);
+        assert_eq!(calls, 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_drain_signalled_while_waiting_wakes_the_backoff() {
+        let running = AtomicBool::new(true);
+        let draining = AtomicBool::new(false);
+        let started = Instant::now();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(100));
+                draining.store(true, Ordering::SeqCst);
+            });
+            wait_unless_stopped(
+                &running,
+                &|| draining.load(Ordering::SeqCst),
+                Duration::from_secs(60),
+            );
+        });
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_bounded_caller_gives_up_on_a_long_outage() {
+        let running = AtomicBool::new(true);
+        let mut calls = 0;
+        let error = retry_until_available::<()>(
+            &mut test_outage(),
+            Instant::now(),
+            &running,
+            "worker heartbeat",
+            Some(Duration::from_millis(30)),
+            || {
+                calls += 1;
+                Err(connection_refused())
+            },
+        )
+        .unwrap_err();
+        assert!(calls > 1);
+        assert!(
+            format!("{error:#}").contains("worker heartbeat gave up"),
+            "{error:#}"
+        );
     }
 }

@@ -2,10 +2,10 @@
 Description=RustGrid Agent Worker
 After=network-online.target
 Wants=network-online.target
-# A failure that keeps the worker from starting, such as an invalid
-# configuration, stops restarting after five tries in ten minutes.
-StartLimitIntervalSec=600
-StartLimitBurst=5
+# Never stop restarting: a failure at boot, such as Docker or the network not
+# being ready yet, must not leave the worker down until someone runs
+# `systemctl reset-failed`. RestartSec keeps the attempts spaced out.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -16,7 +16,7 @@ EnvironmentFile=/etc/rustgrid-agent/environment
 ExecStart=/usr/local/bin/rustgrid-agent --config /etc/rustgrid-agent/agent.json serve
 # `serve` rides out RustGrid outages itself; a restart covers crashes.
 Restart=on-failure
-RestartSec=5s
+RestartSec=10s
 # Exit status 3: RustGrid refused the worker's credential (revoked, expired,
 # or retired worker). Restarting cannot fix it; run `rustgrid-agent login`.
 RestartPreventExitStatus=3

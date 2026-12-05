@@ -1591,11 +1591,18 @@ pub fn worker_credential_rejection(
 }
 
 /// Whether a failed call may succeed later without anyone acting: a `429`, a
-/// `5xx`, a timeout or a connection failure. Other answers, such as a `404`
-/// from a RustGrid without the endpoint, are not an outage.
+/// `5xx`, a timeout or a connection failure (a transport failure is reported
+/// as a `500`). Other answers, such as a `404` from a deleted worker or a
+/// RustGrid without the endpoint, and responses the worker cannot read, are
+/// not an outage.
 pub fn is_transient_control_plane_error(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<HttpFailure>().is_none_or(|failure| {
-        failure.status == StatusCode::TOO_MANY_REQUESTS || failure.status.is_server_error()
+    if let Some(failure) = error.downcast_ref::<HttpFailure>() {
+        return failure.status == StatusCode::TOO_MANY_REQUESTS || failure.status.is_server_error();
+    }
+    error.chain().any(|cause| {
+        cause.downcast_ref::<reqwest::Error>().is_some_and(|error| {
+            error.is_connect() || error.is_timeout() || error.is_request() || error.is_body()
+        }) || cause.downcast_ref::<std::io::Error>().is_some()
     })
 }
 
@@ -2141,9 +2148,27 @@ mod tests {
             StatusCode::TOO_MANY_REQUESTS,
             "agent-workers/w-1/queue"
         )));
-        assert!(is_transient_control_plane_error(&anyhow::anyhow!(
-            "connection refused"
+        assert!(is_transient_control_plane_error(&anyhow::Error::new(
+            std::io::Error::from(std::io::ErrorKind::ConnectionReset)
         )));
+        // A response the worker cannot read, or any other error, is not an outage.
+        assert!(!is_transient_control_plane_error(&anyhow::anyhow!(
+            "invalid JSON from RustGrid"
+        )));
+        let parse = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        assert!(!is_transient_control_plane_error(&anyhow::Error::new(
+            parse
+        )));
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::GONE,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ] {
+            assert!(!is_transient_control_plane_error(&failure(
+                status,
+                "agent-workers/w-1/heartbeat"
+            )));
+        }
         assert!(!is_transient_control_plane_error(&failure(
             StatusCode::NOT_FOUND,
             "agent-workers/w-1/queue/stream"
