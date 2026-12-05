@@ -367,13 +367,25 @@ mod tests {
         );
     }
 
-    /// Simulated time shared by the fake environment and control plane.
-    #[derive(Clone, Default)]
-    struct SimulatedClock(Arc<AtomicI64>);
+    /// Simulated time shared by the fake environment and control plane. Time
+    /// stops at `end`, so a test asserting after `wait_for` sees the same
+    /// simulated moment however slowly the runner gets to its assertions.
+    #[derive(Clone)]
+    struct SimulatedClock {
+        millis: Arc<AtomicI64>,
+        end: Duration,
+    }
 
     impl SimulatedClock {
+        fn until(end: Duration) -> Self {
+            Self {
+                millis: Arc::default(),
+                end,
+            }
+        }
+
         fn now(&self) -> Duration {
-            Duration::from_millis(self.0.load(Ordering::SeqCst) as u64)
+            Duration::from_millis(self.millis.load(Ordering::SeqCst) as u64)
         }
     }
 
@@ -387,9 +399,13 @@ mod tests {
         }
 
         fn sleep(&self, duration: Duration) {
-            self.0
-                .fetch_add(duration.as_millis() as i64, Ordering::SeqCst);
-            thread::yield_now();
+            if self.now() < self.end {
+                self.millis
+                    .fetch_add(duration.as_millis() as i64, Ordering::SeqCst);
+                thread::yield_now();
+            } else {
+                thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 
@@ -448,9 +464,10 @@ mod tests {
         supervisor: RunSupervisor,
     }
 
-    /// Ten simulated minutes of 500s against a 30-second lease.
+    /// Ten simulated minutes of 500s against a 30-second lease, then RustGrid
+    /// answering until simulated time stops at 700s, well inside the run timeout.
     fn ten_minute_outage(expires_at: Option<Duration>) -> Simulation {
-        let clock = SimulatedClock::default();
+        let clock = SimulatedClock::until(Duration::from_secs(700));
         let execution = Arc::new(AtomicBool::new(true));
         let row_version = Arc::new(AtomicI64::new(1));
         let stopped_during_outage = Arc::new(AtomicI64::new(0));
