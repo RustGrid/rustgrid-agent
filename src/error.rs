@@ -86,6 +86,31 @@ pub enum AccessError {
     AuthorizationRejected,
 }
 
+/// Exit status of a worker that stopped because RustGrid refused its
+/// credential. Service managers can stop restarting it on this status.
+pub const WORKER_CREDENTIAL_REJECTED_EXIT_CODE: u8 = 3;
+
+/// RustGrid no longer accepts this worker's credential: it was revoked or
+/// expired, or the worker was retired. Unlike an outage, retrying cannot help,
+/// so the watcher stops and a person must log in again.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkerCredentialRejected {
+    pub status: u16,
+    pub operation: String,
+}
+
+impl fmt::Display for WorkerCredentialRejected {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "RustGrid no longer accepts this worker's credential (HTTP {} from {}): it was revoked or expired, or the worker was retired. Run `rustgrid-agent login` again, then restart the worker",
+            self.status, self.operation
+        )
+    }
+}
+
+impl Error for WorkerCredentialRejected {}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ManifestError {
     InvalidSignature,
@@ -184,6 +209,9 @@ struct FailureExtras {
     /// Structured details for the run's failure step, such as how the agent
     /// process exited.
     details: Option<serde_json::Value>,
+    /// RustGrid refused the worker's credential; the process exits with
+    /// [`WORKER_CREDENTIAL_REJECTED_EXIT_CODE`].
+    worker_credential_rejected: bool,
 }
 
 /// Why a run failed, as reported to RustGrid in the terminal run update's
@@ -312,6 +340,23 @@ impl ExecutionFailure {
 
     pub const fn kind(&self) -> &ExecutionFailureKind {
         &self.kind
+    }
+
+    /// Whether RustGrid refused this worker's credential, which no retry or
+    /// restart fixes.
+    pub fn worker_credential_rejected(&self) -> bool {
+        self.extra
+            .as_ref()
+            .is_some_and(|extra| extra.worker_credential_rejected)
+    }
+
+    /// The process exit status for this failure.
+    pub fn exit_code(&self) -> u8 {
+        if self.worker_credential_rejected() {
+            WORKER_CREDENTIAL_REJECTED_EXIT_CODE
+        } else {
+            1
+        }
     }
 
     pub const fn retryable(&self) -> bool {
@@ -540,6 +585,20 @@ impl ExecutionFailure {
                 "the control plane rejected the current lease owner",
             );
         }
+        if let Some(rejected) = error.downcast_ref::<WorkerCredentialRejected>() {
+            let access = if rejected.status == 403 {
+                AccessError::AuthorizationRejected
+            } else {
+                AccessError::AuthenticationRejected
+            };
+            return Self {
+                extra: Some(Box::new(FailureExtras {
+                    worker_credential_rejected: true,
+                    ..FailureExtras::default()
+                })),
+                ..Self::new(ExecutionFailureKind::Access(access), rejected.to_string())
+            };
+        }
         if let Some(access) = crate::api::typed_access_error(&error) {
             return Self::with_safe_source(
                 ExecutionFailureKind::Access(access),
@@ -600,7 +659,7 @@ impl ExecutionFailure {
                         "conflicted_files".to_owned(),
                         serde_json::json!(conflicted_files),
                     )]),
-                    details: None,
+                    ..FailureExtras::default()
                 })),
                 ..Self::new(
                     ExecutionFailureKind::Repository(RepositoryError::Conflict {
@@ -1346,5 +1405,31 @@ mod tests {
             cancellation.telemetry_code(),
             TelemetryErrorCode::ExecutionCancelled
         );
+    }
+
+    #[test]
+    fn a_refused_worker_credential_has_its_own_exit_status() {
+        let refused = ExecutionFailure::from_anyhow(
+            anyhow::Error::new(WorkerCredentialRejected {
+                status: 401,
+                operation: "agent-workers/w-1/heartbeat".into(),
+            })
+            .context("RustGrid refused the watcher"),
+        );
+        assert!(refused.worker_credential_rejected());
+        assert_eq!(refused.exit_code(), WORKER_CREDENTIAL_REJECTED_EXIT_CODE);
+        assert_eq!(
+            refused.kind(),
+            &ExecutionFailureKind::Access(AccessError::AuthenticationRejected)
+        );
+        assert!(refused.to_string().contains("rustgrid-agent login"));
+
+        let outage = ExecutionFailure::from(ControlPlaneError::Retryable {
+            operation: "agent-workers/w-1/heartbeat".into(),
+            status: Some(500),
+            request_id: None,
+        });
+        assert!(!outage.worker_credential_rejected());
+        assert_eq!(outage.exit_code(), 1);
     }
 }

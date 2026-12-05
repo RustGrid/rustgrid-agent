@@ -230,9 +230,13 @@ and RustGrid connectivity. It exits non-zero when the host is not production
 ready. `serve` then heartbeats the worker, recovers active assignments, consumes
 the durable queue, and runs up to `max_concurrency` isolated jobs.
 
-For a service manager, start with the example
-[systemd unit](packaging/systemd/rustgrid-agent.service) and the
-[production operations guide](docs/operations.md).
+`serve` rides out a temporary RustGrid outage: it keeps retrying, and runs in
+flight keep working. It exits only when RustGrid refuses the worker's
+credential (exit status 3; run `login` again) or the configuration is invalid.
+Run it under a service manager with restart-on-failure, starting with the
+example [systemd unit](packaging/systemd/rustgrid-agent.service) or
+[launchd agent](packaging/launchd/com.rustgrid.agent.plist) and the
+[production operations guide](docs/operations.md#supervision-and-rustgrid-outages).
 
 ## Model and execution settings
 

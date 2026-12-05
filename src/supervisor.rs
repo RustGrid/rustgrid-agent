@@ -10,6 +10,7 @@ use std::{
 
 use crate::{
     api::{RustGridClient, is_lease_lost},
+    coordinator::ControlPlaneOutage,
     lifecycle::WorkerStatus,
     shutdown,
 };
@@ -112,10 +113,12 @@ enum LeaseDecision {
     StopShutdown,
 }
 
+/// Decides whether a run keeps going. A renewal RustGrid could not answer
+/// never stops a run: the agent keeps working and renewal is retried every
+/// heartbeat. Only RustGrid saying the lease is gone, for example because it
+/// expired the claim during an outage, stops it.
 struct LeaseMonitor {
     started_at: Duration,
-    last_lease_success: Duration,
-    uncertainty_limit: Duration,
     run_timeout: Duration,
 }
 
@@ -123,13 +126,6 @@ impl LeaseMonitor {
     fn new(now: Duration, config: &RunSupervisorConfig) -> Self {
         Self {
             started_at: now,
-            last_lease_success: now,
-            uncertainty_limit: Duration::from_secs(
-                config
-                    .lease_seconds
-                    .saturating_sub(config.heartbeat_interval.as_secs().saturating_mul(2))
-                    .max(config.heartbeat_interval.as_secs()),
-            ),
             run_timeout: config.run_timeout,
         }
     }
@@ -145,25 +141,16 @@ impl LeaseMonitor {
     }
 
     fn observe<E>(
-        &mut self,
-        now: Duration,
+        &self,
         heartbeat_ok: bool,
         lease: &Result<i64, LeaseRenewalError<E>>,
     ) -> LeaseDecision {
         match lease {
-            Ok(row_version) => {
-                self.last_lease_success = now;
-                LeaseDecision::Continue {
-                    healthy: heartbeat_ok,
-                    row_version: *row_version,
-                }
-            }
+            Ok(row_version) => LeaseDecision::Continue {
+                healthy: heartbeat_ok,
+                row_version: *row_version,
+            },
             Err(LeaseRenewalError::Lost(_)) => LeaseDecision::StopLeaseLost,
-            Err(LeaseRenewalError::Unavailable(_))
-                if now.saturating_sub(self.last_lease_success) >= self.uncertainty_limit =>
-            {
-                LeaseDecision::StopLeaseLost
-            }
             Err(LeaseRenewalError::Unavailable(_)) => LeaseDecision::Continue {
                 healthy: false,
                 row_version: 0,
@@ -195,8 +182,10 @@ impl RunSupervisor {
         execution_running: Arc<AtomicBool>,
         config: RunSupervisorConfig,
     ) -> Self {
+        // One attempt per heartbeat: the loop below is the retry, so an outage
+        // costs one quiet attempt per interval instead of a burst of them.
         Self::start_with(
-            RustGridLeaseControlPlane(api),
+            RustGridLeaseControlPlane(api.with_single_attempts()),
             SystemExecutionEnvironment::new(),
             worker_id,
             run_id,
@@ -226,7 +215,8 @@ impl RunSupervisor {
         let thread_lease_lost = Arc::clone(&lease_lost);
         let thread_timed_out = Arc::clone(&timed_out);
         let handle = thread::spawn(move || {
-            let mut monitor = LeaseMonitor::new(environment.now(), &config);
+            let monitor = LeaseMonitor::new(environment.now(), &config);
+            let mut outage = ControlPlaneOutage::new();
             while !thread_stop.load(Ordering::SeqCst) {
                 if let Some(decision) =
                     monitor.before_renewal(environment.now(), environment.shutdown_requested())
@@ -240,13 +230,32 @@ impl RunSupervisor {
                 let heartbeat = api.heartbeat(&worker_id);
                 let lease = api.extend_lease(&run_id, &worker_id, lease_seconds);
                 let heartbeat_ok = heartbeat.is_ok();
-                if let Err(error) = heartbeat {
-                    eprintln!("[warning] worker heartbeat failed: {error:#}");
+                let failure = match (&heartbeat, &lease) {
+                    (_, Err(LeaseRenewalError::Lost(_))) | (Ok(()), Ok(_)) => None,
+                    (_, Err(LeaseRenewalError::Unavailable(error))) => {
+                        Some(("run lease renewal", format!("{error:#}")))
+                    }
+                    (Err(error), Ok(_)) => Some(("worker heartbeat", format!("{error:#}"))),
+                };
+                match failure {
+                    Some((operation, error)) => {
+                        let retry = outage.record_failure(environment.now(), operation, &error);
+                        if let Some(line) = retry.log {
+                            eprintln!(
+                                "[warning] {line}; run {run_id} keeps working and renews its lease every heartbeat"
+                            );
+                        }
+                    }
+                    None => {
+                        if let Some(line) = outage.record_success(environment.now()) {
+                            eprintln!("[ notice] {line}; run {run_id} renewed its lease");
+                        }
+                    }
                 }
-                if let Err(error) = &lease {
-                    eprintln!("[warning] run lease renewal failed: {error}");
+                if let Err(LeaseRenewalError::Lost(error)) = &lease {
+                    eprintln!("[warning] run {run_id} lease was lost: {error:#}");
                 }
-                match monitor.observe(environment.now(), heartbeat_ok, &lease) {
+                match monitor.observe(heartbeat_ok, &lease) {
                     LeaseDecision::Continue {
                         healthy,
                         row_version: renewed_row_version,
@@ -322,38 +331,191 @@ mod tests {
             lease_seconds: 30,
             run_timeout: Duration::from_secs(60),
         };
-        let mut monitor = LeaseMonitor::new(Duration::ZERO, &config);
+        let monitor = LeaseMonitor::new(Duration::ZERO, &config);
         let lease: Result<i64, LeaseRenewalError<&str>> =
             Err(LeaseRenewalError::Lost("ownership changed"));
 
-        assert_eq!(
-            monitor.observe(Duration::from_secs(5), true, &lease),
-            LeaseDecision::StopLeaseLost
-        );
+        assert_eq!(monitor.observe(true, &lease), LeaseDecision::StopLeaseLost);
     }
 
     #[test]
-    fn transient_lease_errors_stop_only_after_the_uncertainty_window() {
+    fn transient_lease_errors_never_stop_a_run() {
         let config = RunSupervisorConfig {
             heartbeat_interval: Duration::from_secs(5),
             lease_seconds: 30,
-            run_timeout: Duration::from_secs(60),
+            run_timeout: Duration::from_secs(3600),
         };
-        let mut monitor = LeaseMonitor::new(Duration::ZERO, &config);
+        let monitor = LeaseMonitor::new(Duration::ZERO, &config);
         let lease: Result<i64, LeaseRenewalError<&str>> =
             Err(LeaseRenewalError::Unavailable("temporary outage"));
 
+        for _ in 0..10 {
+            assert_eq!(
+                monitor.observe(false, &lease),
+                LeaseDecision::Continue {
+                    healthy: false,
+                    row_version: 0,
+                }
+            );
+        }
         assert_eq!(
-            monitor.observe(Duration::from_secs(19), false, &lease),
+            monitor.observe::<&str>(true, &Ok(4)),
             LeaseDecision::Continue {
-                healthy: false,
-                row_version: 0,
+                healthy: true,
+                row_version: 4,
             }
         );
-        assert_eq!(
-            monitor.observe(Duration::from_secs(20), false, &lease),
-            LeaseDecision::StopLeaseLost
+    }
+
+    /// Simulated time shared by the fake environment and control plane.
+    #[derive(Clone, Default)]
+    struct SimulatedClock(Arc<AtomicI64>);
+
+    impl SimulatedClock {
+        fn now(&self) -> Duration {
+            Duration::from_millis(self.0.load(Ordering::SeqCst) as u64)
+        }
+    }
+
+    impl ExecutionEnvironment for SimulatedClock {
+        fn now(&self) -> Duration {
+            SimulatedClock::now(self)
+        }
+
+        fn shutdown_requested(&self) -> bool {
+            false
+        }
+
+        fn sleep(&self, duration: Duration) {
+            self.0
+                .fetch_add(duration.as_millis() as i64, Ordering::SeqCst);
+            thread::yield_now();
+        }
+    }
+
+    /// RustGrid answering 500 until `recovers_at`, then renewing the lease,
+    /// then (from `expires_at`) reporting the claim expired.
+    struct OutageControlPlane {
+        clock: SimulatedClock,
+        recovers_at: Duration,
+        expires_at: Option<Duration>,
+        execution_running: Arc<AtomicBool>,
+        /// Lease calls that saw the run already stopped while RustGrid was down.
+        stopped_during_outage: Arc<AtomicI64>,
+        failed_renewals: Arc<AtomicI64>,
+    }
+
+    impl LeaseControlPlane for OutageControlPlane {
+        type Error = String;
+
+        fn heartbeat(&self, _worker_id: &str) -> Result<(), String> {
+            if self.clock.now() < self.recovers_at {
+                Err("500 Internal Server Error".into())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn extend_lease(
+            &self,
+            _run_id: &str,
+            _worker_id: &str,
+            _lease_seconds: u64,
+        ) -> Result<i64, LeaseRenewalError<String>> {
+            let now = self.clock.now();
+            if now < self.recovers_at {
+                if !self.execution_running.load(Ordering::SeqCst) {
+                    self.stopped_during_outage.fetch_add(1, Ordering::SeqCst);
+                }
+                self.failed_renewals.fetch_add(1, Ordering::SeqCst);
+                Err(LeaseRenewalError::Unavailable(
+                    "500 Internal Server Error".into(),
+                ))
+            } else if self.expires_at.is_some_and(|expires_at| now >= expires_at) {
+                Err(LeaseRenewalError::Lost("409 lease_lost".into()))
+            } else {
+                Ok(7)
+            }
+        }
+    }
+
+    struct Simulation {
+        clock: SimulatedClock,
+        execution: Arc<AtomicBool>,
+        row_version: Arc<AtomicI64>,
+        stopped_during_outage: Arc<AtomicI64>,
+        failed_renewals: Arc<AtomicI64>,
+        supervisor: RunSupervisor,
+    }
+
+    /// Ten simulated minutes of 500s against a 30-second lease.
+    fn ten_minute_outage(expires_at: Option<Duration>) -> Simulation {
+        let clock = SimulatedClock::default();
+        let execution = Arc::new(AtomicBool::new(true));
+        let row_version = Arc::new(AtomicI64::new(1));
+        let stopped_during_outage = Arc::new(AtomicI64::new(0));
+        let failed_renewals = Arc::new(AtomicI64::new(0));
+        let supervisor = RunSupervisor::start_with(
+            OutageControlPlane {
+                clock: clock.clone(),
+                recovers_at: Duration::from_secs(600),
+                expires_at,
+                execution_running: Arc::clone(&execution),
+                stopped_during_outage: Arc::clone(&stopped_during_outage),
+                failed_renewals: Arc::clone(&failed_renewals),
+            },
+            clock.clone(),
+            "worker-1".into(),
+            "run-1".into(),
+            Arc::clone(&row_version),
+            Arc::clone(&execution),
+            RunSupervisorConfig {
+                heartbeat_interval: Duration::from_secs(5),
+                lease_seconds: 30,
+                run_timeout: Duration::from_secs(3600),
+            },
         );
+        Simulation {
+            clock,
+            execution,
+            row_version,
+            stopped_during_outage,
+            failed_renewals,
+            supervisor,
+        }
+    }
+
+    fn wait_for(condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !condition() {
+            assert!(Instant::now() < deadline, "the simulation did not advance");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_run_keeps_working_through_an_outage_and_renews_when_rustgrid_recovers() {
+        let simulation = ten_minute_outage(None);
+        wait_for(|| simulation.clock.now() >= Duration::from_secs(700));
+
+        assert!(simulation.execution.load(Ordering::SeqCst));
+        assert!(!simulation.supervisor.lease_lost());
+        assert!(simulation.supervisor.is_healthy());
+        assert_eq!(simulation.row_version.load(Ordering::SeqCst), 7);
+        assert_eq!(simulation.stopped_during_outage.load(Ordering::SeqCst), 0);
+        assert!(simulation.failed_renewals.load(Ordering::SeqCst) >= 120);
+    }
+
+    #[test]
+    fn a_claim_rustgrid_expired_during_the_outage_stops_the_run_as_lease_lost() {
+        let simulation = ten_minute_outage(Some(Duration::from_secs(600)));
+        wait_for(|| !simulation.execution.load(Ordering::SeqCst));
+
+        assert!(simulation.supervisor.lease_lost());
+        assert!(!simulation.supervisor.timed_out());
+        assert!(simulation.clock.now() >= Duration::from_secs(600));
+        assert_eq!(simulation.stopped_during_outage.load(Ordering::SeqCst), 0);
+        assert_eq!(simulation.row_version.load(Ordering::SeqCst), 1);
     }
 
     #[test]

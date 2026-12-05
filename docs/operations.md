@@ -308,6 +308,54 @@ validation, and before/after workspace checks. A published release is not
 production-approved until it completes credentialed staging against a real
 RustGrid project and GitHub App installation.
 
+## Supervision and RustGrid outages
+
+Run `serve` under a service manager that restarts it after a failure:
+
+- **Linux:** the example [systemd unit](../packaging/systemd/rustgrid-agent.service)
+  sets `Restart=on-failure`. It sets `RestartPreventExitStatus=3`, so it does
+  not restart a worker whose credential RustGrid refused, and it gives up
+  after five failed starts in ten minutes, for example on an invalid
+  configuration.
+- **macOS:** the example [launchd agent](../packaging/launchd/com.rustgrid.agent.plist)
+  restarts `serve` after an unsuccessful exit, at most every 30 seconds.
+  launchd cannot skip one exit status, so it also restarts a worker whose
+  credential was refused; watch the log for `[fatal]`.
+
+A temporary RustGrid outage does not stop `serve`. While RustGrid answers with
+a `5xx` or `429`, times out, or cannot be reached, the worker keeps retrying
+its heartbeat, the assigned-run listing and the queue replay indefinitely,
+waiting from 1 second up to 60 seconds between attempts, with jitter. It
+logs one line at most once a minute:
+
+```text
+[warning] RustGrid unavailable since 2026-12-04T10:02:11.000Z (120s); worker heartbeat failed: …; retrying in 41.3s (logged at most once a minute)
+```
+
+and `RustGrid is reachable again after …` when it recovers. Startup waits the
+same way when RustGrid is down. New work starts once RustGrid answers again.
+
+Runs in flight keep working while lease renewal fails, and the worker retries
+renewal every heartbeat interval. When RustGrid answers again the run either
+continues or, if RustGrid expired its claim meanwhile, stops through the
+normal lost-lease handling and RustGrid assigns it again. Other calls a run
+makes while working, such as publishing events and steps, keep their bounded
+retries, so a long outage can still fail a run at one of those points.
+
+`serve` exits only for states that retrying cannot fix:
+
+- RustGrid answers `401`, or `403` on the worker's own `agent-workers/…`
+  endpoints: the credential was revoked or expired, or the worker was retired.
+  The worker cancels and waits for its active runs, prints
+  `[fatal] RustGrid no longer accepts this worker's credential …`, and exits
+  with status **3**. Run `rustgrid-agent login` again and restart it. A `403`
+  on a single ticket or run is not fatal.
+- Invalid configuration or failed preflight checks at startup exit with
+  status 1.
+
+`watch --once` still fails on the first control-plane error, since its
+scheduler retries.
+
 ## Health and alerts
 
 Alert when any of these conditions occur:
@@ -319,7 +367,10 @@ Alert when any of these conditions occur:
 - retained workspace disk usage exceeds 80%;
 - token issuance returns 403, 409, or 502;
 - GitHub rate limits repeatedly exhaust all bounded retries;
-- the process restarts more than three times in ten minutes.
+- the process restarts more than three times in ten minutes;
+- the worker exits with status 3 or logs `[fatal]` (refused credential);
+- `RustGrid unavailable since …` lines keep appearing for longer than the
+  lease.
 
 ## Recovery
 

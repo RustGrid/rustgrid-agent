@@ -472,6 +472,13 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            if let Some(failure) = error
+                .downcast_ref::<rustgrid_agent::error::ExecutionFailure>()
+                .filter(|failure| failure.worker_credential_rejected())
+            {
+                eprintln!("\n[fatal] {failure}");
+                return ExitCode::from(failure.exit_code());
+            }
             eprintln!("\n[error] {error:#}");
             ExitCode::FAILURE
         }
