@@ -144,3 +144,19 @@ ignore:
       name: tar
       type: npm
       location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+
+  # GHSA-9239-v992-p74f (tar 7.x, fixed only in 8.0.0): unbounded memory
+  # allocation during gzip decompression gets past maxDecompressionRatio
+  # (denial of service). Reachable in principle: npm decompresses registry
+  # tarballs through pacote's tar.x stream, so a malicious package could make
+  # an `npm install` in a run's sandbox exhaust memory. The impact stays inside
+  # that sandbox: it has a memory cap (executor.memory), the npm process is
+  # killed, and the run fails or is retried as an out-of-memory gate (AGENT-41).
+  # Nothing outside the sandbox is affected, and nothing is read or written.
+  # npm cannot take tar 8 (see above). Remove with the entries above once npm
+  # ships with tar 8 or tar 7.x is patched.
+  - vulnerability: GHSA-9239-v992-p74f
+    package:
+      name: tar
+      type: npm
+      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
