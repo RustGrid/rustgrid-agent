@@ -226,6 +226,65 @@ pub(crate) fn unavailable_reason(output: &str, provisioned: &Provisioned<'_>) ->
     None
 }
 
+/// Lines that report something failed, whatever failed.
+fn reports_failure(lower: &str) -> bool {
+    lower.starts_with("error")
+        || lower.contains("error:")
+        || (lower.contains("failed") && !lower.contains("test result: ok"))
+        || lower.contains("not found")
+        || lower.contains("no such command")
+}
+
+/// Whether `lower` names `tool` as a binary (`cargo-machete`) or a cargo
+/// subcommand (`machete`).
+fn mentions_tool(lower: &str, tool: &str) -> bool {
+    let bare = tool.strip_prefix("cargo-").unwrap_or(tool);
+    lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .any(|word| word == tool || word == bare)
+}
+
+/// Why the repository gate failed only because of a tool the worker could
+/// not prepare, given each such tool's package name and the reason. Every
+/// line that reports a failure must name one of those tools, and none may
+/// report a failure of the change itself. The agent cannot fix that, so the
+/// run is not sent to repair; CI, where the tool is available, still runs
+/// the check.
+pub(crate) fn unprepared_tool_failure(
+    output: &str,
+    unprepared: &[(&str, String)],
+) -> Option<String> {
+    if unprepared.is_empty() {
+        return None;
+    }
+    let output = crate::optimization::strip_ansi(output);
+    let mut blamed: Vec<&(&str, String)> = Vec::new();
+    for line in output.lines() {
+        let lower = line.trim().to_ascii_lowercase();
+        if reports_real_failure(&lower) {
+            return None;
+        }
+        if !reports_failure(&lower) {
+            continue;
+        }
+        let tool = unprepared
+            .iter()
+            .find(|(tool, _)| mentions_tool(&lower, tool))?;
+        if !blamed.iter().any(|(name, _)| name == &tool.0) {
+            blamed.push(tool);
+        }
+    }
+    (!blamed.is_empty()).then(|| {
+        blamed
+            .iter()
+            .map(|(tool, reason)| {
+                format!("the check that needs {tool} was skipped because {tool} could not be prepared ({reason}); CI still runs it")
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    })
+}
+
 fn bounded_line(line: &str) -> String {
     const MAX: usize = 200;
     if line.len() <= MAX {
@@ -443,6 +502,35 @@ mod tests {
             unavailable_reason("error: no such command: `deny`", &provisioned).as_deref(),
             Some("the sandbox has no `cargo deny`")
         );
+    }
+
+    #[test]
+    fn a_failure_only_of_an_unprepared_tool_is_not_the_changes() {
+        let unprepared = [(
+            "cargo-machete",
+            "no aarch64 checksum pinned for cargo-machete".to_owned(),
+        )];
+        let output = "test result: ok. 2436 passed; 0 failed; 0 ignored\n\
+                      advisories ok, bans ok, licenses ok, sources ok\n\
+                      error: no such command: `machete`\n\
+                      ci-gate: step `cargo machete` failed";
+        let reason = unprepared_tool_failure(output, &unprepared).unwrap();
+        assert!(
+            reason.contains("cargo-machete could not be prepared"),
+            "{reason}"
+        );
+        assert!(reason.contains("no aarch64 checksum pinned"), "{reason}");
+        assert!(reason.contains("CI still runs it"), "{reason}");
+        // Nothing was unprepared, or another step failed too: the change's.
+        assert_eq!(unprepared_tool_failure(output, &[]), None);
+        for other in [
+            "error: no such command: `machete`\nerror: could not compile `api`",
+            "error: no such command: `machete`\ntest api::creates ... FAILED",
+            "sh: cargo-machete: command not found\nthread 'x' panicked at src/lib.rs:3:5",
+            "ci-gate: step `cargo clippy` failed",
+        ] {
+            assert_eq!(unprepared_tool_failure(other, &unprepared), None, "{other}");
+        }
     }
 
     #[test]

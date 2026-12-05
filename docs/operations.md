@@ -419,7 +419,14 @@ sandbox the way the repository's CI does before each run of the gate:
   commit right after cloning, before the agent runs, and keeps beside the
   clone. Nothing is read from the clone again later: its refs, replacements
   and object store are the agent's to change. A workflow `CARGO_*_URL` is
-  ignored;
+  ignored. When the workflow pins no build for the sandbox's architecture,
+  `cargo-machete` (which publishes no aarch64 build) is built instead with
+  `cargo install cargo-machete --locked --version <CARGO_MACHETE_VERSION>`
+  outside the repository, and cached with its SHA-256 like `sqlx-cli`; the
+  other tools are reported as unprepared. A gate that fails only on the check
+  of a tool that could not be prepared is not sent to repair: the run is
+  delivered, and its summary names the tool, the reason and the skipped check,
+  which CI still runs;
 - it installs `sqlx-cli` at the version the workflow installs
   (`SQLX_CLI_VERSION`, or the version on its `cargo install sqlx-cli` line),
   building it outside the repository so its `.cargo/config.toml` does not
