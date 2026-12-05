@@ -101,6 +101,8 @@ The RustGrid worker will run these authoritative commands after your implementat
 
 Do not run those full repository commands yourself. A failed worker gate may start a new compact repair session containing only the failure, current diff, and remaining budget. Inability to perform optional local validation because of transient infrastructure is not by itself a human blocker.
 
+{progress_instruction}
+
 Use `BLOCKED` only when the code implementation itself cannot continue without a human decision, missing credential, required permission change, or required external-system state change. End your final update with exactly:
 RUSTGRID_AGENT_STATUS: BLOCKED
 HUMAN_ACTION_REQUIRED: <the specific action a human must take>
@@ -113,6 +115,7 @@ RUSTGRID_AGENT_STATUS: COMPLETED
 Execution ownership (audit record):
 {ownership}
 "#,
+        progress_instruction = crate::time_budget::PROGRESS_INSTRUCTION,
         key = ticket.key,
         title = ticket.title,
         description = ticket.description.as_deref().unwrap_or("(none provided)"),

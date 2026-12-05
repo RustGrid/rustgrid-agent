@@ -44,6 +44,7 @@ pub mod shutdown;
 pub mod starting_point;
 pub mod supervisor;
 pub mod telemetry;
+pub mod time_budget;
 pub mod token;
 pub mod token_consumption;
 pub mod trace;

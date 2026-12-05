@@ -80,6 +80,13 @@ pub struct Config {
     /// `cargo xtask ci-gate` needs. `false` runs the gate without them.
     #[serde(default = "default_provision_gate_tools")]
     pub provision_gate_tools: bool,
+    /// Hard ceiling of a run's elastic time budget. Unset: three times the
+    /// run timeout, capped at 4 hours.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_ceiling_seconds: Option<u64>,
+    /// Extension step of a run's elastic time budget. Unset: 15 minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_extension_step_seconds: Option<u64>,
     /// The one run a disposable hosted VM was created for. Written only by
     /// `bootstrap`; the `disposable_vm` executor refuses to start without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -985,6 +992,8 @@ mod tests {
             max_child_file_bytes: 1024 * 1024 * 1024,
             max_child_open_files: 1024,
             provision_gate_tools: true,
+            run_ceiling_seconds: None,
+            run_extension_step_seconds: None,
             hosted_run_id: None,
         };
         config.validate().unwrap();

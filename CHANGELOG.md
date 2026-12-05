@@ -18,6 +18,27 @@ Semantic Versioning.
   worker refuses to work on or push to the default branch. The run summary,
   the `starting_point` run step and the pull request body say what the run
   started from. Runs without `starting_point` are unchanged. (AGENT-50)
+- Elastic run time budget, worker v1 (AGENT-51): a `time_budget` module with
+  a soft deadline (the run timeout), bounded extensions
+  (`run_extension_step_seconds`, default 15 min) and a hard ceiling
+  (`run_ceiling_seconds`, default 3× the run timeout, capped at 4 h), plus an
+  optional cost ceiling. The manifest may send
+  `time_budget: {soft_seconds, max_seconds, step_seconds, max_total_tokens}`;
+  it is ignored when absent. A deterministic extension rule extends
+  progressing runs and winds down stalled, looping, ceiling-bound or
+  ever-growing runs, recording every decision with its inputs. A local
+  duration history (`duration-history.json`) gives elastic gate-step limits
+  (p90 × 1.5, 3× the configured limit on a cold cache, never below it). The
+  agent prompt asks for a `RUSTGRID_PROGRESS:` estimate, used as one signal
+  only. The history file is updated under a lock, bounded, and tolerated when
+  corrupt. `time_budget::checkpoint` commits the work in progress as
+  `WIP: <ticket> checkpoint` (leaving out pre-existing dirty paths, secrets
+  and build output), pushes it to the run's branch with a lease or as a
+  fast-forward (never the default branch, checked against origin's `HEAD`
+  too), opens a draft pull request or updates the checkpoint section of the
+  open one with what is done, what is left and the gate status, and gives the
+  failure message `timed out with checkpoint: <branch>/<PR>`. Wiring the
+  handler into the live run loop follows separately.
 
 ### Fixed
 

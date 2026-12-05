@@ -518,6 +518,7 @@ mod tests {
             execution_policy: json!({}),
             execution_policy_sha256: String::new(),
             architecture: None,
+            time_budget: None,
         }
     }
 

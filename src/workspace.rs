@@ -602,6 +602,7 @@ mod tests {
             execution_policy: json!({}),
             execution_policy_sha256: String::new(),
             architecture: None,
+            time_budget: None,
         };
         let root = directory.path().join("workspaces");
         let first = RunWorkspace::prepare(&root, "run-1", &manifest, "token").unwrap();
