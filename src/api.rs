@@ -1340,6 +1340,43 @@ impl RustGridClient {
         }
     }
 
+    /// Creates a run of `ticket_id` from `body` (`POST /tickets/{id}/agent-runs`).
+    /// With this worker's `worker_id` the run is handed to it now, leased and
+    /// running; a worker credential may not create runs for other workers.
+    pub fn create_ticket_run(
+        &self,
+        ticket_id: &str,
+        body: Value,
+        idempotency_key: &str,
+    ) -> Result<AgentRun> {
+        self.send_json(
+            Method::POST,
+            &format!("tickets/{}/agent-runs", url_encode(ticket_id)),
+            Some(body),
+            Some(idempotency_key),
+            &[],
+            None,
+        )
+    }
+
+    /// Replaces the error message of a run that already ended, without
+    /// changing its status.
+    pub fn amend_run_error_message(
+        &self,
+        run_id: &str,
+        row_version: i64,
+        message: &str,
+    ) -> Result<AgentRun> {
+        self.send_json(
+            Method::PATCH,
+            &format!("{RUNS}/{run_id}"),
+            Some(json!({"error_message": bound_run_message(message)})),
+            Some(&format!("run-message-{run_id}-{row_version}")),
+            &[],
+            Some(&format!("\"agent-runs:{run_id}:{row_version}\"")),
+        )
+    }
+
     pub fn attach_pr(&self, ticket_id: &str, run_id: &str, url: &str, number: u64) -> Result<()> {
         let body = json!({
             "kind": "github_pr",
@@ -2049,7 +2086,58 @@ fn parse_etag_row_version(etag: &str, prefix: &str, id: &str) -> Result<i64> {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::RustGridClient;
+
+    /// Answers each request with the next response and sends each request's
+    /// line, lowercase headers and body.
+    pub(crate) fn run_server(
+        responses: Vec<(&'static str, String)>,
+    ) -> (RustGridClient, std::sync::mpsc::Receiver<String>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for (status, body) in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    let lower = header.to_ascii_lowercase();
+                    if let Some(value) = lower.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    request.push_str(&lower);
+                }
+                let mut payload = vec![0; length];
+                reader.read_exact(&mut payload).unwrap();
+                request.push_str(&String::from_utf8(payload).unwrap());
+                let _ = sender.send(request);
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (RustGridClient::for_tests(&url), receiver)
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_support::run_server;
     use super::*;
 
     #[test]
@@ -2413,6 +2501,26 @@ mod tests {
     }
 
     #[test]
+    fn an_ended_runs_message_is_amended_without_changing_its_status() {
+        let (client, requests) = run_server(vec![(
+            "200 OK",
+            r#"{"id":"run-1","ticket_id":"t-1","row_version":9}"#.into(),
+        )]);
+        let run = client
+            .amend_run_error_message("run-1", 8, "continued as run run-2")
+            .unwrap();
+        assert_eq!(run.row_version, 9);
+        let request = requests.recv().unwrap();
+        assert!(request.starts_with("PATCH /agent-runs/run-1 "), "{request}");
+        assert!(
+            request.contains("if-match: \"agent-runs:run-1:8\""),
+            "{request}"
+        );
+        let body: Value = serde_json::from_str(&request[request.find('{').unwrap()..]).unwrap();
+        assert_eq!(body, json!({"error_message": "continued as run run-2"}));
+    }
+
+    #[test]
     fn a_rejected_failure_report_is_retried_with_a_short_message() {
         let rejected = r#"{"code":"bad_request","error":"validation failed: __all__: error_message_too_long"}"#;
         let accepted = r#"{"id":"run-1","ticket_id":"t-1","row_version":8}"#;
@@ -2466,51 +2574,6 @@ mod tests {
         assert!(is_conflict(&error), "{error:#}");
         requests.recv().unwrap();
         assert!(requests.try_recv().is_err());
-    }
-
-    /// Answers each request with the next response and sends each request's
-    /// line, lowercase headers and body.
-    fn run_server(
-        responses: Vec<(&'static str, String)>,
-    ) -> (RustGridClient, std::sync::mpsc::Receiver<String>) {
-        use std::io::{BufRead, BufReader, Read, Write};
-
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let (sender, receiver) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            for (status, body) in responses {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    return;
-                };
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut request = String::new();
-                reader.read_line(&mut request).unwrap();
-                let mut length = 0;
-                loop {
-                    let mut header = String::new();
-                    reader.read_line(&mut header).unwrap();
-                    if header.trim().is_empty() {
-                        break;
-                    }
-                    let lower = header.to_ascii_lowercase();
-                    if let Some(value) = lower.strip_prefix("content-length:") {
-                        length = value.trim().parse().unwrap();
-                    }
-                    request.push_str(&lower);
-                }
-                let mut payload = vec![0; length];
-                reader.read_exact(&mut payload).unwrap();
-                request.push_str(&String::from_utf8(payload).unwrap());
-                let _ = sender.send(request);
-                let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(response.as_bytes());
-            }
-        });
-        (RustGridClient::for_tests(&url), receiver)
     }
 
     #[test]

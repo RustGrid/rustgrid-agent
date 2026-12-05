@@ -147,6 +147,8 @@ fn context(base_url: String) -> AppContext {
             provision_gate_tools: true,
             run_ceiling_seconds: None,
             run_extension_step_seconds: None,
+            run_sample_interval_seconds: None,
+            max_continuations: None,
             hosted_run_id: None,
         },
         config_path: PathBuf::from("test.json"),

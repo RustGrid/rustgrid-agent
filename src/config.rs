@@ -87,6 +87,15 @@ pub struct Config {
     /// Extension step of a run's elastic time budget. Unset: 15 minutes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_extension_step_seconds: Option<u64>,
+    /// How often a run's progress is sampled for its time budget. Unset: 60
+    /// seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_sample_interval_seconds: Option<u64>,
+    /// Continuation runs a ticket's run chain may queue when the time budget
+    /// winds a still-progressing run down at its ceiling. Unset: 3; 0 turns
+    /// continuation off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_continuations: Option<u32>,
     /// The one run a disposable hosted VM was created for. Written only by
     /// `bootstrap`; the `disposable_vm` executor refuses to start without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -994,6 +1003,8 @@ mod tests {
             provision_gate_tools: true,
             run_ceiling_seconds: None,
             run_extension_step_seconds: None,
+            run_sample_interval_seconds: None,
+            max_continuations: None,
             hosted_run_id: None,
         };
         config.validate().unwrap();

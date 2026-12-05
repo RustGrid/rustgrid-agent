@@ -390,10 +390,10 @@ scheduler retries.
 
 ## Elastic run time budget
 
-The budget handler, duration history and checkpoint described here are in
-the worker (`src/time_budget.rs`) but not yet wired into the live run loop:
-runs still stop at `run_timeout_seconds` and gates at their configured
-limits until that follow-up lands.
+Every run has an elastic time budget instead of a fixed timeout. The
+supervisor stops a run at the budget's moving deadline, never past its
+ceiling, and still stops it at once when its lease is lost or the worker is
+shut down; a SIGTERM drain and hosted `exit_after_run` behave as before.
 
 A run's budget has a soft deadline (the run's timeout), extensions in steps
 of `run_extension_step_seconds` (default 900) and a hard ceiling,
@@ -413,8 +413,24 @@ with the same error (a failure the agent is still repairing counts once), has it
 extensions in a row, or is 10 minutes from a deadline it cannot extend. Each
 decision is recorded with the sample it was based on.
 
+The worker samples each run every `run_sample_interval_seconds` (default
+60), and always again at the checkpoint time 10 minutes before the current
+deadline, so a long interval cannot carry a run past its ceiling. A sample
+holds the run's phase (from its worker events), its diff and commits against
+the base branch (leaving out paths that were dirty before the agent
+started), the test counts its gates last reported (a compile failure that
+reports none keeps the previous counts), the failed gate and CI repair
+attempts with their error signature, its token use and the agent's latest
+`RUSTGRID_PROGRESS:` estimate. Preparing the workspace and waiting for
+required CI count like a running gate with no measured duration: their own
+limits bound them. Every extension and wind-down is published as a
+`time_budget` step in the run's activity, with the sample and deadline it was
+based on.
+
 Gate-step durations are kept per repository and step, the last 20 of each, in
-`duration-history.json` under the worker's state directory. A step's limit is
+`duration-history.json` under the worker's `workspace_root`. Each gate
+step's command limit comes from it, and its duration is recorded when it
+finishes. A step's limit is
 p90 × 1.5 of its history, or three times the configured limit on its first
 run (cold cache), and never below the configured limit. Deleting the file
 resets the history; a corrupt file is ignored and starts empty. Parallel
@@ -429,9 +445,47 @@ fast-forward push when it knows none, so commits it does not have are never
 overwritten. Paths that were dirty before the agent started, environment and
 credential files (`.env`, keys, `.npmrc`) and build output (`target/`,
 `node_modules/`) are left out of the commit. Then a draft pull request is opened (or the open one
-updated) saying what is done, what is left and the gate status. The run then
-fails with `timed out with checkpoint: <branch>/<PR>`; a follow-up run can
-start from that branch through `starting_point`.
+updated) saying what is done, what is left and the gate status. The
+checkpoint is reported as a `time_budget_checkpoint` step, and the run then
+ends timed out with `timed out with checkpoint: <branch> <PR url>` (or why
+the checkpoint failed); a follow-up run can start from that branch through
+`starting_point`. A run whose lease was lost, that SIGINT stopped, or that
+already reached its hard ceiling is not checkpointed.
+
+### Continuing a run from its checkpoint
+
+A run the budget winds down at its hard ceiling (or its cost ceiling, the
+manifest's `max_total_tokens`) while it is still making progress is
+continued: once the checkpoint commit is pushed and the draft pull request
+opened, and the run has ended, the worker creates a new run of the same
+ticket with `POST /tickets/{id}/agent-runs` and `starting_point: {branch:
+<checkpoint branch>}`. The new run keeps the ending run's model
+(`codex_model`) and its other run metadata, names this worker as
+`worker_id` when the worker advertises `run_starting_point` (otherwise it
+is queued), and records its lineage in the run metadata:
+`continuation_of` (the run it continues), `continuation_index` and
+`continuation_root_run_id`. Its prompt says which run it continues, from
+which branch and draft pull request, and carries the checkpoint's done,
+left and gate summary. The ending run's message becomes `timed out with
+checkpoint; continued as run <id>: <branch> <PR url>` and the ticket gets a
+comment naming the continuation.
+
+A chain of runs is continued at most `max_continuations` times (default 3;
+`0` turns continuation off). A run is never continued when it was wound
+down for no progress, a repeating error, a growing estimate, a deadline
+reached without progress or a ceiling reached without progress; when its
+lease was lost or it was cancelled; when the worker is shutting down or
+draining; when it ended on a policy, safety or authentication stop; when
+the checkpoint push or draft pull request failed; or on a hosted worker or a
+single-ticket `run` (no watcher picks the continuation up). Each decision is
+published as a `time_budget_continuation` step with its inputs.
+
+RustGrid lets a worker credential create a run only for its own worker
+(`worker_id` required), and hands it over leased and running once the
+ending run released its claim; the watcher then picks it up like any
+assigned run. When the create is refused or fails, the worker logs it,
+comments on the ticket, and the run ends with its checkpoint message. A
+continued draft pull request stays a draft until a person marks it ready.
 
 ## Health and alerts
 

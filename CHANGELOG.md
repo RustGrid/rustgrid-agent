@@ -37,8 +37,32 @@ Semantic Versioning.
   fast-forward (never the default branch, checked against origin's `HEAD`
   too), opens a draft pull request or updates the checkpoint section of the
   open one with what is done, what is left and the gate status, and gives the
-  failure message `timed out with checkpoint: <branch>/<PR>`. Wiring the
-  handler into the live run loop follows separately.
+  failure message `timed out with checkpoint: <branch> <PR url>`.
+- The elastic time budget now drives live runs (AGENT-52). The supervisor
+  stops a run at the budget's moving deadline, capped at its ceiling, instead
+  of the fixed run timeout; lease loss and shutdown still stop it at once. A
+  background sampler observes the run every `run_sample_interval_seconds`
+  (default 60) and again at the checkpoint time: its phase, diff and commits,
+  gate test counts (carried forward over a compile failure), failed gate and
+  CI repair attempts, token use and the agent's `RUSTGRID_PROGRESS:`
+  estimate. Gate steps get elastic limits from the duration history, which
+  records each step's duration. A run the budget winds down is checkpointed
+  (a `WIP` commit without baseline-dirty paths or secrets, a safe push and a
+  draft pull request) and ends timed out with `timed out with checkpoint:
+  <branch> <PR url>`. Every extension and wind-down is published as a
+  `time_budget` step with its inputs.
+- A run the time budget winds down at its hard or cost ceiling while still
+  progressing continues automatically (AGENT-52): after its checkpoint is
+  pushed with a draft pull request and the run has ended, the worker creates
+  a run of the same ticket on itself that starts from the checkpoint branch
+  (`starting_point`), with the same model and run metadata, its lineage
+  (`continuation_of`, `continuation_index`, `continuation_root_run_id`) and a
+  prompt carrying the checkpoint's done and left summary. The ending run's
+  message becomes `timed out with checkpoint; continued as run <id>: <branch>
+  <PR url>`. At most `max_continuations` (default 3) per chain; never after a
+  stall, a loop, lease loss, cancellation, a drain, a policy stop, a failed
+  checkpoint, or on a hosted worker. A refused create is logged and the run
+  ends with its checkpoint message.
 
 ### Fixed
 

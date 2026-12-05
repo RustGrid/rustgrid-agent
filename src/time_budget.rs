@@ -797,7 +797,7 @@ impl Checkpoint {
     /// Failure message the run ends with.
     pub fn failure_message(&self, branch: &str) -> String {
         format!(
-            "timed out with checkpoint: {branch}/{}",
+            "timed out with checkpoint: {branch} {}",
             self.pull_request_url
         )
     }
@@ -1613,7 +1613,7 @@ mod checkpoint_tests {
         assert_eq!(checkpoint.pull_request_number, 9);
         assert_eq!(
             checkpoint.failure_message("agent/rg-1-fix"),
-            "timed out with checkpoint: agent/rg-1-fix/https://github.com/o/r/pull/9"
+            "timed out with checkpoint: agent/rg-1-fix https://github.com/o/r/pull/9"
         );
     }
 
