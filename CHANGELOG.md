@@ -5,6 +5,20 @@ Semantic Versioning.
 
 ## Unreleased
 
+### Added
+
+- A run can start from an existing pull request branch, an attached patch, or
+  both, given by RustGrid as `metadata.starting_point`. The worker advertises
+  the `run_starting_point` capability. It fetches the branch and continues on
+  it, pushing back with `--force-with-lease` against the fetched head so the
+  open pull request is updated rather than duplicated; it applies a patch with
+  `git am`, falling back to `git apply --3way`, and commits it before the
+  agent starts, stopping the run for a person with the conflicting files when
+  it does not apply. Unknown `starting_point` fields are rejected, and the
+  worker refuses to work on or push to the default branch. The run summary,
+  the `starting_point` run step and the pull request body say what the run
+  started from. Runs without `starting_point` are unchanged. (AGENT-50)
+
 ### Fixed
 
 - A temporary RustGrid outage no longer stops `serve`. On a `5xx`, `429`,

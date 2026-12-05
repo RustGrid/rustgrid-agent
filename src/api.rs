@@ -136,9 +136,12 @@ fn default_worker_capacity() -> usize {
     1
 }
 
-/// What this version of the worker can run besides coding runs.
+/// What this version of the worker can run besides plain coding runs.
 fn default_capabilities() -> Vec<String> {
-    vec![VERIFICATION_CAPABILITY.to_owned()]
+    vec![
+        VERIFICATION_CAPABILITY.to_owned(),
+        crate::starting_point::CAPABILITY.to_owned(),
+    ]
 }
 
 #[derive(Clone, Debug, Deserialize)]

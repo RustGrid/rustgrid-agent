@@ -421,18 +421,19 @@ fn heartbeat_advertises_configured_capacity() {
 }
 
 #[test]
-fn heartbeat_advertises_the_verification_capability() {
+fn heartbeat_advertises_the_verification_and_starting_point_capabilities() {
     let Some((url, request)) = server(json!({})) else {
         return;
     };
     let client = RustGridClient::new(&context(url)).unwrap();
     assert!(client.advertises(rustgrid_agent::verification::CAPABILITY));
+    assert!(client.advertises(rustgrid_agent::starting_point::CAPABILITY));
     client.heartbeat("worker-1").unwrap();
     assert!(
         request
             .recv()
             .unwrap()
-            .contains("\"capabilities\":[\"verification\"]")
+            .contains("\"capabilities\":[\"verification\",\"run_starting_point\"]")
     );
 
     let Some((url, request)) = server(json!({})) else {
@@ -442,6 +443,7 @@ fn heartbeat_advertises_the_verification_capability() {
         .unwrap()
         .with_capabilities(Vec::new());
     assert!(!client.advertises(rustgrid_agent::verification::CAPABILITY));
+    assert!(!client.advertises(rustgrid_agent::starting_point::CAPABILITY));
     client.heartbeat("worker-1").unwrap();
     assert!(request.recv().unwrap().contains("\"capabilities\":[]"));
 }

@@ -57,6 +57,7 @@ use crate::{
     repository_gate,
     run_error::{RunErrorKind, RunFailure, classify},
     shutdown,
+    starting_point::{self, PreparedStartingPoint, StartingPoint},
     supervisor::{RunSupervisor, RunSupervisorConfig},
     token::GitHubTokenManager,
     verification,
@@ -711,6 +712,7 @@ fn execute_direct_operation(
         pull_request_url: String::new(),
         direct_operation_summary: Some(summary),
         validation_note: None,
+        starting_point: None,
     })
 }
 
@@ -861,13 +863,29 @@ fn validate_reconciled_commit(
     Ok(())
 }
 
+/// Pushes `commit` to `branch`. `continued_head` is set for a run that
+/// continues an existing branch: it is the last head of that branch the local
+/// branch contains, the push is leased against the remote head the commit
+/// contains, and it moves to `commit` once pushed.
 fn publish_commit(
     context: PublicationContext<'_>,
     tokens: &GitHubTokenManager<'_>,
     branch: &str,
     commit: &mut String,
     cycle: u32,
+    continued_head: &mut Option<String>,
 ) -> Result<bool> {
+    starting_point::ensure_not_default_branch(branch, context.base_branch)?;
+    if continued_head.is_some() {
+        // The branch came from RustGrid: check it against the repository's
+        // actual default branch too, not only the one the manifest names.
+        let remote_default = retry_github(context.reporter, context.running, "push", || {
+            context
+                .repo
+                .remote_default_branch(&tokens.token()?, &context.manifest.web_base_url)
+        })?;
+        starting_point::ensure_not_default_branch(branch, &remote_default)?;
+    }
     let step_id = if cycle == 0 {
         "push".to_owned()
     } else {
@@ -885,9 +903,10 @@ fn publish_commit(
     let mut pushed = false;
     for publish_attempt in 1..=3u32 {
         let reconciled = retry_github(context.reporter, context.running, &step_id, || {
-            context.repo.reconcile_remote_branch(
+            context.repo.reconcile_remote_branch_from(
                 branch,
                 commit,
+                continued_head.as_deref(),
                 &tokens.token()?,
                 &context.manifest.web_base_url,
             )
@@ -913,6 +932,34 @@ fn publish_commit(
                 &context.manifest.web_base_url,
             )
         })?;
+        if continued_head.is_some() {
+            match base_lease.as_deref() {
+                None => {
+                    return Err(RunFailure::HumanIntervention {
+                        action: format!(
+                            "branch {branch} was deleted from the repository while the run continued it. Restore the branch, or start the run again without it."
+                        ),
+                    }
+                    .into());
+                }
+                Some(lease) if !context.repo.contains_commit(lease, commit)? => {
+                    if publish_attempt == 3 {
+                        return Err(RemoteBranchMoved::new(branch).into());
+                    }
+                    context.reporter.step(
+                        &format!("{step_id}_race_retry"),
+                        StepStatus::Running,
+                        &format!(
+                            "Remote branch changed during publication; reconciling attempt {} of 3",
+                            publish_attempt + 1
+                        ),
+                        Some(json!({"attempt": publish_attempt + 1})),
+                    )?;
+                    continue;
+                }
+                Some(_) => {}
+            }
+        }
         let base_rebase = retry_github(context.reporter, context.running, &step_id, || {
             context.repo.rebase_onto_remote_base(
                 branch,
@@ -962,7 +1009,9 @@ fn publish_commit(
             (Err(error), _) => return Err(error),
         }
 
-        let expected_remote = if base_changed {
+        // A continued branch is always pushed with a lease on the remote head
+        // its commits contain, so commits pushed to it meanwhile are never lost.
+        let expected_remote = if base_changed || continued_head.is_some() {
             base_lease.as_deref()
         } else {
             None
@@ -983,6 +1032,9 @@ fn publish_commit(
         match pushed_now {
             Ok(did_push) => {
                 pushed |= did_push || push_attempts > 1;
+                if continued_head.is_some() {
+                    *continued_head = Some(commit.clone());
+                }
                 break;
             }
             Err(error)
@@ -1013,6 +1065,8 @@ fn publish_commit(
     Ok(pushed)
 }
 
+/// The open pull request for `head`, or a new one. The flag is `true` when it
+/// already existed, so no new pull request was opened.
 fn open_or_create_pull_request(
     github: &GitHubClient,
     repo: &crate::config::RepoConfig,
@@ -1020,11 +1074,192 @@ fn open_or_create_pull_request(
     body: &str,
     head: &str,
     base: &str,
-) -> Result<crate::github::PullRequest> {
+) -> Result<(crate::github::PullRequest, bool)> {
     match github.find_open_pull_request(repo, head)? {
-        Some(existing) => Ok(existing),
-        None => github.create_pull_request(repo, title, body, head, base),
+        Some(existing) => Ok((existing, true)),
+        None => Ok((
+            github.create_pull_request(repo, title, body, head, base)?,
+            false,
+        )),
     }
+}
+
+/// Adds or refreshes the starting-point section of an existing pull request's
+/// body. A failure only logs a warning: the pull request is already updated.
+fn refresh_starting_point_section(
+    github: &GitHubClient,
+    repo: &crate::config::RepoConfig,
+    pull_request: &crate::github::PullRequest,
+    starting_point: &PreparedStartingPoint,
+) {
+    let body = starting_point::with_pull_request_section(
+        pull_request.body.as_deref().unwrap_or_default(),
+        &starting_point.pull_request_section(),
+    );
+    if pull_request.body.as_deref() == Some(body.as_str()) {
+        return;
+    }
+    if let Err(error) = github.update_pull_request_body(repo, pull_request.number, &body) {
+        eprintln!(
+            "[warning] could not record the starting point in pull request #{}: {error:#}",
+            pull_request.number
+        );
+    }
+}
+
+/// Creates or resumes the run's own branch, for a run without a starting point.
+fn create_run_branch(
+    reporter: &Reporter<'_>,
+    repo: &Repo,
+    branch: &str,
+    base_branch: &str,
+    stale_branch: Option<&str>,
+) -> Result<()> {
+    reporter.step(
+        "branch_create",
+        StepStatus::Running,
+        &match stale_branch {
+            Some(stale) => format!(
+                "Branch {stale} already exists from an earlier run; creating fresh branch {branch} so its changes stay out of this run"
+            ),
+            None => format!("Creating branch {branch}"),
+        },
+        Some(json!({"base": base_branch, "stale_branch": stale_branch})),
+    )?;
+    let resumed_branch = repo.checkout_or_create_branch(branch, base_branch)?;
+    reporter.record_branch(branch)?;
+    reporter.step(
+        "branch_create",
+        StepStatus::Completed,
+        &format!(
+            "{} branch {branch}{}",
+            if resumed_branch { "Resumed" } else { "Created" },
+            stale_branch
+                .map(|stale| format!(" (stale branch {stale} left untouched)"))
+                .unwrap_or_default()
+        ),
+        Some(json!({"resumed": resumed_branch, "stale_branch": stale_branch})),
+    )
+}
+
+/// Checks out the branch a run continues, or creates the run's branch, and
+/// commits the starting patch, before the agent starts.
+fn prepare_starting_point(
+    execution: &StartingPointContext<'_>,
+    requested: &StartingPoint,
+    branch: &str,
+    base_branch: &str,
+) -> Result<PreparedStartingPoint> {
+    let reporter = execution.reporter;
+    reporter.step(
+        "starting_point",
+        StepStatus::Running,
+        &format!(
+            "Preparing branch {branch} from the starting point: {}",
+            requested.describe_request()
+        ),
+        Some(json!({"branch": branch, "base": base_branch, "starting_point": requested})),
+    )?;
+    let prepared = ensure_not_remote_default_branch(execution, requested)
+        .and_then(|()| prepare_from(execution, requested, branch, base_branch));
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            if let Err(report_error) = reporter.step(
+                "starting_point",
+                StepStatus::Failed,
+                &format!(
+                    "Could not start from {}: {error:#}",
+                    requested.describe_request()
+                ),
+                Some(json!({"branch": branch, "starting_point": requested})),
+            ) {
+                eprintln!(
+                    "[warning] could not report the starting point failure: {report_error:#}"
+                );
+            }
+            return Err(error);
+        }
+    };
+    reporter.record_branch(branch)?;
+    reporter.step(
+        "starting_point",
+        StepStatus::Completed,
+        &format!(
+            "{} {} on branch {branch}",
+            if prepared.resumed {
+                "Resumed from"
+            } else {
+                "Started from"
+            },
+            prepared.record.describe()
+        ),
+        Some(json!({"resumed": prepared.resumed, "starting_point": prepared.record})),
+    )?;
+    Ok(prepared.record)
+}
+
+/// Refuses a requested branch that is the repository's actual default branch,
+/// as origin's `HEAD` names it, whatever the manifest's `default_branch` says.
+fn ensure_not_remote_default_branch(
+    execution: &StartingPointContext<'_>,
+    requested: &StartingPoint,
+) -> Result<()> {
+    let Some(branch) = requested.branch.as_deref() else {
+        return Ok(());
+    };
+    let remote_default = retry_github(
+        execution.reporter,
+        execution.running,
+        "starting_point",
+        || {
+            execution
+                .repo
+                .remote_default_branch(&execution.tokens.token()?, &execution.manifest.web_base_url)
+        },
+    )?;
+    starting_point::ensure_not_default_branch(branch, &remote_default)
+}
+
+fn prepare_from(
+    execution: &StartingPointContext<'_>,
+    requested: &StartingPoint,
+    branch: &str,
+    base_branch: &str,
+) -> Result<starting_point::Prepared> {
+    let StartingPointContext {
+        api,
+        reporter,
+        repo,
+        ticket,
+        manifest,
+        tokens,
+        running,
+    } = *execution;
+    starting_point::prepare(
+        repo,
+        requested,
+        branch,
+        base_branch,
+        &format!("{}: apply the starting patch", ticket.key),
+        |name| {
+            retry_github(reporter, running, "starting_point", || {
+                starting_point::fetch_branch(repo, name, &tokens.token()?, &manifest.web_base_url)
+            })
+        },
+        |attachment_id| attachments::download_patch(api, manifest, attachment_id),
+    )
+}
+
+#[derive(Clone, Copy)]
+struct StartingPointContext<'a> {
+    api: &'a RustGridClient,
+    reporter: &'a Reporter<'a>,
+    repo: &'a Repo,
+    ticket: &'a Ticket,
+    manifest: &'a ExecutionManifest,
+    tokens: &'a GitHubTokenManager<'a>,
+    running: &'a AtomicBool,
 }
 
 /// Retries transient GitHub failures of one publication step, logging every retry to
@@ -1125,51 +1360,63 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
         &manifest.repository,
         &manifest.required_permissions,
     );
-    let run_branch = choose_run_branch(
-        &repo.branch_prefix(),
-        &ticket.key,
-        &ticket.title,
-        &run.id,
-        reporter.recorded_branch().as_deref(),
-        manifest.fresh_start()?,
-        |usual| {
-            if repo.local_branch_exists(usual)? {
-                return Ok(true);
-            }
-            let token = tokens.token()?;
-            Ok(repo
-                .remote_branch_head(usual, &token, &manifest.web_base_url)?
-                .is_some())
-        },
-    )?;
-    let branch = run_branch.name;
-    let stale_branch = run_branch.stale;
-    reporter.step(
-        "branch_create",
-        StepStatus::Running,
-        &match &stale_branch {
-            Some(stale) => format!(
-                "Branch {stale} already exists from an earlier run; creating fresh branch {branch} so its changes stay out of this run"
-            ),
-            None => format!("Creating branch {branch}"),
-        },
-        Some(json!({"base": base_branch, "stale_branch": stale_branch})),
-    )?;
-    let resumed_branch = repo.checkout_or_create_branch(&branch, base_branch)?;
-    reporter.record_branch(&branch)?;
-    reporter.step(
-        "branch_create",
-        StepStatus::Completed,
-        &format!(
-            "{} branch {branch}{}",
-            if resumed_branch { "Resumed" } else { "Created" },
-            stale_branch
-                .as_deref()
-                .map(|stale| format!(" (stale branch {stale} left untouched)"))
-                .unwrap_or_default()
-        ),
-        Some(json!({"resumed": resumed_branch, "stale_branch": stale_branch})),
-    )?;
+    let requested_start = manifest.starting_point()?;
+    let (branch, stale_branch) = match requested_start
+        .as_ref()
+        .and_then(|requested| requested.branch.clone())
+    {
+        Some(branch) => (branch, None),
+        None => {
+            let run_branch = choose_run_branch(
+                &repo.branch_prefix(),
+                &ticket.key,
+                &ticket.title,
+                &run.id,
+                reporter.recorded_branch().as_deref(),
+                manifest.fresh_start()?,
+                |usual| {
+                    if repo.local_branch_exists(usual)? {
+                        return Ok(true);
+                    }
+                    let token = tokens.token()?;
+                    Ok(repo
+                        .remote_branch_head(usual, &token, &manifest.web_base_url)?
+                        .is_some())
+                },
+            )?;
+            (run_branch.name, run_branch.stale)
+        }
+    };
+    let prepared_start = match requested_start.as_ref() {
+        Some(requested) => Some(prepare_starting_point(
+            &StartingPointContext {
+                api,
+                reporter,
+                repo: &repo,
+                ticket,
+                manifest,
+                tokens: &tokens,
+                running,
+            },
+            requested,
+            &branch,
+            base_branch,
+        )?),
+        None => {
+            create_run_branch(
+                reporter,
+                &repo,
+                &branch,
+                base_branch,
+                stale_branch.as_deref(),
+            )?;
+            None
+        }
+    };
+    let starting_point_note = prepared_start.as_ref().map(PreparedStartingPoint::describe);
+    let mut continued_head = prepared_start
+        .as_ref()
+        .and_then(|prepared| prepared.branch_head.clone());
 
     bootstrap_dependencies(
         context,
@@ -1201,6 +1448,10 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
     let generated_prompt = playwright::with_agent_notice(&generated_prompt, playwright_note);
     let generated_prompt = match rust_readiness.prompt_section() {
         Some(section) => format!("{generated_prompt}{section}"),
+        None => generated_prompt,
+    };
+    let generated_prompt = match prepared_start.as_ref() {
+        Some(prepared) => format!("{generated_prompt}{}", prepared.prompt_section()),
         None => generated_prompt,
     };
 
@@ -1270,6 +1521,7 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
         &branch,
         &mut commit,
         0,
+        &mut continued_head,
     )?;
     let validation_note = match repository_gate.as_ref().and_then(|gate| {
         repository_gate::skipped_note(&gate.command, &reporter.repository_gate_skips())
@@ -1288,14 +1540,15 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
         RecoveryPlan::ResumeFromPullRequest { url, number, .. } => Some((url, number)),
         RecoveryPlan::Fresh | RecoveryPlan::ResumeFromCommit { .. } => None,
     };
-    let pr = if let Some((html_url, number)) = recovered_pr {
-        crate::github::PullRequest {
+    let (pr, existing_pr) = if let Some((html_url, number)) = recovered_pr {
+        let pr = crate::github::PullRequest {
             number,
             html_url,
             node_id: None,
             draft: false,
             body: None,
-        }
+        };
+        (pr, false)
     } else {
         let repo_config = manifest.repo_config()?;
         let body = pull_request_body(
@@ -1305,9 +1558,15 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
             stale_branch.as_deref(),
             validation_note.as_deref(),
         );
+        let body = match prepared_start.as_ref() {
+            Some(prepared) => {
+                starting_point::with_pull_request_section(&body, &prepared.pull_request_section())
+            }
+            None => body,
+        };
         // Looking up first on every attempt keeps a create that GitHub applied but
         // answered with an error from failing the retry as a duplicate.
-        retry_github(reporter, running, "pull_request", || {
+        let (pr, existing) = retry_github(reporter, running, "pull_request", || {
             let github = GitHubClient::new(&tokens.token()?, &manifest.web_base_url)?;
             open_or_create_pull_request(
                 &github,
@@ -1317,14 +1576,34 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
                 &branch,
                 base_branch,
             )
-        })?
+        })?;
+        if existing && let Some(prepared) = prepared_start.as_ref() {
+            match GitHubClient::new(&tokens.token()?, &manifest.web_base_url) {
+                Ok(github) => refresh_starting_point_section(&github, &repo_config, &pr, prepared),
+                Err(error) => eprintln!(
+                    "[warning] could not record the starting point in pull request #{}: {error:#}",
+                    pr.number
+                ),
+            }
+        }
+        (pr, existing)
     };
     reporter.record_pull_request(&pr.html_url, pr.number)?;
     reporter.step(
         "pull_request",
         StepStatus::Completed,
-        &format!("Opened pull request #{}", pr.number),
-        Some(json!({"url": pr.html_url})),
+        &if existing_pr && prepared_start.is_some() {
+            format!(
+                "Updated existing pull request #{} for branch {branch}",
+                pr.number
+            )
+        } else {
+            format!("Opened pull request #{}", pr.number)
+        },
+        Some(match prepared_start {
+            Some(_) => json!({"url": pr.html_url, "existing": existing_pr}),
+            None => json!({"url": pr.html_url}),
+        }),
     )?;
 
     let required_workflows = manifest.normalized_required_workflows()?;
@@ -1540,6 +1819,7 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
                 &branch,
                 &mut commit,
                 repair_attempt,
+                &mut continued_head,
             )?;
             reporter.step(
                 &format!("ci_repair_{repair_attempt}"),
@@ -1582,6 +1862,7 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
         pull_request_url: pr.html_url,
         direct_operation_summary: None,
         validation_note,
+        starting_point: starting_point_note,
     };
     print_summary(&summary, &gate_summary);
     Ok(summary)
@@ -2206,6 +2487,58 @@ fn model_gateway_hosts(uses_model_gateway: bool, api_url: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_from_a_branch_updates_its_open_pull_request_instead_of_opening_one() {
+        use crate::github::test_support::{http_response, scripted_github};
+        let existing = r#"[{"number":12,"html_url":"https://github.com/o/r/pull/12","body":"Implements RG-1."}]"#;
+        let updated = r#"{"number":12,"html_url":"https://github.com/o/r/pull/12"}"#;
+        let Some((url, requests)) = scripted_github(vec![
+            http_response("200 OK", "", existing),
+            http_response("200 OK", "", updated),
+        ]) else {
+            return;
+        };
+        let github = GitHubClient::new("token", &url).unwrap();
+        let repo = crate::config::RepoConfig {
+            owner: "o".into(),
+            name: "r".into(),
+        };
+
+        let (pr, existing) = open_or_create_pull_request(
+            &github,
+            &repo,
+            "RG-1: Fix",
+            "body",
+            "agent/rg-1-fix",
+            "main",
+        )
+        .unwrap();
+        assert!(existing);
+        assert_eq!(pr.number, 12);
+        let lookup = requests.recv().unwrap();
+        assert!(
+            lookup.starts_with("GET /api/v3/repos/o/r/pulls?state=open&head="),
+            "{lookup}"
+        );
+
+        let prepared = PreparedStartingPoint {
+            requested: StartingPoint {
+                branch: Some("agent/rg-1-fix".into()),
+                patch_attachment_id: None,
+            },
+            branch: "agent/rg-1-fix".into(),
+            branch_head: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            patch: None,
+        };
+        refresh_starting_point_section(&github, &repo, &pr, &prepared);
+        assert_eq!(
+            requests.recv().unwrap(),
+            "PATCH /api/v3/repos/o/r/pulls/12 HTTP/1.1"
+        );
+        // Nothing else was sent: no pull request was created.
+        assert!(requests.recv().is_err());
+    }
 
     #[test]
     fn a_no_change_ci_repair_ends_by_the_failure_class() {

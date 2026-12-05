@@ -707,6 +707,9 @@ pub(crate) fn print_summary(summary: &RunSummary, gate: &str) {
     if let Some(stale) = &summary.stale_branch {
         println!("  Stale branch: {stale} (left as is; not part of this run)");
     }
+    if let Some(starting_point) = &summary.starting_point {
+        println!("  Started from: {starting_point}");
+    }
     println!("  Commit:       {}", summary.commit);
     println!("  Quality gate: passed ({gate})");
     if let Some(note) = &summary.validation_note {

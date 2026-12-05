@@ -284,8 +284,10 @@ then proves the binding by heartbeating that UUID. It never registers a new
 worker using its runtime credential.
 
 The heartbeat advertises `max_concurrency` and `capabilities`, the work kinds
-this worker can run besides coding runs. This version advertises
-`["verification"]`. The worker resumes
+this worker can run besides plain coding runs. This version advertises
+`["verification", "run_starting_point"]`; see
+[verification jobs](#verification-jobs) and
+[run starting points](#run-starting-points). The worker resumes
 `GET /agent-workers/{worker_id}/queue/stream` with `Last-Event-ID`, replays gaps
 through `GET /agent-workers/{worker_id}/queue`, and reconciles only active runs
 from `GET /agent-workers/{worker_id}/runs?status=running`. That recovery
@@ -299,6 +301,72 @@ fallback when the stream is temporarily unavailable.
 The worker has no configured project lock. Each run manifest provides the
 project and repository context. RustGrid authorizes manifest access by tenant,
 assigned worker identity, and active lease.
+
+## Run starting points
+
+A coding run can continue existing work instead of starting from the default
+branch: an existing pull request branch, an attached patch, or both. RustGrid
+puts a server-controlled `starting_point` in the run's metadata; client-supplied
+metadata cannot set it. RustGrid assigns such a run only to a worker that
+advertises the `run_starting_point` capability, and has already refused default
+branches, other tickets' branches, and fork branches.
+
+```json
+{
+  "run": {
+    "metadata": {
+      "starting_point": {
+        "branch": "agent/rg-1-fix-it",
+        "patch_attachment_id": "7f1c2a0e-3b4d-4c5e-8f60-718293a4b5c6"
+      }
+    }
+  }
+}
+```
+
+Both fields are optional, but at least one is required. The worker rejects the
+manifest when `starting_point` has any other field, `branch` is not a valid
+branch name or names the default branch, `patch_attachment_id` is not a UUID,
+or it is combined with `resume_from_run_id`. A `branch` cannot be combined
+with `fresh_start: true`; a patch can.
+
+- **Branch.** The clone still holds only the default branch; the worker fetches
+  the named branch and checks out its head as the run's branch. The agent
+  continues on it. The worker pushes back to the same branch with
+  `--force-with-lease` against the head it fetched and reconciled with, so the
+  existing pull request is updated and commits pushed to the branch meanwhile
+  are never overwritten. When an open pull request exists for the branch, no
+  new one is opened. If the default branch moved, the branch is rebased onto
+  it before the push, as for every run. A branch that no longer exists stops
+  the run for a person.
+- **Patch.** The worker downloads the attachment through the attachment
+  download path, within the 25 MiB attachment limit, and checks its declared
+  size and SHA-256 when the manifest lists it. It applies the patch with
+  `git am` (keeping the patch's message and author), falling back to
+  `git apply --3way` committed as `<ticket key>: apply the starting patch`,
+  and commits it before the agent starts. A patch that applies with neither,
+  or changes nothing, stops the run for a person with the conflicting files and
+  Git's error. The worker never falls back to the default branch.
+- **Both.** The worker checks out the branch, then applies the patch on top.
+
+The worker checks that the run's branch is not the repository's default branch
+when it reads the manifest, when it checks out the branch, and before every
+push, whatever the server sent. It compares against both the manifest's
+`default_branch` and the branch origin's `HEAD` points to, as `git ls-remote
+--symref` reports it, and stops when it cannot tell. Branch names are a
+conservative subset of Git's rules: no leading `-`, no `refs/` prefix, and no
+`:`, `+`, `..`, `@{`, whitespace, or glob characters. A resumed attempt of the same run reuses the
+starting point it already prepared; preparation that was interrupted is redone
+from the start.
+
+The run's `starting_point` step, its output summary, and the pull request body
+say what the run started from: the branch and its head SHA, and the patch's
+filename and SHA-256. A new pull request's body includes a "Starting point"
+section; for an existing pull request, the worker adds that section to the body
+or replaces it on later runs. A failure to update an existing body only logs a
+warning. The agent's prompt says it continues existing work.
+
+A run without `starting_point` behaves exactly as before.
 
 ## Verification jobs
 
