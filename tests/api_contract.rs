@@ -145,6 +145,8 @@ fn context(base_url: String) -> AppContext {
             max_child_file_bytes: 1024 * 1024 * 1024,
             max_child_open_files: 1024,
             provision_gate_tools: true,
+            run_ceiling_seconds: None,
+            run_extension_step_seconds: None,
             hosted_run_id: None,
         },
         config_path: PathBuf::from("test.json"),

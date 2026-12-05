@@ -86,6 +86,9 @@ pub struct ExecutionManifest {
     /// The project's architecture contract; `None` when the project defines none.
     #[serde(default)]
     pub architecture: Option<ArchitectureContext>,
+    /// Optional elastic time budget; absent keeps the worker's configured one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_budget: Option<crate::time_budget::TimeBudgetSpec>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -936,6 +939,7 @@ mod tests {
             }),
             execution_policy_sha256: String::new(),
             architecture: None,
+            time_budget: None,
         }
     }
 

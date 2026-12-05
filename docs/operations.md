@@ -388,6 +388,37 @@ flight; `serve` itself keeps going and takes new work when RustGrid is back.
 `watch --once` still fails on the first control-plane error, since its
 scheduler retries.
 
+## Elastic run time budget
+
+A run's budget has a soft deadline (the run's timeout), extensions in steps
+of `run_extension_step_seconds` (default 900) and a hard ceiling,
+`run_ceiling_seconds` (default three times the soft deadline, at most 4
+hours). A manifest's optional `time_budget` (`soft_seconds`, `max_seconds`,
+`step_seconds`, `max_total_tokens`) overrides them; nothing passes the ceiling
+or the token cost ceiling.
+
+Near the deadline, a run that is progressing (its diff grew or tests improved
+in the last 10 minutes, or its gate is within 1.5× its usual duration) is
+extended by `min(step, remaining × 1.3)`, where the remaining time comes from
+the gate's measured duration or the agent's `RUSTGRID_PROGRESS:` estimate. A
+run winds down instead when it shows no progress for 20 minutes, repeats the
+same error 3 times in a row, has its estimate stop shrinking for two
+extensions in a row, or is 10 minutes from a deadline it cannot extend. Each
+decision is recorded with the sample it was based on.
+
+Gate-step durations are kept per repository and step, the last 20 of each, in
+`duration-history.json` under the worker's state directory. A step's limit is
+p90 × 1.5 of its history, or three times the configured limit on its first
+run (cold cache), and never below the configured limit. Deleting the file
+resets the history.
+
+A run that winds down is checkpointed: its uncommitted work is committed as
+`WIP: <ticket> checkpoint` and pushed to the run's branch with a lease, never
+to the default branch, and a draft pull request is opened (or the open one
+updated) saying what is done, what is left and the gate status. The run then
+fails with `timed out with checkpoint: <branch>/<PR>`; a follow-up run can
+start from that branch through `starting_point`.
+
 ## Health and alerts
 
 Alert when any of these conditions occur:
