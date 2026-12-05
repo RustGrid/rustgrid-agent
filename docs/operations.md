@@ -390,19 +390,26 @@ scheduler retries.
 
 ## Elastic run time budget
 
+The budget handler, duration history and checkpoint described here are in
+the worker (`src/time_budget.rs`) but not yet wired into the live run loop:
+runs still stop at `run_timeout_seconds` and gates at their configured
+limits until that follow-up lands.
+
 A run's budget has a soft deadline (the run's timeout), extensions in steps
 of `run_extension_step_seconds` (default 900) and a hard ceiling,
 `run_ceiling_seconds` (default three times the soft deadline, at most 4
 hours). A manifest's optional `time_budget` (`soft_seconds`, `max_seconds`,
 `step_seconds`, `max_total_tokens`) overrides them; nothing passes the ceiling
-or the token cost ceiling.
+or the token cost ceiling: a run that reaches the token ceiling winds down.
 
 Near the deadline, a run that is progressing (its diff grew or tests improved
 in the last 10 minutes, or its gate is within 1.5× its usual duration) is
 extended by `min(step, remaining × 1.3)`, where the remaining time comes from
-the gate's measured duration or the agent's `RUSTGRID_PROGRESS:` estimate. A
-run winds down instead when it shows no progress for 20 minutes, repeats the
-same error 3 times in a row, has its estimate stop shrinking for two
+the gate's measured duration or the agent's `RUSTGRID_PROGRESS:` estimate. A gate
+that is still running with no measured duration yet (a cold cache) counts as
+progressing, bounded by its own limit. A run winds down instead when it shows
+no progress for 20 minutes outside such a gate, fails 3 attempts in a row
+with the same error (a failure the agent is still repairing counts once), has its estimate stop shrinking for two
 extensions in a row, or is 10 minutes from a deadline it cannot extend. Each
 decision is recorded with the sample it was based on.
 
@@ -410,11 +417,18 @@ Gate-step durations are kept per repository and step, the last 20 of each, in
 `duration-history.json` under the worker's state directory. A step's limit is
 p90 × 1.5 of its history, or three times the configured limit on its first
 run (cold cache), and never below the configured limit. Deleting the file
-resets the history.
+resets the history; a corrupt file is ignored and starts empty. Parallel
+runs update the file under a lock on `duration-history.json.lock`, and it is
+bounded to 256 repositories with 64 steps each.
 
-A run that winds down is checkpointed: its uncommitted work is committed as
-`WIP: <ticket> checkpoint` and pushed to the run's branch with a lease, never
-to the default branch, and a draft pull request is opened (or the open one
+A run that winds down is checkpointed: the agent's uncommitted work is
+committed as `WIP: <ticket> checkpoint` and pushed to the run's branch, never
+to the default branch (checked against the manifest and origin's `HEAD`).
+The push is a force-with-lease against the head the run last saw, or a plain
+fast-forward push when it knows none, so commits it does not have are never
+overwritten. Paths that were dirty before the agent started, environment and
+credential files (`.env`, keys, `.npmrc`) and build output (`target/`,
+`node_modules/`) are left out of the commit. Then a draft pull request is opened (or the open one
 updated) saying what is done, what is left and the gate status. The run then
 fails with `timed out with checkpoint: <branch>/<PR>`; a follow-up run can
 start from that branch through `starting_point`.

@@ -30,10 +30,13 @@ Semantic Versioning.
   duration history (`duration-history.json`) gives elastic gate-step limits
   (p90 × 1.5, 3× the configured limit on a cold cache, never below it). The
   agent prompt asks for a `RUSTGRID_PROGRESS:` estimate, used as one signal
-  only. `time_budget::checkpoint` commits the work in progress as
-  `WIP: <ticket> checkpoint`, pushes it to the run's branch with a lease
-  (never the default branch), opens a draft pull request or updates the open
-  one with what is done, what is left and the gate status, and gives the
+  only. The history file is updated under a lock, bounded, and tolerated when
+  corrupt. `time_budget::checkpoint` commits the work in progress as
+  `WIP: <ticket> checkpoint` (leaving out pre-existing dirty paths, secrets
+  and build output), pushes it to the run's branch with a lease or as a
+  fast-forward (never the default branch, checked against origin's `HEAD`
+  too), opens a draft pull request or updates the checkpoint section of the
+  open one with what is done, what is left and the gate status, and gives the
   failure message `timed out with checkpoint: <branch>/<PR>`. Wiring the
   handler into the live run loop follows separately.
 
