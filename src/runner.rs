@@ -17,11 +17,16 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    api::{AgentRun, RustGridClient, Ticket, VerificationAssignment, Worker},
+    api::{
+        AgentRun, RustGridClient, Ticket, VerificationAssignment, Worker,
+        is_transient_control_plane_error, worker_credential_rejection,
+    },
     attachments,
     config::AppContext,
     conflicts::{merge_conflict_failure, resolve_base_conflict},
-    coordinator::CoordinatorHealth,
+    coordinator::{
+        ControlPlaneOutage, CoordinatorHealth, control_plane_step, retry_until_available,
+    },
     execution::{
         AgentContext, CiRepairOutcome, ImplementationContext, PreparationPolicy,
         QualityGateContext, UnvalidatedChange, bootstrap_dependencies, bootstrap_playwright,
@@ -167,13 +172,59 @@ fn connect_worker(context: &AppContext, api: &RustGridClient) -> Result<Worker> 
             "could not connect to authenticated worker {worker_id}; run `rustgrid-agent login` again if its access was revoked"
         )
     })?;
-    Ok(Worker {
+    Ok(connected_worker(context, worker_id))
+}
+
+fn connected_worker(context: &AppContext, worker_id: &str) -> Worker {
+    Worker {
         id: worker_id.to_owned(),
         status: crate::api::RemoteWorkerStatus::Online,
         max_concurrency: context.config.max_concurrency,
         active_runs: 0,
         available_slots: context.config.max_concurrency,
-    })
+    }
+}
+
+/// Handles the result of one watcher call. `watch --once` fails on the first
+/// error, since its scheduler retries; otherwise an outage is waited out and
+/// `None` asks the caller to try again.
+fn watcher_step<T>(
+    once: bool,
+    outage: &mut ControlPlaneOutage,
+    clock: std::time::Instant,
+    running: &AtomicBool,
+    operation: &str,
+    result: Result<T>,
+) -> Result<Option<T>> {
+    if once {
+        return result.map(Some).map_err(typed_rejection);
+    }
+    control_plane_step(outage, clock, running, operation, result)
+}
+
+/// A refused worker credential as its typed error, so it exits distinctly.
+fn typed_rejection(error: anyhow::Error) -> anyhow::Error {
+    match worker_credential_rejection(&error) {
+        Some(rejected) => anyhow::Error::new(rejected),
+        None => error,
+    }
+}
+
+/// Calls RustGrid until it answers, or once for `watch --once`. `None` means
+/// the watcher was stopped while waiting.
+fn watcher_call<T>(
+    once: bool,
+    outage: &mut ControlPlaneOutage,
+    clock: std::time::Instant,
+    running: &AtomicBool,
+    operation: &str,
+    call: impl FnMut() -> Result<T>,
+) -> Result<Option<T>> {
+    if once {
+        let mut call = call;
+        return call().map(Some).map_err(typed_rejection);
+    }
+    retry_until_available(outage, clock, running, operation, call)
 }
 
 fn run_ticket_with_worker(
@@ -1612,22 +1663,61 @@ fn watch_impl(
         );
     }
     let api = RustGridClient::new(context)?;
-    let worker = connect_worker(context, &api)?;
-    println!(
-        "[ watching] Tenant worker {} is streaming RustGrid queue events with capacity {}",
-        worker.id, context.config.max_concurrency
-    );
+    // The watcher's own calls are sent once each: it retries them itself, for
+    // as long as RustGrid is down, instead of exiting. `--once` keeps the
+    // client's bounded retries and fails, since its scheduler retries.
+    let control = if once {
+        api.clone()
+    } else {
+        api.clone().with_single_attempts()
+    };
+    let mut outage = ControlPlaneOutage::new();
     let running = Arc::new(AtomicBool::new(true));
-    let mut coordinator = CoordinatorHealth::starting();
-    coordinator.record_success();
     let signal = Arc::clone(&running);
     ctrlc::set_handler(move || {
         shutdown::request();
         signal.store(false, Ordering::SeqCst);
     })
     .context("could not install Ctrl-C handler")?;
+    let worker_id = context.require_worker_id()?;
+    let stopped = || {
+        console_event("stopped", "Watcher stopped", "33");
+        Ok(())
+    };
+    let Some(()) = watcher_call(
+        once,
+        &mut outage,
+        started_at,
+        &running,
+        "worker heartbeat",
+        || {
+            control
+                .heartbeat(worker_id)
+                .with_context(|| format!("could not connect to authenticated worker {worker_id}"))
+        },
+    )?
+    else {
+        return stopped();
+    };
+    let worker = connected_worker(context, worker_id);
+    println!(
+        "[ watching] Tenant worker {} is streaming RustGrid queue events with capacity {}",
+        worker.id, context.config.max_concurrency
+    );
+    let mut coordinator = CoordinatorHealth::starting();
+    coordinator.record_success();
 
-    let active_work = api.assigned_work(&worker.id)?;
+    let Some(active_work) = watcher_call(
+        once,
+        &mut outage,
+        started_at,
+        &running,
+        "active-run recovery",
+        || control.assigned_work(&worker.id),
+    )?
+    else {
+        return stopped();
+    };
     let active_runs = active_work.runs;
     // Verification jobs are protected too; they restart fresh in the loop below.
     let active_run_ids = active_runs
@@ -1704,8 +1794,24 @@ fn watch_impl(
             }),
         ));
     }
-    let mut queue_sequence = api.queue_events(&worker.id, 0)?.next_sequence;
-    while running.load(Ordering::SeqCst) && !shutdown::requested() {
+    // A refused credential ends the loop; active runs are cancelled and
+    // joined before the watcher returns it.
+    let mut fatal: Option<anyhow::Error> = None;
+    let mut queue_sequence = match watcher_call(
+        once,
+        &mut outage,
+        started_at,
+        &running,
+        "queue replay",
+        || control.queue_events(&worker.id, 0),
+    ) {
+        Ok(events) => events.map_or(0, |events| events.next_sequence),
+        Err(error) => {
+            fatal = Some(error);
+            0
+        }
+    };
+    while fatal.is_none() && running.load(Ordering::SeqCst) && !shutdown::requested() {
         let mut index = 0;
         while index < tasks.len() {
             if tasks[index].1.is_finished() {
@@ -1738,23 +1844,45 @@ fn watch_impl(
         } else {
             WorkerStatus::Busy
         };
-        if let Err(error) = api.heartbeat_with_status(&worker.id, worker_status) {
-            let delay = coordinator.record_transient_failure();
-            eprintln!(
-                "[warning] coordinator heartbeat failed; pausing claims for {}ms: {error:#}",
-                delay.as_millis()
-            );
-            thread::sleep(delay.min(interval));
-            continue;
+        // An outage pauses new claims; finished runs are still reaped above.
+        match control_plane_step(
+            &mut outage,
+            started_at,
+            &running,
+            "worker heartbeat",
+            control.heartbeat_with_status(&worker.id, worker_status),
+        ) {
+            Ok(Some(())) => coordinator.record_success(),
+            Ok(None) => {
+                coordinator.record_transient_failure();
+                continue;
+            }
+            Err(error) => {
+                fatal = Some(error);
+                break;
+            }
         }
-        coordinator.record_success();
         let available_slots = if shutdown::drain_requested() {
             0
         } else {
             context.config.max_concurrency.saturating_sub(tasks.len())
         };
         let mut assigned = 0usize;
-        let work = api.assigned_work(&worker.id)?;
+        let work = match watcher_step(
+            once,
+            &mut outage,
+            started_at,
+            &running,
+            "assigned-run listing",
+            control.assigned_work(&worker.id),
+        ) {
+            Ok(Some(work)) => work,
+            Ok(None) => continue,
+            Err(error) => {
+                fatal = Some(error);
+                break;
+            }
+        };
         let assigned_runs = work.runs;
         let in_flight_ticket_ids = tasks
             .iter()
@@ -1843,9 +1971,24 @@ fn watch_impl(
             continue;
         }
         if assigned == 0 {
-            match api.wait_for_queue_event(&worker.id, queue_sequence, interval) {
+            match control.wait_for_queue_event(&worker.id, queue_sequence, interval) {
                 Ok(Some(sequence)) => queue_sequence = sequence,
                 Ok(None) => {}
+                Err(error)
+                    if is_transient_control_plane_error(&error)
+                        || worker_credential_rejection(&error).is_some() =>
+                {
+                    if let Err(error) = control_plane_step::<()>(
+                        &mut outage,
+                        started_at,
+                        &running,
+                        "queue stream",
+                        Err(error),
+                    ) {
+                        fatal = Some(error);
+                        break;
+                    }
+                }
                 Err(error) => {
                     eprintln!(
                         "[warning] queue stream unavailable; falling back to poll: {error:#}"
@@ -1853,21 +1996,52 @@ fn watch_impl(
                     thread::sleep(interval.min(Duration::from_secs(5)));
                 }
             }
-            match api.queue_events(&worker.id, queue_sequence) {
-                Ok(events) => queue_sequence = events.next_sequence,
-                Err(error) => {
+            let replay = match control.queue_events(&worker.id, queue_sequence) {
+                Err(error)
+                    if !is_transient_control_plane_error(&error)
+                        && worker_credential_rejection(&error).is_none() =>
+                {
                     eprintln!(
                         "[warning] queue replay failed; restarting retained replay: {error:#}"
                     );
-                    queue_sequence = api.queue_events(&worker.id, 0)?.next_sequence;
+                    control.queue_events(&worker.id, 0)
+                }
+                replay => replay,
+            };
+            // A failed replay keeps its cursor; the active-run listing above
+            // stays the source of truth for assignments.
+            match control_plane_step(&mut outage, started_at, &running, "queue replay", replay) {
+                Ok(Some(events)) => queue_sequence = events.next_sequence,
+                Ok(None) => {}
+                Err(error) => {
+                    fatal = Some(error);
+                    break;
                 }
             }
         }
+    }
+    if fatal.is_some() {
+        // Cancel active runs and wait for them before stopping.
+        shutdown::request();
+        running.store(false, Ordering::SeqCst);
     }
     for (_, task) in tasks {
         let _ = task.join();
     }
     coordinator.stop();
+    if let Some(error) = fatal {
+        if error
+            .downcast_ref::<crate::error::WorkerCredentialRejected>()
+            .is_some()
+        {
+            console_event(
+                "stopped",
+                "Watcher stopped: RustGrid refused this worker's credential",
+                "31",
+            );
+        }
+        return Err(error);
+    }
     console_event("stopped", "Watcher stopped", "33");
     Ok(())
 }
