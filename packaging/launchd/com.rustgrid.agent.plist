@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Example launchd agent for `rustgrid-agent serve` on macOS.
+
+  Copy to ~/Library/LaunchAgents/com.rustgrid.agent.plist, replace
+  /Users/YOU with the worker account's home, and point ProgramArguments at
+  the installed binary (`command -v rustgrid-agent`: /opt/homebrew/bin on
+  Apple silicon, /usr/local/bin on Intel). launchd starts agents with a bare
+  PATH, so EnvironmentVariables adds the Homebrew directories where docker,
+  gh and the agent CLIs live. Then load it:
+
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rustgrid.agent.plist
+
+  `serve` rides out RustGrid outages without exiting; launchd restarts it only
+  after a failure. launchd cannot skip one exit status, so a worker whose
+  credential RustGrid refused (exit status 3, logged as `[fatal]`) is retried
+  every ThrottleInterval seconds until someone runs `rustgrid-agent login`.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.rustgrid.agent</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/rustgrid-agent</string>
+    <string>serve</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>WorkingDirectory</key>
+  <string>/Users/YOU</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>ExitTimeOut</key>
+  <integer>86400</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>/Users/YOU/Library/Logs/rustgrid-agent.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/YOU/Library/Logs/rustgrid-agent.log</string>
+</dict>
+</plist>

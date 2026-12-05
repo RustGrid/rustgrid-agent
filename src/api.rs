@@ -116,6 +116,8 @@ pub struct RustGridClient {
     session_id: Uuid,
     max_concurrency: usize,
     capabilities: Vec<String>,
+    /// Replaces every call's retry policy; see [`RustGridClient::with_single_attempts`].
+    retry_override: Option<RetryPolicy>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -463,6 +465,7 @@ impl RustGridClient {
             session_id: Uuid::new_v4(),
             max_concurrency: context.config.max_concurrency,
             capabilities: default_capabilities(),
+            retry_override: None,
         })
     }
 
@@ -479,6 +482,7 @@ impl RustGridClient {
             session_id: Uuid::new_v4(),
             max_concurrency: 1,
             capabilities: default_capabilities(),
+            retry_override: None,
         }
     }
 
@@ -486,6 +490,13 @@ impl RustGridClient {
     /// RustGrid only assigns work whose kind the worker advertises.
     pub fn with_capabilities(mut self, capabilities: Vec<String>) -> Self {
         self.capabilities = capabilities;
+        self
+    }
+
+    /// A client that sends every call once, for callers that retry on their
+    /// own schedule, such as the watcher riding out a RustGrid outage.
+    pub fn with_single_attempts(mut self) -> Self {
+        self.retry_override = Some(SINGLE_ATTEMPT_POLICY);
         self
     }
 
@@ -658,8 +669,23 @@ impl RustGridClient {
             Err(error) if error.is_timeout() => return Ok(None),
             Err(error) => return Err(error).context("agent queue stream failed"),
         };
-        if !response.status().is_success() {
-            anyhow::bail!("agent queue stream returned {}", response.status());
+        let status = response.status();
+        if !status.is_success() {
+            // Typed, so the watcher can tell a refused credential from an outage.
+            let request_id = response
+                .headers()
+                .get("x-request-id")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let text = response.text().unwrap_or_default();
+            return Err(HttpFailure {
+                status,
+                path,
+                request_id,
+                error_code: response_error_code(&text),
+                body: truncate(&redact_remote_body(&text), 2000),
+            }
+            .into());
         }
         for line in BufReader::new(response).lines() {
             let line = match line {
@@ -1394,6 +1420,7 @@ impl RustGridClient {
         if_match: Option<&str>,
         retry_policy: RetryPolicy,
     ) -> std::result::Result<(Value, Option<String>), HttpFailure> {
+        let retry_policy = self.retry_override.unwrap_or(retry_policy);
         let retry_safe = method == Method::GET || idempotency.is_some();
         for attempt in 0..retry_policy.max_attempts {
             let mut request = self.request(method.clone(), path);
@@ -1536,6 +1563,47 @@ pub fn http_status(error: &anyhow::Error) -> Option<u16> {
     error
         .downcast_ref::<HttpFailure>()
         .map(|failure| failure.status.as_u16())
+}
+
+/// RustGrid refused this worker itself: a `401` from any endpoint, or a `403`
+/// from the worker's own `agent-workers/…` endpoints. The credential was
+/// revoked or expired, or the worker was retired, so retrying cannot help. A
+/// `403` elsewhere, such as on one ticket, refuses only that resource.
+pub fn worker_credential_rejection(
+    error: &anyhow::Error,
+) -> Option<crate::error::WorkerCredentialRejected> {
+    let failure = error.downcast_ref::<HttpFailure>()?;
+    let worker_endpoint = failure
+        .path
+        .trim_start_matches('/')
+        .starts_with(&format!("{WORKERS}/"));
+    let rejected = failure.status == StatusCode::UNAUTHORIZED
+        || (failure.status == StatusCode::FORBIDDEN && worker_endpoint);
+    rejected.then(|| crate::error::WorkerCredentialRejected {
+        status: failure.status.as_u16(),
+        operation: failure
+            .path
+            .split('?')
+            .next()
+            .unwrap_or_default()
+            .to_owned(),
+    })
+}
+
+/// Whether a failed call may succeed later without anyone acting: a `429`, a
+/// `5xx`, a timeout or a connection failure (a transport failure is reported
+/// as a `500`). Other answers, such as a `404` from a deleted worker or a
+/// RustGrid without the endpoint, and responses the worker cannot read, are
+/// not an outage.
+pub fn is_transient_control_plane_error(error: &anyhow::Error) -> bool {
+    if let Some(failure) = error.downcast_ref::<HttpFailure>() {
+        return failure.status == StatusCode::TOO_MANY_REQUESTS || failure.status.is_server_error();
+    }
+    error.chain().any(|cause| {
+        cause.downcast_ref::<reqwest::Error>().is_some_and(|error| {
+            error.is_connect() || error.is_timeout() || error.is_request() || error.is_body()
+        }) || cause.downcast_ref::<std::io::Error>().is_some()
+    })
 }
 
 pub fn is_conflict(error: &anyhow::Error) -> bool {
@@ -2025,6 +2093,116 @@ mod tests {
             7
         );
         assert!(parse_etag_row_version("\"agent-runs:abc:7\"", "tickets", "abc").is_err());
+    }
+
+    #[test]
+    fn only_a_refused_worker_credential_is_unrecoverable() {
+        let failure = |status, path: &str| {
+            anyhow::Error::new(HttpFailure {
+                status,
+                path: path.into(),
+                request_id: None,
+                error_code: None,
+                body: String::new(),
+            })
+        };
+        let revoked = worker_credential_rejection(&failure(
+            StatusCode::UNAUTHORIZED,
+            "agent-workers/w-1/queue?after_sequence=4&limit=500",
+        ))
+        .expect("a 401 refuses the credential");
+        assert_eq!(revoked.status, 401);
+        assert_eq!(revoked.operation, "agent-workers/w-1/queue");
+        assert!(
+            worker_credential_rejection(&failure(StatusCode::UNAUTHORIZED, "tickets/t-1"))
+                .is_some()
+        );
+        assert!(
+            worker_credential_rejection(&failure(
+                StatusCode::FORBIDDEN,
+                "agent-workers/w-1/heartbeat"
+            ))
+            .is_some()
+        );
+        for (status, path) in [
+            (StatusCode::FORBIDDEN, "tickets/t-1"),
+            (StatusCode::FORBIDDEN, "agent-runs/r-1/lease"),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "agent-workers/w-1/heartbeat",
+            ),
+            (StatusCode::TOO_MANY_REQUESTS, "agent-workers/w-1/queue"),
+            (StatusCode::NOT_FOUND, "agent-workers/w-1/runs"),
+        ] {
+            assert!(
+                worker_credential_rejection(&failure(status, path)).is_none(),
+                "{status} from {path} is not a refused credential"
+            );
+        }
+        assert!(worker_credential_rejection(&anyhow::anyhow!("connection refused")).is_none());
+        assert!(is_transient_control_plane_error(&failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "agent-workers/w-1/queue"
+        )));
+        assert!(is_transient_control_plane_error(&failure(
+            StatusCode::TOO_MANY_REQUESTS,
+            "agent-workers/w-1/queue"
+        )));
+        assert!(is_transient_control_plane_error(&anyhow::Error::new(
+            std::io::Error::from(std::io::ErrorKind::ConnectionReset)
+        )));
+        // A response the worker cannot read, or any other error, is not an outage.
+        assert!(!is_transient_control_plane_error(&anyhow::anyhow!(
+            "invalid JSON from RustGrid"
+        )));
+        let parse = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        assert!(!is_transient_control_plane_error(&anyhow::Error::new(
+            parse
+        )));
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::GONE,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ] {
+            assert!(!is_transient_control_plane_error(&failure(
+                status,
+                "agent-workers/w-1/heartbeat"
+            )));
+        }
+        assert!(!is_transient_control_plane_error(&failure(
+            StatusCode::NOT_FOUND,
+            "agent-workers/w-1/queue/stream"
+        )));
+    }
+
+    #[test]
+    fn a_refused_queue_stream_reports_its_status() {
+        use std::io::{Read, Write};
+        let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(listener) => listener,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(error) => panic!("could not bind queue stream test server: {error}"),
+        };
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request).unwrap();
+            let body = r#"{"error":{"code":"worker_credential_revoked"}}"#;
+            write!(
+                stream,
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let client = RustGridClient::for_tests(&format!("http://{address}"));
+        let error = client
+            .wait_for_queue_event("w-1", 3, Duration::from_secs(5))
+            .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(http_status(&error), Some(401));
+        assert!(worker_credential_rejection(&error).is_some());
     }
 
     #[test]
