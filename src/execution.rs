@@ -543,6 +543,9 @@ pub(crate) struct CiGatePreparation<'a> {
     pub postgres: Option<CiGatePostgres<'a>>,
     /// Tools that installed, so their absence is not blamed on the sandbox.
     pub installed: Vec<&'static str>,
+    /// Tools that could not be prepared, and why, so a gate that fails only
+    /// on their checks is not sent to repair.
+    pub unprepared_tools: Vec<(&'static str, String)>,
     /// The output of migrations that failed on a fresh database: the change's
     /// failure, reported as the gate's.
     pub migration_failure: Option<String>,
@@ -826,7 +829,7 @@ pub(crate) fn prepare_ci_gate<'a>(
         })),
     )?;
     for tool in &plan.tools {
-        let limit = if tool.name == "sqlx-cli" {
+        let limit = if tool.builds_from_source {
             SQLX_BUILD_TIMEOUT
         } else {
             GATE_TOOL_TIMEOUT
@@ -860,6 +863,7 @@ pub(crate) fn prepare_ci_gate<'a>(
             &format!("{} {version}", tool.name),
             &reason,
         );
+        preparation.unprepared_tools.push((tool.name, reason));
     }
 
     let mut environment = std::mem::take(&mut preparation.environment);
@@ -3001,6 +3005,7 @@ fn run_quality_gates(
         // not blocking: the agent cannot fix that. Not after it failed in an
         // earlier round, though: a later round that has lost its tools or
         // Postgres (say, to the time the repair took) proves nothing.
+        let mut tool_only_failure = None;
         let unavailable = if gate.out_of_time {
             Some("the run has no time left for it".to_owned())
         } else if out_of_memory.is_none()
@@ -3020,13 +3025,26 @@ fn run_quality_gates(
                     tools: &installed,
                 },
             )
+            .or_else(|| {
+                // Failed only on a check whose tool was not prepared: not the
+                // change's fault, so it is skipped rather than repaired.
+                tool_only_failure = ci_gate.as_ref().and_then(|preparation| {
+                    repository_gate::unprepared_tool_failure(
+                        &gate_output,
+                        &preparation.unprepared_tools,
+                    )
+                });
+                tool_only_failure.clone()
+            })
         } else {
             None
         };
         let mut skips = Vec::new();
         if is_repository_gate {
             skips = repository_gate::skipped_parts(&gate_output);
-            if let Some(reason) = &unavailable {
+            if let Some(reason) = &tool_only_failure {
+                skips.insert(0, reason.clone());
+            } else if let Some(reason) = &unavailable {
                 skips.insert(0, format!("the whole gate did not run: {reason}"));
             }
             if let Some(preparation) = ci_gate {
@@ -3091,6 +3109,8 @@ fn run_quality_gates(
                     gate_memory::OutOfMemoryRetry::TimedOut { .. } => "Quality gate was killed for lack of memory, and the retry with fewer build jobs ran out of the gate's time",
                     gate_memory::OutOfMemoryRetry::NotRun => "Quality gate was killed for lack of memory; no time left to retry with fewer build jobs",
                 }
+            } else if tool_only_failure.is_some() {
+                "Repository gate passed except for a check skipped because its tool could not be prepared"
             } else if unavailable.is_some() {
                 "Repository gate could not run in this sandbox"
             } else {

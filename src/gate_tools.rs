@@ -56,6 +56,11 @@ struct PrebuiltTool {
     /// Release archive; `{version}` and `{target}` are filled in.
     url: &'static str,
     musl: bool,
+    /// Built from crates.io with `cargo install --locked` at the pinned
+    /// version when the workflow pins no build for the sandbox's
+    /// architecture, the way CI installs sqlx-cli. cargo-machete publishes
+    /// no aarch64 musl build.
+    source_fallback: bool,
 }
 
 const PREBUILT_TOOLS: [PrebuiltTool; 4] = [
@@ -64,24 +69,28 @@ const PREBUILT_TOOLS: [PrebuiltTool; 4] = [
         key: "CARGO_NEXTEST",
         url: "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-{version}/cargo-nextest-{version}-{target}.tar.gz",
         musl: false,
+        source_fallback: false,
     },
     PrebuiltTool {
         name: "cargo-llvm-cov",
         key: "CARGO_LLVM_COV",
         url: "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v{version}/cargo-llvm-cov-{target}.tar.gz",
         musl: false,
+        source_fallback: false,
     },
     PrebuiltTool {
         name: "cargo-deny",
         key: "CARGO_DENY",
         url: "https://github.com/EmbarkStudios/cargo-deny/releases/download/{version}/cargo-deny-{version}-{target}.tar.gz",
         musl: true,
+        source_fallback: false,
     },
     PrebuiltTool {
         name: "cargo-machete",
         key: "CARGO_MACHETE",
         url: "https://github.com/bnjbvr/cargo-machete/releases/download/v{version}/cargo-machete-v{version}-{target}.tar.gz",
         musl: true,
+        source_fallback: true,
     },
 ];
 
@@ -92,6 +101,8 @@ pub(crate) struct ToolInstall {
     pub version: Option<String>,
     /// The install script, or the reason the workflow's pin is unusable.
     pub script: Result<String, String>,
+    /// The script may build the tool from source, which takes longer.
+    pub builds_from_source: bool,
 }
 
 /// The disposable Postgres the gate's tests use.
@@ -434,14 +445,25 @@ fn prebuilt_install(tool: &PrebuiltTool, values: &HashMap<String, String>) -> To
             Err(format!("{WORKFLOW} pins an unusable {}_VERSION", tool.key))
         }
         // Downloads come only from each tool's own release page.
-        (Some(version), Some(_)) => {
-            pins.map(|pins| prebuilt_script(tool.name, version, &pins, tool.url, tool.musl))
-        }
+        (Some(version), Some(_)) => pins.map(|pins| {
+            let source = tool
+                .source_fallback
+                .then(|| source_build(tool.name, version));
+            prebuilt_script(
+                tool.name,
+                version,
+                &pins,
+                tool.url,
+                tool.musl,
+                source.as_deref(),
+            )
+        }),
     };
     ToolInstall {
         name: tool.name,
         version,
         script,
+        builds_from_source: tool.source_fallback,
     }
 }
 
@@ -454,7 +476,8 @@ fn cache_line(name: &str, key: &str) -> String {
 }
 
 /// Picks the build and checksum for the sandbox's architecture from `pins`
-/// (exiting with [`NO_ARCH_PIN_EXIT`] when it has none), then downloads,
+/// (running `source` instead when it has none and the tool can be built,
+/// otherwise exiting with [`NO_ARCH_PIN_EXIT`]), then downloads,
 /// verifies and caches one release archive, and puts its binary in
 /// the run's tool `bin` directory ([`BIN_ENV`], or Cargo's in a sandbox). The cached archive is verified again on every use, and
 /// a cache that no longer matches is downloaded again. A download that does
@@ -465,7 +488,15 @@ fn prebuilt_script(
     pins: &[(&'static str, String)],
     url: &str,
     musl: bool,
+    source: Option<&str>,
 ) -> String {
+    let no_pin = match source {
+        Some(source) => format!("\x20 {source}\n\x20 exit 0\n"),
+        None => format!(
+            "\x20 echo \"{}\" >&2\n\x20 exit {NO_ARCH_PIN_EXIT}\n",
+            no_pin_message("$arch", name)
+        ),
+    };
     let libc = if musl { "musl" } else { "gnu" };
     let url = url
         .replace("{version}", version)
@@ -487,8 +518,7 @@ fn prebuilt_script(
          {cases}\
          esac\n\
          if [ -z \"$sha256\" ]; then\n\
-         \x20 echo \"{no_pin}\" >&2\n\
-         \x20 exit {NO_ARCH_PIN_EXIT}\n\
+         {no_pin}\
          fi\n\
          short=\"$(printf '%s' \"$sha256\" | cut -c 1-12)\"\n\
          {cache}\
@@ -513,8 +543,33 @@ fn prebuilt_script(
          found=\"$(find \"$tmp/x\" -type f -name {name} | head -n 1)\"\n\
          [ -n \"$found\" ] || {{ echo \"{name} is missing from its release archive\" >&2; exit 1; }}\n\
          cp \"$found\" \"$bin/{name}.$$\" && chmod 755 \"$bin/{name}.$$\" && mv \"$bin/{name}.$$\" \"$bin/{name}\"\n",
-        no_pin = no_pin_message("$arch", name),
         cache = cache_line(name, &format!("{version}-$short")),
+    )
+}
+
+/// One shell line that builds `name` from crates.io at `version` with
+/// `cargo install --locked`, outside the repository, and caches the binary
+/// with its SHA-256 under the version and architecture. The cached copy is
+/// used only while it still matches that SHA-256, so it is built once.
+fn source_build(name: &str, version: &str) -> String {
+    format!(
+        "{{ {cache}\
+         sha() {{ (sha256sum \"$1\" 2>/dev/null || shasum -a 256 \"$1\") | cut -d ' ' -f 1; }}\n\
+         tmp=\"$(mktemp -d)\"\n\
+         trap 'rm -rf \"$tmp\"' EXIT\n\
+         if [ -f \"$cache/sha256\" ] && cp \"$cache/bin/{name}\" \"$tmp/{name}\" 2>/dev/null \\\n\
+         \x20 && [ \"$(sha \"$tmp/{name}\")\" = \"$(cat \"$cache/sha256\")\" ]; then\n\
+         \x20 :\n\
+         else\n\
+         \x20 echo \"no $arch build of {name} {version} is pinned in {WORKFLOW}; building it from source\" >&2\n\
+         \x20 # Outside the repository, so its .cargo/config.toml does not apply.\n\
+         \x20 (cd \"$tmp\" && cargo install {name} --locked --version {version} --root \"$tmp/build\")\n\
+         \x20 cp \"$tmp/build/bin/{name}\" \"$tmp/{name}\"\n\
+         \x20 {{ rm -rf \"$cache.$$\" && mkdir -p \"$cache.$$/bin\" && cp \"$tmp/{name}\" \"$cache.$$/bin/\" \\\n\
+         \x20   && sha \"$tmp/{name}\" > \"$cache.$$/sha256\" && rm -rf \"$cache\" && mv \"$cache.$$\" \"$cache\"; }} || rm -rf \"$cache.$$\"\n\
+         fi\n\
+         cp \"$tmp/{name}\" \"$bin/{name}.$$\" && chmod 755 \"$bin/{name}.$$\" && mv \"$bin/{name}.$$\" \"$bin/{name}\"; }}",
+        cache = cache_line(name, &format!("{version}-$arch-source")),
     )
 }
 
@@ -562,6 +617,7 @@ fn sqlx_install(workflow: &str, values: &HashMap<String, String>) -> ToolInstall
         name: "sqlx-cli",
         version,
         script,
+        builds_from_source: true,
     }
 }
 
@@ -935,6 +991,33 @@ mod tests {
                 "{WORKFLOW} pins an unusable CARGO_DENY_SHA256_AARCH64"
             ))
         );
+    }
+
+    #[test]
+    fn builds_a_tool_with_no_pin_for_the_architecture_from_source_when_it_can() {
+        let plan = GatePlan::parse(&workflow());
+        // cargo-machete publishes no aarch64 build: it is built, pinned by
+        // version and `--locked`, and cached with its SHA-256.
+        let machete = &plan.tools[3];
+        assert_eq!(machete.name, "cargo-machete");
+        assert!(machete.builds_from_source);
+        let script = machete.script.as_ref().unwrap();
+        assert!(script.contains(
+            "cargo install cargo-machete --locked --version 0.8.0 --root \"$tmp/build\""
+        ));
+        assert!(script.contains("/cargo-machete/0.8.0-$arch-source\""));
+        assert!(
+            script.contains("[ \"$(sha \"$tmp/cargo-machete\")\" = \"$(cat \"$cache/sha256\")\" ]")
+        );
+        assert!(!script.contains(&format!("exit {NO_ARCH_PIN_EXIT}")));
+        // The pinned x86_64 build is still the one downloaded and verified.
+        assert!(script.contains(&format!("  x86_64) sha256={SHA} ;;\n")));
+        // Tools without a source fallback still stop without a pin.
+        let nextest = &plan.tools[0];
+        assert!(!nextest.builds_from_source);
+        let script = nextest.script.as_ref().unwrap();
+        assert!(script.contains(&format!("exit {NO_ARCH_PIN_EXIT}")));
+        assert!(!script.contains("cargo install"));
     }
 
     #[test]
