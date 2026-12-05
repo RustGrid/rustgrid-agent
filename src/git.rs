@@ -292,6 +292,21 @@ impl Repo {
         github_token: &str,
         web_base_url: &str,
     ) -> Result<ReconciledCommit> {
+        self.reconcile_remote_branch_from(branch, expected_commit, None, github_token, web_base_url)
+    }
+
+    /// Like [`Repo::reconcile_remote_branch`], but when the remote branch moved,
+    /// replays every local commit after `own_base` onto it instead of only the
+    /// last one. `own_base` is the last remote head the local branch is known to
+    /// contain, such as the head of a pull request branch a run started from.
+    pub fn reconcile_remote_branch_from(
+        &self,
+        branch: &str,
+        expected_commit: &str,
+        own_base: Option<&str>,
+        github_token: &str,
+        web_base_url: &str,
+    ) -> Result<ReconciledCommit> {
         let environment = github_environment(github_token, web_base_url);
         let Some(remote_commit) = self.remote_branch_commit(branch, environment.clone())? else {
             return Ok(ReconciledCommit {
@@ -348,17 +363,30 @@ impl Repo {
             });
         }
 
-        let parents = command::checked(
-            "git",
-            ["rev-list", "--parents", "-n", "1", expected_commit],
-            &self.root,
-        )?;
-        let parents = parents.split_whitespace().collect::<Vec<_>>();
-        if parents.len() != 2 {
-            bail!(
-                "cannot safely reconcile publication commit {expected_commit}: expected one parent"
-            );
-        }
+        let upstream = match own_base {
+            Some(own_base) => {
+                if !self.contains_commit(own_base, expected_commit)? {
+                    bail!(
+                        "cannot safely reconcile branch {branch}: publication commit {expected_commit} does not contain {own_base}"
+                    );
+                }
+                own_base.to_owned()
+            }
+            None => {
+                let parents = command::checked(
+                    "git",
+                    ["rev-list", "--parents", "-n", "1", expected_commit],
+                    &self.root,
+                )?;
+                let parents = parents.split_whitespace().collect::<Vec<_>>();
+                if parents.len() != 2 {
+                    bail!(
+                        "cannot safely reconcile publication commit {expected_commit}: expected one parent"
+                    );
+                }
+                parents[1].to_owned()
+            }
+        };
         let merge_base = command::capture(
             "git",
             ["merge-base", expected_commit, &remote_commit],
@@ -378,7 +406,7 @@ impl Repo {
                 "rebase",
                 "--onto",
                 &remote_ref,
-                parents[1],
+                &upstream,
                 branch,
             ],
             &self.root,
@@ -606,6 +634,15 @@ impl Repo {
             commit,
             kind: ReconciliationKind::Rebased,
         }))
+    }
+
+    /// Whether `descendant` contains `ancestor`; `false` when `ancestor` is not
+    /// in this repository at all, such as a remote head that was never fetched.
+    pub fn contains_commit(&self, ancestor: &str, descendant: &str) -> Result<bool> {
+        if !self.has_commit(ancestor)? {
+            return Ok(false);
+        }
+        self.is_ancestor(ancestor, descendant)
     }
 
     fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {

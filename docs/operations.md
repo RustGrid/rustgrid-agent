@@ -121,6 +121,21 @@ of the workspace to the new run, reuses the stopped sandbox, preserves Git and
 publication checkpoints, and resets run-scoped event and step sequences. The
 worker never guesses a recovery source from ticket history. Successful runs
 destroy the sandbox only after the terminal RustGrid update succeeds.
+
+To send an existing pull request back to the worker with a review, RustGrid
+gives the new run a `metadata.starting_point` naming the pull request's branch,
+an attached patch, or both; workers advertise the `run_starting_point`
+capability for it. Unlike `resume_from_run_id`, it needs no retained workspace:
+the worker fetches the branch into a fresh clone, applies the patch with
+`git am` or `git apply --3way`, and commits it before the agent starts. It
+pushes to the same branch with `--force-with-lease`, so the open pull request
+is updated instead of a new one being opened, and it never pushes to the
+default branch. A branch that no longer exists blocks the run, and so does a
+patch that does not apply, with the conflicting files and Git's error: fix
+the branch or the patch and run the ticket again. The run's `starting_point`
+step and summary name the branch and head SHA, or the patch and its SHA-256.
+See [run starting points](worker-api-contract.md#run-starting-points).
+
 Set `max_workspace_bytes` below the host disk alert threshold and use an OS or
 host disk quota for enforcement while commands are actively writing.
 The worker also monitors workspace growth while sandbox commands run and stops

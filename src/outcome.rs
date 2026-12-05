@@ -14,6 +14,8 @@ pub struct RunSummary {
     pub direct_operation_summary: Option<String>,
     /// Set when the agent deferred validation that no worker gate exercised.
     pub validation_note: Option<String>,
+    /// What the run started from, when RustGrid gave it a starting point.
+    pub starting_point: Option<String>,
 }
 
 impl RunSummary {
@@ -22,10 +24,14 @@ impl RunSummary {
             .direct_operation_summary
             .as_deref()
             .unwrap_or(&self.pull_request_url);
-        match &self.validation_note {
-            Some(note) => format!("{summary}\n{note}"),
-            None => summary.to_owned(),
+        let mut output = summary.to_owned();
+        if let Some(starting_point) = &self.starting_point {
+            output.push_str(&format!("\nStarted from {starting_point}."));
         }
+        if let Some(note) = &self.validation_note {
+            output.push_str(&format!("\n{note}"));
+        }
+        output
     }
 }
 
@@ -251,6 +257,7 @@ mod tests {
                 pull_request_url: "https://github.com/o/r/pull/1".into(),
                 direct_operation_summary: None,
                 validation_note: None,
+                starting_point: None,
             })
             .should_retain_sandbox()
         );

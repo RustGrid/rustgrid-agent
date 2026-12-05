@@ -42,13 +42,7 @@ pub fn stage(
     let mut total_bytes = 0u64;
     let mut staged = Vec::with_capacity(manifest.attachments.len());
     for (index, attachment) in manifest.attachments.iter().enumerate() {
-        let declared_size = attachment.size_bytes.unwrap_or(MAX_ATTACHMENT_BYTES as i64);
-        if declared_size <= 0 || declared_size as u64 > MAX_ATTACHMENT_BYTES {
-            bail!(
-                "attachment {} exceeds the worker attachment size limit",
-                attachment.id
-            );
-        }
+        check_declared_size(attachment)?;
         let bytes = api.download_attachment(&attachment.id, MAX_ATTACHMENT_BYTES)?;
         total_bytes = total_bytes.saturating_add(bytes.len() as u64);
         enforce_context_limit(total_bytes)?;
@@ -91,6 +85,57 @@ pub fn stage(
         });
     }
     Ok(staged)
+}
+
+/// A patch attachment a run starts from; see [`crate::starting_point`].
+#[derive(Debug)]
+pub struct PatchAttachment {
+    pub filename: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Downloads the patch attachment a run starts from through the attachment
+/// download path, within the attachment size limit. When the manifest lists
+/// the attachment, its declared size and SHA-256 are checked too.
+pub fn download_patch(
+    api: &RustGridClient,
+    manifest: &ExecutionManifest,
+    attachment_id: &str,
+) -> Result<PatchAttachment> {
+    let listed = manifest
+        .attachments
+        .iter()
+        .find(|attachment| attachment.id == attachment_id);
+    if let Some(attachment) = listed {
+        check_declared_size(attachment)?;
+    }
+    let bytes = api
+        .download_attachment(attachment_id, MAX_ATTACHMENT_BYTES)
+        .with_context(|| format!("could not download patch attachment {attachment_id}"))?;
+    if let Some(attachment) = listed {
+        verify_sha256(attachment, &bytes)?;
+    }
+    if bytes.is_empty() {
+        bail!("patch attachment {attachment_id} is empty");
+    }
+    Ok(PatchAttachment {
+        filename: listed.map_or_else(
+            || format!("{attachment_id}.patch"),
+            |attachment| attachment.filename.clone(),
+        ),
+        bytes,
+    })
+}
+
+fn check_declared_size(attachment: &ManifestAttachment) -> Result<()> {
+    let declared_size = attachment.size_bytes.unwrap_or(MAX_ATTACHMENT_BYTES as i64);
+    if declared_size <= 0 || declared_size as u64 > MAX_ATTACHMENT_BYTES {
+        bail!(
+            "attachment {} exceeds the worker attachment size limit",
+            attachment.id
+        );
+    }
+    Ok(())
 }
 
 fn enforce_context_limit(total_bytes: u64) -> Result<()> {

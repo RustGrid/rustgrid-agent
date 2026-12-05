@@ -357,6 +357,30 @@ impl GitHubClient {
         Ok(pulls.pop())
     }
 
+    /// Replaces the body of pull request `number`.
+    pub fn update_pull_request_body(
+        &self,
+        repo: &RepoConfig,
+        number: u64,
+        body: &str,
+    ) -> Result<PullRequest> {
+        let url = format!(
+            "{}/repos/{}/{}/pulls/{number}",
+            self.api_base_url, repo.owner, repo.name
+        );
+        let payload = json!({"body": body});
+        let response = self.send_once("update pull request", || {
+            self.http
+                .patch(&url)
+                .bearer_auth(self.token.as_str())
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .json(&payload)
+        })?;
+        let text = read_response("update pull request", response)?;
+        serde_json::from_str(&text).context("GitHub returned an invalid pull request response")
+    }
+
     pub fn check_runs(&self, repo: &RepoConfig, reference: &str) -> Result<Vec<CheckRun>> {
         let mut all_checks = Vec::new();
         for page in 1..=20 {

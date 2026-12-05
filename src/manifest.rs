@@ -5,8 +5,11 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
 use crate::{
-    agent::AgentProvider, architecture::ArchitectureContext, config::RepoConfig,
+    agent::AgentProvider,
+    architecture::ArchitectureContext,
+    config::RepoConfig,
     error::ManifestError,
+    starting_point::{StartingPoint, ensure_not_default_branch},
 };
 
 pub type ManifestResult<T> = std::result::Result<T, ManifestValidationError>;
@@ -331,6 +334,30 @@ impl ExecutionManifest {
         Ok(Some(source_run_id))
     }
 
+    /// The server-controlled branch or patch the run starts from; `None` for a
+    /// run that starts from the default branch.
+    pub fn starting_point(&self) -> ManifestResult<Option<StartingPoint>> {
+        self.starting_point_impl().map_err(|error| {
+            ManifestValidationError::from_anyhow(ManifestError::InvalidSignature, error)
+        })
+    }
+
+    fn starting_point_impl(&self) -> Result<Option<StartingPoint>> {
+        let Some(starting_point) = StartingPoint::from_metadata(&self.run.metadata)? else {
+            return Ok(None);
+        };
+        if self.run.metadata.get("resume_from_run_id").is_some() {
+            bail!("execution manifest cannot combine starting_point with resume_from_run_id");
+        }
+        if let Some(branch) = &starting_point.branch {
+            if self.fresh_start()? {
+                bail!("execution manifest cannot combine fresh_start with a starting_point branch");
+            }
+            ensure_not_default_branch(branch, self.default_branch.as_deref().unwrap_or("main"))?;
+        }
+        Ok(Some(starting_point))
+    }
+
     pub fn validate(&self, run_id: &str, ticket_id: &str) -> ManifestResult<()> {
         self.validate_impl(run_id, ticket_id).map_err(|error| {
             ManifestValidationError::from_anyhow(ManifestError::InvalidSignature, error)
@@ -381,6 +408,7 @@ impl ExecutionManifest {
         }
         self.fresh_start()?;
         self.resume_from_run_id()?;
+        self.starting_point()?;
         for (name, value) in [
             ("project_id", self.project_id.as_str()),
             ("project_key", self.project_key.as_str()),
@@ -956,6 +984,47 @@ mod tests {
             "resume_from_run_id": "run-previous"
         });
         assert!(fresh.resume_from_run_id().is_err());
+    }
+
+    #[test]
+    fn reads_and_validates_the_starting_point() {
+        let mut run = manifest();
+        run.execution_policy_sha256 =
+            hex::encode(Sha256::digest(run.execution_policy.to_string().as_bytes()));
+        assert_eq!(run.starting_point().unwrap(), None);
+
+        run.run.metadata = serde_json::json!({"starting_point": {
+            "branch": "agent/rg-1-fix",
+            "patch_attachment_id": "7f1c2a0e-3b4d-4c5e-8f60-718293a4b5c6"
+        }});
+        let starting_point = run.starting_point().unwrap().unwrap();
+        assert_eq!(starting_point.branch.as_deref(), Some("agent/rg-1-fix"));
+        assert!(run.validate("run-1", "ticket-1").is_ok());
+
+        for metadata in [
+            serde_json::json!({"starting_point": {"branch": "agent/x", "base": "main"}}),
+            serde_json::json!({"starting_point": {"branch": "main"}}),
+            serde_json::json!({"starting_point": {"patch_attachment_id": "attachment-1"}}),
+            serde_json::json!({"starting_point": {"branch": "agent/x"}, "fresh_start": true}),
+        ] {
+            run.run.metadata = metadata.clone();
+            assert!(run.starting_point().is_err(), "{metadata}");
+            assert!(run.validate("run-1", "ticket-1").is_err(), "{metadata}");
+        }
+
+        run.run.attempt = 2;
+        run.run.metadata = serde_json::json!({
+            "starting_point": {"branch": "agent/x"},
+            "resume_from_run_id": "run-previous"
+        });
+        assert!(run.starting_point().is_err());
+
+        // A fresh start may still begin from a patch.
+        run.run.metadata = serde_json::json!({
+            "starting_point": {"patch_attachment_id": "7f1c2a0e-3b4d-4c5e-8f60-718293a4b5c6"},
+            "fresh_start": true
+        });
+        assert!(run.starting_point().unwrap().is_some());
     }
 
     #[test]
