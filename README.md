@@ -315,6 +315,8 @@ development-only local executor unless `executor` is set.
 | `max_child_file_bytes` | `1073741824`; minimum `1048576` | Unix per-child file-size ceiling for local execution. |
 | `max_child_open_files` | `1024`; range `64..=65536` | Unix per-child open-file ceiling for local execution. |
 | `provision_gate_tools` | `true` | Install the pinned tools and start the Postgres a repository's `cargo xtask ci-gate` needs before running it. Costs time and at least 20 GiB of `max_workspace_bytes`; `false` turns it off. See [the backend gate's tools](docs/operations.md#the-backend-gates-tools-and-postgres). |
+| `run_ceiling_seconds`, `run_extension_step_seconds`, `run_sample_interval_seconds` | Unset: 3× the run timeout (at most 4 h), `900`, `60` | A run's elastic time budget: its hard ceiling, extension step and progress sampling interval. A manifest `time_budget` overrides the first two. See [elastic run time budget](docs/operations.md#elastic-run-time-budget). |
+| `max_continuations` | `3` | How many continuation runs a ticket's run chain may queue when the time budget winds a still-progressing run down at its ceiling; `0` turns it off. See [continuing a run](docs/operations.md#continuing-a-run-from-its-checkpoint). |
 
 Unknown JSON fields, invalid UUIDs, insecure instance URLs, empty required
 values, invalid resource sizes, and unsafe executor combinations are rejected.

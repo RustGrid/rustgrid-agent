@@ -19,10 +19,12 @@ use crate::{
     journal::{RecoveryPlan, RunJournal},
     lifecycle::{AgentRunStatus, LifecycleEvent, RunPhase, StepStatus, TicketStatus},
     mission::MissionClass,
+    run_budget::RunBudget,
     run_error::RunFailure,
     telemetry::{
         AgentInvocation, AgentTelemetrySession, TelemetryEmitter, codex_provider_and_model,
     },
+    time_budget::{BudgetDecision, RunPhase as BudgetPhase},
     token_consumption::TokenConsumption,
 };
 
@@ -75,6 +77,8 @@ pub(crate) struct Reporter<'a> {
     initial_ticket_status: Option<String>,
     conflict_resolution_attempts: Cell<u32>,
     repository_gate_skips: RefCell<Vec<String>>,
+    /// The run's elastic time budget, fed the run's phase and token use.
+    time_budget: Option<Arc<RunBudget>>,
 }
 
 impl<'a> Reporter<'a> {
@@ -120,7 +124,78 @@ impl<'a> Reporter<'a> {
             initial_ticket_status: None,
             conflict_resolution_attempts: Cell::new(0),
             repository_gate_skips: RefCell::new(Vec::new()),
+            time_budget: None,
         }
+    }
+
+    /// Feeds the run's phase and token use to its elastic time budget, and
+    /// publishes the budget's decisions as worker events.
+    pub(crate) fn with_time_budget(mut self, budget: Arc<RunBudget>) -> Self {
+        self.time_budget = Some(budget);
+        self
+    }
+
+    pub(crate) fn time_budget(&self) -> Option<&RunBudget> {
+        self.time_budget.as_deref()
+    }
+
+    /// How long the run may take at most: its budget's ceiling, or `timeout`
+    /// without a budget. The supervisor stops it at the budget's moving
+    /// deadline before that.
+    pub(crate) fn run_limit(&self, timeout: std::time::Duration) -> std::time::Duration {
+        self.time_budget
+            .as_ref()
+            .map_or(timeout, |budget| budget.budget().ceiling)
+    }
+
+    /// Publishes every extend or wind-down decision of the time budget not
+    /// yet published, with the inputs it was based on, as a worker event and
+    /// a step in the run's activity.
+    /// Reporting errors are logged: the budget's bookkeeping never fails a
+    /// run.
+    pub(crate) fn publish_time_budget_decisions(&self) {
+        let Some(budget) = &self.time_budget else {
+            return;
+        };
+        for record in budget.take_decisions() {
+            let (status, message) = match &record.decision {
+                BudgetDecision::Continue => continue,
+                BudgetDecision::Extend { reason, .. } => (
+                    StepStatus::Completed,
+                    format!(
+                        "Time budget {reason}; the run's deadline is now {} min (ceiling {} min)",
+                        record.deadline.as_secs() / 60,
+                        record.ceiling.as_secs() / 60
+                    ),
+                ),
+                BudgetDecision::WindDown { reason } => (
+                    StepStatus::Running,
+                    format!(
+                        "Time budget is winding the run down ({}); checkpointing the work in progress",
+                        reason.as_str()
+                    ),
+                ),
+            };
+            if let Err(error) = self.record_step(
+                "time_budget",
+                status,
+                &message,
+                serde_json::to_value(&record).ok(),
+            ) {
+                eprintln!("[warning] could not report a time budget decision: {error:#}");
+            }
+        }
+    }
+
+    /// Replaces the message of this run after it ended, keeping its status.
+    pub(crate) fn amend_error_message(&self, message: &str) -> Result<()> {
+        let run = self.api.amend_run_error_message(
+            self.run_id,
+            self.row_version.load(Ordering::SeqCst),
+            message,
+        )?;
+        self.row_version.store(run.row_version, Ordering::SeqCst);
+        Ok(())
     }
 
     /// Records the ticket's status at the start of the run.
@@ -201,6 +276,9 @@ impl<'a> Reporter<'a> {
             delta.output_tokens,
         )?;
         self.token_consumption.set(consumption);
+        if let Some(budget) = &self.time_budget {
+            budget.record_total_tokens(consumption.total_tokens().unwrap_or(u64::MAX));
+        }
         Ok(self
             .journal
             .borrow_mut()
@@ -295,6 +373,17 @@ impl<'a> Reporter<'a> {
         message: &str,
         metadata: Option<serde_json::Value>,
     ) -> Result<()> {
+        self.publish_time_budget_decisions();
+        self.record_step(name, status, message, metadata)
+    }
+
+    fn record_step(
+        &self,
+        name: &str,
+        status: StepStatus,
+        message: &str,
+        metadata: Option<serde_json::Value>,
+    ) -> Result<()> {
         let status_value = status.as_str();
         console_event(status_value, message, status.console_color());
         let sequence = self.sequence.get() + 1;
@@ -339,6 +428,15 @@ impl<'a> Reporter<'a> {
         }
         self.phase.set(phase);
         self.phase_started.replace(std::time::Instant::now());
+        if let Some(budget) = &self.time_budget {
+            match phase {
+                RunPhase::Preparing => budget.set_phase(BudgetPhase::Planning),
+                RunPhase::Executing => budget.set_phase(BudgetPhase::Implementing),
+                RunPhase::Verifying => budget.set_phase(BudgetPhase::Gate),
+                RunPhase::Publishing => budget.set_phase(BudgetPhase::Publishing),
+                _ => {}
+            }
+        }
         console_event("phase", phase.as_str(), "35");
         if let Err(error) = self
             .journal

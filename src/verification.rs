@@ -34,7 +34,7 @@ use crate::{
     lifecycle::StepStatus,
     reporting::console_event,
     rust_toolchain, shutdown,
-    supervisor::{RunSupervisor, RunSupervisorConfig},
+    supervisor::{RunDeadline, RunSupervisor, RunSupervisorConfig},
     trace::redact::redact,
     workspace::{directory_size, git_hooks_disabled, validate_run_id},
 };
@@ -556,7 +556,7 @@ pub(crate) fn execute_assignment(
         RunSupervisorConfig {
             heartbeat_interval: Duration::from_secs(context.config.heartbeat_interval_seconds),
             lease_seconds: context.config.lease_seconds,
-            run_timeout: Duration::from_secs(JOB_TIMEOUT_SECONDS),
+            deadline: RunDeadline::fixed(Duration::from_secs(JOB_TIMEOUT_SECONDS)),
         },
     );
     let head_sha = assignment

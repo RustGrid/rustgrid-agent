@@ -24,6 +24,7 @@ use crate::{
     attachments,
     config::AppContext,
     conflicts::{merge_conflict_failure, resolve_base_conflict},
+    continuation::{self, ContinuationDecision, ContinuationInputs, ContinuationPlan, Lineage},
     coordinator::{
         ControlPlaneOutage, CoordinatorHealth, control_plane_step, retry_until_available,
     },
@@ -55,10 +56,15 @@ use crate::{
     },
     reporting::{Reporter, console_event},
     repository_gate,
+    run_budget::{
+        self, BudgetSampler, CheckpointOutcome, CheckpointTarget, RunBudget, SystemClock,
+        WorkTarget,
+    },
     run_error::{RunErrorKind, RunFailure, classify},
     shutdown,
     starting_point::{self, PreparedStartingPoint, StartingPoint},
     supervisor::{RunSupervisor, RunSupervisorConfig},
+    time_budget::{DurationHistory, RuleConfig, TimeBudget, WindDownReason},
     token::GitHubTokenManager,
     verification,
     workspace::RunWorkspace,
@@ -262,6 +268,8 @@ fn run_ticket_with_worker(
         &run,
         &ticket,
         Arc::new(AtomicBool::new(true)),
+        // No watcher picks a continuation up after a single-ticket run.
+        false,
     )
 }
 
@@ -272,6 +280,7 @@ fn execute_claimed(
     run: &AgentRun,
     ticket: &Ticket,
     running: Arc<AtomicBool>,
+    continuable: bool,
 ) -> Result<RunSummary> {
     let row_version = Arc::new(AtomicI64::new(run.row_version));
     let journal_path = RunWorkspace::journal_path(&context.workspace_root, &run.id)?;
@@ -329,6 +338,25 @@ fn execute_claimed(
     };
     let retained_executor_id = journal.recoverable_executor_id().map(str::to_owned);
     journal.resume_active_run()?;
+    // The run's elastic time budget: its soft deadline is the run timeout,
+    // extended in steps up to a hard ceiling.
+    let time_budget = Arc::new(
+        RunBudget::new(
+            Box::new(SystemClock::start()),
+            TimeBudget::resolve(
+                Duration::from_secs(execution_policy.timeout_seconds),
+                context.config.run_ceiling_seconds,
+                context.config.run_extension_step_seconds,
+                manifest.time_budget.as_ref(),
+            ),
+            RuleConfig::default(),
+            run_budget::sample_interval(context.config.run_sample_interval_seconds),
+        )
+        .with_history(
+            DurationHistory::path(&context.workspace_root),
+            &manifest.repository,
+        ),
+    );
     let reporter = Reporter::new(
         api,
         &run.id,
@@ -339,7 +367,8 @@ fn execute_claimed(
         &context.workspace_root,
     )
     .with_agent_provider(execution_policy.agent.provider)
-    .with_initial_ticket_status(ticket.status.clone());
+    .with_initial_ticket_status(ticket.status.clone())
+    .with_time_budget(Arc::clone(&time_budget));
 
     let supervisor = RunSupervisor::start(
         api.clone(),
@@ -350,9 +379,10 @@ fn execute_claimed(
         RunSupervisorConfig {
             heartbeat_interval: Duration::from_secs(context.config.heartbeat_interval_seconds),
             lease_seconds: context.config.lease_seconds,
-            run_timeout: Duration::from_secs(execution_policy.timeout_seconds),
+            deadline: time_budget.deadline(),
         },
     );
+    let sampler = BudgetSampler::start(Arc::clone(&time_budget), Arc::clone(&running));
     let workspace = RefCell::new(None::<RunWorkspace>);
     let executor = Executor::from_config(&context.config.executor);
     let executor_handle = RefCell::new(None::<ExecutionHandle>);
@@ -576,20 +606,80 @@ fn execute_claimed(
         }
         Ok(summary)
     });
+    time_budget.finish();
+    drop(sampler);
+    // A run the time budget wound down is checkpointed while its lease is
+    // still renewed, unless the lease was lost, the worker is stopping or the
+    // run already reached its hard ceiling.
+    let checkpointed = match (&result, time_budget.wind_down_reason()) {
+        (Err(_), Some(reason))
+            if !supervisor.lease_lost()
+                && !shutdown::requested()
+                && time_budget.now() < time_budget.budget().ceiling =>
+        {
+            Some((
+                reason,
+                checkpoint_wound_down_run(
+                    api,
+                    run,
+                    &manifest,
+                    ticket,
+                    &reporter,
+                    &time_budget,
+                    reason,
+                ),
+            ))
+        }
+        _ => None,
+    };
+    reporter.publish_time_budget_decisions();
+    // A run still progressing at its ceiling continues from its checkpoint
+    // in a new run, queued once this one ended.
+    let continuation = checkpointed.as_ref().and_then(|(reason, (_, checkpoint))| {
+        decide_continuation(
+            context,
+            &manifest,
+            &reporter,
+            &time_budget,
+            ContinuationSignals {
+                reason: *reason,
+                checkpoint: checkpoint.as_ref(),
+                lease_lost: supervisor.lease_lost(),
+                policy_stop: result.as_ref().err().is_some_and(|error| {
+                    matches!(
+                        classify(error),
+                        RunErrorKind::PolicyViolation
+                            | RunErrorKind::HumanBlocked
+                            | RunErrorKind::Authentication
+                    )
+                }),
+                continuable,
+            },
+        )
+    });
     let supervisor_healthy = supervisor.is_healthy();
     let lease_lost = supervisor.lease_lost();
     let timed_out = supervisor.timed_out();
     drop(supervisor);
-    let outcome = RunOutcome::resolve(
-        result.map_err(|error| {
-            crate::error::ExecutionFailure::from_anyhow_with_config(error, &context.config_path)
-        }),
-        lease_lost,
-        timed_out,
-        running.load(Ordering::SeqCst),
-        shutdown::requested() || shutdown::drain_requested(),
-        execution_policy.timeout_seconds,
-    );
+    let outcome = match checkpointed.map(|(_, (message, _))| message) {
+        Some(message) if !lease_lost => RunOutcome::TimedOut(crate::error::ExecutionFailure::new(
+            crate::error::ExecutionFailureKind::TimedOut {
+                seconds: Some(time_budget.now().as_secs()),
+            },
+            message,
+        )),
+        _ => RunOutcome::resolve(
+            result.map_err(|error| {
+                crate::error::ExecutionFailure::from_anyhow_with_config(error, &context.config_path)
+            }),
+            lease_lost,
+            timed_out,
+            running.load(Ordering::SeqCst),
+            shutdown::requested() || shutdown::drain_requested(),
+            // Where the supervisor stopped it: the deadline as extended.
+            time_budget.deadline().current().as_secs(),
+        ),
+    };
     if let Some(handle) = executor_handle.borrow().as_ref() {
         let cwd = workspace.borrow().as_ref().map_or_else(
             || context.workspace_root.clone(),
@@ -619,11 +709,18 @@ fn execute_claimed(
             }
         }
     }
-    if outcome.should_retain_sandbox() {
-        return finalize(outcome, &reporter, supervisor_healthy);
+    let retain_sandbox = outcome.should_retain_sandbox();
+    let finalized = finalize(outcome, &reporter, supervisor_healthy);
+    if let Some((index, checkpoint)) = continuation.as_ref() {
+        queue_continuation(
+            api, context, worker, run, ticket, &manifest, &reporter, *index, checkpoint,
+        );
+    }
+    if retain_sandbox {
+        return finalized;
     }
 
-    let summary = match finalize(outcome, &reporter, supervisor_healthy) {
+    let summary = match finalized {
         Ok(summary) => summary,
         Err(error) => {
             if let Some(handle) = executor_handle.borrow().as_ref() {
@@ -661,6 +758,207 @@ fn execute_claimed(
         workspace.cleanup()?;
     }
     Ok(summary)
+}
+
+/// Checkpoints a run its time budget wound down and returns the message the
+/// run ends with: `timed out with checkpoint: <branch> <PR url>`, or why the
+/// checkpoint failed, with the checkpoint when it was saved.
+fn checkpoint_wound_down_run(
+    api: &RustGridClient,
+    run: &AgentRun,
+    manifest: &ExecutionManifest,
+    ticket: &Ticket,
+    reporter: &Reporter<'_>,
+    budget: &RunBudget,
+    reason: WindDownReason,
+) -> (String, Option<CheckpointOutcome>) {
+    let checkpointed = (|| {
+        let tokens = GitHubTokenManager::new(
+            api,
+            &run.id,
+            &manifest.repository,
+            &manifest.required_permissions,
+        );
+        let token = tokens.token()?;
+        let github = GitHubClient::new(&token, &manifest.web_base_url)?;
+        let repo_config = manifest.repo_config()?;
+        run_budget::checkpoint_run(
+            budget,
+            reason,
+            &CheckpointTarget {
+                github: &github,
+                repo_config: &repo_config,
+                github_token: &token,
+                web_base_url: &manifest.web_base_url,
+                ticket_key: &ticket.key,
+                ticket_title: &ticket.title,
+            },
+        )
+    })();
+    let (status, message, metadata) = match &checkpointed {
+        Ok(CheckpointOutcome {
+            branch, checkpoint, ..
+        }) => (
+            StepStatus::Completed,
+            format!(
+                "Checkpointed the work in progress on {branch} in draft pull request #{}",
+                checkpoint.pull_request_number
+            ),
+            json!({
+                "reason": reason,
+                "branch": branch,
+                "commit": checkpoint.commit,
+                "wip_committed": checkpoint.wip_committed,
+                "skipped_paths": checkpoint.skipped_paths,
+                "pull_request_url": checkpoint.pull_request_url,
+            }),
+        ),
+        Err(error) => (
+            StepStatus::Failed,
+            format!("Could not checkpoint the work in progress: {error:#}"),
+            json!({"reason": reason}),
+        ),
+    };
+    if let Err(error) = reporter.step("time_budget_checkpoint", status, &message, Some(metadata)) {
+        eprintln!("[warning] could not report the checkpoint: {error:#}");
+    }
+    match checkpointed {
+        Ok(outcome) => (
+            outcome.checkpoint.failure_message(&outcome.branch),
+            Some(outcome),
+        ),
+        Err(error) => (
+            format!(
+                "timed out ({}); the checkpoint failed: {error:#}",
+                reason.as_str()
+            ),
+            None,
+        ),
+    }
+}
+
+/// What decides whether a wound-down run continues, besides its budget.
+struct ContinuationSignals<'a> {
+    reason: WindDownReason,
+    checkpoint: Option<&'a CheckpointOutcome>,
+    lease_lost: bool,
+    policy_stop: bool,
+    /// A watcher runs this worker and picks a continuation up.
+    continuable: bool,
+}
+
+/// Decides whether a wound-down run continues and logs the decision with
+/// its inputs in the run's activity. Returns the continuation's index and
+/// the checkpoint it starts from.
+fn decide_continuation(
+    context: &AppContext,
+    manifest: &ExecutionManifest,
+    reporter: &Reporter<'_>,
+    budget: &RunBudget,
+    signals: ContinuationSignals<'_>,
+) -> Option<(u32, CheckpointOutcome)> {
+    let inputs = ContinuationInputs {
+        reason: signals.reason,
+        progressing: budget.wound_down_progressing(),
+        checkpointed: signals.checkpoint.is_some(),
+        lease_lost: signals.lease_lost,
+        stopping: shutdown::requested() || shutdown::drain_requested(),
+        policy_stop: signals.policy_stop,
+        single_run: !signals.continuable || context.config.hosted_run_id.is_some(),
+        lineage_index: Lineage::of(&manifest.run.metadata).index,
+        max_continuations: continuation::max_continuations(context.config.max_continuations),
+    };
+    let decision = continuation::decide(&inputs);
+    let message = match &decision {
+        ContinuationDecision::Continue { index } => format!(
+            "Continuing the work in a new run from the checkpoint (continuation {index} of at most {})",
+            inputs.max_continuations
+        ),
+        ContinuationDecision::Skip { why } => {
+            format!("Not continuing the run from its checkpoint: {why}")
+        }
+    };
+    if let Err(error) = reporter.step(
+        "time_budget_continuation",
+        StepStatus::Completed,
+        &message,
+        Some(json!({"decision": decision, "inputs": inputs})),
+    ) {
+        eprintln!("[warning] could not report the continuation decision: {error:#}");
+    }
+    match (decision, signals.checkpoint) {
+        (ContinuationDecision::Continue { index }, Some(checkpoint)) => {
+            Some((index, checkpoint.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// Queues the continuation of a run that just ended, and amends the ended
+/// run's message to name it. A refused or failed create is logged and leaves
+/// the run ended with its checkpoint message.
+#[allow(clippy::too_many_arguments)]
+fn queue_continuation(
+    api: &RustGridClient,
+    context: &AppContext,
+    worker: &Worker,
+    run: &AgentRun,
+    ticket: &Ticket,
+    manifest: &ExecutionManifest,
+    reporter: &Reporter<'_>,
+    index: u32,
+    checkpoint: &CheckpointOutcome,
+) {
+    let plan = ContinuationPlan {
+        ticket_id: &ticket.id,
+        source_run_id: &run.id,
+        source_metadata: &manifest.run.metadata,
+        index,
+        max_continuations: continuation::max_continuations(context.config.max_continuations),
+        checkpoint,
+        // Only this worker may be named by its credential, and only a worker
+        // that advertises starting points takes a run with one.
+        worker_id: api
+            .advertises(starting_point::CAPABILITY)
+            .then_some(worker.id.as_str()),
+        lease_seconds: context.config.lease_seconds,
+    };
+    let comment = match continuation::create(api, &plan) {
+        Ok(continuation_id) => {
+            let message = continuation::continued_message(&continuation_id, checkpoint);
+            console_event("continued", &message, "36");
+            if let Err(error) = reporter.amend_error_message(&message) {
+                eprintln!(
+                    "[warning] could not name the continuation in run {}: {error:#}",
+                    run.id
+                );
+            }
+            format!(
+                "▶️ **RustGrid Agent continues the work**\n\nRun {} reached its time budget while still making progress. Its checkpoint is on `{}` in draft pull request {}; run {continuation_id} continues from there (continuation {index} of at most {}).",
+                run.id,
+                checkpoint.branch,
+                checkpoint.checkpoint.pull_request_url,
+                plan.max_continuations
+            )
+        }
+        Err(error) => {
+            eprintln!(
+                "[warning] could not queue a continuation of run {}; it ends with its checkpoint: {error:#}",
+                run.id
+            );
+            format!(
+                "⚠️ **RustGrid Agent could not continue the work**\n\nRun {} reached its time budget while still making progress, but queuing a continuation from `{}` failed: {error:#}\n\nThe checkpoint is in draft pull request {}; start a run from that branch to go on.",
+                run.id, checkpoint.branch, checkpoint.checkpoint.pull_request_url
+            )
+        }
+    };
+    if let Err(error) = api.create_comment(
+        &ticket.id,
+        &comment,
+        &format!("agent-comment-{}-continuation", run.id),
+    ) {
+        eprintln!("[warning] could not comment on the continuation: {error:#}");
+    }
 }
 
 fn execute_direct_operation(
@@ -1417,6 +1715,15 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
     let mut continued_head = prepared_start
         .as_ref()
         .and_then(|prepared| prepared.branch_head.clone());
+    if let Some(budget) = reporter.time_budget() {
+        budget.set_work(WorkTarget {
+            root: repo.root.clone(),
+            branch: branch.clone(),
+            base_branch: base_branch.to_owned(),
+            baseline: baseline.clone(),
+            expected_remote: continued_head.clone(),
+        });
+    }
 
     bootstrap_dependencies(
         context,
@@ -1523,6 +1830,9 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
         0,
         &mut continued_head,
     )?;
+    if let Some(budget) = reporter.time_budget() {
+        budget.set_expected_remote(Some(commit.clone()));
+    }
     let validation_note = match repository_gate.as_ref().and_then(|gate| {
         repository_gate::skipped_note(&gate.command, &reporter.repository_gate_skips())
     }) {
@@ -1650,6 +1960,11 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
                     _ => return Err(error),
                 },
             };
+            // One failed attempt for the time budget's loop rule.
+            if let Some(budget) = reporter.time_budget() {
+                let signature = hex::encode(Sha256::digest(format!("{check}\n{failure}")));
+                budget.record_error(&signature[..16]);
+            }
             if repair_attempt == CI_REPAIR_ATTEMPTS {
                 return Err(RunFailure::ValidationRepairsExhausted {
                     attempts: CI_REPAIR_ATTEMPTS,
@@ -1821,6 +2136,9 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
                 repair_attempt,
                 &mut continued_head,
             )?;
+            if let Some(budget) = reporter.time_budget() {
+                budget.set_expected_remote(Some(commit.clone()));
+            }
             reporter.step(
                 &format!("ci_repair_{repair_attempt}"),
                 StepStatus::Completed,
@@ -1997,6 +2315,9 @@ fn watch_impl(
         return stopped();
     };
     let worker = connected_worker(context, worker_id);
+    // A watcher that keeps running picks up the continuation of a run its
+    // time budget wound down; a hosted or one-shot watcher does not.
+    let continuable = !exit_after_run && !once;
     println!(
         "[ watching] Tenant worker {} is streaming RustGrid queue events with capacity {}",
         worker.id, context.config.max_concurrency
@@ -2086,6 +2407,7 @@ fn watch_impl(
                     &run,
                     &ticket,
                     Arc::new(AtomicBool::new(true)),
+                    continuable,
                 ) {
                     eprintln!("[error] recovered ticket {} failed: {error:#}", ticket.key);
                 }
@@ -2225,6 +2547,7 @@ fn watch_impl(
                         &run,
                         &ticket,
                         task_running,
+                        continuable,
                     ) {
                         eprintln!("[error] ticket {} failed: {error:#}", ticket.key);
                     }

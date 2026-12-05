@@ -33,6 +33,7 @@ use crate::{
     run_error::RunFailure,
     rust_toolchain::{self, RustReadiness, ToolchainPin},
     telemetry::SessionOutcome,
+    time_budget::RunPhase as BudgetPhase,
 };
 
 const AGENT_IDLE_ATTEMPTS: u32 = 3;
@@ -1276,6 +1277,11 @@ fn run_agent_session(
         "workspace-write"
     };
     context.reporter.set_phase(RunPhase::Executing);
+    if let Some(budget) = context.reporter.time_budget()
+        && (kind == AgentSessionKind::CiRepair || step_id.contains("repair"))
+    {
+        budget.set_phase(BudgetPhase::Repair);
+    }
     context.reporter.step(
         step_id,
         StepStatus::Running,
@@ -1436,7 +1442,9 @@ fn run_agent_session(
         agent_environment.extend(rust_toolchain::build_environment(&context.repo.root));
         // A repair session never outlasts the run: it gets the time left.
         let agent_timeout = agent_session_timeout(
-            Duration::from_secs(policy.timeout_seconds),
+            context
+                .reporter
+                .run_limit(Duration::from_secs(policy.timeout_seconds)),
             context.reporter.run_started(),
             Instant::now(),
         );
@@ -1481,6 +1489,7 @@ fn run_agent_session(
                     }
                 }
                 telemetry.borrow_mut().observe_line(line);
+                context.reporter.publish_time_budget_decisions();
                 if let Some(command) = attempted_worker_owned_command(line, &policy.quality_gates) {
                     if let Some(reason) = ownership_override_reason.borrow_mut().take()
                         && accumulated_usage
@@ -1536,6 +1545,9 @@ fn run_agent_session(
                     }
                 }
                 if let Some(message) = feedback_from_output_line(line) {
+                    if let Some(budget) = context.reporter.time_budget() {
+                        budget.record_agent_text(&message);
+                    }
                     let normalized = message.to_ascii_lowercase();
                     if normalized.contains("focused alternative cannot")
                         || normalized.contains("exceptional override")
@@ -2662,11 +2674,19 @@ pub(crate) fn run_gates_with_repairs(
     let mut failure_repetitions = HashMap::<(String, String), u32>::new();
     for attempt in 1..=VALIDATION_REPAIR_ATTEMPTS {
         let outcome = run_quality_gates(gates, &mut history)?;
+        let time_budget = codex.reporter.time_budget();
         if outcome.passed() {
+            if let Some(budget) = time_budget {
+                budget.clear_error();
+            }
             return Ok(());
         }
         let diagnostics = outcome.diagnostics();
         let failure_fingerprint = hex::encode(Sha256::digest(diagnostics.as_bytes()));
+        // One failed attempt for the time budget's loop rule.
+        if let Some(budget) = time_budget {
+            budget.record_error(&failure_fingerprint[..16]);
+        }
         let tree_hash = source_tree_hash(&gates.repo.root)?;
         let repetitions = failure_repetitions
             .entry((failure_fingerprint.clone(), tree_hash.clone()))
@@ -2802,9 +2822,11 @@ fn run_quality_gates(
     let policy = manifest.policy()?;
     reporter.set_phase(RunPhase::Verifying);
     let mut outcome = QualityGateOutcome::default();
-    // Every gate attempt and preparation step ends before the run's own
-    // deadline, so the supervisor never kills the run mid-gate.
-    let deadline = reporter.run_started() + Duration::from_secs(policy.timeout_seconds);
+    // Every gate attempt and preparation step ends before the run's hard
+    // ceiling. The time budget extends a run whose gate is healthy past its
+    // moving deadline, or winds it down with a checkpoint.
+    let deadline =
+        reporter.run_started() + reporter.run_limit(Duration::from_secs(policy.timeout_seconds));
     // The branch the run's clone checked out, whose tip was recorded then.
     let base_branch = manifest.default_branch.as_deref().unwrap_or("main");
     let base_commit = crate::workspace::RunWorkspace::base_commit(&repo.root);
@@ -2908,7 +2930,11 @@ fn run_quality_gates(
             gate_environment.extend(preparation.environment.iter().cloned());
         }
         let is_repository_gate = gate_policy.id == repository_gate::REPOSITORY_GATE_ID;
-        let gate_limit = Duration::from_secs(gate_policy.timeout_seconds);
+        // Elastic from the step's duration history, never below its limit.
+        let configured_limit = Duration::from_secs(gate_policy.timeout_seconds);
+        let gate_limit = reporter.time_budget().map_or(configured_limit, |budget| {
+            budget.elastic_gate_limit(&gate_policy.id, configured_limit)
+        });
         let gate_total_started = Instant::now();
         // The gate's whole budget: transient and out-of-memory retries share
         // its timeout rather than each starting a fresh one.
@@ -2974,6 +3000,9 @@ fn run_quality_gates(
             }
             GateRun::out_of_time()
         } else {
+            if let Some(budget) = reporter.time_budget() {
+                budget.gate_started(&gate_policy.id);
+            }
             let checked = run_gate_with_memory_retry(
                 reporter,
                 &gate_policy.id,
@@ -2984,7 +3013,19 @@ fn run_quality_gates(
                     deadline,
                 },
                 run_gate,
-            )?;
+            );
+            if let Some(budget) = reporter.time_budget() {
+                match &checked {
+                    Ok(checked) => budget.gate_finished(
+                        &gate_policy.id,
+                        gate_total_started.elapsed(),
+                        &combine_output(&checked.gate.stdout, &checked.gate.stderr),
+                        checked.gate.success,
+                    ),
+                    Err(_) => budget.gate_abandoned(&gate_policy.id),
+                }
+            }
+            let checked = checked?;
             out_of_memory = checked.out_of_memory;
             checked.gate
         };

@@ -2,7 +2,7 @@ use std::{
     fmt,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -110,6 +110,46 @@ impl ExecutionEnvironment for SystemExecutionEnvironment {
     }
 }
 
+/// A run's moving deadline, measured from when its supervision started. The
+/// run's time budget moves it; it never passes the ceiling.
+#[derive(Clone, Debug)]
+pub struct RunDeadline {
+    millis: Arc<AtomicU64>,
+    ceiling: Duration,
+}
+
+impl RunDeadline {
+    pub fn new(initial: Duration, ceiling: Duration) -> Self {
+        let deadline = Self {
+            millis: Arc::default(),
+            ceiling,
+        };
+        deadline.set(initial);
+        deadline
+    }
+
+    /// A deadline nothing moves, for work without an elastic budget.
+    pub fn fixed(timeout: Duration) -> Self {
+        Self::new(timeout, timeout)
+    }
+
+    /// The current deadline, capped at the ceiling.
+    pub fn current(&self) -> Duration {
+        Duration::from_millis(self.millis.load(Ordering::SeqCst)).min(self.ceiling)
+    }
+
+    pub fn ceiling(&self) -> Duration {
+        self.ceiling
+    }
+
+    /// Moves the deadline, never past the ceiling.
+    pub fn set(&self, deadline: Duration) {
+        let millis = deadline.min(self.ceiling).as_millis();
+        self.millis
+            .store(u64::try_from(millis).unwrap_or(u64::MAX), Ordering::SeqCst);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LeaseDecision {
     Continue { healthy: bool, row_version: i64 },
@@ -127,7 +167,7 @@ struct LeaseMonitor {
     started_at: Duration,
     last_lease_success: Duration,
     uncertainty_limit: Duration,
-    run_timeout: Duration,
+    deadline: RunDeadline,
 }
 
 impl LeaseMonitor {
@@ -141,14 +181,14 @@ impl LeaseMonitor {
                     .saturating_sub(config.heartbeat_interval.as_secs().saturating_mul(2))
                     .max(config.heartbeat_interval.as_secs()),
             ),
-            run_timeout: config.run_timeout,
+            deadline: config.deadline.clone(),
         }
     }
 
     fn before_renewal(&self, now: Duration, shutdown_requested: bool) -> Option<LeaseDecision> {
         if shutdown_requested {
             Some(LeaseDecision::StopShutdown)
-        } else if now.saturating_sub(self.started_at) >= self.run_timeout {
+        } else if now.saturating_sub(self.started_at) >= self.deadline.current() {
             Some(LeaseDecision::StopTimedOut)
         } else {
             None
@@ -194,7 +234,9 @@ pub struct RunSupervisor {
 pub struct RunSupervisorConfig {
     pub heartbeat_interval: Duration,
     pub lease_seconds: u64,
-    pub run_timeout: Duration,
+    /// Where the run stops: the time budget's moving deadline, capped at its
+    /// ceiling. Lease loss and shutdown stop it whatever the deadline.
+    pub deadline: RunDeadline,
 }
 
 impl RunSupervisor {
@@ -353,7 +395,7 @@ mod tests {
         let config = RunSupervisorConfig {
             heartbeat_interval: Duration::from_secs(5),
             lease_seconds: 30,
-            run_timeout: Duration::from_secs(60),
+            deadline: RunDeadline::fixed(Duration::from_secs(60)),
         };
         let mut monitor = LeaseMonitor::new(Duration::ZERO, &config);
         let lease: Result<i64, LeaseRenewalError<&str>> =
@@ -370,7 +412,7 @@ mod tests {
         let config = RunSupervisorConfig {
             heartbeat_interval: Duration::from_secs(5),
             lease_seconds: 30,
-            run_timeout: Duration::from_secs(60),
+            deadline: RunDeadline::fixed(Duration::from_secs(60)),
         };
         let mut monitor = LeaseMonitor::new(Duration::ZERO, &config);
         let lease: Result<i64, LeaseRenewalError<&str>> =
@@ -394,7 +436,7 @@ mod tests {
         let config = RunSupervisorConfig {
             heartbeat_interval: Duration::from_secs(5),
             lease_seconds: 30,
-            run_timeout: Duration::from_secs(3600),
+            deadline: RunDeadline::fixed(Duration::from_secs(3600)),
         };
         let mut monitor = LeaseMonitor::new(Duration::ZERO, &config);
         let unavailable: Result<i64, LeaseRenewalError<&str>> =
@@ -423,6 +465,62 @@ mod tests {
         );
         assert_eq!(
             monitor.observe(Duration::from_secs(36), false, &unavailable),
+            LeaseDecision::StopLeaseLost
+        );
+    }
+
+    #[test]
+    fn the_run_stops_at_its_moving_deadline_capped_at_the_ceiling() {
+        let deadline = RunDeadline::new(Duration::from_secs(60), Duration::from_secs(180));
+        let config = RunSupervisorConfig {
+            heartbeat_interval: Duration::from_secs(5),
+            lease_seconds: 30,
+            deadline: deadline.clone(),
+        };
+        let monitor = LeaseMonitor::new(Duration::ZERO, &config);
+        assert_eq!(
+            monitor.before_renewal(Duration::from_secs(60), false),
+            Some(LeaseDecision::StopTimedOut)
+        );
+        // The time budget extended the run past its soft deadline.
+        deadline.set(Duration::from_secs(120));
+        assert_eq!(monitor.before_renewal(Duration::from_secs(90), false), None);
+        assert_eq!(
+            monitor.before_renewal(Duration::from_secs(120), false),
+            Some(LeaseDecision::StopTimedOut)
+        );
+        // Never past the ceiling.
+        deadline.set(Duration::from_secs(600));
+        assert_eq!(deadline.current(), Duration::from_secs(180));
+        assert_eq!(
+            monitor.before_renewal(Duration::from_secs(180), false),
+            Some(LeaseDecision::StopTimedOut)
+        );
+        // A drain stops it whatever the deadline.
+        assert_eq!(
+            monitor.before_renewal(Duration::from_secs(1), true),
+            Some(LeaseDecision::StopShutdown)
+        );
+    }
+
+    #[test]
+    fn lease_loss_stops_an_extended_run_immediately() {
+        let deadline = RunDeadline::new(Duration::from_secs(60), Duration::from_secs(3600));
+        deadline.set(Duration::from_secs(3600));
+        let config = RunSupervisorConfig {
+            heartbeat_interval: Duration::from_secs(5),
+            lease_seconds: 30,
+            deadline,
+        };
+        let mut monitor = LeaseMonitor::new(Duration::ZERO, &config);
+        assert_eq!(
+            monitor.before_renewal(Duration::from_secs(100), false),
+            None
+        );
+        let lost: Result<i64, LeaseRenewalError<&str>> =
+            Err(LeaseRenewalError::Lost("ownership changed"));
+        assert_eq!(
+            monitor.observe(Duration::from_secs(100), true, &lost),
             LeaseDecision::StopLeaseLost
         );
     }
@@ -528,6 +626,18 @@ mod tests {
     /// answering until simulated time stops 100s later, well inside the run
     /// timeout.
     fn outage(recovers_at: Duration, expires_at: Option<Duration>) -> Simulation {
+        outage_with_deadline(
+            recovers_at,
+            expires_at,
+            RunDeadline::fixed(Duration::from_secs(3600)),
+        )
+    }
+
+    fn outage_with_deadline(
+        recovers_at: Duration,
+        expires_at: Option<Duration>,
+        deadline: RunDeadline,
+    ) -> Simulation {
         let clock = SimulatedClock::until(recovers_at + Duration::from_secs(100));
         let execution = Arc::new(AtomicBool::new(true));
         let row_version = Arc::new(AtomicI64::new(1));
@@ -550,7 +660,7 @@ mod tests {
             RunSupervisorConfig {
                 heartbeat_interval: Duration::from_secs(5),
                 lease_seconds: 30,
-                run_timeout: Duration::from_secs(3600),
+                deadline,
             },
         );
         Simulation {
@@ -613,6 +723,45 @@ mod tests {
         assert!(simulation.clock.now() >= Duration::from_secs(15));
         assert_eq!(simulation.stopped_during_outage.load(Ordering::SeqCst), 0);
         assert_eq!(simulation.row_version.load(Ordering::SeqCst), 1);
+    }
+
+    /// A run the time budget extended to a two-hour ceiling.
+    fn extended_deadline() -> RunDeadline {
+        let deadline = RunDeadline::new(Duration::from_secs(60), Duration::from_secs(7200));
+        deadline.set(Duration::from_secs(7200));
+        deadline
+    }
+
+    #[test]
+    fn an_extended_deadline_does_not_extend_the_lease_uncertainty_window() {
+        let simulation = outage_with_deadline(Duration::from_secs(600), None, extended_deadline());
+        wait_for(|| !simulation.execution.load(Ordering::SeqCst));
+
+        assert!(simulation.supervisor.lease_lost());
+        assert!(!simulation.supervisor.timed_out());
+        let stopped_at = simulation.clock.now();
+        assert!(
+            stopped_at >= Duration::from_secs(20) && stopped_at < Duration::from_secs(60),
+            "{stopped_at:?}"
+        );
+    }
+
+    #[test]
+    fn a_lost_claim_stops_an_extended_run_immediately() {
+        let simulation = outage_with_deadline(
+            Duration::ZERO,
+            Some(Duration::from_secs(90)),
+            extended_deadline(),
+        );
+        wait_for(|| !simulation.execution.load(Ordering::SeqCst));
+
+        assert!(simulation.supervisor.lease_lost());
+        assert!(!simulation.supervisor.timed_out());
+        let stopped_at = simulation.clock.now();
+        assert!(
+            stopped_at >= Duration::from_secs(90) && stopped_at < Duration::from_secs(100),
+            "{stopped_at:?}"
+        );
     }
 
     #[test]
@@ -684,6 +833,8 @@ mod tests {
                 provision_gate_tools: true,
                 run_ceiling_seconds: None,
                 run_extension_step_seconds: None,
+                run_sample_interval_seconds: None,
+                max_continuations: None,
                 hosted_run_id: None,
             },
             config_path: PathBuf::from("test.json"),
@@ -715,7 +866,7 @@ mod tests {
             RunSupervisorConfig {
                 heartbeat_interval: Duration::from_millis(10),
                 lease_seconds: 30,
-                run_timeout: Duration::from_secs(10),
+                deadline: RunDeadline::fixed(Duration::from_secs(10)),
             },
         );
         for _ in 0..100 {
