@@ -351,7 +351,11 @@ with `fresh_start: true`; a patch can.
 
 The worker checks that the run's branch is not the repository's default branch
 when it reads the manifest, when it checks out the branch, and before every
-push, whatever the server sent. A resumed attempt of the same run reuses the
+push, whatever the server sent. It compares against both the manifest's
+`default_branch` and the branch origin's `HEAD` points to, as `git ls-remote
+--symref` reports it, and stops when it cannot tell. Branch names are a
+conservative subset of Git's rules: no leading `-`, no `refs/` prefix, and no
+`:`, `+`, `..`, `@{`, whitespace, or glob characters. A resumed attempt of the same run reuses the
 starting point it already prepared; preparation that was interrupted is redone
 from the start.
 

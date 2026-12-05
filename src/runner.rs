@@ -876,6 +876,16 @@ fn publish_commit(
     continued_head: &mut Option<String>,
 ) -> Result<bool> {
     starting_point::ensure_not_default_branch(branch, context.base_branch)?;
+    if continued_head.is_some() {
+        // The branch came from RustGrid: check it against the repository's
+        // actual default branch too, not only the one the manifest names.
+        let remote_default = retry_github(context.reporter, context.running, "push", || {
+            context
+                .repo
+                .remote_default_branch(&tokens.token()?, &context.manifest.web_base_url)
+        })?;
+        starting_point::ensure_not_default_branch(branch, &remote_default)?;
+    }
     let step_id = if cycle == 0 {
         "push".to_owned()
     } else {
@@ -1140,15 +1150,7 @@ fn prepare_starting_point(
     branch: &str,
     base_branch: &str,
 ) -> Result<PreparedStartingPoint> {
-    let StartingPointContext {
-        api,
-        reporter,
-        repo,
-        ticket,
-        manifest,
-        tokens,
-        running,
-    } = *execution;
+    let reporter = execution.reporter;
     reporter.step(
         "starting_point",
         StepStatus::Running,
@@ -1158,19 +1160,8 @@ fn prepare_starting_point(
         ),
         Some(json!({"branch": branch, "base": base_branch, "starting_point": requested})),
     )?;
-    let prepared = starting_point::prepare(
-        repo,
-        requested,
-        branch,
-        base_branch,
-        &format!("{}: apply the starting patch", ticket.key),
-        |name| {
-            retry_github(reporter, running, "starting_point", || {
-                starting_point::fetch_branch(repo, name, &tokens.token()?, &manifest.web_base_url)
-            })
-        },
-        |attachment_id| attachments::download_patch(api, manifest, attachment_id),
-    );
+    let prepared = ensure_not_remote_default_branch(execution, requested)
+        .and_then(|()| prepare_from(execution, requested, branch, base_branch));
     let prepared = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -1206,6 +1197,58 @@ fn prepare_starting_point(
         Some(json!({"resumed": prepared.resumed, "starting_point": prepared.record})),
     )?;
     Ok(prepared.record)
+}
+
+/// Refuses a requested branch that is the repository's actual default branch,
+/// as origin's `HEAD` names it, whatever the manifest's `default_branch` says.
+fn ensure_not_remote_default_branch(
+    execution: &StartingPointContext<'_>,
+    requested: &StartingPoint,
+) -> Result<()> {
+    let Some(branch) = requested.branch.as_deref() else {
+        return Ok(());
+    };
+    let remote_default = retry_github(
+        execution.reporter,
+        execution.running,
+        "starting_point",
+        || {
+            execution
+                .repo
+                .remote_default_branch(&execution.tokens.token()?, &execution.manifest.web_base_url)
+        },
+    )?;
+    starting_point::ensure_not_default_branch(branch, &remote_default)
+}
+
+fn prepare_from(
+    execution: &StartingPointContext<'_>,
+    requested: &StartingPoint,
+    branch: &str,
+    base_branch: &str,
+) -> Result<starting_point::Prepared> {
+    let StartingPointContext {
+        api,
+        reporter,
+        repo,
+        ticket,
+        manifest,
+        tokens,
+        running,
+    } = *execution;
+    starting_point::prepare(
+        repo,
+        requested,
+        branch,
+        base_branch,
+        &format!("{}: apply the starting patch", ticket.key),
+        |name| {
+            retry_github(reporter, running, "starting_point", || {
+                starting_point::fetch_branch(repo, name, &tokens.token()?, &manifest.web_base_url)
+            })
+        },
+        |attachment_id| attachments::download_patch(api, manifest, attachment_id),
+    )
 }
 
 #[derive(Clone, Copy)]

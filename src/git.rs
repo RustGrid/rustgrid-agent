@@ -255,7 +255,12 @@ impl Repo {
                 "--force-with-lease=refs/heads/{branch}:{expected_remote}"
             ));
         }
-        push_args.extend(["origin".to_owned(), branch.to_owned()]);
+        // A fully qualified refspec: the branch name is never read as a
+        // refspec of its own (such as a leading `+` forcing the push).
+        push_args.extend([
+            "origin".to_owned(),
+            format!("refs/heads/{branch}:refs/heads/{branch}"),
+        ]);
         let output = command::capture_with_env("git", push_args, &self.root, environment.clone())?;
         if !output.status.success() {
             let remote_after = self.remote_branch_commit(branch, environment.clone())?;
@@ -678,7 +683,38 @@ impl Repo {
         if !output.status.success() {
             return Err(GitHubFailure::git("git ls-remote", output.status, &output.stderr).into());
         }
-        Ok(output.stdout.split_whitespace().next().map(str::to_owned))
+        // `ls-remote` patterns match ref name tails, so `refs/heads/x` also
+        // matches `refs/heads/y/refs/heads/x`; only the exact ref counts.
+        Ok(output.stdout.lines().find_map(|line| {
+            let (commit, name) = line.split_once('\t')?;
+            (name.trim() == reference).then(|| commit.trim().to_owned())
+        }))
+    }
+
+    /// The branch the remote's `HEAD` points to: the repository's actual
+    /// default branch, whatever the run manifest says.
+    pub fn remote_default_branch(&self, github_token: &str, web_base_url: &str) -> Result<String> {
+        let output = command::capture_with_env(
+            "git",
+            ["ls-remote", "--symref", "origin", "HEAD"],
+            &self.root,
+            github_environment(github_token, web_base_url),
+        )?;
+        if !output.status.success() {
+            return Err(GitHubFailure::git("git ls-remote", output.status, &output.stderr).into());
+        }
+        output
+            .stdout
+            .lines()
+            .find_map(|line| {
+                let (target, name) = line.strip_prefix("ref:")?.split_once('\t')?;
+                (name.trim() == "HEAD")
+                    .then(|| target.trim().strip_prefix("refs/heads/"))
+                    .flatten()
+                    .map(str::to_owned)
+            })
+            .filter(|branch| !branch.is_empty())
+            .context("could not determine the repository's default branch from origin HEAD")
     }
 }
 

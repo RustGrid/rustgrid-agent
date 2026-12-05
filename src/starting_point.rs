@@ -111,7 +111,8 @@ pub fn ensure_not_default_branch(branch: &str, default_branch: &str) -> Result<(
     Ok(())
 }
 
-/// A conservative subset of `git check-ref-format --branch`.
+/// A conservative subset of `git check-ref-format --branch`. It also refuses
+/// `+`, which forces a push when it leads a refspec.
 fn is_valid_branch_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 255
@@ -127,7 +128,10 @@ fn is_valid_branch_name(name: &str) -> bool {
         && !name.contains("@{")
         && !name.chars().any(|character| {
             character.is_ascii_control()
-                || matches!(character, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+                || matches!(
+                    character,
+                    ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\' | '+'
+                )
         })
         && name
             .split('/')
@@ -652,6 +656,9 @@ mod tests {
             json!({"branch": "x.lock"}),
             json!({"branch": "refs/heads/x"}),
             json!({"branch": "HEAD"}),
+            json!({"branch": "+agent/x"}),
+            json!({"branch": "agent/x:main"}),
+            json!({"branch": "--upload-pack=touch /tmp/x"}),
             json!({"patch_attachment_id": "not-a-uuid"}),
         ] {
             assert!(
@@ -752,7 +759,13 @@ mod tests {
         let seed = directory.join("seed");
         git(
             directory,
-            &["init", "--quiet", "--bare", remote.to_str().unwrap()],
+            &[
+                "init",
+                "--quiet",
+                "--bare",
+                "--initial-branch=main",
+                remote.to_str().unwrap(),
+            ],
         );
         git(
             directory,
@@ -1189,6 +1202,47 @@ mod tests {
             ]
         );
         assert_ne!(reconciled.commit, patch_commit);
+    }
+
+    #[test]
+    fn the_default_branch_guard_uses_the_remote_head_and_exact_branch_heads() {
+        let directory = tempfile::tempdir().unwrap();
+        let (seed, remote) = repository(directory.path());
+        let pr_head = pull_request_branch(&seed);
+        // A branch whose name ends with the pull request branch's full ref.
+        git(
+            &seed.root,
+            &[
+                "push",
+                "--quiet",
+                "origin",
+                "main:refs/heads/a/refs/heads/agent/rg-1-fix",
+            ],
+        );
+        let repo = worker_clone(&remote, &directory.path().join("clone"));
+        assert_eq!(
+            repo.remote_branch_head("agent/rg-1-fix", "token", "https://github.com")
+                .unwrap()
+                .as_deref(),
+            Some(pr_head.as_str())
+        );
+        assert_eq!(
+            repo.remote_default_branch("token", "https://github.com")
+                .unwrap(),
+            "main"
+        );
+
+        // The repository's default branch is whatever origin's HEAD names,
+        // even when the manifest says otherwise.
+        git(
+            &remote,
+            &["symbolic-ref", "HEAD", "refs/heads/agent/rg-1-fix"],
+        );
+        let default = repo
+            .remote_default_branch("token", "https://github.com")
+            .unwrap();
+        assert_eq!(default, "agent/rg-1-fix");
+        assert!(ensure_not_default_branch("agent/rg-1-fix", &default).is_err());
     }
 
     #[test]
