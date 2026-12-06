@@ -5254,6 +5254,7 @@ mod tests {
             comments: vec![],
             custom_fields: serde_json::json!({}),
             previous_quality_gate_failures: vec![],
+            hierarchy: None,
             status: None,
             row_version: 1,
         };

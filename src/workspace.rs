@@ -602,6 +602,7 @@ mod tests {
             execution_policy: json!({}),
             execution_policy_sha256: String::new(),
             architecture: None,
+            hierarchy: None,
             time_budget: None,
         };
         let root = directory.path().join("workspaces");

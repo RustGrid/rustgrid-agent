@@ -86,6 +86,10 @@ pub struct ExecutionManifest {
     /// The project's architecture contract; `None` when the project defines none.
     #[serde(default)]
     pub architecture: Option<ArchitectureContext>,
+    /// The ticket's parent epic, blockers, dependents and siblings; `None`
+    /// when RustGrid sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hierarchy: Option<crate::hierarchy::HierarchyContext>,
     /// Optional elastic time budget; absent keeps the worker's configured one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_budget: Option<crate::time_budget::TimeBudgetSpec>,
@@ -939,6 +943,7 @@ mod tests {
             }),
             execution_policy_sha256: String::new(),
             architecture: None,
+            hierarchy: None,
             time_budget: None,
         }
     }
