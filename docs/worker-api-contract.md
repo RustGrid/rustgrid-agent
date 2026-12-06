@@ -216,9 +216,13 @@ The plan is checked twice:
 
 1. The Codex prompt carries the contract, the ticket's declared boundaries, and
    any open escalations. Codex must list the files it will change and their
-   owning boundaries before editing. If no compliant plan exists, it ends with
-   `RUSTGRID_AGENT_STATUS: ESCALATE`, `RUSTGRID_ESCALATION_BOUNDARIES`,
-   `RUSTGRID_ESCALATION_REASON`, and `RUSTGRID_PROPOSED_CHANGE` lines.
+   owning boundaries before editing. If no compliant plan exists, or the plan
+   needs work an `ask` guardrail covers (for example a new dependency under
+   `scope.dependencies`), it ends with `RUSTGRID_AGENT_STATUS: ESCALATE`,
+   `RUSTGRID_ESCALATION_BOUNDARIES`, `RUSTGRID_ESCALATION_GUARDRAILS`,
+   `RUSTGRID_ESCALATION_REASON`, and `RUSTGRID_PROPOSED_CHANGE` lines, naming
+   at least one boundary or guardrail. A guardrail listed on the boundaries
+   line is moved to the guardrails.
 2. After every successful Codex session (initial, gate repair, and CI repair)
    the worker matches each agent-changed path against the contract:
    - **Protected paths** apply to every run, whatever the ticket declared. A
@@ -243,10 +247,22 @@ Either check that fails (other than a `read_only` change) raises an escalation:
 ```json
 {
   "boundary_ids": ["security-authz"],
+  "guardrail_ids": ["scope.dependencies"],
   "reason": "Why the plan cannot stay inside the declared boundaries.",
   "proposed_change": "What the change would look like if approved."
 }
 ```
+
+`guardrail_ids` (RustGrid API 3.20.0) names the `ask` guardrails the work needs
+an architect for; it is left out when the escalation names none, so a
+boundary-only request is the one older servers accept. RustGrid checks each
+guardrail against the run's pinned version and answers `400
+architecture_guardrail_unknown` for an id it does not know, or `400
+architecture_guardrail_not_ask` (with `details.level`, `block` or `off`) for
+one that is not at `ask`. An older server refuses the field, or a request
+without boundaries, with a `4xx`. In each of these cases the run ends as a
+human-intervention block whose action says plainly that the guardrail could
+not be escalated and why, instead of failing with the bare `4xx`.
 
 The request carries an `Idempotency-Key` derived from the run and payload, so a
 retry returns the original escalation. RustGrid answers `201` with an
@@ -254,11 +270,13 @@ retry returns the original escalation. RustGrid answers `201` with an
 and `409` when the project has no architecture or the worker lease is not
 active; a `409` with a lease-lost error code is handled as lease loss. When an
 open escalation in the manifest already covers the requested boundaries, the
-worker reuses it instead of raising another.
+worker reuses it instead of raising another; for guardrails, the open
+escalation must name every requested guardrail and boundary.
 
 After escalating, the run ends as a human-intervention block: the ticket moves
 to `blocked`, the workspace and sandbox are retained, and the blocking reason
-names the escalation ID.
+names the escalation ID. RustGrid shows a failed run with an open escalation
+as waiting for an architect, for a guardrail escalation as for a boundary one.
 
 An architect then approves or rejects the escalation with a resolution. A later
 run of the ticket receives the decision in `decided_escalations` (newest first,
@@ -267,6 +285,11 @@ at most 20, each with `status` and `resolution`; older servers omit the field):
 - **Approved:** the prompt tells the agent the crossing is allowed within what
   the resolution says, and the diff check treats the escalation's boundaries as
   declared, so the run does not escalate the same crossing again.
+- **Approved guardrail:** the prompt lists it beside the boundary decisions
+  (`guardrails scope.dependencies`), and the agent may do the work the
+  guardrail covers within what the resolution says. Approving a guardrail
+  covers that decision; work the resolution does not allow is escalated
+  again.
 - **Rejected:** the prompt carries the resolution as the guidance for staying
   inside the boundaries. The diff check is unchanged, so crossing that boundary
   anyway raises a new escalation.

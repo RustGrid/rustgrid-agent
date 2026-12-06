@@ -441,7 +441,7 @@ fn record(contract: &mut ArchitectureContext, escalation: &ArchitectureEscalatio
 }
 
 fn escalation_line(key: &str, escalation: &ArchitectureEscalation) -> String {
-    let boundaries = boundary_list(&escalation.boundary_ids);
+    let subject = escalation_subject(escalation);
     let resolution = escalation
         .resolution
         .as_deref()
@@ -449,13 +449,52 @@ fn escalation_line(key: &str, escalation: &ArchitectureEscalation) -> String {
         .filter(|resolution| !resolution.is_empty())
         .unwrap_or("no resolution given");
     match escalation.status.as_str() {
-        "approved" => format!("Architect approved {boundaries} for {key}: {resolution}"),
-        "rejected" => format!("Architect rejected {boundaries} for {key}: {resolution}"),
+        "approved" => format!("Architect approved {subject} for {key}: {resolution}"),
+        "rejected" => format!("Architect rejected {subject} for {key}: {resolution}"),
         "open" => format!(
-            "An escalation to cross {boundaries} on {key} is waiting on an architect: {}",
+            "An escalation to {} on {key} is waiting on an architect: {}",
+            escalation_action(escalation),
             escalation.reason.trim()
         ),
-        status => format!("The escalation to cross {boundaries} on {key} is now {status}."),
+        status => format!(
+            "The escalation to {} on {key} is now {status}.",
+            escalation_action(escalation)
+        ),
+    }
+}
+
+/// `protected-1,3`, `guardrail scope.dependencies`, or both.
+fn escalation_subject(escalation: &ArchitectureEscalation) -> String {
+    let mut parts = Vec::new();
+    if !escalation.boundary_ids.is_empty() {
+        parts.push(boundary_list(&escalation.boundary_ids));
+    }
+    if !escalation.guardrail_ids.is_empty() {
+        parts.push(guardrail_list(&escalation.guardrail_ids));
+    }
+    parts.join(" and ")
+}
+
+/// `cross protected-1,3`, `go ahead under guardrail scope.dependencies`, or
+/// both.
+fn escalation_action(escalation: &ArchitectureEscalation) -> String {
+    let mut parts = Vec::new();
+    if !escalation.boundary_ids.is_empty() {
+        parts.push(format!("cross {}", boundary_list(&escalation.boundary_ids)));
+    }
+    if !escalation.guardrail_ids.is_empty() {
+        parts.push(format!(
+            "go ahead under {}",
+            guardrail_list(&escalation.guardrail_ids)
+        ));
+    }
+    parts.join(" and ")
+}
+
+fn guardrail_list(ids: &[String]) -> String {
+    match ids {
+        [id] => format!("guardrail {id}"),
+        ids => format!("guardrails {}", ids.join(", ")),
     }
 }
 
@@ -541,7 +580,7 @@ pub(super) fn on_prompt(
                 .collect();
             text.push_str(&format!("It rewrote {} to match.\n", paths.join(" and ")));
         }
-        text.push_str("\nTell the user about these changes in plain terms, in a sentence or two, before working on their prompt. An approved escalation allows that crossing as its resolution says; a rejected one does not, and its resolution says how to stay inside the boundaries. A comment steers the work on the ticket: take it into account, but the user's prompts in this session come first; if a comment conflicts with what the user asked, tell the user and ask which to follow.");
+        text.push_str("\nTell the user about these changes in plain terms, in a sentence or two, before working on their prompt. An approved escalation allows that crossing, or the work its guardrail covers, as its resolution says; a rejected one does not, and its resolution says how to stay inside the boundaries and guardrails. A comment steers the work on the ticket: take it into account, but the user's prompts in this session come first; if a comment conflicts with what the user asked, tell the user and ask which to follow.");
     }
     if let Some(error) = problem {
         if !text.is_empty() {
@@ -551,6 +590,14 @@ pub(super) fn on_prompt(
             "{} This session carries on with the copy it already has in {}. Tell the user so in one short sentence, then work on their prompt.",
             problem_text(&key, &error),
             dir.display()
+        ));
+    }
+    if let Some(problem) = architecture::take_problem(dir) {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&format!(
+            "RustGrid did not raise the architecture escalation the last reply on {key} asked for: {problem}\nTell the user plainly that no architect was asked and why, and do not do the work the escalation was for until they decide how to go on."
         ));
     }
     (!text.is_empty()).then_some(text)
@@ -903,7 +950,7 @@ mod tests {
         let document = fs::read_to_string(dir.path().join("architecture.md")).unwrap();
         assert!(document.contains("e-1 [approved] boundaries protected-1, protected-3"));
         assert!(document.contains("Architect's resolution: Add it to core."));
-        assert!(!document.contains("Open architecture escalations (do not make these crossings while they are pending):\n- e-1"));
+        assert!(!document.contains("Open architecture escalations (do not make these crossings, or do the work these guardrails cover, while they are pending):\n- e-1"));
 
         assert_eq!(
             check(&client, &mut session, dir.path()).unwrap(),
@@ -1072,6 +1119,89 @@ mod tests {
         assert!(session.pending_updates.is_empty());
         let (client, _) = server(vec![(304, String::new())]);
         assert!(on_prompt(Ok(client), &mut session, dir.path()).is_none());
+    }
+
+    fn guardrail_escalation(id: &str, status: &str, resolution: Option<&str>) -> Value {
+        let mut value = escalation(id, status, resolution);
+        value["boundary_ids"] = json!([]);
+        value["guardrail_ids"] = json!(["scope.dependencies"]);
+        value["reason"] = json!("Needs the csv crate.");
+        value
+    }
+
+    #[test]
+    fn a_guardrail_escalation_and_its_decision_reach_the_next_prompts() {
+        let dir = linked_dir();
+        let mut session = session();
+        session.updates_cursor = Some("c0".into());
+        let (client, _) = server(vec![
+            updates("c1", vec![guardrail_escalation("e-5", "open", None)], None),
+            updates(
+                "c2",
+                vec![guardrail_escalation(
+                    "e-5",
+                    "approved",
+                    Some("Add csv 1.3 only."),
+                )],
+                None,
+            ),
+        ]);
+        let text = on_prompt(Ok(client.clone()), &mut session, dir.path()).unwrap();
+        assert!(
+            text.contains("- An escalation to go ahead under guardrail scope.dependencies on AGENT-12 is waiting on an architect: Needs the csv crate."),
+            "{text}"
+        );
+        let contract = architecture::load(dir.path()).unwrap();
+        assert!(
+            contract
+                .open_escalations
+                .iter()
+                .any(|open| open.id == "e-5")
+        );
+
+        let text = on_prompt(Ok(client), &mut session, dir.path()).unwrap();
+        assert!(
+            text.contains(
+                "- Architect approved guardrail scope.dependencies for AGENT-12: Add csv 1.3 only."
+            ),
+            "{text}"
+        );
+        let contract = architecture::load(dir.path()).unwrap();
+        assert_eq!(contract.decided_escalations[0].id, "e-5");
+        assert_eq!(
+            contract.decided_escalations[0].guardrail_ids,
+            ["scope.dependencies"]
+        );
+        let document = fs::read_to_string(dir.path().join("architecture.md")).unwrap();
+        assert!(
+            document
+                .contains("- e-5 [approved] guardrails scope.dependencies: Needs the csv crate."),
+            "{document}"
+        );
+        assert!(document.contains("Architect's resolution: Add csv 1.3 only."));
+    }
+
+    #[test]
+    fn an_escalation_that_could_not_be_raised_is_told_with_the_next_prompt() {
+        let dir = linked_dir();
+        let mut session = session();
+        fs::write(
+            dir.path().join("architecture.error"),
+            "Could not escalate guardrail scope.dependencies to an architect: this RustGrid server does not accept guardrail escalations yet.\n",
+        )
+        .unwrap();
+        let (client, _) = server(vec![(304, String::new())]);
+        let text = on_prompt(Ok(client), &mut session, dir.path()).unwrap();
+        assert!(
+            text.contains("RustGrid did not raise the architecture escalation the last reply on AGENT-12 asked for: Could not escalate guardrail scope.dependencies"),
+            "{text}"
+        );
+        assert!(text.contains("no architect was asked"), "{text}");
+        let (client, _) = server(vec![(304, String::new())]);
+        assert!(
+            on_prompt(Ok(client), &mut session, dir.path()).is_none(),
+            "told once"
+        );
     }
 
     fn decided_at(id: &str, status: &str, resolved_at: &str) -> Value {

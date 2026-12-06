@@ -15,7 +15,7 @@ use crate::{
     agent::{AgentProvider, AgentStream},
     agent_exit::{AgentProcessExit, provider_error_from_line},
     api::{self, AgentRun, ModelGatewayToken, RustGridClient, Ticket},
-    architecture::{PlanVerdict, escalation_from_feedback},
+    architecture::{EscalationRequest, PlanVerdict, escalation_from_feedback},
     codex_usage::CodexUsageReceiver,
     command,
     config::AppContext,
@@ -2162,7 +2162,7 @@ fn enforce_architecture(
     source: &str,
     verdict: PlanVerdict,
 ) -> Result<()> {
-    let escalation_id = match verdict {
+    let (escalation_id, subject) = match verdict {
         PlanVerdict::WithinBoundaries => return Ok(()),
         PlanVerdict::Forbidden(action) => {
             context.reporter.step(
@@ -2173,18 +2173,35 @@ fn enforce_architecture(
             )?;
             return Err(RunFailure::HumanIntervention { action }.into());
         }
-        PlanVerdict::AwaitingEscalation(id) => id,
+        PlanVerdict::AwaitingEscalation(id) => (id, None),
         PlanVerdict::Escalate(request) => {
             context.reporter.step(
                 &format!("{step_id}_architecture_escalation"),
                 StepStatus::Running,
-                "Raising an architecture escalation instead of crossing a boundary",
+                if request.guardrail_ids.is_empty() {
+                    "Raising an architecture escalation instead of crossing a boundary"
+                } else {
+                    "Raising an architecture escalation instead of doing work an ask guardrail covers"
+                },
                 Some(json!({"source": source, "request": request})),
             )?;
-            context
-                .api
-                .raise_architecture_escalation(&context.manifest.run.id, &request)?
-                .id
+            match raise_escalation(context.api, &context.manifest.run.id, &request)? {
+                Raised::Escalation(id) => (id, Some(request.subject())),
+                Raised::Refused { action, error } => {
+                    context.reporter.step(
+                        &format!("{step_id}_architecture_escalation"),
+                        StepStatus::Failed,
+                        "RustGrid did not take the guardrail escalation",
+                        Some(json!({
+                            "source": source,
+                            "request": request,
+                            "action": action,
+                            "error": error,
+                        })),
+                    )?;
+                    return Err(RunFailure::HumanIntervention { action }.into());
+                }
+            }
         }
     };
     context.reporter.step(
@@ -2194,11 +2211,55 @@ fn enforce_architecture(
         Some(json!({"source": source, "escalation_id": escalation_id})),
     )?;
     Err(RunFailure::HumanIntervention {
-        action: format!(
-            "An architect must resolve architecture escalation {escalation_id} before this ticket can cross the requested boundaries"
-        ),
+        action: escalation_wait_action(&escalation_id, subject.as_deref()),
     }
     .into())
+}
+
+/// What became of raising an architecture escalation.
+#[derive(Debug, Eq, PartialEq)]
+enum Raised {
+    /// RustGrid raised it (or replayed it) under this id.
+    Escalation(String),
+    /// RustGrid refused a guardrail escalation for a reason a person must act
+    /// on, such as a server that predates guardrail escalations.
+    Refused { action: String, error: String },
+}
+
+/// Raises the escalation. A refusal of its guardrails becomes
+/// [`Raised::Refused`] with a plain explanation, so the run says it could not
+/// escalate instead of failing with a bare 4xx; any other failure is returned
+/// as it is.
+fn raise_escalation(
+    api: &RustGridClient,
+    run_id: &str,
+    request: &EscalationRequest,
+) -> Result<Raised> {
+    match api.raise_architecture_escalation(run_id, request) {
+        Ok(escalation) => Ok(Raised::Escalation(escalation.id)),
+        Err(error) => match api::guardrail_escalation_refusal(&error, request) {
+            Some(action) => Ok(Raised::Refused {
+                action,
+                error: format!("{error:#}"),
+            }),
+            None => Err(error),
+        },
+    }
+}
+
+/// What a run blocked on an architecture escalation waits for. The run ends
+/// failed with the escalation open, which RustGrid shows as waiting for an
+/// architect; approving with `rerun` starts the ticket again, and the rerun's
+/// manifest carries the decision.
+fn escalation_wait_action(escalation_id: &str, subject: Option<&str>) -> String {
+    match subject {
+        Some(subject) => format!(
+            "An architect must resolve architecture escalation {escalation_id} ({subject}) before this ticket can go ahead; the run waits for an architect, and a rerun receives the decision"
+        ),
+        None => format!(
+            "An architect must resolve architecture escalation {escalation_id} before this ticket can cross the requested boundaries or do the work its guardrails cover; the run waits for an architect, and a rerun receives the decision"
+        ),
+    }
 }
 
 fn constrained_prompt(finalization: bool) -> String {
@@ -3925,6 +3986,85 @@ pub(crate) fn short_sha(sha: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn guardrail_request() -> EscalationRequest {
+        EscalationRequest {
+            boundary_ids: Vec::new(),
+            guardrail_ids: vec!["scope.dependencies".into()],
+            reason: "The importer needs the csv crate.".into(),
+            proposed_change: None,
+        }
+    }
+
+    #[test]
+    fn a_cloud_run_that_hits_an_ask_guardrail_waits_for_an_architect() {
+        let (client, requests) = crate::api::test_support::run_server(vec![(
+            "201 Created",
+            r#"{"id":"esc-7","agent_run_id":"run-1","architecture_version":2,"boundary_ids":[],"guardrail_ids":["scope.dependencies"],"reason":"csv","source":"agent","status":"open"}"#.into(),
+        )]);
+        let request = guardrail_request();
+        assert_eq!(
+            raise_escalation(&client, "run-1", &request).unwrap(),
+            Raised::Escalation("esc-7".into())
+        );
+        assert!(
+            requests
+                .recv()
+                .unwrap()
+                .contains(r#""guardrail_ids":["scope.dependencies"]"#)
+        );
+        // The run ends blocked on a person, which RustGrid shows as waiting
+        // for an architect while the escalation is open.
+        let action = escalation_wait_action("esc-7", Some(&request.subject()));
+        assert!(
+            action.contains("esc-7 (guardrails scope.dependencies)"),
+            "{action}"
+        );
+        assert!(action.contains("a rerun receives the decision"), "{action}");
+        let failure = crate::error::ExecutionFailure::from_anyhow(
+            RunFailure::HumanIntervention { action }.into(),
+        );
+        assert_eq!(
+            failure.failure_kind(),
+            crate::error::FailureKind::HumanIntervention
+        );
+    }
+
+    #[test]
+    fn a_cloud_run_says_plainly_when_it_cannot_escalate_a_guardrail() {
+        for (status, body, expected) in [
+            (
+                "422 Unprocessable Entity",
+                "Failed to deserialize the JSON body into the target type: unknown field `guardrail_ids`",
+                "does not accept guardrail escalations yet",
+            ),
+            (
+                "400 Bad Request",
+                r#"{"code":"architecture_guardrail_unknown","details":{"guardrail_id":"scope.dependencies"}}"#,
+                "not a guardrail it knows",
+            ),
+            (
+                "400 Bad Request",
+                r#"{"code":"architecture_guardrail_not_ask","details":{"guardrail_id":"scope.dependencies","level":"block"}}"#,
+                "is at level block",
+            ),
+        ] {
+            let (client, _) = crate::api::test_support::run_server(vec![(status, body.into())]);
+            let Raised::Refused { action, error } =
+                raise_escalation(&client, "run-1", &guardrail_request()).unwrap()
+            else {
+                panic!("expected a refusal for {body}");
+            };
+            assert!(action.contains(expected), "{action}");
+            assert!(error.contains(status.split(' ').next().unwrap()), "{error}");
+        }
+        // Anything else is not dressed up as a refusal.
+        let (client, _) = crate::api::test_support::run_server(vec![(
+            "409 Conflict",
+            r#"{"code":"lease_lost"}"#.into(),
+        )]);
+        assert!(raise_escalation(&client, "run-1", &guardrail_request()).is_err());
+    }
 
     #[test]
     fn the_gate_and_its_preparation_stop_at_the_run_deadline() {

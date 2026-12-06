@@ -157,9 +157,15 @@ Claude Code runs `rustgrid-agent trace hook <event>` for `SessionStart`,
     `architecture.md` next to `ticket.md`, with the plan check Claude follows
     before changing code. Claude gets the Block and Ask guardrails and the
     protected paths inline. When Claude cannot stay inside the ticket's
-    boundaries, it ends its reply with the escalation lines from the plan
-    check, and the hook raises the escalation for an architect on the run. An
-    escalation that could not be raised is kept in `architecture.error`.
+    boundaries, or the work needs an `ask` guardrail approved (such as a new
+    dependency under `scope.dependencies`), it ends its reply with the
+    escalation lines from the plan check, and the hook raises the escalation
+    for an architect on the run, guardrails in `guardrail_ids` (RustGrid API
+    3.20.0). The decision reaches the session with a later prompt through the
+    live updates below. An escalation that could not be raised is kept in
+    `architecture.error`, and the next prompt tells Claude why, so it says
+    plainly that no architect was asked; for example a RustGrid from before
+    3.20.0 refuses guardrail escalations.
   - **Protected paths:** before Claude edits a file (`Edit`, `Write`,
     `MultiEdit`, `NotebookEdit`), the `PreToolUse` hook checks it against the
     contract the link wrote. An edit to a `read_only` path is blocked. An edit

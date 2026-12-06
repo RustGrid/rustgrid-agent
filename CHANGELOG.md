@@ -7,6 +7,19 @@ Semantic Versioning.
 
 ### Added
 
+- Ask-level guardrails are escalated instead of failing the run (AGENT-57).
+  The plan check's escalation lines take `RUSTGRID_ESCALATION_GUARDRAILS`,
+  and the worker and the IDE flush hook send those ids as `guardrail_ids`
+  (RustGrid API 3.20.0), keeping boundaries in `boundary_ids`; a guardrail
+  listed among the boundaries is moved over. A cloud run that hits an `ask`
+  guardrail raises the escalation and ends waiting for an architect, and its
+  rerun gets the decision; an IDE session gets it with a later prompt.
+  Guardrail decisions are shown beside boundary decisions, and
+  `guardrail_ids` in escalation responses defaults to empty for older
+  servers. When RustGrid refuses the guardrail (`architecture_guardrail_unknown`,
+  `architecture_guardrail_not_ask`, or an older server that does not accept
+  the field), the run or session says plainly that it could not escalate it
+  and why.
 - A run can start from an existing pull request branch, an attached patch, or
   both, given by RustGrid as `metadata.starting_point`. The worker advertises
   the `run_starting_point` capability. It fetches the branch and continues on

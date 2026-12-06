@@ -5,7 +5,9 @@
 //! manifest does. The link hook writes it next to `ticket.md`, gives Claude
 //! its guardrails and protected paths inline, and points it to the full
 //! contract and plan check. When a reply ends with the escalation lines the
-//! plan check asks for, the flush hook raises the escalation for an architect.
+//! plan check asks for, the flush hook raises the escalation for an architect,
+//! for an `ask` guardrail as for a boundary. When it cannot, the next prompt
+//! says why.
 
 use std::{
     fs,
@@ -16,7 +18,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::{
-    api::RustGridClient,
+    api::{self, RustGridClient},
     architecture::{ArchitectureContext, PlanVerdict, PromptAudience, escalation_from_feedback},
 };
 
@@ -77,7 +79,7 @@ fn context_text(context: &ArchitectureContext, path: &Path) -> String {
         context.ticket_boundary_ids.join(", ")
     };
     format!(
-        "Architecture: this project has an architecture contract (version {version}), which the session works under. Before planning any code change, read {path} and follow its plan check. The ticket declared these boundaries: {declared}.\nGuardrails (block: never do it; ask: get the user's approval first):\n{guardrails}\nProtected paths (read_only: never modify; ask: an architect must approve changes):\n{protected}\nArchitect decisions on this ticket's earlier escalations (approved: that crossing is allowed as the resolution says; rejected: follow the resolution instead):\n{decisions}\n\n",
+        "Architecture: this project has an architecture contract (version {version}), which the session works under. Before planning any code change, read {path} and follow its plan check. The ticket declared these boundaries: {declared}.\nGuardrails (block: never do it; ask: do not do it until an architect approves; end your reply with the plan check's escalation lines naming the guardrail in RUSTGRID_ESCALATION_GUARDRAILS, tell the user it waits on an architect, and wait):\n{guardrails}\nProtected paths (read_only: never modify; ask: an architect must approve changes):\n{protected}\nArchitect decisions on this ticket's earlier escalations (approved: that crossing, or the work that guardrail covers, is allowed as the resolution says; rejected: follow the resolution instead):\n{decisions}\n\n",
         version = context.version,
         path = path.display(),
         guardrails = context.guardrail_lines(),
@@ -114,7 +116,10 @@ pub(crate) fn guard_edit(dir: &Path, path: &str) -> Option<String> {
 
 /// Raises the escalation a reply asks for, if it asks for one. A failure is
 /// recorded in the ticket's directory instead of holding up the trace, and
-/// RustGrid deduplicates retries of the same escalation.
+/// the next prompt tells it ([`take_problem`]); RustGrid deduplicates retries
+/// of the same escalation. A guardrail RustGrid would not take, for example
+/// on a server that predates guardrail escalations, is recorded in plain
+/// terms.
 pub(crate) fn escalate_from_reply(client: &RustGridClient, dir: &Path, run_id: &str, reply: &str) {
     let Some(signal) = escalation_from_feedback(reply) else {
         return;
@@ -125,7 +130,13 @@ pub(crate) fn escalate_from_reply(client: &RustGridClient, dir: &Path, run_id: &
         .and_then(|verdict| match verdict {
             PlanVerdict::Escalate(request) => client
                 .raise_architecture_escalation(run_id, &request)
-                .map(|_| ()),
+                .map(|_| ())
+                .map_err(
+                    |error| match api::guardrail_escalation_refusal(&error, &request) {
+                        Some(refusal) => anyhow::anyhow!(refusal),
+                        None => error,
+                    },
+                ),
             // `agent_escalation` never forbids; only the worker's diff check does.
             PlanVerdict::WithinBoundaries
             | PlanVerdict::AwaitingEscalation(_)
@@ -140,6 +151,17 @@ pub(crate) fn escalate_from_reply(client: &RustGridClient, dir: &Path, run_id: &
             let _ = super::ticket::write_private(&problem, format!("{error:#}\n").as_bytes());
         }
     }
+}
+
+/// Why the last escalation a reply asked for was not raised, once: the file
+/// is removed as it is read, so the next prompt tells it and later ones do
+/// not.
+pub(super) fn take_problem(dir: &Path) -> Option<String> {
+    let path = dir.join(PROBLEM_FILE);
+    let problem = fs::read_to_string(&path).ok()?;
+    let _ = fs::remove_file(path);
+    let problem = problem.trim();
+    (!problem.is_empty()).then(|| problem.to_owned())
 }
 
 #[cfg(test)]
@@ -246,5 +268,75 @@ mod tests {
     fn edits_are_allowed_without_a_contract() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(guard_edit(dir.path(), "crates/core/src/lib.rs"), None);
+    }
+
+    const GUARDRAIL_REPLY: &str = "The importer needs a CSV parser.\nRUSTGRID_AGENT_STATUS: ESCALATE\nRUSTGRID_ESCALATION_BOUNDARIES:\nRUSTGRID_ESCALATION_GUARDRAILS: scope.dependencies\nRUSTGRID_ESCALATION_REASON: Adding the csv crate is a new dependency.\nRUSTGRID_PROPOSED_CHANGE: Add csv 1.3.";
+
+    #[test]
+    fn a_reply_escalating_an_ask_guardrail_raises_it_with_guardrail_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = prepare(dir.path(), "run-1", Some(&contract("run-1"))).unwrap();
+        assert!(text.contains("RUSTGRID_ESCALATION_GUARDRAILS"), "{text}");
+        let document = fs::read_to_string(dir.path().join(DOCUMENT_FILE)).unwrap();
+        assert!(
+            document.contains("RUSTGRID_ESCALATION_GUARDRAILS:"),
+            "{document}"
+        );
+
+        let (client, requests) = crate::api::test_support::run_server(vec![(
+            "201 Created",
+            r#"{"id":"esc-1","agent_run_id":"run-1","architecture_version":2,"boundary_ids":[],"guardrail_ids":["scope.dependencies"],"reason":"csv","source":"agent","status":"open"}"#.into(),
+        )]);
+        escalate_from_reply(&client, dir.path(), "run-1", GUARDRAIL_REPLY);
+        let request = requests.recv().unwrap();
+        assert!(request.starts_with("POST /agent-runs/run-1/architecture-escalations "));
+        let body: Value = serde_json::from_str(&request[request.find('{').unwrap()..]).unwrap();
+        assert_eq!(body["guardrail_ids"], json!(["scope.dependencies"]));
+        assert_eq!(body["boundary_ids"], json!([]));
+        assert_eq!(take_problem(dir.path()), None);
+    }
+
+    #[test]
+    fn an_older_server_refusing_guardrail_ids_is_told_with_the_next_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        prepare(dir.path(), "run-1", Some(&contract("run-1"))).unwrap();
+        let (client, _) = crate::api::test_support::run_server(vec![(
+            "422 Unprocessable Entity",
+            "Failed to deserialize the JSON body into the target type: unknown field `guardrail_ids`".into(),
+        )]);
+        escalate_from_reply(&client, dir.path(), "run-1", GUARDRAIL_REPLY);
+        let problem = take_problem(dir.path()).unwrap();
+        assert!(
+            problem.contains("Could not escalate guardrail scope.dependencies"),
+            "{problem}"
+        );
+        assert!(
+            problem.contains("does not accept guardrail escalations yet"),
+            "{problem}"
+        );
+        // Told once.
+        assert_eq!(take_problem(dir.path()), None);
+    }
+
+    #[test]
+    fn a_guardrail_refused_by_rustgrid_is_explained() {
+        for (body, expected) in [
+            (
+                r#"{"code":"architecture_guardrail_unknown","details":{"guardrail_id":"scope.dependencies"}}"#,
+                "not a guardrail it knows",
+            ),
+            (
+                r#"{"code":"architecture_guardrail_not_ask","details":{"guardrail_id":"scope.dependencies","level":"block"}}"#,
+                "is at level block",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            prepare(dir.path(), "run-1", Some(&contract("run-1"))).unwrap();
+            let (client, _) =
+                crate::api::test_support::run_server(vec![("400 Bad Request", body.into())]);
+            escalate_from_reply(&client, dir.path(), "run-1", GUARDRAIL_REPLY);
+            let problem = take_problem(dir.path()).unwrap();
+            assert!(problem.contains(expected), "{problem}");
+        }
     }
 }

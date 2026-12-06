@@ -1649,6 +1649,78 @@ pub fn is_transient_control_plane_error(error: &anyhow::Error) -> bool {
     })
 }
 
+/// Why RustGrid refused an architecture escalation that names guardrails, in
+/// terms a person can act on; `None` when the request named none or the
+/// failure is something else, such as a lost lease or an outage.
+///
+/// RustGrid API 3.20.0 refuses a guardrail that is not in its catalog
+/// (`architecture_guardrail_unknown`) or not at level `ask` in the run's
+/// version (`architecture_guardrail_not_ask`). An older server refuses the
+/// `guardrail_ids` field itself, or a request without boundaries.
+pub fn guardrail_escalation_refusal(
+    error: &anyhow::Error,
+    request: &EscalationRequest,
+) -> Option<String> {
+    if request.guardrail_ids.is_empty() {
+        return None;
+    }
+    let failure = error.downcast_ref::<HttpFailure>()?;
+    if !failure
+        .path
+        .split('?')
+        .next()
+        .unwrap_or_default()
+        .ends_with("/architecture-escalations")
+        || !matches!(
+            failure.status,
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+        )
+    {
+        return None;
+    }
+    let details = serde_json::from_str::<Value>(&failure.body)
+        .ok()
+        .and_then(|body| {
+            body.get("details")
+                .or_else(|| body.get("error").and_then(|error| error.get("details")))
+                .cloned()
+        })
+        .unwrap_or(Value::Null);
+    let detail = |key: &str| details.get(key).and_then(Value::as_str).map(str::to_owned);
+    let named = request.guardrail_ids.join(", ");
+    let guardrail = detail("guardrail_id").unwrap_or_else(|| named.clone());
+    match failure.error_code.as_deref() {
+        Some("architecture_guardrail_unknown") => Some(format!(
+            "RustGrid refused the architecture escalation: {guardrail} is not a guardrail it knows (architecture_guardrail_unknown), so no architect was asked. Check the guardrail IDs in the project's architecture contract, then run the ticket again."
+        )),
+        Some("architecture_guardrail_not_ask") => Some(match detail("level").as_deref() {
+            Some("block") => format!(
+                "RustGrid refused the architecture escalation: guardrail {guardrail} is at level block in this run's architecture version (architecture_guardrail_not_ask), so the work it covers is not allowed and no architect can approve it. Change the ticket so it does not need that work, or have an architect change the guardrail's level, then run the ticket again."
+            ),
+            Some("off") => format!(
+                "RustGrid refused the architecture escalation: guardrail {guardrail} is off in this run's architecture version (architecture_guardrail_not_ask), so the work it covers needs no architect. Run the ticket again; the agent may go ahead without escalating."
+            ),
+            level => format!(
+                "RustGrid refused the architecture escalation: guardrail {guardrail} is not at level ask{} in this run's architecture version (architecture_guardrail_not_ask), so it cannot be escalated. Check its level on the project's Architecture page, then run the ticket again.",
+                level
+                    .map(|level| format!(" (it is {level})"))
+                    .unwrap_or_default()
+            ),
+        }),
+        _ => {
+            let body = failure.body.to_ascii_lowercase();
+            (body.contains("guardrail_ids")
+                || body.contains("unknown field")
+                || body.contains("boundar"))
+            .then(|| format!(
+                "Could not escalate guardrail {named} to an architect: this RustGrid server does not accept guardrail escalations yet (they need RustGrid API 3.20.0; it answered {}: {}). The agent stopped before doing the work the guardrail covers. A person must decide on it: approve the work and run the ticket again, or change the ticket so it does not need it.",
+                failure.status,
+                truncate(failure.body.trim(), 300)
+            ))
+        }
+    }
+}
+
 pub fn is_conflict(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<HttpFailure>()
@@ -2670,5 +2742,113 @@ mod tests {
             std::io::ErrorKind::InvalidData,
             "invalid event stream",
         )));
+    }
+
+    fn guardrail_request() -> EscalationRequest {
+        EscalationRequest {
+            boundary_ids: Vec::new(),
+            guardrail_ids: vec!["scope.dependencies".into()],
+            reason: "The importer needs the csv crate.".into(),
+            proposed_change: Some("Add csv 1.3.".into()),
+        }
+    }
+
+    #[test]
+    fn raises_a_guardrail_escalation_and_reads_guardrail_ids_back() {
+        let (client, requests) = run_server(vec![(
+            "201 Created",
+            r#"{"id":"esc-1","agent_run_id":"run-1","architecture_version":2,"boundary_ids":[],"guardrail_ids":["scope.dependencies"],"reason":"csv","source":"agent","status":"open"}"#.into(),
+        )]);
+        let escalation = client
+            .raise_architecture_escalation("run-1", &guardrail_request())
+            .unwrap();
+        assert_eq!(escalation.guardrail_ids, ["scope.dependencies"]);
+        let request = requests.recv().unwrap();
+        assert!(request.starts_with("POST /agent-runs/run-1/architecture-escalations "));
+        assert!(
+            request.contains(r#""guardrail_ids":["scope.dependencies"]"#),
+            "{request}"
+        );
+        assert!(request.contains(r#""boundary_ids":[]"#), "{request}");
+    }
+
+    #[test]
+    fn explains_each_guardrail_escalation_refusal() {
+        let refusal = |status: &'static str, body: &str| {
+            let (client, _) = run_server(vec![(status, body.into())]);
+            let error = client
+                .raise_architecture_escalation("run-1", &guardrail_request())
+                .unwrap_err();
+            guardrail_escalation_refusal(&error, &guardrail_request())
+        };
+
+        let unknown = refusal(
+            "400 Bad Request",
+            r#"{"code":"architecture_guardrail_unknown","error":"guardrail scope.made_up is not a known guardrail","details":{"guardrail_id":"scope.made_up"}}"#,
+        )
+        .unwrap();
+        assert!(
+            unknown.contains("scope.made_up is not a guardrail it knows"),
+            "{unknown}"
+        );
+
+        let block = refusal(
+            "400 Bad Request",
+            r#"{"code":"architecture_guardrail_not_ask","details":{"guardrail_id":"scope.dependencies","level":"block"}}"#,
+        )
+        .unwrap();
+        assert!(block.contains("is at level block"), "{block}");
+        assert!(block.contains("no architect can approve it"), "{block}");
+
+        let off = refusal(
+            "400 Bad Request",
+            r#"{"code":"architecture_guardrail_not_ask","details":{"guardrail_id":"scope.dependencies","level":"off"}}"#,
+        )
+        .unwrap();
+        assert!(off.contains("is off"), "{off}");
+
+        // Servers before RustGrid API 3.20.0 refuse the field, or a request
+        // without boundaries.
+        for (status, body) in [
+            (
+                "422 Unprocessable Entity",
+                "Failed to deserialize the JSON body into the target type: unknown field `guardrail_ids`, expected one of `boundary_ids`, `reason`, `proposed_change`",
+            ),
+            (
+                "400 Bad Request",
+                r#"{"code":"bad_request","error":"at least one boundary is required"}"#,
+            ),
+        ] {
+            let old = refusal(status, body).unwrap();
+            assert!(
+                old.contains("does not accept guardrail escalations yet"),
+                "{old}"
+            );
+            assert!(old.contains("scope.dependencies"), "{old}");
+        }
+
+        // Other failures stay what they are.
+        assert!(refusal("409 Conflict", r#"{"code":"lease_lost"}"#).is_none());
+        assert!(
+            refusal(
+                "400 Bad Request",
+                r#"{"code":"bad_request","error":"reason too long"}"#
+            )
+            .is_none()
+        );
+        let (client, _) = run_server(vec![(
+            "400 Bad Request",
+            r#"{"code":"bad_request","error":"unknown boundary billing"}"#.into(),
+        )]);
+        let boundary_only = EscalationRequest {
+            boundary_ids: vec!["billing".into()],
+            guardrail_ids: Vec::new(),
+            reason: "x".into(),
+            proposed_change: None,
+        };
+        let error = client
+            .raise_architecture_escalation("run-1", &boundary_only)
+            .unwrap_err();
+        assert!(guardrail_escalation_refusal(&error, &boundary_only).is_none());
     }
 }
