@@ -158,6 +158,9 @@ pub struct Ticket {
     pub custom_fields: Value,
     #[serde(default)]
     pub previous_quality_gate_failures: Vec<QualityGateFailure>,
+    /// The parent epic and dependency context, when the ticket carries it.
+    #[serde(default)]
+    pub hierarchy: Option<crate::hierarchy::HierarchyContext>,
     /// The ticket's status when it was fetched.
     #[serde(default)]
     pub status: Option<String>,

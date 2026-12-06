@@ -485,6 +485,7 @@ mod tests {
             comments: vec![],
             custom_fields: json!({}),
             previous_quality_gate_failures: vec![],
+            hierarchy: None,
             status: None,
             row_version: 1,
         }
@@ -518,6 +519,7 @@ mod tests {
             execution_policy: json!({}),
             execution_policy_sha256: String::new(),
             architecture: None,
+            hierarchy: None,
             time_budget: None,
         }
     }

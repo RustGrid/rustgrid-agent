@@ -5,6 +5,7 @@ use crate::{
     api::Ticket,
     attachments::{StagedAttachment, prompt_section},
     git::read_repo_instructions,
+    hierarchy::HierarchyContext,
     mission::{ExecutionOwnership, MissionClass, ValidationPlan},
 };
 
@@ -21,6 +22,7 @@ pub struct BuiltPrompt {
     pub composition: ContextComposition,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build(
     ticket: &Ticket,
     repo_root: &std::path::Path,
@@ -29,6 +31,7 @@ pub fn build(
     run_prompt: &str,
     attachments: &[StagedAttachment],
     mission_class: MissionClass,
+    hierarchy: Option<&HierarchyContext>,
 ) -> Result<String> {
     Ok(build_with_composition(
         ticket,
@@ -38,10 +41,12 @@ pub fn build(
         run_prompt,
         attachments,
         mission_class,
+        hierarchy,
     )?
     .text)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_with_composition(
     ticket: &Ticket,
     repo_root: &std::path::Path,
@@ -50,6 +55,7 @@ pub fn build_with_composition(
     run_prompt: &str,
     attachments: &[StagedAttachment],
     mission_class: MissionClass,
+    hierarchy: Option<&HierarchyContext>,
 ) -> Result<BuiltPrompt> {
     let mut ticket_characters = ticket.key.chars().count()
         + ticket.title.chars().count()
@@ -167,6 +173,10 @@ Execution ownership (audit record):
         prompt.push_str(&custom_fields);
         prompt.push_str("\n```\n");
     }
+    if let Some(section) = hierarchy.and_then(HierarchyContext::prompt_section) {
+        ticket_characters = ticket_characters.saturating_add(section.chars().count());
+        prompt.push_str(&section);
+    }
     if !ticket.previous_quality_gate_failures.is_empty() {
         prompt.push_str("\nPrevious quality gate failures to address:\n");
         for failure in &ticket.previous_quality_gate_failures {
@@ -257,6 +267,7 @@ mod tests {
                 command: Some("cargo test".into()),
                 message: "one failed".into(),
             }],
+            hierarchy: None,
             status: None,
             row_version: 1,
         };
@@ -272,6 +283,7 @@ mod tests {
             "Fix the reported regression.",
             &[],
             MissionClass::SingleFile,
+            None,
         )
         .unwrap();
         for expected in [
@@ -305,6 +317,7 @@ mod tests {
             comments: Vec::new(),
             custom_fields: serde_json::Value::Null,
             previous_quality_gate_failures: Vec::new(),
+            hierarchy: None,
             status: None,
             row_version: 1,
         };
@@ -320,6 +333,7 @@ mod tests {
             "Keep the change narrow.",
             &[],
             MissionClass::Configuration,
+            None,
         )
         .unwrap();
         assert!(built.composition.ticket_tokens > 0);
@@ -331,5 +345,54 @@ mod tests {
                 + built.composition.worker_instruction_tokens
                 <= built.text.len().div_ceil(4) + 2
         );
+    }
+
+    #[test]
+    fn epic_child_gets_the_bounded_context_section() {
+        let dir = tempdir().unwrap();
+        let ticket = Ticket {
+            id: "1".into(),
+            key: "WEB-3".into(),
+            title: "Checkout form".into(),
+            description: None,
+            comments: Vec::new(),
+            custom_fields: serde_json::Value::Null,
+            previous_quality_gate_failures: Vec::new(),
+            hierarchy: None,
+            status: None,
+            row_version: 1,
+        };
+        let plan = ValidationPlan {
+            focused_candidates: vec!["Run the form test".into()],
+            worker_gates: vec!["npm test".into()],
+            codex_instructions: "focused only".into(),
+        };
+        let build_with = |hierarchy: Option<&HierarchyContext>| {
+            build_with_composition(
+                &ticket,
+                dir.path(),
+                &plan,
+                &ExecutionOwnership::default(),
+                "Build the form.",
+                &[],
+                MissionClass::SingleFile,
+                hierarchy,
+            )
+            .unwrap()
+        };
+        let plain = build_with(None);
+        assert!(!plain.text.contains("Epic and dependencies"));
+        assert_eq!(build_with(Some(&HierarchyContext::default())), plain);
+
+        let hierarchy: HierarchyContext = serde_json::from_value(json!({
+            "epic": {"key": "SHOP-1", "title": "Checkout v2", "summary": "One-page checkout."},
+            "blockers": [{"key": "API-7", "project": "API", "title": "Checkout endpoint", "status": "done"}]
+        }))
+        .unwrap();
+        let with_epic = build_with(Some(&hierarchy));
+        assert!(with_epic.text.contains("Epic and dependencies:"));
+        assert!(with_epic.text.contains("Parent epic: SHOP-1: Checkout v2"));
+        assert!(with_epic.text.contains("API-7: Checkout endpoint"));
+        assert!(with_epic.composition.ticket_tokens > plain.composition.ticket_tokens);
     }
 }

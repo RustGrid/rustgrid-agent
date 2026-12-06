@@ -541,6 +541,7 @@ fn execute_claimed(
             &manifest.run.input_prompt,
             &staged_attachments,
             mission_profile.class,
+            manifest.hierarchy.as_ref().or(ticket.hierarchy.as_ref()),
         )?;
         let prompt_composition = generated_prompt.composition;
         let mut generated_prompt = generated_prompt.text;

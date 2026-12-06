@@ -27,6 +27,7 @@ pub mod git;
 pub mod github;
 pub mod github_retry;
 pub mod health;
+pub mod hierarchy;
 pub mod journal;
 pub mod lifecycle;
 pub mod manifest;

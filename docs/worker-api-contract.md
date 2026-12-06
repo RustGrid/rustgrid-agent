@@ -276,6 +276,41 @@ Decided entries are not validated against the pinned contract, because one
 decided under an earlier version may name a boundary that version removed;
 approvals of boundaries the contract no longer defines are ignored.
 
+## Epic and dependency context
+
+`hierarchy` is optional in the manifest (and accepted on the ticket context as
+a fallback). When present it describes the ticket's place in a larger feature:
+
+```json
+{
+  "epic": {
+    "key": "SHOP-1",
+    "title": "Checkout v2",
+    "summary": "One-page checkout across API and web.",
+    "acceptance_criteria": ["Pay in one step", "Keep the cart"]
+  },
+  "blockers": [
+    {
+      "key": "API-7",
+      "project": "API",
+      "title": "Checkout endpoint",
+      "status": "done",
+      "pr_url": "https://github.com/acme/api/pull/9"
+    }
+  ],
+  "dependents": [{ "key": "WEB-9", "project": "WEB", "title": "Checkout E2E", "status": "todo" }],
+  "siblings": [{ "key": "WEB-8", "project": "WEB", "title": "Cart page" }]
+}
+```
+
+Every field is optional; `acceptance_criteria` may also be one text block.
+`pr_url` is set when the pull request is open or merged. The worker adds an
+"Epic and dependencies" section to the prompt, redacted like other ticket text
+and bounded to 4 KiB with a truncation note. It tells the agent to follow
+contracts set by merged blockers in other repositories rather than redefine
+them, and to keep sibling tickets' work out of scope. A ticket with no parent
+and no relations gets no section.
+
 ## Queue and capacity
 
 The control plane announces the worker and issues its bound credential before
