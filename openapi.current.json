@@ -2995,7 +2995,7 @@
         "type": "string"
       },
       "ArchitectureEscalationResponse": {
-        "description": "A request to cross an architecture boundary, decided by an architect.",
+        "description": "A request to cross an architecture boundary, or to go ahead with work an\n`ask` guardrail covers, decided by an architect.",
         "properties": {
           "agent_run_id": {
             "format": "uuid",
@@ -3010,6 +3010,7 @@
             "type": "integer"
           },
           "boundary_ids": {
+            "description": "Boundaries the work needs to cross. Empty when the escalation names\nonly guardrails.",
             "items": {
               "type": "string"
             },
@@ -3018,6 +3019,16 @@
           "created_at": {
             "format": "date-time",
             "type": "string"
+          },
+          "guardrail_ids": {
+            "description": "Guardrails at level `ask` the work needs an architect for, checked\nagainst `architecture_version`. Empty for a boundary-only escalation.",
+            "example": [
+              "scope.dependencies"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "id": {
             "format": "uuid",
@@ -3080,6 +3091,7 @@
           "ticket_id",
           "architecture_version",
           "boundary_ids",
+          "guardrail_ids",
           "reason",
           "source",
           "status",
@@ -10873,6 +10885,14 @@
       },
       "RaiseArchitectureEscalationRequest": {
         "additionalProperties": false,
+        "description": "What the work needs an architect for: boundaries to cross, guardrails at\nlevel `ask`, or both. At least one of `boundary_ids` and `guardrail_ids`\nmust be non-empty.",
+        "example": {
+          "guardrail_ids": [
+            "scope.dependencies"
+          ],
+          "proposed_change": "Add csv 1.3 (MIT/Unlicense) to ticket-app.",
+          "reason": "The importer needs a CSV parser; adding the csv crate is a new dependency."
+        },
         "properties": {
           "agent_run_id": {
             "description": "The run that hit the boundary, when a person escalates on its behalf.",
@@ -10883,7 +10903,20 @@
             ]
           },
           "boundary_ids": {
-            "description": "Boundaries the work needs to cross. At least one.",
+            "description": "Boundaries the work needs to cross, each defined in the architecture\nversion checked against. Required (at least one) unless\n`guardrail_ids` names a guardrail; omitted means none.",
+            "example": [
+              "security-authz"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "guardrail_ids": {
+            "description": "Guardrails at level `ask` the work needs an architect for, for\nexample `scope.dependencies`. Each must be a catalog guardrail at\nlevel `ask` in the architecture version checked against: the run's\npinned version on the agent-run route, the project's current version\non the ticket route. An unknown id answers `400\narchitecture_guardrail_unknown`, one at `block` or `off` `400\narchitecture_guardrail_not_ask`. Duplicates are dropped.",
+            "example": [
+              "scope.dependencies"
+            ],
             "items": {
               "type": "string"
             },
@@ -10897,12 +10930,11 @@
             ]
           },
           "reason": {
-            "description": "Why the plan cannot stay inside the declared boundaries.",
+            "description": "Why the plan cannot stay inside the declared boundaries and\nguardrails.",
             "type": "string"
           }
         },
         "required": [
-          "boundary_ids",
           "reason"
         ],
         "type": "object"

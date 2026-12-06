@@ -47,11 +47,25 @@ fn openapi_snapshot_contains_the_architecture_escalation_contract() {
         schemas["AgentExecutionManifestResponse"]["properties"]["architecture"].is_object(),
         "run manifest must carry the optional architecture contract"
     );
-    let request = schemas["RaiseArchitectureEscalationRequest"]["required"]
+    let request = &schemas["RaiseArchitectureEscalationRequest"];
+    let required = request["required"]
         .as_array()
         .expect("escalation request required fields");
-    for field in ["boundary_ids", "reason"] {
-        assert!(request.iter().any(|value| value == field), "{field}");
+    assert!(required.iter().any(|value| value == "reason"));
+    // RustGrid API 3.20.0: guardrails at level `ask` are escalated in
+    // `guardrail_ids`, and `boundary_ids` may be left out.
+    for field in ["boundary_ids", "guardrail_ids"] {
+        assert!(
+            request["properties"][field]["type"] == "array",
+            "escalation request must accept {field}"
+        );
+        assert!(!required.iter().any(|value| value == field), "{field}");
+    }
+    let response = schemas["ArchitectureEscalationResponse"]["required"]
+        .as_array()
+        .expect("escalation response required fields");
+    for field in ["boundary_ids", "guardrail_ids"] {
+        assert!(response.iter().any(|value| value == field), "{field}");
     }
 }
 

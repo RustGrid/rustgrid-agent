@@ -126,7 +126,12 @@ pub struct ArchitectureEscalation {
     #[serde(default)]
     pub agent_run_id: Option<String>,
     pub architecture_version: i32,
+    /// Boundaries to cross; empty when the escalation names only guardrails.
     pub boundary_ids: Vec<String>,
+    /// Guardrails at level `ask` the work needs an architect for (RustGrid
+    /// API 3.20.0). Older servers do not send it.
+    #[serde(default)]
+    pub guardrail_ids: Vec<String>,
     pub reason: String,
     pub source: String,
     pub status: String,
@@ -142,6 +147,10 @@ pub struct ArchitectureEscalation {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct EscalationRequest {
     pub boundary_ids: Vec<String>,
+    /// Guardrails at level `ask`. Left out when empty, so a boundary-only
+    /// escalation is the request older servers accept.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub guardrail_ids: Vec<String>,
     pub reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proposed_change: Option<String>,
@@ -338,22 +347,37 @@ impl ArchitectureContext {
             .collect();
         self.verdict(EscalationRequest {
             boundary_ids,
+            guardrail_ids: Vec::new(),
             reason: truncate(&reasons.join(" "), MAX_ESCALATION_TEXT),
             proposed_change: None,
         })
     }
 
     /// Validates an escalation the agent requested and folds it into a verdict.
+    ///
+    /// Guardrails go in `guardrail_ids` and boundaries in `boundary_ids`. A
+    /// guardrail the agent listed among the boundaries is moved to the
+    /// guardrails. Whether a guardrail is at level `ask` is RustGrid's to
+    /// check against the run's pinned version; it answers in plain codes.
     pub fn agent_escalation(&self, signal: AgentEscalationSignal) -> Result<PlanVerdict> {
-        let unknown = signal
-            .boundary_ids
-            .iter()
-            .filter(|id| self.boundary(id).is_none())
-            .cloned()
-            .collect::<Vec<_>>();
-        if signal.boundary_ids.is_empty() || !unknown.is_empty() {
+        let mut boundary_ids = Vec::new();
+        let mut guardrail_ids = Vec::new();
+        let mut unknown = Vec::new();
+        for id in signal.boundary_ids {
+            if self.boundary(&id).is_some() {
+                push_unique(&mut boundary_ids, id);
+            } else if self.guardrail(&id).is_some() {
+                push_unique(&mut guardrail_ids, id);
+            } else {
+                unknown.push(id);
+            }
+        }
+        for id in signal.guardrail_ids {
+            push_unique(&mut guardrail_ids, id);
+        }
+        if !unknown.is_empty() || (boundary_ids.is_empty() && guardrail_ids.is_empty()) {
             bail!(
-                "The coding agent requested an architecture escalation without valid boundary IDs (unknown: {})",
+                "The coding agent requested an architecture escalation without valid boundary or guardrail IDs (unknown: {})",
                 if unknown.is_empty() {
                     "none given".to_owned()
                 } else {
@@ -362,7 +386,8 @@ impl ArchitectureContext {
             );
         }
         Ok(self.verdict(EscalationRequest {
-            boundary_ids: signal.boundary_ids,
+            boundary_ids,
+            guardrail_ids,
             reason: truncate(&signal.reason, MAX_ESCALATION_TEXT),
             proposed_change: signal
                 .proposed_change
@@ -370,11 +395,17 @@ impl ArchitectureContext {
         }))
     }
 
+    fn guardrail(&self, id: &str) -> Option<&ArchitectureGuardrail> {
+        self.guardrails.iter().find(|guardrail| guardrail.id == id)
+    }
+
     fn verdict(&self, request: EscalationRequest) -> PlanVerdict {
-        let requested = request.boundary_ids.iter().collect::<BTreeSet<_>>();
+        let boundaries = request.boundary_ids.iter().collect::<BTreeSet<_>>();
+        let guardrails = request.guardrail_ids.iter().collect::<BTreeSet<_>>();
         let existing = self.open_escalations.iter().find(|escalation| {
             escalation.status == "open"
-                && requested.is_subset(&escalation.boundary_ids.iter().collect())
+                && boundaries.is_subset(&escalation.boundary_ids.iter().collect())
+                && guardrails.is_subset(&escalation.guardrail_ids.iter().collect())
         });
         match existing {
             Some(escalation) => PlanVerdict::AwaitingEscalation(escalation.id.clone()),
@@ -392,10 +423,10 @@ impl ArchitectureContext {
                 .iter()
                 .map(|escalation| {
                     format!(
-                        "- {} [{}] boundaries {}: {}\n  Architect's resolution: {}",
+                        "- {} [{}] {}: {}\n  Architect's resolution: {}",
                         escalation.id,
                         escalation.status,
-                        escalation.boundary_ids.join(", "),
+                        escalation.subject(),
                         escalation.reason,
                         escalation
                             .resolution
@@ -428,10 +459,10 @@ impl ArchitectureContext {
                 .iter()
                 .map(|escalation| {
                     format!(
-                        "- {} [{}] boundaries {}: {}",
+                        "- {} [{}] {}: {}",
                         escalation.id,
                         escalation.status,
-                        escalation.boundary_ids.join(", "),
+                        escalation.subject(),
                         escalation.reason
                     )
                 })
@@ -451,13 +482,13 @@ Architect instructions:
 
 Boundaries this ticket declared: {declared}
 
-Open architecture escalations (do not make these crossings while they are pending):
+Open architecture escalations (do not make these crossings, or do the work these guardrails cover, while they are pending):
 {open}
 
-Architect decisions on this ticket's earlier escalations (newest first; they override the declared boundaries above). Approved: you may make that crossing, within what the resolution allows; it counts as declared in the plan check. Rejected: do not make that crossing; follow the resolution's guidance to stay inside the boundaries, and escalate again only for a different approach:
+Architect decisions on this ticket's earlier escalations (newest first; they override the declared boundaries and ask guardrails above). Approved: you may make that crossing, or do the work the guardrail covers, within what the resolution allows; an approved boundary counts as declared in the plan check. Rejected: do not make that crossing or do that work; follow the resolution's guidance instead, and escalate again only for a different approach:
 {decided}
 
-Guardrails (block: never do it; ask: stop and get the person's approval first):
+Guardrails (block: never do it, and if the task needs it, stop and explain why instead; ask: do not do it until an architect approves, escalate it with the plan check's escalation lines below, naming the guardrail ID in RUSTGRID_ESCALATION_GUARDRAILS):
 {guardrails}
 
 Protected paths (read_only: never modify; ask: an architect must approve changes):
@@ -467,20 +498,23 @@ Architecture plan check. Before editing any file, plan the change: list each fil
 1. Every changed file belongs to a declared boundary, to a boundary an approved decision allows, or to no boundary.
 2. Every new cross-boundary dependency is listed in the depending boundary's `may_depend_on`.
 3. No rule or accepted decision is contradicted.
-If the plan passes, implement it and keep the implementation inside it. If any check fails and no compliant implementation exists, do not make the crossing and do not edit files for it. Instead end your final update with exactly:
+4. Nothing the plan does is covered by an `ask` guardrail (for example a new dependency under `scope.dependencies`), unless an approved decision allows it.
+If the plan passes, implement it and keep the implementation inside it. If any check fails and no compliant implementation exists, do not make the crossing or do the guarded work, and do not edit files for it. Instead end your final update with exactly:
 RUSTGRID_AGENT_STATUS: ESCALATE
-RUSTGRID_ESCALATION_BOUNDARIES: <comma-separated boundary IDs the work needs to cross>
-RUSTGRID_ESCALATION_REASON: <one line: why the plan cannot stay inside the declared boundaries>
+RUSTGRID_ESCALATION_BOUNDARIES: <comma-separated boundary IDs the work needs to cross, or empty>
+RUSTGRID_ESCALATION_GUARDRAILS: <comma-separated ask guardrail IDs the work needs approved, or empty>
+RUSTGRID_ESCALATION_REASON: <one line: why the plan cannot stay inside the declared boundaries and guardrails>
 RUSTGRID_PROPOSED_CHANGE: <one line: what the change would look like if approved>
+Name at least one boundary or guardrail. Guardrail IDs never go in the boundaries line.
 {escalation_handling}
 "#,
             guardrails = self.guardrail_lines(),
             protected = self.protected_path_lines(),
             escalation_handling = match audience {
                 PromptAudience::Worker =>
-                    "The worker raises the escalation for an architect and independently checks the final diff against the declared boundaries.",
+                    "The worker raises the escalation for an architect, and the run then waits for the architect's decision, which a rerun receives; the worker also independently checks the final diff against the declared boundaries.",
                 PromptAudience::IdeSession =>
-                    "When a reply ends with these lines, RustGrid's session hook raises the escalation for an architect on this ticket. Tell the person the work waits on an architect, and continue only with changes that stay inside the boundaries.",
+                    "When a reply ends with these lines, RustGrid's session hook raises the escalation for an architect on this ticket, for a guardrail as for a boundary. Tell the person the work waits on an architect, and continue only with changes that stay inside the boundaries and guardrails. RustGrid passes the architect's decision on with a later prompt.",
             },
             version = self.version,
             document = serde_json::to_string_pretty(&self.document)?,
@@ -497,6 +531,7 @@ RUSTGRID_PROPOSED_CHANGE: <one line: what the change would look like if approved
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentEscalationSignal {
     pub boundary_ids: Vec<String>,
+    pub guardrail_ids: Vec<String>,
     pub reason: String,
     pub proposed_change: Option<String>,
 }
@@ -504,6 +539,7 @@ pub struct AgentEscalationSignal {
 pub fn escalation_from_feedback(message: &str) -> Option<AgentEscalationSignal> {
     let mut status = None;
     let mut boundaries = None;
+    let mut guardrails = None;
     let mut reason = None;
     let mut proposed = None;
     for line in message.lines() {
@@ -514,6 +550,7 @@ pub fn escalation_from_feedback(message: &str) -> Option<AgentEscalationSignal> 
         match label.trim().to_ascii_uppercase().as_str() {
             "RUSTGRID_AGENT_STATUS" => status = Some(value.to_ascii_uppercase()),
             "RUSTGRID_ESCALATION_BOUNDARIES" => boundaries = Some(value),
+            "RUSTGRID_ESCALATION_GUARDRAILS" => guardrails = Some(value),
             "RUSTGRID_ESCALATION_REASON" => reason = Some(value),
             "RUSTGRID_PROPOSED_CHANGE" => proposed = Some(value),
             _ => {}
@@ -523,21 +560,69 @@ pub fn escalation_from_feedback(message: &str) -> Option<AgentEscalationSignal> 
         return None;
     }
     Some(AgentEscalationSignal {
-        boundary_ids: boundaries
-            .unwrap_or_default()
-            .split(',')
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned)
-            .collect(),
+        boundary_ids: id_list(boundaries),
+        guardrail_ids: id_list(guardrails),
         reason: reason
             .filter(|reason| !reason.is_empty())
-            .unwrap_or("The coding agent reported that the plan cannot stay inside the declared boundaries")
+            .unwrap_or("The coding agent reported that the plan cannot stay inside the declared boundaries and guardrails")
             .to_owned(),
         proposed_change: proposed
             .filter(|change| !change.is_empty())
             .map(str::to_owned),
     })
+}
+
+/// Comma-separated ids; `none` or `-` alone stands for no ids.
+fn id_list(value: Option<&str>) -> Vec<String> {
+    let value = value.unwrap_or_default();
+    if matches!(
+        value.to_ascii_lowercase().as_str(),
+        "none" | "(none)" | "-" | "n/a" | "empty"
+    ) {
+        return Vec::new();
+    }
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn push_unique(ids: &mut Vec<String>, id: String) {
+    if !ids.contains(&id) {
+        ids.push(id);
+    }
+}
+
+impl ArchitectureEscalation {
+    /// What the escalation asks for: `boundaries a, b`, `guardrails x`, or
+    /// both.
+    pub fn subject(&self) -> String {
+        escalation_subject(&self.boundary_ids, &self.guardrail_ids)
+    }
+}
+
+impl EscalationRequest {
+    /// What the escalation asks for, as [`ArchitectureEscalation::subject`].
+    pub fn subject(&self) -> String {
+        escalation_subject(&self.boundary_ids, &self.guardrail_ids)
+    }
+}
+
+fn escalation_subject(boundary_ids: &[String], guardrail_ids: &[String]) -> String {
+    let mut parts = Vec::new();
+    if !boundary_ids.is_empty() {
+        parts.push(format!("boundaries {}", boundary_ids.join(", ")));
+    }
+    if !guardrail_ids.is_empty() {
+        parts.push(format!("guardrails {}", guardrail_ids.join(", ")));
+    }
+    if parts.is_empty() {
+        "(nothing named)".to_owned()
+    } else {
+        parts.join(" and ")
+    }
 }
 
 fn valid_boundary_id(id: &str) -> bool {
@@ -761,6 +846,7 @@ mod tests {
             agent_run_id: Some("run-0".into()),
             architecture_version: 3,
             boundary_ids: vec!["storage".into(), "security-authz".into()],
+            guardrail_ids: Vec::new(),
             reason: "needs a roles table".into(),
             source: "agent".into(),
             status: "open".into(),
@@ -784,6 +870,7 @@ mod tests {
             agent_run_id: Some("run-0".into()),
             architecture_version: 3,
             boundary_ids: boundaries.iter().map(|id| (*id).to_owned()).collect(),
+            guardrail_ids: Vec::new(),
             reason: "needs a roles table".into(),
             source: "agent".into(),
             status: status.into(),
@@ -991,5 +1078,157 @@ mod tests {
             panic!("expected an escalation");
         };
         assert_eq!(request.boundary_ids, ["api", "storage"]);
+    }
+
+    fn with_guardrails(mut context: ArchitectureContext) -> ArchitectureContext {
+        context.guardrails = serde_json::from_value(serde_json::json!([
+            {"id": "scope.dependencies", "group": "scope", "statement": "Ask before adding dependencies.", "level": "ask"},
+            {"id": "secrets.no_commit", "group": "secrets", "statement": "Never commit secrets.", "level": "block", "locked": true}
+        ]))
+        .unwrap();
+        context
+    }
+
+    #[test]
+    fn parses_guardrails_from_the_escalation_lines() {
+        let message = "RUSTGRID_AGENT_STATUS: ESCALATE\nRUSTGRID_ESCALATION_BOUNDARIES: none\nRUSTGRID_ESCALATION_GUARDRAILS: scope.dependencies\nRUSTGRID_ESCALATION_REASON: The importer needs the csv crate.\nRUSTGRID_PROPOSED_CHANGE: Add csv 1.3.";
+        let signal = escalation_from_feedback(message).unwrap();
+        assert!(signal.boundary_ids.is_empty());
+        assert_eq!(signal.guardrail_ids, ["scope.dependencies"]);
+
+        let PlanVerdict::Escalate(request) =
+            with_guardrails(context()).agent_escalation(signal).unwrap()
+        else {
+            panic!("expected an escalation");
+        };
+        assert!(request.boundary_ids.is_empty());
+        assert_eq!(request.guardrail_ids, ["scope.dependencies"]);
+        let body = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            body["guardrail_ids"],
+            serde_json::json!(["scope.dependencies"])
+        );
+        assert_eq!(body["boundary_ids"], serde_json::json!([]));
+        assert_eq!(request.subject(), "guardrails scope.dependencies");
+    }
+
+    #[test]
+    fn a_guardrail_named_among_the_boundaries_goes_in_guardrail_ids() {
+        let signal = escalation_from_feedback(
+            "RUSTGRID_AGENT_STATUS: ESCALATE\nRUSTGRID_ESCALATION_BOUNDARIES: storage, scope.dependencies\nRUSTGRID_ESCALATION_GUARDRAILS: scope.dependencies",
+        )
+        .unwrap();
+        let PlanVerdict::Escalate(request) =
+            with_guardrails(context()).agent_escalation(signal).unwrap()
+        else {
+            panic!("expected an escalation");
+        };
+        assert_eq!(request.boundary_ids, ["storage"]);
+        assert_eq!(request.guardrail_ids, ["scope.dependencies"]);
+        assert_eq!(
+            request.subject(),
+            "boundaries storage and guardrails scope.dependencies"
+        );
+    }
+
+    #[test]
+    fn boundary_only_requests_leave_guardrail_ids_out() {
+        let PlanVerdict::Escalate(request) = context().check_paths(["migrations/002_roles.sql"])
+        else {
+            panic!("expected an escalation");
+        };
+        let body = serde_json::to_value(&request).unwrap();
+        assert!(body.get("guardrail_ids").is_none(), "{body}");
+    }
+
+    #[test]
+    fn an_escalation_naming_nothing_known_is_refused() {
+        let nothing = escalation_from_feedback(
+            "RUSTGRID_AGENT_STATUS: ESCALATE\nRUSTGRID_ESCALATION_BOUNDARIES:\nRUSTGRID_ESCALATION_GUARDRAILS: none",
+        )
+        .unwrap();
+        let error = with_guardrails(context())
+            .agent_escalation(nothing)
+            .unwrap_err();
+        assert!(error.to_string().contains("none given"), "{error}");
+        // An id that is neither a boundary nor a listed guardrail on the
+        // boundaries line stays an unknown boundary.
+        let unknown = escalation_from_feedback(
+            "RUSTGRID_AGENT_STATUS: ESCALATE\nRUSTGRID_ESCALATION_BOUNDARIES: scope.made_up",
+        )
+        .unwrap();
+        assert!(
+            with_guardrails(context())
+                .agent_escalation(unknown)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn an_open_guardrail_escalation_is_not_raised_again() {
+        let mut context = with_guardrails(context());
+        let mut open = decided("esc-2", "open", &[], "");
+        open.guardrail_ids = vec!["scope.dependencies".into()];
+        open.resolution = None;
+        context.open_escalations.push(open);
+        let signal = AgentEscalationSignal {
+            boundary_ids: Vec::new(),
+            guardrail_ids: vec!["scope.dependencies".into()],
+            reason: "csv".into(),
+            proposed_change: None,
+        };
+        assert_eq!(
+            context.agent_escalation(signal.clone()).unwrap(),
+            PlanVerdict::AwaitingEscalation("esc-2".into())
+        );
+        // A boundary the open escalation does not name needs a new one.
+        let wider = AgentEscalationSignal {
+            boundary_ids: vec!["storage".into()],
+            ..signal
+        };
+        assert!(matches!(
+            context.agent_escalation(wider).unwrap(),
+            PlanVerdict::Escalate(_)
+        ));
+    }
+
+    #[test]
+    fn guardrail_ids_default_to_none_from_older_servers() {
+        let escalation: ArchitectureEscalation = serde_json::from_value(serde_json::json!({
+            "id": "esc-1",
+            "architecture_version": 3,
+            "boundary_ids": ["storage"],
+            "reason": "needs a table",
+            "source": "agent",
+            "status": "open"
+        }))
+        .unwrap();
+        assert!(escalation.guardrail_ids.is_empty());
+        assert_eq!(escalation.subject(), "boundaries storage");
+    }
+
+    #[test]
+    fn prompt_renders_guardrail_decisions_beside_boundary_decisions() {
+        let mut context = with_guardrails(context());
+        let mut approved = decided("esc-3", "approved", &[], "Add csv 1.3; nothing else.");
+        approved.guardrail_ids = vec!["scope.dependencies".into()];
+        context.decided_escalations.push(approved);
+        context.decided_escalations.push(decided(
+            "esc-1",
+            "rejected",
+            &["storage"],
+            "Keep roles in the existing table.",
+        ));
+        for audience in [PromptAudience::Worker, PromptAudience::IdeSession] {
+            let prompt = context.prompt_for(audience).unwrap();
+            assert!(
+                prompt.contains("- esc-3 [approved] guardrails scope.dependencies"),
+                "{prompt}"
+            );
+            assert!(prompt.contains("Architect's resolution: Add csv 1.3; nothing else."));
+            assert!(prompt.contains("- esc-1 [rejected] boundaries storage"));
+            assert!(prompt.contains("RUSTGRID_ESCALATION_GUARDRAILS:"));
+            assert!(prompt.contains("[ask] Ask before adding dependencies. (scope.dependencies)"));
+        }
     }
 }
