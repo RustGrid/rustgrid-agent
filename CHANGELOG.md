@@ -3,9 +3,18 @@
 All notable changes to rustgrid-agent are documented here. The project follows
 Semantic Versioning.
 
-## Unreleased
+## 1.19.0 - 2026-12-06
 
 ### Added
+
+- The agent gets its epic and dependency context (AGENT-46). When the
+  manifest carries `hierarchy`, the prompt gains an "Epic and dependencies"
+  section: the epic's summary and acceptance criteria, blockers with their
+  status and pull request, dependents and siblings, across projects. It is
+  redacted like other ticket text and bounded to 4 KiB. The agent is told to
+  follow contracts set by merged blockers in other repositories and to keep
+  sibling tickets' work out of scope. A ticket with no parent and no
+  relations gets no section.
 
 - Ask-level guardrails are escalated instead of failing the run (AGENT-57).
   The plan check's escalation lines take `RUSTGRID_ESCALATION_GUARDRAILS`,
@@ -79,6 +88,13 @@ Semantic Versioning.
 
 ### Fixed
 
+- `cargo-machete` is available to the gate on `aarch64` sandboxes
+  (AGENT-49). With no pinned build for the sandbox's architecture, it is
+  built with `cargo install --locked` at the workflow's
+  `CARGO_MACHETE_VERSION`, outside the repository, and cached with its
+  SHA-256. A gate that fails only on the check of a tool that could not be
+  prepared is no longer sent to repair: the run is delivered, and its summary
+  names the tool, the reason and the skipped check, which CI still runs.
 - A temporary RustGrid outage no longer stops `serve`. On a `5xx`, `429`,
   timeout or connection failure, the heartbeat, assigned-run listing, queue
   stream and queue replay, and connecting at startup, are retried indefinitely
@@ -95,6 +111,11 @@ Semantic Versioning.
 
 ### Changed
 
+- An approved release now also rolls out the hosted agent (AGENT-48): after
+  the packages, binaries and Homebrew tap are published, the release workflow
+  sets `HOSTED_AGENTS_AGENT_DOWNLOAD_URL` and `HOSTED_AGENTS_AGENT_SHA256` on
+  the backend's App Platform app to the new Linux archive and waits for the
+  deployment. See `docs/release-checklist.md`.
 - `serve` and `watch` exit with status 3 and a `[fatal]` message when RustGrid
   refuses the worker's credential (`401`, or `403` on the worker's own
   endpoints), after cancelling active runs. The example systemd unit no longer
