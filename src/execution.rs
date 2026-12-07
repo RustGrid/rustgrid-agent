@@ -1324,7 +1324,10 @@ fn run_agent_session(
     // The agent's latest completion message that declared the work complete on
     // a committable diff; a silent handoff re-checks it against the tree.
     let last_completion_message = RefCell::new(None::<String>);
+    // Reported once per session, so a later session's rejection is visible too.
     let completion_rejection_reported = Cell::new(false);
+    // What the latest rejected completion lacked, for the failure a person reads.
+    let last_missing_evidence = RefCell::new(Vec::<&'static str>::new());
     // A CI repair's completion that changed nothing and found nothing to fix.
     let no_change_declared = RefCell::new(None::<String>);
     let deferred_validation_reason = RefCell::new(None::<String>);
@@ -1388,6 +1391,7 @@ fn run_agent_session(
     let agent_succeeded = loop {
         agent_sessions = agent_sessions.saturating_add(1);
         let agent_attempt = agent_sessions;
+        completion_rejection_reported.set(false);
         let mut stream = AgentStream::new(provider);
         // Each session gets a fresh run-scoped token; the tenant key stays in RustGrid.
         let GatewaySession {
@@ -1593,6 +1597,7 @@ fn run_agent_session(
                             &code_tree_hash(&context.repo.root)?,
                             &focused_validation.borrow(),
                         );
+                        last_missing_evidence.replace(readiness.missing.clone());
                         if !readiness.missing.contains(&"committable_diff")
                             && !readiness.missing.contains(&"implementation_complete_declaration")
                         {
@@ -1621,7 +1626,7 @@ fn run_agent_session(
                             }
                             CompletionNotice::NotReady => {
                                 context.reporter.step(
-                                    &format!("{step_id}_completion_not_ready"),
+                                    &session_step_id(step_id, "completion_not_ready", agent_attempt),
                                     StepStatus::Running,
                                     &format!("{agent_name} requested completion without the required implementation and validation evidence"),
                                     Some(json!({
@@ -1767,9 +1772,9 @@ fn run_agent_session(
                     idle_attempt_limit = COMPLETION_HANDOFF_IDLE_ATTEMPTS;
                     in_completion_handoff = true;
                     context.reporter.step(
-                        &format!("{step_id}_completion_retry"),
+                        &session_step_id(step_id, "completion_retry", agent_sessions),
                         StepStatus::Running,
-                        "Restarting once with a compact handoff to obtain complete delivery evidence",
+                        "Restarting with a compact handoff to obtain complete delivery evidence",
                         Some(json!({"agent_sessions_completed": agent_sessions})),
                     )?;
                     continue;
@@ -1801,10 +1806,17 @@ fn run_agent_session(
                             Some(json!({"command": command, "override_allowed": false, "action": "compact_restart"})),
                         )?;
                             if attempts >= 2 {
-                                bail!(
-                                    "{agent_name} repeatedly attempted worker-owned full validation command `{command}`"
-                                );
+                                return Err(RunFailure::HumanIntervention {
+                                    action: format!(
+                                        "{agent_name} repeatedly attempted worker-owned full validation command `{command}` after being told the worker runs it. Review the run's last agent message, then run the ticket again"
+                                    ),
+                                }
+                                .into());
                             }
+                            completion_restarts = restarts_after_ownership_interrupt(
+                                completion_restarts,
+                                in_completion_handoff,
+                            );
                             session_prompt = compact_handoff_prompt(
                                 context,
                                 &format!(
@@ -1940,7 +1952,16 @@ fn run_agent_session(
     if !agent_succeeded {
         match agent_exit {
             Some(exit) => return Err(exit.into()),
-            None => bail!("{agent_name} exited without complete delivery and validation evidence"),
+            None => {
+                return Err(RunFailure::HumanIntervention {
+                    action: missing_evidence_action(
+                        agent_name,
+                        agent_sessions,
+                        &last_missing_evidence.borrow(),
+                    ),
+                }
+                .into());
+            }
         }
     }
     if let Some(message) = no_change_declared.into_inner()
@@ -2384,6 +2405,46 @@ fn silent_session_action(
 /// exceeds `max_attempts`.
 fn next_idle_attempt(current_attempt: u32, max_attempts: u32) -> Option<u32> {
     (current_attempt < max_attempts).then(|| current_attempt.saturating_add(1))
+}
+
+/// The evidence restarts used after the worker stopped a session for running a
+/// worker-owned full command. A completion handoff stopped that way never got
+/// to hand in its evidence, so it gives its restart back; the cap of two
+/// ownership interrupts bounds how often that can happen.
+fn restarts_after_ownership_interrupt(
+    completion_restarts: u32,
+    in_completion_handoff: bool,
+) -> u32 {
+    if in_completion_handoff {
+        completion_restarts.saturating_sub(1)
+    } else {
+        completion_restarts
+    }
+}
+
+/// A step id for something that can happen once per agent session: the first
+/// session keeps the plain id, later sessions get their number, so a later
+/// report adds a step instead of overwriting the first one.
+fn session_step_id(step_id: &str, name: &str, session: u32) -> String {
+    if session <= 1 {
+        format!("{step_id}_{name}")
+    } else {
+        format!("{step_id}_{name}_{session}")
+    }
+}
+
+/// What a person reads when the agent ended its sessions without the
+/// structured completion evidence the worker needs to deliver the change.
+fn missing_evidence_action(agent_name: &str, sessions: u32, missing: &[&str]) -> String {
+    let lacked = if missing.is_empty() {
+        "it never declared the implementation complete with the required `RUSTGRID_` lines"
+            .to_owned()
+    } else {
+        format!("its last completion lacked {}", missing.join(", "))
+    };
+    format!(
+        "{agent_name} exited without complete delivery and validation evidence after {sessions} session(s): {lacked}. Nothing was delivered. Review the run's last agent message, then run the ticket again"
+    )
 }
 
 fn completion_notice(
@@ -5305,6 +5366,87 @@ mod tests {
             CompletionNotice::None
         );
         assert!(!rejected.get());
+    }
+
+    #[test]
+    fn each_session_reports_its_own_completion_rejection() {
+        let ready = Cell::new(false);
+        let rejected = Cell::new(false);
+
+        assert_eq!(
+            completion_notice(false, &ready, &rejected),
+            CompletionNotice::NotReady
+        );
+        assert_eq!(
+            completion_notice(false, &ready, &rejected),
+            CompletionNotice::None
+        );
+        // The session loop clears the flag when the next session starts.
+        rejected.set(false);
+        assert_eq!(
+            completion_notice(false, &ready, &rejected),
+            CompletionNotice::NotReady
+        );
+        assert_eq!(
+            session_step_id("agent", "completion_not_ready", 1),
+            "agent_completion_not_ready"
+        );
+        assert_eq!(
+            session_step_id("agent", "completion_not_ready", 3),
+            "agent_completion_not_ready_3"
+        );
+    }
+
+    #[test]
+    fn a_handoff_stopped_for_a_worker_owned_command_keeps_its_evidence_restart() {
+        // WEB-11: the first session's completion is rejected, so the worker
+        // restarts once for evidence.
+        let mut restarts = 0;
+        assert_eq!(
+            exited_session_action(true, false, false, restarts),
+            ExitedSessionAction::RestartForEvidence
+        );
+        restarts += 1;
+        // The handoff runs the full build and the worker stops it.
+        restarts = restarts_after_ownership_interrupt(restarts, true);
+        // The session after that still gets its chance to hand in evidence.
+        assert_eq!(
+            exited_session_action(true, false, false, restarts),
+            ExitedSessionAction::RestartForEvidence
+        );
+        // Outside a handoff an ownership interrupt changes nothing.
+        assert_eq!(restarts_after_ownership_interrupt(0, false), 0);
+        assert_eq!(restarts_after_ownership_interrupt(1, false), 1);
+    }
+
+    #[test]
+    fn missing_evidence_failure_says_what_was_missing() {
+        let action = missing_evidence_action(
+            "Claude Code",
+            3,
+            &["current_focused_validation_or_not_applicable_reason"],
+        );
+        assert!(action.starts_with(
+            "Claude Code exited without complete delivery and validation evidence after 3 session(s)"
+        ));
+        assert!(action.contains("current_focused_validation_or_not_applicable_reason"));
+        assert!(
+            missing_evidence_action("Claude Code", 2, &[])
+                .contains("never declared the implementation complete")
+        );
+        let failure: anyhow::Error = RunFailure::HumanIntervention { action }.into();
+        let classified = crate::error::ExecutionFailure::from_anyhow(failure);
+        assert!(
+            !classified
+                .to_string()
+                .contains("unclassified local worker operation")
+        );
+        assert!(
+            classified
+                .metadata()
+                .to_string()
+                .contains("human_intervention")
+        );
     }
 
     #[test]
