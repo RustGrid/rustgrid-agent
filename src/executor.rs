@@ -355,9 +355,11 @@ impl Executor {
                     }
                     return Ok(ExecutionHandle::DockerSandbox { name });
                 }
+                // No output flag: `--quiet` is gone from sbx 0.55 ("unknown
+                // flag") and `--no-progress` is newer than the oldest sbx this
+                // supports. The output is captured and only read on failure.
                 let args = vec![
                     "create".into(),
-                    "--quiet".into(),
                     "--name".into(),
                     name.clone(),
                     "--template".into(),
@@ -1507,6 +1509,11 @@ mod tests {
                         r#"#!/bin/sh
 printf '%s\n' "$*" >> calls
 case "$1" in
+    create)
+        # sbx 0.55 dropped `--quiet`; refuse it as it does.
+        case " $* " in
+            *" --quiet "*) echo "error: unknown flag: --quiet" >&2; exit 1 ;;
+        esac ;;
     ls) printf '%s\n' '{listed}' ;;
     exec) printf '%s\n' '{agent_version}' ;;
 esac
@@ -1568,7 +1575,8 @@ esac
                             .position(|line| line.starts_with("exec "))
                             .unwrap()
                 );
-                assert_eq!(calls.contains("create --quiet"), !retained);
+                assert_eq!(calls.contains("create --name "), !retained);
+                assert!(!calls.contains("--quiet"));
                 if retained {
                     assert!(!calls.contains("rm --force"));
                 }
