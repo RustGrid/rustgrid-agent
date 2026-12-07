@@ -3,6 +3,30 @@
 All notable changes to rustgrid-agent are documented here. The project follows
 Semantic Versioning.
 
+## 1.19.1 - 2026-12-07
+
+### Fixed
+
+- Workers with Docker Sandboxes CLI (`sbx`) 0.55 can run again. `sbx` 0.55
+  removed `--quiet` from `sbx create`, so every run failed before it started
+  with "Docker Sandbox ... network admission failed after 3 attempts: ...
+  error: unknown flag: --quiet". The sandbox is now created with no output
+  flag, which every supported `sbx` (0.34 and newer) accepts; its output was
+  only ever read on failure.
+- A run whose completion handoff is stopped for running a worker-owned full
+  command (such as `npm run build`) keeps its one restart to hand in
+  completion evidence. Before, that stop used up the restart, and a run that
+  had finished the work failed and lost it.
+- Each agent session now reports its own rejected completion, so a run's
+  events show what a later session was missing.
+- A run that ends without completion evidence fails as "human intervention",
+  naming what was missing, instead of "an unclassified local worker operation
+  failed". Repeated worker-owned commands end the same way.
+
+### Security
+
+- `serde_json` 1.0.157 fixes RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
+
 ## 1.19.0 - 2026-12-06
 
 ### Added
