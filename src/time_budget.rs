@@ -32,7 +32,10 @@ pub const HISTORY_LIMIT: usize = 20;
 /// Multiplier on a gate step's configured limit when it has no history yet,
 /// so a cold build cache is not cut off at the flat limit.
 pub const COLD_CACHE_FACTOR: u32 = 3;
-pub const HISTORY_FILE: &str = "duration-history.json";
+/// Version 2 holds only passing runs. Version 1 (`duration-history.json`)
+/// also held failures that ended a gate early, which made a full gate look
+/// overdue, so it is not read.
+pub const HISTORY_FILE: &str = "duration-history-v2.json";
 /// Repositories, and gate steps per repository, the history keeps; new ones
 /// past these are not recorded, so the file stays small.
 pub const HISTORY_MAX_REPOSITORIES: usize = 256;
@@ -442,7 +445,12 @@ impl BudgetHandler {
     pub fn observe(&mut self, sample: ProgressSample) -> DecisionRecord {
         let now = sample.at;
         let work = sample.work_fingerprint();
+        // A gate the worker runs within its usual duration is the run moving
+        // on, so it restarts the stall clock: the repair session after a long
+        // gate gets a full window. A gate far past its usual duration does
+        // not, and still ends the run as stalled.
         let last_change = match self.last_work {
+            _ if sample.gate_running_healthy() => now,
             Some((previous, changed_at)) if previous == work => changed_at,
             _ => now,
         };
@@ -1154,6 +1162,50 @@ mod tests {
             BudgetDecision::WindDown {
                 reason: WindDownReason::Stalled
             }
+        );
+    }
+
+    #[test]
+    fn a_long_gate_without_history_is_not_a_stall() {
+        // RUSTGRID-128: the diff stopped changing, then the worker's full
+        // gate ran for 20 minutes. With no measured duration it is healthy.
+        let mut handler = BudgetHandler::new(budget(120, 240), RuleConfig::default());
+        handler.observe(sample(0, 0));
+        handler.observe(sample(5, 300));
+        for at in (10..=40).step_by(5) {
+            let mut gate = sample(at, 300);
+            gate.gate_elapsed = Some(minutes(at - 10));
+            let decision = handler.observe(gate).decision;
+            assert_eq!(decision, BudgetDecision::Continue, "at {at} min");
+        }
+    }
+
+    #[test]
+    fn the_session_after_a_long_gate_gets_a_full_stall_window() {
+        // ADD-607: the gates ran 18 minutes with no diff change, and the
+        // repair session that followed was called stalled 2 minutes in.
+        let rules = RuleConfig::default();
+        let mut handler = BudgetHandler::new(budget(120, 240), rules);
+        handler.observe(sample(0, 100));
+        for at in (1..=19).step_by(2) {
+            let mut gate = sample(at, 100);
+            gate.gate_elapsed = Some(minutes(at - 1));
+            gate.gate_expected = Some(minutes(20));
+            handler.observe(gate);
+        }
+        // The gate ended at 19 minutes; the repair session has changed
+        // nothing yet.
+        for at in [21, 25, 30, 35] {
+            let decision = handler.observe(sample(at, 100)).decision;
+            assert_eq!(decision, BudgetDecision::Continue, "at {at} min");
+        }
+        let at = 19 + rules.stall_after.as_secs() / 60;
+        assert_eq!(
+            handler.observe(sample(at, 100)).decision,
+            BudgetDecision::WindDown {
+                reason: WindDownReason::Stalled
+            },
+            "a full window after the gate, it is a stall again"
         );
     }
 

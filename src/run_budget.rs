@@ -250,9 +250,11 @@ impl RunBudget {
         });
     }
 
-    /// Ends a gate step: records its duration in the history and its test
-    /// counts. Output with no counts, or 0/0 (a compile failure), keeps the
-    /// step's last counts, so it does not read as tests improving.
+    /// Ends a gate step: records its test counts, and its duration in the
+    /// history when it passed. A failing gate often stops early, so its
+    /// duration says nothing about how long the full gate takes. Output with
+    /// no counts, or 0/0 (a compile failure), keeps the step's last counts, so
+    /// it does not read as tests improving.
     pub fn gate_finished(&self, step: &str, duration: Duration, output: &str, passed: bool) {
         {
             let mut state = lock(&self.state);
@@ -272,7 +274,8 @@ impl RunBudget {
                 .gate_status
                 .insert(step.to_owned(), format!("{status}{counts}"));
         }
-        if let Some(history) = &self.history
+        if passed
+            && let Some(history) = &self.history
             && let Err(error) = DurationHistory::update(&history.path, |durations| {
                 durations.record(&history.repository, step, duration)
             })
@@ -925,6 +928,34 @@ mod tests {
         assert_eq!(budget.elastic_gate_limit("test", configured), minutes(45));
         budget.gate_started("test");
         assert_eq!(budget.sample().gate_expected, Some(minutes(30)));
+    }
+
+    #[test]
+    fn only_passing_gates_are_recorded_in_the_duration_history() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = DurationHistory::path(directory.path());
+        let clock = ManualClock::default();
+        let budget = run_budget(&clock, 60, 240, 5).with_history(path.clone(), "o/r");
+        // Failures that stop the gate early say nothing about a full gate.
+        for seconds in [15, 0, 17] {
+            budget.gate_started("repository_gate");
+            budget.gate_finished(
+                "repository_gate",
+                Duration::from_secs(seconds),
+                "docs-check failed",
+                false,
+            );
+        }
+        assert_eq!(
+            DurationHistory::load(&path).p90("o/r", "repository_gate"),
+            None
+        );
+        budget.gate_started("repository_gate");
+        budget.gate_finished("repository_gate", minutes(20), "", true);
+        assert_eq!(
+            DurationHistory::load(&path).p90("o/r", "repository_gate"),
+            Some(minutes(20))
+        );
     }
 
     #[test]

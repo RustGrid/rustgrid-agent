@@ -428,14 +428,23 @@ limits bound them. Every extension and wind-down is published as a
 based on.
 
 Gate-step durations are kept per repository and step, the last 20 of each, in
-`duration-history.json` under the worker's `workspace_root`. Each gate
+`duration-history-v2.json` under the worker's `workspace_root`. Each gate
 step's command limit comes from it, and its duration is recorded when it
-finishes. A step's limit is
+passes. A failing step often stops early, so its duration isn't recorded. A
+step's limit is
 p90 × 1.5 of its history, or three times the configured limit on its first
 run (cold cache), and never below the configured limit. Deleting the file
 resets the history; a corrupt file is ignored and starts empty. Parallel
-runs update the file under a lock on `duration-history.json.lock`, and it is
-bounded to 256 repositories with 64 steps each.
+runs update the file under a lock on `duration-history-v2.json.lock`, and it is
+bounded to 256 repositories with 64 steps each. Versions before 1.19.2 wrote
+`duration-history.json`, which also held failures. It's no longer read and can
+be deleted.
+
+A gate step running within 1.5× its usual duration (or with no history yet)
+counts as progress, so it doesn't make the run look stalled, and the agent's
+next session gets a full stall window after the gate ends. A step far past its
+usual duration doesn't count, and the run winds down as stalled once
+`stall_after` passes with nothing changing.
 
 A run that winds down is checkpointed: the agent's uncommitted work is
 committed as `WIP: <ticket> checkpoint` and pushed to the run's branch, never
