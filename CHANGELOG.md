@@ -3,6 +3,17 @@
 All notable changes to rustgrid-agent are documented here. The project follows
 Semantic Versioning.
 
+## 1.19.1 - 2026-12-07
+
+### Fixed
+
+- Workers with Docker Sandboxes CLI (`sbx`) 0.55 can run again. `sbx` 0.55
+  removed `--quiet` from `sbx create`, so every run failed before it started
+  with "Docker Sandbox ... network admission failed after 3 attempts: ...
+  error: unknown flag: --quiet". The sandbox is now created with no output
+  flag, which every supported `sbx` (0.34 and newer) accepts; its output was
+  only ever read on failure.
+
 ## 1.19.0 - 2026-12-06
 
 ### Added
