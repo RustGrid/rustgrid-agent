@@ -3,6 +3,22 @@
 All notable changes to rustgrid-agent are documented here. The project follows
 Semantic Versioning.
 
+## 1.19.2 - 2026-12-07
+
+### Fixed
+
+- A run is no longer stopped as "stalled" while the worker runs its own
+  quality gate. The duration history counted failures that stopped a gate in
+  seconds, so a full gate (for example a 20-minute `cargo xtask ci-gate`)
+  looked overdue, stopped counting as progress, and the run was wound down
+  into a draft pull request mid-gate. Only passing gates are recorded now. A
+  gate within its usual duration restarts the stall clock, so the agent's
+  next session gets a full window. A gate far past its usual duration still
+  ends the run as stalled.
+- The duration history moves to `duration-history-v2.json` under the
+  worker's `workspace_root`. The old `duration-history.json` held failures
+  and is no longer read; it can be deleted.
+
 ## 1.19.1 - 2026-12-07
 
 ### Fixed
