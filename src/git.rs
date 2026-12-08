@@ -197,9 +197,30 @@ impl Repo {
         if paths.is_empty() {
             bail!("the coding agent produced no committable changes");
         }
-        let mut add_args = vec!["add".to_owned(), "--".to_owned()];
-        add_args.extend(paths.iter().cloned());
-        command::checked("git", add_args, &self.root)?;
+        // A path that is neither on disk nor in the index was already removed
+        // with `git rm`: its deletion is staged, and `git add` would refuse it
+        // ("pathspec did not match any files").
+        let mut index_args = ["--literal-pathspecs", "ls-files", "-z", "--cached", "--"]
+            .map(str::to_owned)
+            .to_vec();
+        index_args.extend(paths.iter().cloned());
+        let indexed = command::checked("git", index_args, &self.root)?;
+        let indexed: BTreeSet<&str> = indexed.split('\0').filter(|p| !p.is_empty()).collect();
+        let addable: Vec<String> = paths
+            .iter()
+            .filter(|path| {
+                indexed.contains(path.as_str())
+                    || std::fs::symlink_metadata(self.root.join(path)).is_ok()
+            })
+            .cloned()
+            .collect();
+        if !addable.is_empty() {
+            let mut add_args = ["--literal-pathspecs", "add", "--"]
+                .map(str::to_owned)
+                .to_vec();
+            add_args.extend(addable);
+            command::checked("git", add_args, &self.root)?;
+        }
 
         let staged = command::capture(
             "git",
@@ -1180,6 +1201,35 @@ mod tests {
             command::checked("git", ["show", "--pretty=", "--name-only", "HEAD"], root).unwrap();
         assert_eq!(committed, "agent.txt");
         assert!(repo.dirty_paths().unwrap().contains("existing.txt"));
+    }
+
+    #[test]
+    fn commit_paths_keeps_deletions_the_agent_already_staged() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        command::checked("git", ["init", "--initial-branch=main"], root).unwrap();
+        command::checked("git", ["config", "user.email", "agent@example.com"], root).unwrap();
+        command::checked("git", ["config", "user.name", "Agent Test"], root).unwrap();
+        for name in ["removed.json", "deleted.txt", "kept.txt"] {
+            std::fs::write(root.join(name), "original\n").unwrap();
+        }
+        command::checked("git", ["add", "--all"], root).unwrap();
+        command::checked("git", ["commit", "-m", "initial"], root).unwrap();
+        let repo = Repo { root: root.into() };
+        let baseline = repo.ensure_safe(false).unwrap();
+
+        // `git rm` stages the deletion; a plain delete leaves it unstaged.
+        command::checked("git", ["rm", "--quiet", "removed.json"], root).unwrap();
+        std::fs::remove_file(root.join("deleted.txt")).unwrap();
+        std::fs::write(root.join("kept.txt"), "changed\n").unwrap();
+        let paths = repo.new_agent_paths(&baseline).unwrap();
+        assert_eq!(paths, ["deleted.txt", "kept.txt", "removed.json"]);
+
+        repo.commit_paths(&paths, "agent commit").unwrap();
+        let committed =
+            command::checked("git", ["show", "--pretty=", "--name-status", "HEAD"], root).unwrap();
+        assert_eq!(committed, "D\tdeleted.txt\nM\tkept.txt\nD\tremoved.json");
+        assert!(repo.dirty_paths().unwrap().is_empty());
     }
 
     #[cfg(unix)]

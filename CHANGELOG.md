@@ -3,6 +3,16 @@
 All notable changes to rustgrid-agent are documented here. The project follows
 Semantic Versioning.
 
+## Unreleased
+
+### Fixed
+
+- A run no longer fails after its quality gate passed because the agent had
+  removed a file with `git rm`. The worker committed the agent's changes with
+  `git add` on every changed path, and `git add` refuses a path that is gone
+  from both the working tree and the index. Such a deletion is already staged,
+  so the worker now leaves it as it is and commits it with the rest.
+
 ## 1.19.3 - 2026-12-08
 
 ### Fixed
