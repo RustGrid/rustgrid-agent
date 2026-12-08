@@ -160,3 +160,27 @@ ignore:
       name: tar
       type: npm
       location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  # GHSA-5qxq-cgm8-6j7r and GHSA-343g-5v7x-x325 (tar < 8.0.0, fixed only in
+  # 8.0.0): a very deep entry.linkpath makes the async extractor's path
+  # reservations quadratic, and the process runs out of memory (denial of
+  # service). pacote's filter drops *Link entries, but a file entry can still
+  # carry a linkpath from a PAX header or a GNU long-linkpath entry (up to
+  # 1 MB), and Unpack reserves it whatever the entry type, so this is
+  # reachable in principle, as for GHSA-9239-v992-p74f above: a malicious
+  # package could make an `npm install` in a run's sandbox exhaust memory. The
+  # sandbox's memory cap (executor.memory) contains it: the npm process is
+  # killed and the run fails or is retried. Nothing outside the sandbox is
+  # affected, and nothing is read or written; a malicious package could
+  # already do far more through its install scripts. npm cannot take tar 8
+  # (see above). Remove with the entries above once npm ships with tar 8 or
+  # tar 7.x is patched.
+  - vulnerability: GHSA-5qxq-cgm8-6j7r
+    package:
+      name: tar
+      type: npm
+      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
+  - vulnerability: GHSA-343g-5v7x-x325
+    package:
+      name: tar
+      type: npm
+      location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
