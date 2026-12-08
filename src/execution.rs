@@ -829,6 +829,22 @@ pub(crate) fn prepare_ci_gate<'a>(
                 .map(|postgres| postgres.image.clone())
         })),
     )?;
+    // Before the tools: `cargo llvm-cov` asks to install a missing
+    // `llvm-tools-preview` instead of failing.
+    if let Some(script) = plan.rust_components_script() {
+        let reason = match run(&script, &tool_environment, GATE_TOOL_TIMEOUT)? {
+            Some((true, _, _)) => None,
+            None => Some(NO_TIME.to_owned()),
+            Some((false, _, output)) => Some(format!("rustup failed: {}", last_line(&output))),
+        };
+        if let Some(reason) = reason {
+            unprepared(
+                &mut preparation,
+                &format!("Rust components {}", plan.rust_components.join(", ")),
+                &reason,
+            );
+        }
+    }
     for tool in &plan.tools {
         let limit = if tool.builds_from_source {
             SQLX_BUILD_TIMEOUT
