@@ -183,9 +183,13 @@ fn capture_cancellable_observed(
     let parts = parse(command)?;
     println!("  $ {}", display_command(&parts));
     let mut command = Command::new(&parts[0]);
+    // No input, as with `output()`: an inherited stdin is the worker's own
+    // terminal, where a tool that asks a question (`cargo llvm-cov` offering
+    // to install llvm-tools-preview) would wait for an answer forever.
     command
         .args(&parts[1..])
         .current_dir(cwd)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     sanitize_child_environment(&mut command);
@@ -973,6 +977,53 @@ mod tests {
 
         add_codex_json_flag(&mut parts);
         assert_eq!(parts.iter().filter(|part| *part == "--json").count(), 1);
+    }
+
+    /// Set in the child [`captured_commands_read_no_input`] starts.
+    const STDIN_PROBE: &str = "RUSTGRID_TEST_STDIN_PROBE";
+
+    /// Runs only in that child, whose own stdin is a pipe that stays open:
+    /// the command must not inherit it.
+    #[cfg(unix)]
+    #[test]
+    fn captured_command_in_a_process_with_open_stdin() {
+        if std::env::var_os(STDIN_PROBE).is_none() {
+            return;
+        }
+        let output = capture_cancellable(
+            "sh -c 'if [ /dev/stdin -ef /dev/null ]; then echo none; else echo inherited; fi; read answer; echo \"read $?\"'",
+            Path::new("."),
+            &AtomicBool::new(true),
+            Duration::from_secs(10),
+            1024 * 1024,
+        )
+        .unwrap();
+        assert_eq!(output.stdout, "none\nread 1\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn captured_commands_read_no_input() {
+        // The worker's stdin is often its terminal; an open pipe stands in
+        // for it, held open until the child is done.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "command::tests::captured_command_in_a_process_with_open_stdin",
+                "--test-threads=1",
+            ])
+            .env(STDIN_PROBE, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take();
+        let output = child.wait_with_output().unwrap();
+        drop(stdin);
+        let report = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{report}");
+        assert!(report.contains("1 passed"), "{report}");
     }
 
     #[test]

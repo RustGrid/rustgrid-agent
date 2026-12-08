@@ -3,6 +3,20 @@
 All notable changes to rustgrid-agent are documented here. The project follows
 Semantic Versioning.
 
+## Unreleased
+
+### Fixed
+
+- A worker's quality gate no longer hangs when a tool asks a question.
+  Captured commands inherited the worker's standard input, often the
+  terminal running `rustgrid-agent serve`, so `cargo llvm-cov` asked there
+  whether to install `llvm-tools-preview` and waited for an answer. The
+  backend gate hung for over 90 minutes and runs were wound down
+  mid-gate. Commands now get no input, as on CI.
+- The backend gate's preparation also adds the Rust components the CI
+  workflow's toolchain step names (`components:`), such as
+  `llvm-tools-preview`, so the coverage step runs as it does on CI.
+
 ## 1.19.2 - 2026-12-07
 
 ### Fixed
