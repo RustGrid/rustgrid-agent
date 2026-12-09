@@ -722,9 +722,11 @@ Licensed under the [MIT License](LICENSE).
 ### Deployment commit identity
 
 For workers publishing to a provider that requires a known GitHub author, set
-`git config rustgrid.commitName "Authorized account name"` and
-`git config rustgrid.commitEmail "verified-email@example.com"` in the worker's
-repository configuration before running it. Configure both together. The worker
+`RUSTGRID_COMMIT_NAME` and `RUSTGRID_COMMIT_EMAIL` in the worker service environment
+before starting it. These values apply to every fresh run clone and override Git
+configuration. Alternatively set `rustgrid.commitName` and `rustgrid.commitEmail`
+in Git's system/global configuration for the worker account, or in the actual run
+checkout. Source-checkout local Git configuration is **not copied by git clone**. Configure both together. The worker
 uses this explicit identity for author and committer, and refuses publication
 when the commit differs. Without this optional policy it retains the operator's
 Git identity, with `user.useConfigOnly` to prevent Git guessing an address.
@@ -734,5 +736,7 @@ be allowed by the deployment team. These local checks enforce the configured
 identity; they do not prove GitHub email verification or Vercel membership.
 An email such as `agent@rustgrid.com` is not linked just because it is configured.
 Hosted workers obtain the App bot identity from the RustGrid control plane; check
-that VM configuration separately. This policy must be installed in each worker
-checkout; it does not rewrite existing commits or alter global Git configuration.
+that VM configuration separately. Configure the environment or system/global Git settings on each worker host
+and restart the service. Repository-local policy affects only that checkout; it
+does not propagate to isolated run clones. This feature does not rewrite existing
+commits or alter global Git configuration.

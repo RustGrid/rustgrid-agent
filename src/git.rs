@@ -193,38 +193,38 @@ impl Repo {
         .success())
     }
 
-    // Repository-local policy is explicit: never invent or borrow a GitHub identity.
+    // Deployment identity policy is explicit: never invent or borrow a GitHub identity.
     // Operators must verify this account's email and deployment-team access first.
     fn commit_identity(&self) -> Result<Option<(String, String)>> {
+        self.commit_identity_with(
+            std::env::var("RUSTGRID_COMMIT_NAME").ok(),
+            std::env::var("RUSTGRID_COMMIT_EMAIL").ok(),
+        )
+    }
+
+    fn commit_identity_with(
+        &self,
+        worker_name: Option<String>,
+        worker_email: Option<String>,
+    ) -> Result<Option<(String, String)>> {
+        if worker_name.is_some() || worker_email.is_some() {
+            // Worker environment survives fresh run clones, unlike .git/config
+            // on the source checkout. Partial overrides must not borrow a value.
+            return validate_commit_identity(worker_name, worker_email);
+        }
         let name = command::capture(
             "git",
             ["config", "--get", "rustgrid.commitName"],
             &self.root,
         )?
-        .stdout
-        .trim()
-        .to_owned();
+        .stdout;
         let email = command::capture(
             "git",
             ["config", "--get", "rustgrid.commitEmail"],
             &self.root,
         )?
-        .stdout
-        .trim()
-        .to_owned();
-        if name.is_empty() && email.is_empty() {
-            return Ok(None);
-        }
-        if name.is_empty()
-            || !email.contains('@')
-            || email.chars().any(char::is_whitespace)
-            || name.contains(['\n', '\r'])
-        {
-            bail!(
-                "configure both rustgrid.commitName and rustgrid.commitEmail for a verified GitHub deployment account"
-            );
-        }
-        Ok(Some((name, email)))
+        .stdout;
+        validate_commit_identity(Some(name), Some(email))
     }
 
     fn validate_publication_identity(&self, commit: &str) -> Result<()> {
@@ -236,7 +236,7 @@ impl Repo {
             )?;
             if actual.trim() != format!("{name}\n{email}\n{name}\n{email}") {
                 bail!(
-                    "publication commit identity differs from rustgrid.commitName/commitEmail; recreate the commit with the configured verified deployment account before pushing"
+                    "publication commit identity differs from the configured worker identity; recreate the commit with the configured verified deployment account before pushing"
                 );
             }
         }
@@ -875,6 +875,31 @@ fn remote_repository(remote: &str) -> Option<(&str, &str)> {
     let (prefix, name) = normalized.rsplit_once('/')?;
     let owner = prefix.rsplit(['/', ':']).next()?;
     (!owner.is_empty() && !name.is_empty()).then_some((owner, name))
+}
+
+fn validate_commit_identity(
+    name: Option<String>,
+    email: Option<String>,
+) -> Result<Option<(String, String)>> {
+    let name = name.unwrap_or_default().trim().to_owned();
+    let email = email.unwrap_or_default().trim().to_owned();
+    if name.is_empty() && email.is_empty() {
+        return Ok(None);
+    }
+    if name.is_empty()
+        || !email.contains('@')
+        || email
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>'))
+        || name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '<' | '>'))
+    {
+        bail!(
+            "configure both RUSTGRID_COMMIT_NAME/RUSTGRID_COMMIT_EMAIL (or rustgrid.commitName/commitEmail) for a verified GitHub deployment account"
+        );
+    }
+    Ok(Some((name, email)))
 }
 
 fn hooks_disabled() -> &'static str {
@@ -1906,6 +1931,83 @@ mod tests {
         )
         .unwrap();
         configure_identity(target);
+    }
+
+    #[test]
+    fn deployment_identity_requires_a_complete_safe_pair() {
+        assert!(validate_commit_identity(None, None).unwrap().is_none());
+        assert!(validate_commit_identity(Some("Agent".into()), None).is_err());
+        assert!(validate_commit_identity(None, Some("agent@example.com".into())).is_err());
+        assert!(
+            validate_commit_identity(
+                Some("Agent <Other>".into()),
+                Some("agent@example.com".into())
+            )
+            .is_err()
+        );
+        assert!(
+            validate_commit_identity(
+                Some("Agent".into()),
+                Some("agent@example.com\nextra".into())
+            )
+            .is_err()
+        );
+        assert_eq!(
+            validate_commit_identity(Some(" Agent ".into()), Some(" agent@example.com ".into()))
+                .unwrap(),
+            Some(("Agent".into(), "agent@example.com".into()))
+        );
+    }
+
+    #[test]
+    fn worker_policy_survives_a_fresh_clone_without_source_local_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let clone = temp.path().join("clone");
+        std::fs::create_dir(&source).unwrap();
+        command::checked("git", ["init"], &source).unwrap();
+        configure_identity(&source);
+        command::checked(
+            "git",
+            ["config", "rustgrid.commitName", "Source-only Policy"],
+            &source,
+        )
+        .unwrap();
+        command::checked(
+            "git",
+            ["config", "rustgrid.commitEmail", "source@example.com"],
+            &source,
+        )
+        .unwrap();
+        command::checked("git", ["commit", "--allow-empty", "-m", "initial"], &source).unwrap();
+        command::checked(
+            "git",
+            ["clone", source.to_str().unwrap(), clone.to_str().unwrap()],
+            temp.path(),
+        )
+        .unwrap();
+        let repo = Repo { root: clone };
+        let local = command::capture(
+            "git",
+            ["config", "--local", "--get", "rustgrid.commitEmail"],
+            &repo.root,
+        )
+        .unwrap();
+        assert!(!local.status.success());
+        let identity = repo
+            .commit_identity_with(
+                Some("Worker Account".into()),
+                Some("worker@example.com".into()),
+            )
+            .unwrap();
+        assert_eq!(
+            identity,
+            Some(("Worker Account".into(), "worker@example.com".into()))
+        );
+        assert!(
+            repo.commit_identity_with(Some("Worker Account".into()), None)
+                .is_err()
+        );
     }
 
     #[test]
