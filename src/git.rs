@@ -193,6 +193,56 @@ impl Repo {
         .success())
     }
 
+    // Repository-local policy is explicit: never invent or borrow a GitHub identity.
+    // Operators must verify this account's email and deployment-team access first.
+    fn commit_identity(&self) -> Result<Option<(String, String)>> {
+        let name = command::capture(
+            "git",
+            ["config", "--get", "rustgrid.commitName"],
+            &self.root,
+        )?
+        .stdout
+        .trim()
+        .to_owned();
+        let email = command::capture(
+            "git",
+            ["config", "--get", "rustgrid.commitEmail"],
+            &self.root,
+        )?
+        .stdout
+        .trim()
+        .to_owned();
+        if name.is_empty() && email.is_empty() {
+            return Ok(None);
+        }
+        if name.is_empty()
+            || !email.contains('@')
+            || email.chars().any(char::is_whitespace)
+            || name.contains(['\n', '\r'])
+        {
+            bail!(
+                "configure both rustgrid.commitName and rustgrid.commitEmail for a verified GitHub deployment account"
+            );
+        }
+        Ok(Some((name, email)))
+    }
+
+    fn validate_publication_identity(&self, commit: &str) -> Result<()> {
+        if let Some((name, email)) = self.commit_identity()? {
+            let actual = command::checked(
+                "git",
+                ["show", "-s", "--format=%an%n%ae%n%cn%n%ce", commit],
+                &self.root,
+            )?;
+            if actual.trim() != format!("{name}\n{email}\n{name}\n{email}") {
+                bail!(
+                    "publication commit identity differs from rustgrid.commitName/commitEmail; recreate the commit with the configured verified deployment account before pushing"
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn commit_paths(&self, paths: &[String], message: &str) -> Result<String> {
         if paths.is_empty() {
             bail!("the coding agent produced no committable changes");
@@ -230,11 +280,38 @@ impl Repo {
         if staged.status.success() {
             bail!("the coding agent produced no committable changes");
         }
-        command::checked(
-            "git",
-            ["-c", hooks_disabled(), "commit", "-m", message],
-            &self.root,
-        )?;
+        let mut args = vec![
+            "-c".to_owned(),
+            hooks_disabled().to_owned(),
+            "-c".to_owned(),
+            "user.useConfigOnly=true".to_owned(),
+        ];
+        if let Some((name, email)) = self.commit_identity()? {
+            // --author also overrides inherited GIT_AUTHOR_* from the agent's shell.
+            args.extend([
+                "-c".to_owned(),
+                format!("user.name={name}"),
+                "-c".to_owned(),
+                format!("user.email={email}"),
+                "commit".to_owned(),
+                "--author".to_owned(),
+                format!("{name} <{email}>"),
+                "-m".to_owned(),
+                message.to_owned(),
+            ]);
+            let output = command::capture_with_env(
+                "git",
+                args,
+                &self.root,
+                [("GIT_COMMITTER_NAME", name), ("GIT_COMMITTER_EMAIL", email)],
+            )?;
+            if !output.status.success() {
+                bail!("git commit failed: {}", output.stderr);
+            }
+        } else {
+            args.extend(["commit".to_owned(), "-m".to_owned(), message.to_owned()]);
+            command::checked("git", args, &self.root)?;
+        }
         command::checked("git", ["rev-parse", "HEAD"], &self.root)
     }
 
@@ -256,6 +333,7 @@ impl Repo {
         github_token: &str,
         web_base_url: &str,
     ) -> Result<bool> {
+        self.validate_publication_identity(expected_commit)?;
         // Child-only dynamic Git config keeps the token out of argv and remote URLs.
         let environment = github_environment(github_token, web_base_url);
         let remote_before = self.remote_branch_commit(branch, environment.clone())?;
@@ -1828,6 +1906,45 @@ mod tests {
         )
         .unwrap();
         configure_identity(target);
+    }
+
+    #[test]
+    fn configured_deployment_identity_controls_commit_and_refuses_other_authors() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        command::checked("git", ["init"], root).unwrap();
+        configure_identity(root);
+        command::checked(
+            "git",
+            ["config", "rustgrid.commitName", "Deployment Account"],
+            root,
+        )
+        .unwrap();
+        command::checked(
+            "git",
+            [
+                "config",
+                "rustgrid.commitEmail",
+                "123+deployment@users.noreply.github.com",
+            ],
+            root,
+        )
+        .unwrap();
+        std::fs::write(root.join("file.txt"), "first").unwrap();
+        let repo = Repo {
+            root: root.to_path_buf(),
+        };
+        let commit = repo
+            .commit_paths(&["file.txt".into()], "configured identity")
+            .unwrap();
+        repo.validate_publication_identity(&commit).unwrap();
+        command::checked(
+            "git",
+            ["config", "rustgrid.commitEmail", "other@example.com"],
+            root,
+        )
+        .unwrap();
+        assert!(repo.validate_publication_identity(&commit).is_err());
     }
 
     fn configure_identity(root: &Path) {
