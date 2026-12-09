@@ -28,12 +28,14 @@ const SANDBOX_LIST_RETRY_DELAY: Duration = Duration::from_secs(2);
 const SANDBOX_LIST_EXCERPT_CHARS: usize = 400;
 pub(crate) const SANDBOX_PREPARE_TIMEOUT_SECONDS: u64 = 180;
 const NPM_REGISTRY: &str = "https://registry.npmjs.org";
-// Playwright fetches browser revisions separately from its npm package. Include
-// its current/legacy CDNs, redirect targets and the apt repositories used by
-// `playwright install --with-deps`. Keep these rules sandbox-scoped, including
-// on recovery, rather than relying on the host's evolving default allowlist.
+// Runtime and browser downloads may be separate from npm packages. Include
+// official Node.js distributions, Playwright CDNs and redirect targets, and
+// the apt repositories used by `playwright install --with-deps`. Keep these
+// rules sandbox-scoped, including on recovery, rather than relying on the
+// host's evolving default allowlist.
 const BROWSER_INSTALL_HOSTS: &[&str] = &[
     "registry.npmjs.org:443",
+    "nodejs.org:443",
     "cdn.playwright.dev:443",
     "playwright.download.prss.microsoft.com:443",
     "playwright.azureedge.net:443",
@@ -1567,6 +1569,7 @@ esac
                 for host in BROWSER_INSTALL_HOSTS {
                     assert!(hosts.contains(host), "missing browser install host {host}");
                 }
+                assert!(hosts.contains(&"nodejs.org:443"));
                 assert!(!hosts.contains(&"*"));
                 assert!(
                     policy_index

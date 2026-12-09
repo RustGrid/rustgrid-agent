@@ -261,6 +261,24 @@ impl RunSupervisor {
         )
     }
 
+    pub(crate) fn start_control<C: LeaseControlPlane>(
+        api: C,
+        worker_id: String,
+        job_id: String,
+        execution_running: Arc<AtomicBool>,
+        config: RunSupervisorConfig,
+    ) -> Self {
+        Self::start_with(
+            api,
+            SystemExecutionEnvironment::new(),
+            worker_id,
+            job_id,
+            Arc::new(AtomicI64::new(0)),
+            execution_running,
+            config,
+        )
+    }
+
     fn start_with<C: LeaseControlPlane, E: ExecutionEnvironment>(
         api: C,
         environment: E,

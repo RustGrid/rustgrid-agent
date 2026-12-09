@@ -174,7 +174,7 @@ fn credentials_directory() -> Result<PathBuf> {
     bail!("cannot locate a user credential directory; set RUSTGRID_CREDENTIALS_DIR")
 }
 
-fn read_private_file(path: &Path) -> Result<Option<String>> {
+pub(crate) fn read_private_file(path: &Path) -> Result<Option<String>> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -203,7 +203,7 @@ fn read_private_file(path: &Path) -> Result<Option<String>> {
         .with_context(|| format!("could not read {}", path.display()))
 }
 
-fn write_private_file_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+pub(crate) fn write_private_file_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     let parent = path.parent().context("credential path has no parent")?;
     create_private_directory(parent)?;
     if let Ok(metadata) = fs::symlink_metadata(path)

@@ -3,6 +3,21 @@
 All notable changes to rustgrid-agent are documented here. The project follows
 Semantic Versioning.
 
+## 1.19.5 - 2026-12-09
+
+### Fixed
+
+- Verification jobs use the dedicated worker claim, recovery, checkout-token
+  and result endpoints. Workers recover uncertain claims before reserving
+  more work and claim only free execution slots.
+- Verification checkout credentials are scoped to one repository and revoked
+  after checkout. Preparation and commands stop before the fixed server lease
+  deadline, including during control-plane outages.
+- Bounded, redacted reports are saved privately before delivery. A restart or
+  lost report response replays the same result without repeating checks.
+  Preparation errors and commands killed without an exit code now match the
+  server result contract.
+
 ## 1.19.4 - 2026-12-08
 
 ### Fixed

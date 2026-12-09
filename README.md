@@ -601,7 +601,9 @@ The configured API base is `/api/v1`. The worker uses these endpoint groups:
 | Publish and replay lifecycle events | `POST` and `GET /agent-runs/{run_id}/events` |
 | Append run steps | `POST /agent-runs/{run_id}/steps` |
 | Report token consumption | `PUT /agent-runs/{run_id}/token-consumption` |
-| Report a verification job's result | `POST /agent-runs/{job_id}/verification-result` |
+| Claim and recover verification jobs | `POST /agent-workers/{worker_id}/verifications/claim`; `GET /agent-workers/{worker_id}/verifications` |
+| Obtain verification checkout access | `POST /agent-workers/{worker_id}/verifications/{job_id}/github-token` |
+| Report a verification job's result | `POST /agent-workers/{worker_id}/verifications/{job_id}/result` |
 | Update ticket and run status | `PATCH /tickets/{ticket_id}`; `PATCH /agent-runs/{run_id}` |
 | Report gates and attach the pull request | `POST /tickets/{ticket_id}/quality-gate-results`; `POST /tickets/{ticket_id}/external-links` |
 

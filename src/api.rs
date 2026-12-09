@@ -1,6 +1,6 @@
 use std::{
     io::{BufRead, BufReader, Read},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -281,19 +281,63 @@ struct AgentWorkerRun {
     /// `verification` for a verification job; absent for a coding run.
     #[serde(default)]
     kind: Option<String>,
-    #[serde(default)]
-    payload: Option<Value>,
 }
 
-/// A verification job RustGrid assigned to this worker. It is leased like a
-/// run, under the same identifier.
+/// A verification job with a fixed server lease, separate from coding runs.
 #[derive(Clone, Debug)]
 pub struct VerificationAssignment {
     pub id: String,
-    pub row_version: i64,
+    pub lease_expires_at_unix: i64,
+    pub server_time_unix: i64,
+    pub deadline: Instant,
     /// The job payload, validated when the job starts so a malformed one is
     /// reported as an error rather than hiding the worker's other work.
     pub payload: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct VerificationClaim {
+    verification_id: String,
+    kind: String,
+    payload: Value,
+    lease_expires_at_unix: i64,
+    server_time_unix: i64,
+}
+
+impl VerificationClaim {
+    fn assignment(self, request_started: Instant) -> Result<VerificationAssignment> {
+        if self.kind != VERIFICATION_JOB_KIND
+            || self.verification_id.trim().is_empty()
+            || self.server_time_unix <= 0
+            || self.lease_expires_at_unix <= self.server_time_unix
+        {
+            anyhow::bail!("invalid worker verification assignment");
+        }
+        Ok(VerificationAssignment {
+            id: self.verification_id,
+            payload: self.payload,
+            lease_expires_at_unix: self.lease_expires_at_unix,
+            server_time_unix: self.server_time_unix,
+            deadline: request_started
+                + Duration::from_secs(
+                    self.lease_expires_at_unix
+                        .saturating_sub(self.server_time_unix)
+                        .saturating_sub(2)
+                        .clamp(0, 14400) as u64,
+                ),
+        })
+    }
+}
+
+pub struct VerificationRecovery {
+    pub jobs: Vec<VerificationAssignment>,
+    pub server_time_unix: i64,
+}
+
+#[derive(Deserialize)]
+struct VerificationRecoveryPage {
+    items: Vec<VerificationClaim>,
+    server_time_unix: i64,
 }
 
 /// Everything RustGrid has assigned to this worker and not yet finished.
@@ -1021,7 +1065,7 @@ impl RustGridClient {
         Ok(self.assigned_work(worker_id)?.runs)
     }
 
-    /// Coding runs and verification jobs leased to this worker.
+    /// Coding runs leased to this worker; verification recovery is separate.
     pub fn assigned_work(&self, worker_id: &str) -> Result<AssignedWork> {
         let page: AgentWorkerRunPage = self.send_json(
             Method::GET,
@@ -1044,12 +1088,7 @@ impl RustGridClient {
                 );
             }
             if run.kind.as_deref() == Some(VERIFICATION_JOB_KIND) {
-                work.verifications.push(VerificationAssignment {
-                    id: run.id,
-                    row_version: run.row_version,
-                    payload: run.payload.unwrap_or(Value::Null),
-                });
-                continue;
+                anyhow::bail!("verification assignments require the worker verification namespace");
             }
             if run.project_id.trim().is_empty() {
                 anyhow::bail!("worker recovery returned run {} without a project", run.id);
@@ -1066,18 +1105,106 @@ impl RustGridClient {
         Ok(work)
     }
 
-    /// Reports a verification job's result. RustGrid completes the job with
-    /// it; retries replay the same idempotency key.
+    /// Claims one job only after the watcher has reserved a free local slot.
+    pub fn claim_verification(&self, worker_id: &str) -> Result<Option<VerificationAssignment>> {
+        if !self.advertises(VERIFICATION_JOB_KIND) {
+            return Ok(None);
+        }
+        let request_started = Instant::now();
+        let value = self.send_value_with_policy(
+            Method::POST,
+            &format!("{WORKERS}/{}/verifications/claim", url_encode(worker_id)),
+            None,
+            Some(&format!("verification-claim-{}", Uuid::new_v4())),
+            None,
+            SINGLE_ATTEMPT_POLICY,
+        )?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        let claim: VerificationClaim = deserialize_envelope(value, &[])?;
+        Ok(Some(claim.assignment(request_started)?))
+    }
+
+    pub fn running_verifications(&self, worker_id: &str) -> Result<Vec<VerificationAssignment>> {
+        Ok(self.recover_verifications(worker_id)?.jobs)
+    }
+
+    pub fn recover_verifications(&self, worker_id: &str) -> Result<VerificationRecovery> {
+        if !self.advertises(VERIFICATION_JOB_KIND) {
+            return Ok(VerificationRecovery {
+                jobs: Vec::new(),
+                server_time_unix: 0,
+            });
+        }
+        let request_started = Instant::now();
+        let page: VerificationRecoveryPage = self.send_json(
+            Method::GET,
+            &format!("{WORKERS}/{}/verifications", url_encode(worker_id)),
+            None,
+            None,
+            &[],
+            None,
+        )?;
+        if page.server_time_unix <= 0 {
+            bail!("verification recovery lacks valid server time");
+        }
+        Ok(VerificationRecovery {
+            jobs: page
+                .items
+                .into_iter()
+                .map(|claim| claim.assignment(request_started))
+                .collect::<Result<_>>()?,
+            server_time_unix: page.server_time_unix,
+        })
+    }
+
+    pub fn issue_verification_github_token(
+        &self,
+        worker_id: &str,
+        job_id: &str,
+    ) -> Result<GitHubAccessToken> {
+        let token: GitHubAccessToken = self.send_json(
+            Method::POST,
+            &format!(
+                "{WORKERS}/{}/verifications/{}/github-token",
+                url_encode(worker_id),
+                url_encode(job_id)
+            ),
+            None,
+            Some(&format!("verification-token-{}", Uuid::new_v4())),
+            &[],
+            None,
+        )?;
+        if token.token.trim().is_empty() || token.repository.trim().is_empty() {
+            anyhow::bail!("invalid verification checkout token");
+        }
+        Ok(token)
+    }
+
+    /// The backend's signed report uses integer exit codes; -1 is an explicit
+    /// nonzero sentinel for signals/timeouts rather than a fabricated success.
     pub fn report_verification_result(
         &self,
         job_id: &str,
         result: &VerificationResult,
     ) -> Result<()> {
-        let body = serde_json::to_value(result).context("verification result is serializable")?;
+        let commands = result.commands.iter().map(|command| Ok(json!({
+            "command": command.command,
+            "exit_code": command.exit_code.unwrap_or(-1),
+            "duration_ms": i64::try_from(command.duration_ms).context("verification duration exceeds wire limit")?,
+            "log_sha256": command.log_sha256,
+            "log_tail": command.log_tail,
+        }))).collect::<Result<Vec<_>>>()?;
+        let body = json!({ "head_sha": result.head_sha, "commands": commands, "passed": result.passed, "agent_version": result.agent_version, "worker_id": result.worker_id, "error": result.error });
         let fingerprint = payload_fingerprint(&body);
         self.send_empty(
             Method::POST,
-            &format!("{RUNS}/{job_id}/verification-result"),
+            &format!(
+                "{WORKERS}/{}/verifications/{}/result",
+                url_encode(&result.worker_id),
+                url_encode(job_id)
+            ),
             Some(body),
             Some(&format!("verification-result-{job_id}-{fingerprint}")),
         )
