@@ -20,6 +20,56 @@ use serde_json::json;
 use uuid::Uuid;
 
 #[test]
+fn openapi_snapshot_contains_dedicated_verification_endpoints_and_server_clocks() {
+    let spec: serde_json::Value =
+        serde_json::from_str(include_str!("../openapi.current.json")).expect("valid OpenAPI JSON");
+    for (path, method) in [
+        ("/api/v1/agent-workers/{id}/verifications", "get"),
+        ("/api/v1/agent-workers/{id}/verifications/claim", "post"),
+        (
+            "/api/v1/agent-workers/{id}/verifications/{verification_id}/github-token",
+            "post",
+        ),
+        (
+            "/api/v1/agent-workers/{id}/verifications/{verification_id}/result",
+            "post",
+        ),
+    ] {
+        assert!(
+            spec["paths"][path][method].is_object(),
+            "missing {method} {path}"
+        );
+    }
+    let schemas = &spec["components"]["schemas"];
+    for (schema, fields) in [
+        (
+            "WorkerVerificationJobResponse",
+            &["lease_expires_at_unix", "server_time_unix"][..],
+        ),
+        (
+            "WorkerVerificationJobsResponse",
+            &["items", "server_time_unix"][..],
+        ),
+    ] {
+        let required = schemas[schema]["required"]
+            .as_array()
+            .expect("required fields");
+        for field in fields {
+            assert!(
+                required.iter().any(|value| value == field),
+                "{schema} must require {field}"
+            );
+            assert!(schemas[schema]["properties"][*field].is_object());
+        }
+    }
+    assert_eq!(
+        schemas["WorkerVerificationCommandResult"]["properties"]["exit_code"]["type"],
+        "integer"
+    );
+    assert!(schemas["WorkerVerificationReportRequest"]["properties"]["error"].is_object());
+}
+
+#[test]
 fn model_call_usage_contract_exposes_sanitized_component_metadata() {
     let spec: serde_json::Value =
         serde_json::from_str(include_str!("../openapi.current.json")).expect("valid OpenAPI JSON");
@@ -120,10 +170,14 @@ fn openapi_snapshot_documents_provider_tagged_agent_policies() {
             .any(|field| field == "codex"),
         "version 2 policies omit the codex block"
     );
-    assert_eq!(
-        schemas["AgentCommandPolicyResponse"]["properties"]["provider"]["enum"],
-        json!(["codex", "claude"])
-    );
+    let providers = schemas["AgentCommandPolicyResponse"]["properties"]["provider"]["enum"]
+        .as_array()
+        .expect("documented provider names");
+    // The control plane may support additional providers. This worker still
+    // rejects unsupported providers when decoding its execution manifest.
+    for supported in ["codex", "claude"] {
+        assert!(providers.iter().any(|provider| provider == supported));
+    }
 }
 
 fn context(base_url: String) -> AppContext {
