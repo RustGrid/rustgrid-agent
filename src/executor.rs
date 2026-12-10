@@ -1491,26 +1491,21 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn new_and_retained_sandboxes_allow_browser_installation_for_both_providers() {
-        use std::os::unix::fs::PermissionsExt;
-
         for provider in [AgentProvider::Codex, AgentProvider::Claude] {
             for retained in [false, true] {
                 let directory = tempfile::tempdir().unwrap();
                 let workspace = directory.path();
                 let name = sandbox_name("browser-install-test");
                 let agent_version = required_agent_version(provider, "1.2.3");
-                let script = workspace.join("fake-sbx");
                 let listed = if retained {
                     serde_json::json!({"sandboxes": [{"name": name}]}).to_string()
                 } else {
                     "{\"sandboxes\":[]}".into()
                 };
-                fs::write(
-                    &script,
-                    format!(
-                        r#"#!/bin/sh
-printf '%s\n' "$*" >> calls
-case "$1" in
+                let script = format!(
+                    r#"#!/bin/sh
+printf '%s\n' "$0 $*" >> calls
+case "$0" in
     create)
         # sbx 0.55 dropped `--quiet`; refuse it as it does.
         case " $* " in
@@ -1520,12 +1515,15 @@ case "$1" in
     exec) printf '%s\n' '{agent_version}' ;;
 esac
 "#
-                    ),
-                )
-                .unwrap();
-                fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+                );
+                // Read generated fixtures through the installed shell instead of
+                // executing freshly written files, which Linux can refuse with
+                // ETXTBSY during concurrent process tests.
+                for subcommand in ["rm", "create", "ls", "policy", "exec"] {
+                    fs::write(workspace.join(subcommand), &script).unwrap();
+                }
                 let executor = Executor::DockerSandbox {
-                    command: script.to_str().unwrap().into(),
+                    command: "/bin/sh".into(),
                     template: "pinned-template".into(),
                     codex_version: "1.2.3".into(),
                     claude_template: Some("pinned-claude-template".into()),
