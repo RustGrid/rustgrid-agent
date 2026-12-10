@@ -193,6 +193,70 @@ impl Repo {
         .success())
     }
 
+    // Deployment identity policy is explicit: never invent or borrow a GitHub identity.
+    // Operators must verify this account's email and deployment-team access first.
+    fn commit_identity(&self) -> Result<Option<(String, String)>> {
+        self.commit_identity_with(
+            std::env::var("RUSTGRID_COMMIT_NAME").ok(),
+            std::env::var("RUSTGRID_COMMIT_EMAIL").ok(),
+        )
+    }
+
+    fn commit_identity_with(
+        &self,
+        worker_name: Option<String>,
+        worker_email: Option<String>,
+    ) -> Result<Option<(String, String)>> {
+        if worker_name.is_some() || worker_email.is_some() {
+            // Worker environment survives fresh run clones, unlike .git/config
+            // on the source checkout. Partial overrides must not borrow a value.
+            return validate_commit_identity(worker_name, worker_email);
+        }
+        let name = command::capture(
+            "git",
+            ["config", "--get", "rustgrid.commitName"],
+            &self.root,
+        )?
+        .stdout;
+        let email = command::capture(
+            "git",
+            ["config", "--get", "rustgrid.commitEmail"],
+            &self.root,
+        )?
+        .stdout;
+        validate_commit_identity(Some(name), Some(email))
+    }
+
+    // Rebases preserve each commit's author. Only the identity creating the
+    // replacement commit changes, and unrelated child environment stays intact.
+    fn committer_environment(
+        &self,
+        mut environment: Vec<(&'static str, String)>,
+    ) -> Result<Vec<(&'static str, String)>> {
+        if let Some((name, email)) = self.commit_identity()? {
+            environment
+                .retain(|(key, _)| !matches!(*key, "GIT_COMMITTER_NAME" | "GIT_COMMITTER_EMAIL"));
+            environment.extend([("GIT_COMMITTER_NAME", name), ("GIT_COMMITTER_EMAIL", email)]);
+        }
+        Ok(environment)
+    }
+
+    fn validate_publication_identity(&self, commit: &str) -> Result<()> {
+        if let Some((name, email)) = self.commit_identity()? {
+            let actual = command::checked(
+                "git",
+                ["show", "-s", "--format=%an%n%ae%n%cn%n%ce", commit],
+                &self.root,
+            )?;
+            if actual.trim() != format!("{name}\n{email}\n{name}\n{email}") {
+                bail!(
+                    "publication commit identity differs from the configured worker identity; recreate the commit with the configured verified deployment account before pushing"
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn commit_paths(&self, paths: &[String], message: &str) -> Result<String> {
         if paths.is_empty() {
             bail!("the coding agent produced no committable changes");
@@ -230,11 +294,38 @@ impl Repo {
         if staged.status.success() {
             bail!("the coding agent produced no committable changes");
         }
-        command::checked(
-            "git",
-            ["-c", hooks_disabled(), "commit", "-m", message],
-            &self.root,
-        )?;
+        let mut args = vec![
+            "-c".to_owned(),
+            hooks_disabled().to_owned(),
+            "-c".to_owned(),
+            "user.useConfigOnly=true".to_owned(),
+        ];
+        if let Some((name, email)) = self.commit_identity()? {
+            // --author also overrides inherited GIT_AUTHOR_* from the agent's shell.
+            args.extend([
+                "-c".to_owned(),
+                format!("user.name={name}"),
+                "-c".to_owned(),
+                format!("user.email={email}"),
+                "commit".to_owned(),
+                "--author".to_owned(),
+                format!("{name} <{email}>"),
+                "-m".to_owned(),
+                message.to_owned(),
+            ]);
+            let output = command::capture_with_env(
+                "git",
+                args,
+                &self.root,
+                [("GIT_COMMITTER_NAME", name), ("GIT_COMMITTER_EMAIL", email)],
+            )?;
+            if !output.status.success() {
+                bail!("git commit failed: {}", output.stderr);
+            }
+        } else {
+            args.extend(["commit".to_owned(), "-m".to_owned(), message.to_owned()]);
+            command::checked("git", args, &self.root)?;
+        }
         command::checked("git", ["rev-parse", "HEAD"], &self.root)
     }
 
@@ -256,6 +347,7 @@ impl Repo {
         github_token: &str,
         web_base_url: &str,
     ) -> Result<bool> {
+        self.validate_publication_identity(expected_commit)?;
         // Child-only dynamic Git config keeps the token out of argv and remote URLs.
         let environment = github_environment(github_token, web_base_url);
         let remote_before = self.remote_branch_commit(branch, environment.clone())?;
@@ -424,7 +516,7 @@ impl Repo {
             );
         }
 
-        let rebase = command::capture(
+        let rebase = command::capture_with_env(
             "git",
             [
                 "-c",
@@ -436,6 +528,7 @@ impl Repo {
                 branch,
             ],
             &self.root,
+            self.committer_environment(Vec::new())?,
         )?;
         if !rebase.status.success() {
             let _ = command::capture(
@@ -502,7 +595,7 @@ impl Repo {
                 "branch {branch} has no unpublished commits after latest base {base_branch}; refusing to create an empty pull request"
             );
         }
-        let rebase = command::capture(
+        let rebase = command::capture_with_env(
             "git",
             [
                 "-c",
@@ -515,6 +608,7 @@ impl Repo {
                 branch,
             ],
             &self.root,
+            self.committer_environment(Vec::new())?,
         )?;
         if !rebase.status.success() {
             let conflicted_files = self.conflicted_paths()?;
@@ -617,7 +711,7 @@ impl Repo {
             "git",
             ["-c", hooks_disabled(), "rebase", "--continue"],
             &self.root,
-            [("GIT_EDITOR", "true")],
+            self.committer_environment(vec![("GIT_EDITOR", "true".to_owned())])?,
         )?;
         if continued.status.success() && !self.rebase_in_progress()? {
             return self.finished_rebase(conflict);
@@ -797,6 +891,31 @@ fn remote_repository(remote: &str) -> Option<(&str, &str)> {
     let (prefix, name) = normalized.rsplit_once('/')?;
     let owner = prefix.rsplit(['/', ':']).next()?;
     (!owner.is_empty() && !name.is_empty()).then_some((owner, name))
+}
+
+fn validate_commit_identity(
+    name: Option<String>,
+    email: Option<String>,
+) -> Result<Option<(String, String)>> {
+    let name = name.unwrap_or_default().trim().to_owned();
+    let email = email.unwrap_or_default().trim().to_owned();
+    if name.is_empty() && email.is_empty() {
+        return Ok(None);
+    }
+    if name.is_empty()
+        || !email.contains('@')
+        || email
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>'))
+        || name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '<' | '>'))
+    {
+        bail!(
+            "configure both RUSTGRID_COMMIT_NAME/RUSTGRID_COMMIT_EMAIL (or rustgrid.commitName/commitEmail) for a verified GitHub deployment account"
+        );
+    }
+    Ok(Some((name, email)))
 }
 
 fn hooks_disabled() -> &'static str {
@@ -1312,8 +1431,11 @@ mod tests {
     fn reconciliation_rebases_the_agent_commit_onto_concurrent_remote_work() {
         let directory = tempfile::tempdir().unwrap();
         let (repo, remote) = initialized_repository(directory.path());
+        configure_deployment_identity(&repo.root);
         std::fs::write(repo.root.join("agent.txt"), "agent work\n").unwrap();
-        let agent_commit = commit_all(&repo.root, "agent commit");
+        let agent_commit = repo
+            .commit_paths(&["agent.txt".into()], "agent commit")
+            .unwrap();
 
         let collaborator = directory.path().join("collaborator");
         clone_branch(&remote, &collaborator);
@@ -1325,6 +1447,8 @@ mod tests {
             .reconcile_remote_branch("main", &agent_commit, "token", "https://github.com")
             .unwrap();
         assert_eq!(reconciled.kind, ReconciliationKind::Rebased);
+        repo.validate_publication_identity(&reconciled.commit)
+            .unwrap();
         assert_ne!(reconciled.commit, agent_commit);
         assert!(repo.is_ancestor(&human_commit, &reconciled.commit).unwrap());
         assert_eq!(
@@ -1404,11 +1528,15 @@ mod tests {
     fn rebases_all_agent_commits_onto_the_latest_remote_base() {
         let directory = tempfile::tempdir().unwrap();
         let (repo, remote) = initialized_repository(directory.path());
+        configure_deployment_identity(&repo.root);
         command::checked("git", ["switch", "-c", "agent/work"], &repo.root).unwrap();
         std::fs::write(repo.root.join("agent-one.txt"), "one\n").unwrap();
-        commit_all(&repo.root, "agent one");
+        repo.commit_paths(&["agent-one.txt".into()], "agent one")
+            .unwrap();
         std::fs::write(repo.root.join("agent-two.txt"), "two\n").unwrap();
-        let agent_commit = commit_all(&repo.root, "agent two");
+        let agent_commit = repo
+            .commit_paths(&["agent-two.txt".into()], "agent two")
+            .unwrap();
 
         let collaborator = directory.path().join("collaborator");
         clone_branch(&remote, &collaborator);
@@ -1427,6 +1555,8 @@ mod tests {
             .map(reconciled)
             .unwrap();
         assert_eq!(reconciled.kind, ReconciliationKind::Rebased);
+        repo.validate_publication_identity(&reconciled.commit)
+            .unwrap();
         assert!(repo.is_ancestor(&latest_base, &reconciled.commit).unwrap());
         assert_eq!(
             command::checked(
@@ -1699,7 +1829,7 @@ mod tests {
     #[test]
     fn resolved_base_conflict_continues_onto_the_latest_base() {
         let directory = tempfile::tempdir().unwrap();
-        let (repo, agent_commit) = conflicting_changelog(directory.path());
+        let (repo, agent_commit) = conflicting_changelog_with_policy(directory.path(), true);
         let conflict = conflicted(
             repo.rebase_onto_remote_base(
                 "agent/work",
@@ -1723,6 +1853,8 @@ mod tests {
         let reconciled = reconciled(repo.continue_rebase(&conflict).unwrap());
 
         assert_eq!(reconciled.kind, ReconciliationKind::Rebased);
+        repo.validate_publication_identity(&reconciled.commit)
+            .unwrap();
         assert!(!repo.rebase_in_progress().unwrap());
         assert!(
             repo.is_ancestor(&conflict.base_ref, &reconciled.commit)
@@ -1748,6 +1880,13 @@ mod tests {
 
     /// An agent branch and a newer `main` that both appended to CHANGELOG.md.
     fn conflicting_changelog(directory: &Path) -> (Repo, String) {
+        conflicting_changelog_with_policy(directory, false)
+    }
+
+    fn conflicting_changelog_with_policy(
+        directory: &Path,
+        deployment_policy: bool,
+    ) -> (Repo, String) {
         let (repo, remote) = initialized_repository(directory);
         std::fs::write(repo.root.join("CHANGELOG.md"), "# Changelog\n").unwrap();
         commit_all(&repo.root, "changelog");
@@ -1758,7 +1897,13 @@ mod tests {
             "# Changelog\n- agent entry\n",
         )
         .unwrap();
-        let agent_commit = commit_all(&repo.root, "agent work");
+        let agent_commit = if deployment_policy {
+            configure_deployment_identity(&repo.root);
+            repo.commit_paths(&["CHANGELOG.md".into()], "agent work")
+                .unwrap()
+        } else {
+            commit_all(&repo.root, "agent work")
+        };
 
         let collaborator = directory.join("collaborator");
         clone_branch(&remote, &collaborator);
@@ -1828,6 +1973,156 @@ mod tests {
         )
         .unwrap();
         configure_identity(target);
+    }
+
+    #[test]
+    fn deployment_identity_requires_a_complete_safe_pair() {
+        assert!(validate_commit_identity(None, None).unwrap().is_none());
+        assert!(validate_commit_identity(Some("Agent".into()), None).is_err());
+        assert!(validate_commit_identity(None, Some("agent@example.com".into())).is_err());
+        assert!(
+            validate_commit_identity(
+                Some("Agent <Other>".into()),
+                Some("agent@example.com".into())
+            )
+            .is_err()
+        );
+        assert!(
+            validate_commit_identity(
+                Some("Agent".into()),
+                Some("agent@example.com\nextra".into())
+            )
+            .is_err()
+        );
+        assert_eq!(
+            validate_commit_identity(Some(" Agent ".into()), Some(" agent@example.com ".into()))
+                .unwrap(),
+            Some(("Agent".into(), "agent@example.com".into()))
+        );
+    }
+
+    #[test]
+    fn worker_policy_survives_a_fresh_clone_without_source_local_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let clone = temp.path().join("clone");
+        std::fs::create_dir(&source).unwrap();
+        command::checked("git", ["init"], &source).unwrap();
+        configure_identity(&source);
+        command::checked(
+            "git",
+            ["config", "rustgrid.commitName", "Source-only Policy"],
+            &source,
+        )
+        .unwrap();
+        command::checked(
+            "git",
+            ["config", "rustgrid.commitEmail", "source@example.com"],
+            &source,
+        )
+        .unwrap();
+        command::checked("git", ["commit", "--allow-empty", "-m", "initial"], &source).unwrap();
+        command::checked(
+            "git",
+            ["clone", source.to_str().unwrap(), clone.to_str().unwrap()],
+            temp.path(),
+        )
+        .unwrap();
+        let repo = Repo { root: clone };
+        let local = command::capture(
+            "git",
+            ["config", "--local", "--get", "rustgrid.commitEmail"],
+            &repo.root,
+        )
+        .unwrap();
+        assert!(!local.status.success());
+        let identity = repo
+            .commit_identity_with(
+                Some("Worker Account".into()),
+                Some("worker@example.com".into()),
+            )
+            .unwrap();
+        assert_eq!(
+            identity,
+            Some(("Worker Account".into(), "worker@example.com".into()))
+        );
+        assert!(
+            repo.commit_identity_with(Some("Worker Account".into()), None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn configured_deployment_identity_controls_commit_and_refuses_other_authors() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        command::checked("git", ["init"], root).unwrap();
+        configure_identity(root);
+        command::checked(
+            "git",
+            ["config", "rustgrid.commitName", "Deployment Account"],
+            root,
+        )
+        .unwrap();
+        command::checked(
+            "git",
+            [
+                "config",
+                "rustgrid.commitEmail",
+                "123+deployment@users.noreply.github.com",
+            ],
+            root,
+        )
+        .unwrap();
+        std::fs::write(root.join("file.txt"), "first").unwrap();
+        let repo = Repo {
+            root: root.to_path_buf(),
+        };
+        let commit = repo
+            .commit_paths(&["file.txt".into()], "configured identity")
+            .unwrap();
+        repo.validate_publication_identity(&commit).unwrap();
+        command::checked(
+            "git",
+            ["config", "rustgrid.commitEmail", "other@example.com"],
+            root,
+        )
+        .unwrap();
+        assert!(repo.validate_publication_identity(&commit).is_err());
+    }
+
+    fn configure_deployment_identity(root: &Path) {
+        command::checked(
+            "git",
+            ["config", "rustgrid.commitName", "Deployment Account"],
+            root,
+        )
+        .unwrap();
+        command::checked(
+            "git",
+            ["config", "rustgrid.commitEmail", "deployment@example.com"],
+            root,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn committer_policy_preserves_other_environment_and_original_author() {
+        let directory = tempfile::tempdir().unwrap();
+        let (repo, _) = initialized_repository(directory.path());
+        configure_deployment_identity(&repo.root);
+        let environment = repo
+            .committer_environment(vec![
+                ("GIT_EDITOR", "true".into()),
+                ("GIT_CONFIG_VALUE_0", "authorization-placeholder".into()),
+                ("GIT_AUTHOR_EMAIL", "original@example.com".into()),
+            ])
+            .unwrap();
+        assert!(environment.contains(&("GIT_EDITOR", "true".into())));
+        assert!(environment.contains(&("GIT_CONFIG_VALUE_0", "authorization-placeholder".into())));
+        assert!(environment.contains(&("GIT_AUTHOR_EMAIL", "original@example.com".into())));
+        assert!(environment.contains(&("GIT_COMMITTER_NAME", "Deployment Account".into())));
+        assert!(environment.contains(&("GIT_COMMITTER_EMAIL", "deployment@example.com".into())));
     }
 
     fn configure_identity(root: &Path) {

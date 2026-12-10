@@ -10,8 +10,9 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicI64},
+        atomic::{AtomicBool, Ordering},
     },
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -34,7 +35,9 @@ use crate::{
     lifecycle::StepStatus,
     reporting::console_event,
     rust_toolchain, shutdown,
-    supervisor::{RunDeadline, RunSupervisor, RunSupervisorConfig},
+    supervisor::{
+        LeaseControlPlane, LeaseRenewalError, RunDeadline, RunSupervisor, RunSupervisorConfig,
+    },
     trace::redact::redact,
     workspace::{directory_size, git_hooks_disabled, validate_run_id},
 };
@@ -121,6 +124,12 @@ impl VerificationJob {
         if self.head_sha.len() != 40 || !self.head_sha.bytes().all(|byte| byte.is_ascii_hexdigit())
         {
             bail!("verification head_sha must be a 40-character hexadecimal commit");
+        }
+        if self.commands.len() > 100 || self.commands.iter().any(|command| command.len() > 4096) {
+            bail!("verification gate exceeds 100 commands or 4096 bytes per command");
+        }
+        if serde_json::to_vec(&self.commands)?.len() > 512 * 1024 {
+            bail!("verification command metadata exceeds its report budget");
         }
         if self.commands.is_empty() {
             bail!("verification job has no commands");
@@ -213,6 +222,7 @@ pub(crate) struct VerificationRun<'a> {
     /// Git configuration for the fetch, such as the GitHub token header.
     pub git_environment: &'a [(&'static str, String)],
     pub running: &'a AtomicBool,
+    checkout_credential: Option<&'a CheckoutCredential>,
 }
 
 /// Checks out the job's exact commit, prepares the sandbox like a run and
@@ -298,14 +308,22 @@ fn run_job(
         ),
         "36",
     );
-    checkout(
+    let checkout_result = checkout(
         &repo_root,
         remote_url,
         &job.fetch_ref(),
         &job.head_sha,
         git_environment,
         git_commands,
-    )?;
+        running,
+    );
+    if let Some(credential) = verification.checkout_credential {
+        credential.revoke();
+    }
+    checkout_result?;
+    if !running.load(Ordering::SeqCst) || shutdown::requested() {
+        bail!("verification stopped before preparation");
+    }
     let bytes = directory_size(&root)?;
     if bytes > app.config.max_workspace_bytes {
         return Err(crate::error::ResourceLimitExceeded {
@@ -444,7 +462,7 @@ fn is_failed_check(error: &anyhow::Error) -> bool {
 pub(crate) fn log_tail(log: &str) -> String {
     let redacted = crate::error::redact_diagnostic(redact(log));
     let lines = redacted.lines().collect::<Vec<_>>();
-    lines[lines.len().saturating_sub(LOG_TAIL_LINES)..]
+    let tail = lines[lines.len().saturating_sub(LOG_TAIL_LINES)..]
         .iter()
         .map(|line| {
             if line.chars().count() <= LOG_TAIL_LINE_CHARS {
@@ -456,7 +474,8 @@ pub(crate) fn log_tail(log: &str) -> String {
             }
         })
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    bounded_text(&tail, 8192)
 }
 
 /// Fetches `fetch_ref` and checks out exactly `head_sha`, refusing when the
@@ -468,8 +487,11 @@ fn checkout(
     head_sha: &str,
     environment: &[(&'static str, String)],
     git_commands: &mut Vec<String>,
+    running: &AtomicBool,
 ) -> Result<()> {
-    let mut git = |args: &[&str]| read_only_git(repo_root, args, environment, git_commands);
+    let mut git = |args: &[&str]| {
+        read_only_git_cancellable(repo_root, args, environment, git_commands, running)
+    };
     git(&["init", "--quiet"])?;
     git(&["remote", "add", "origin", remote_url])?;
     git(&["fetch", "--quiet", "--no-tags", "origin", fetch_ref])?;
@@ -488,24 +510,61 @@ fn checkout(
     Ok(())
 }
 
+#[cfg(test)]
 fn read_only_git(
     cwd: &Path,
     args: &[&str],
     environment: &[(&'static str, String)],
     git_commands: &mut Vec<String>,
 ) -> Result<String> {
+    read_only_git_cancellable(cwd, args, environment, git_commands, &AtomicBool::new(true))
+}
+
+fn read_only_git_cancellable(
+    cwd: &Path,
+    args: &[&str],
+    environment: &[(&'static str, String)],
+    git_commands: &mut Vec<String>,
+    running: &AtomicBool,
+) -> Result<String> {
     let subcommand = args.first().copied().unwrap_or_default();
     if !READ_ONLY_GIT.contains(&subcommand) {
         bail!("a verification job never runs `git {subcommand}`");
     }
+    if !running.load(Ordering::SeqCst) || shutdown::requested() {
+        bail!("verification checkout was cancelled");
+    }
     git_commands.push(args.join(" "));
-    let output = command::capture_with_env(
-        "git",
-        ["-c", git_hooks_disabled()].iter().chain(args),
-        cwd,
-        environment
-            .iter()
-            .map(|(name, value)| (*name, value.as_str())),
+    let command_args = ["git", "-c", git_hooks_disabled()]
+        .into_iter()
+        .chain(args.iter().copied())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let extra_environment = environment
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), value.clone()))
+        .collect::<Vec<_>>();
+    let mut stdout = String::new();
+    let output = command::streaming_args(
+        command::StreamingCommand {
+            args: &command_args,
+            cwd,
+            stdin_text: None,
+            running,
+            timeout: Duration::from_secs(PREPARATION_TIMEOUT_SECONDS),
+            idle_timeout: None,
+            output_is_activity: None,
+            max_output_bytes: 1024 * 1024,
+            environment_allowlist: None,
+            extra_environment: &extra_environment,
+            limits: None,
+            on_quiet: None,
+        },
+        |line| {
+            stdout.push_str(line);
+            stdout.push('\n');
+            Ok(())
+        },
     )?;
     if !output.status.success() {
         bail!(
@@ -514,7 +573,7 @@ fn read_only_git(
             redact(output.stderr.trim())
         );
     }
-    Ok(output.stdout.trim().to_owned())
+    Ok(stdout.trim().to_owned())
 }
 
 fn error_message(error: &anyhow::Error) -> String {
@@ -537,9 +596,208 @@ impl PreparationLog for ConsoleLog {
     }
 }
 
-/// Runs a verification job RustGrid assigned to this worker under its lease,
-/// then reports the result. A job whose lease was lost, or that a shutdown
-/// interrupted, is not reported, so RustGrid assigns it again.
+fn bounded_text(text: &str, max_bytes: usize) -> String {
+    let mut end = text.len().min(max_bytes);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+/// The claim has a fixed server deadline. Recovery polling detects revocation;
+/// it never renews an unrelated coding-run lease.
+struct VerificationControl {
+    api: RustGridClient,
+    assignment: VerificationAssignment,
+}
+impl LeaseControlPlane for VerificationControl {
+    type Error = anyhow::Error;
+    fn heartbeat(&self, worker: &str) -> Result<()> {
+        self.api
+            .heartbeat_with_status(worker, crate::lifecycle::WorkerStatus::Busy)
+            .map(|_| ())
+    }
+    fn extend_lease(
+        &self,
+        _job: &str,
+        worker: &str,
+        _seconds: u64,
+    ) -> Result<i64, LeaseRenewalError<Self::Error>> {
+        match self.api.running_verifications(worker) {
+            Ok(jobs)
+                if jobs.iter().any(|job| {
+                    job.id == self.assignment.id
+                        && job.payload == self.assignment.payload
+                        && job.lease_expires_at_unix == self.assignment.lease_expires_at_unix
+                }) =>
+            {
+                Ok(0)
+            }
+            Ok(_) => Err(LeaseRenewalError::Lost(anyhow::anyhow!(
+                "verification claim is no longer active"
+            ))),
+            Err(error)
+                if crate::api::worker_credential_rejection(&error).is_some()
+                    || matches!(crate::api::http_status(&error), Some(401 | 403 | 404)) =>
+            {
+                Err(LeaseRenewalError::Lost(error))
+            }
+            Err(error) => Err(LeaseRenewalError::Unavailable(error)),
+        }
+    }
+}
+
+// A separate local timer cannot be delayed by a slow control-plane request.
+struct FixedDeadline {
+    stop: Arc<AtomicBool>,
+    timed_out: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+impl FixedDeadline {
+    fn start(running: Arc<AtomicBool>, timeout: Duration) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let thread_timeout = timed_out.clone();
+        let handle = thread::spawn(move || {
+            let started = Instant::now();
+            while !thread_stop.load(Ordering::SeqCst) {
+                if shutdown::requested() || started.elapsed() >= timeout {
+                    thread_timeout.store(started.elapsed() >= timeout, Ordering::SeqCst);
+                    running.store(false, Ordering::SeqCst);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        });
+        Self {
+            stop,
+            timed_out,
+            handle: Some(handle),
+        }
+    }
+}
+impl Drop for FixedDeadline {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct CheckoutCredential {
+    token: String,
+    revoked: AtomicBool,
+}
+impl CheckoutCredential {
+    fn revoke(&self) {
+        self.revoke_at("https://api.github.com/installation/token");
+    }
+
+    fn revoke_at(&self, endpoint: &str) {
+        if self.revoked.load(Ordering::SeqCst) {
+            return;
+        }
+        let outcome = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .and_then(|client| {
+                client
+                    .delete(endpoint)
+                    .header("User-Agent", "rustgrid-agent")
+                    .bearer_auth(&self.token)
+                    .send()
+            });
+        match outcome {
+            Ok(response) if matches!(response.status().as_u16(), 204 | 401) => {
+                self.revoked.store(true, Ordering::SeqCst);
+            }
+            _ => eprintln!(
+                "[warning] could not revoke the verification checkout credential; it retains its short provider expiry"
+            ),
+        }
+    }
+}
+impl Drop for CheckoutCredential {
+    fn drop(&mut self) {
+        self.revoke();
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedResult {
+    fingerprint: String,
+    expires_at: i64,
+    result: VerificationResult,
+}
+const OUTBOX_MAX_BYTES: u64 = 2 * 1024 * 1024;
+fn outbox_path(context: &AppContext, job: &str) -> Result<std::path::PathBuf> {
+    validate_run_id(job)?;
+    Ok(context
+        .workspace_root
+        .join(".verification-results")
+        .join(format!("{job}.json")))
+}
+fn assignment_fingerprint(worker: &str, assignment: &VerificationAssignment) -> String {
+    hex::encode(Sha256::digest(
+        serde_json::to_vec(&(
+            worker,
+            &assignment.id,
+            &assignment.payload,
+            assignment.lease_expires_at_unix,
+        ))
+        .expect("assignment serializes"),
+    ))
+}
+fn save_result(path: &Path, saved: &SavedResult) -> Result<()> {
+    let bytes = serde_json::to_vec(saved)?;
+    if bytes.len() as u64 > OUTBOX_MAX_BYTES {
+        bail!("verification report exceeds its private outbox limit");
+    }
+    crate::credentials::write_private_file_atomic(path, &bytes)
+}
+fn load_result(path: &Path, fingerprint: &str, now: i64) -> Result<Option<VerificationResult>> {
+    if let Ok(metadata) = fs::symlink_metadata(path)
+        && metadata.len() > OUTBOX_MAX_BYTES
+    {
+        bail!("verification outbox is too large");
+    }
+    let Some(raw) = crate::credentials::read_private_file(path)? else {
+        return Ok(None);
+    };
+    let saved: SavedResult = serde_json::from_str(&raw).context("invalid verification outbox")?;
+    if saved.expires_at <= now {
+        fs::remove_file(path)?;
+        return Ok(None);
+    }
+    if saved.fingerprint != fingerprint {
+        bail!("verification outbox does not match the immutable claim");
+    }
+    Ok(Some(saved.result))
+}
+
+pub(crate) fn sweep_results(context: &AppContext, server_now: i64) {
+    let Ok(entries) = fs::read_dir(context.workspace_root.join(".verification-results")) else {
+        return;
+    };
+    for entry in entries.flatten().take(256) {
+        let path = entry.path();
+        if path.extension().and_then(|v| v.to_str()) != Some("json") {
+            continue;
+        }
+        if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.len() <= OUTBOX_MAX_BYTES)
+            && let Ok(Some(raw)) = crate::credentials::read_private_file(&path)
+            && let Ok(saved) = serde_json::from_str::<SavedResult>(&raw)
+            && saved.expires_at <= server_now
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Executes a fixed, owned claim or replays its saved result after report loss.
 pub(crate) fn execute_assignment(
     context: &AppContext,
     api: &RustGridClient,
@@ -547,16 +805,46 @@ pub(crate) fn execute_assignment(
     assignment: &VerificationAssignment,
     running: Arc<AtomicBool>,
 ) -> Result<VerificationResult> {
-    let supervisor = RunSupervisor::start(
-        api.clone(),
+    let outbox = outbox_path(context, &assignment.id)?;
+    let fingerprint = assignment_fingerprint(&worker.id, assignment);
+    let remaining = assignment
+        .deadline
+        .saturating_duration_since(Instant::now())
+        .as_secs();
+    if remaining == 0 {
+        let _ = fs::remove_file(&outbox);
+        bail!("verification claim expired");
+    }
+    if let Some(result) = load_result(&outbox, &fingerprint, assignment.server_time_unix)? {
+        let head = assignment
+            .payload
+            .get("head_sha")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if result.worker_id != worker.id || result.head_sha != head {
+            bail!("saved verification result does not match the worker and head");
+        }
+        api.report_verification_result(&assignment.id, &result)?;
+        fs::remove_file(&outbox)?;
+        return Ok(result);
+    }
+    if remaining <= 30 {
+        bail!("verification claim has insufficient time remaining");
+    }
+    let timeout = Duration::from_secs((remaining - 30).min(JOB_TIMEOUT_SECONDS));
+    let timer = FixedDeadline::start(running.clone(), timeout);
+    let supervisor = RunSupervisor::start_control(
+        VerificationControl {
+            api: api.clone().with_single_attempts(),
+            assignment: assignment.clone(),
+        },
         worker.id.clone(),
         assignment.id.clone(),
-        Arc::new(AtomicI64::new(assignment.row_version)),
-        Arc::clone(&running),
+        running.clone(),
         RunSupervisorConfig {
             heartbeat_interval: Duration::from_secs(context.config.heartbeat_interval_seconds),
-            lease_seconds: context.config.lease_seconds,
-            deadline: RunDeadline::fixed(Duration::from_secs(JOB_TIMEOUT_SECONDS)),
+            lease_seconds: remaining,
+            deadline: RunDeadline::fixed(timeout),
         },
     );
     let head_sha = assignment
@@ -564,72 +852,80 @@ pub(crate) fn execute_assignment(
         .get("head_sha")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let job_and_token = VerificationJob::from_payload(&assignment.payload).and_then(|job| {
-        let token = api.issue_github_token(&assignment.id)?;
-        if !token.repository.eq_ignore_ascii_case(&job.repository) {
-            bail!(
-                "RustGrid GitHub token repository {} does not match verification repository {}",
-                token.repository,
-                job.repository
-            );
-        }
-        Ok((job, token.token))
-    });
-    let mut result = match job_and_token {
-        Ok((job, token)) => {
-            let remote_url = format!("{GITHUB_WEB_BASE_URL}/{}.git", job.repository);
-            let git_environment = github_environment(&token, GITHUB_WEB_BASE_URL);
-            run(
-                &VerificationRun {
-                    app: context,
-                    executor: &Executor::from_config(&context.config.executor),
-                    workspace_id: &assignment.id,
-                    worker_id: &worker.id,
-                    remote_url: &remote_url,
-                    git_environment: &git_environment,
-                    running: &running,
-                },
-                &job,
-                &mut Vec::new(),
-            )
-        }
+    let mut result = match VerificationJob::from_payload(&assignment.payload) {
+        Ok(job) => match api.issue_verification_github_token(&worker.id, &assignment.id) {
+            Ok(token) => {
+                let credential = CheckoutCredential {
+                    token: token.token,
+                    revoked: AtomicBool::new(false),
+                };
+                if !token.repository.eq_ignore_ascii_case(&job.repository) {
+                    VerificationResult::failed(
+                        head_sha,
+                        &anyhow::anyhow!(
+                            "verification checkout token repository does not match the claim"
+                        ),
+                        &worker.id,
+                    )
+                } else {
+                    let remote_url = format!("{GITHUB_WEB_BASE_URL}/{}.git", job.repository);
+                    let git_environment =
+                        github_environment(&credential.token, GITHUB_WEB_BASE_URL);
+                    run(
+                        &VerificationRun {
+                            app: context,
+                            executor: &Executor::from_config(&context.config.executor),
+                            workspace_id: &assignment.id,
+                            worker_id: &worker.id,
+                            remote_url: &remote_url,
+                            git_environment: &git_environment,
+                            running: &running,
+                            checkout_credential: Some(&credential),
+                        },
+                        &job,
+                        &mut Vec::new(),
+                    )
+                }
+            }
+            Err(error) => VerificationResult::failed(head_sha, &error, &worker.id),
+        },
         Err(error) => VerificationResult::failed(head_sha, &error, &worker.id),
     };
-    let lease_lost = supervisor.lease_lost();
-    if supervisor.timed_out() {
+    if timer.timed_out.load(Ordering::SeqCst) || supervisor.timed_out() {
         result.passed = false;
-        result.error = Some(format!(
-            "the verification job exceeded its {JOB_TIMEOUT_SECONDS}s time limit"
-        ));
+        result.error = Some("verification stopped before its fixed claim deadline".to_owned());
     }
+    if let Some(error) = &mut result.error {
+        *error = bounded_text(&error_message(&anyhow::anyhow!(error.clone())), 4000);
+    }
+    // JSON escaping can expand arbitrary log bytes. Preserve exact commands
+    // and full-log hashes while reducing tails if the aggregate is too large.
+    if serde_json::to_vec(&result)?.len() > 1800 * 1024 {
+        for command in &mut result.commands {
+            command.log_tail = bounded_text(&command.log_tail, 1024);
+        }
+    }
+    save_result(
+        &outbox,
+        &SavedResult {
+            fingerprint,
+            expires_at: assignment.lease_expires_at_unix,
+            result: result.clone(),
+        },
+    )?;
+    let lease_lost = supervisor.lease_lost();
     drop(supervisor);
-    if lease_lost {
-        bail!(
-            "lost the lease on verification job {}; RustGrid will assign it again",
-            assignment.id
-        );
+    drop(timer);
+    if lease_lost || shutdown::requested() {
+        bail!("verification execution stopped; saved result awaits a valid claim before reporting");
     }
-    if shutdown::requested() {
-        bail!(
-            "verification job {} was interrupted by shutdown and is left for RustGrid to reassign",
-            assignment.id
-        );
+    if Instant::now() >= assignment.deadline {
+        let _ = fs::remove_file(&outbox);
+        bail!("verification claim expired before reporting");
     }
     api.report_verification_result(&assignment.id, &result)
-        .with_context(|| format!("could not report verification job {}", assignment.id))?;
-    console_event(
-        if result.passed { "verified" } else { "failed" },
-        &format!(
-            "Verification job {} {}",
-            assignment.id,
-            if result.passed {
-                "passed"
-            } else {
-                "did not pass"
-            }
-        ),
-        if result.passed { "32" } else { "31" },
-    );
+        .context("could not report saved verification result")?;
+    fs::remove_file(&outbox)?;
     Ok(result)
 }
 
@@ -679,6 +975,7 @@ pub fn verify_locally(
             remote_url: &remote_url,
             git_environment: &[],
             running: &running,
+            checkout_credential: None,
         },
         &job,
         &mut Vec::new(),
@@ -782,11 +1079,230 @@ mod tests {
                 remote_url: remote.to_str().unwrap(),
                 git_environment: &[],
                 running: &running,
+                checkout_credential: None,
             },
             job,
             &mut git_commands,
         );
         (result, git_commands)
+    }
+
+    #[test]
+    fn unavailable_recovery_never_claims_an_additional_job() {
+        use crate::github::test_support::{http_response, scripted_github};
+        let Some((url, requests)) =
+            scripted_github(vec![http_response("503 Service Unavailable", "", "{}")])
+        else {
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let api = RustGridClient::for_tests(&url).with_single_attempts();
+        assert!(
+            crate::runner::verification_work(
+                &context(directory.path()),
+                &api,
+                WORKER_ID,
+                &Default::default(),
+                2
+            )
+            .is_err()
+        );
+        assert_eq!(
+            requests.recv().unwrap(),
+            format!("GET /agent-workers/{WORKER_ID}/verifications HTTP/1.1")
+        );
+        assert!(requests.recv().is_err());
+    }
+
+    #[test]
+    fn empty_recovery_sweeps_expired_saved_reports_using_server_time() {
+        use crate::github::test_support::{http_response, scripted_github};
+        let Some((url, _requests)) = scripted_github(vec![
+            http_response("200 OK", "", r#"{"items":[],"server_time_unix":1000}"#),
+            http_response("204 No Content", "", ""),
+        ]) else {
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let app = context(directory.path());
+        let path = outbox_path(&app, "job-1").unwrap();
+        save_result(
+            &path,
+            &SavedResult {
+                fingerprint: "old-claim".into(),
+                expires_at: 1000,
+                result: VerificationResult::failed(
+                    "head",
+                    &anyhow::anyhow!("prep failed"),
+                    WORKER_ID,
+                ),
+            },
+        )
+        .unwrap();
+        assert!(
+            crate::runner::verification_work(
+                &app,
+                &RustGridClient::for_tests(&url).with_single_attempts(),
+                WORKER_ID,
+                &Default::default(),
+                1
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn checkout_token_is_revoked_once_before_gate_execution() {
+        use crate::github::test_support::{http_response, scripted_github};
+        let Some((url, requests)) = scripted_github(vec![http_response("204 No Content", "", "")])
+        else {
+            return;
+        };
+        let credential = CheckoutCredential {
+            token: "never-in-gate-environment".into(),
+            revoked: AtomicBool::new(false),
+        };
+        credential.revoke_at(&format!("{url}/installation/token"));
+        assert!(credential.revoked.load(Ordering::SeqCst));
+        credential.revoke_at(&format!("{url}/installation/token"));
+        drop(credential);
+        assert_eq!(
+            requests.recv().unwrap(),
+            "DELETE /installation/token HTTP/1.1"
+        );
+        assert!(requests.recv().is_err());
+    }
+
+    #[test]
+    fn report_transport_loss_replays_saved_result_without_checkout_or_gates() {
+        use crate::github::test_support::{http_response, scripted_github};
+        let Some((url, requests)) = scripted_github(vec![
+            http_response("503 Service Unavailable", "", "{}"),
+            http_response("200 OK", "", "{}"),
+        ]) else {
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let app = context(directory.path());
+        let assignment = VerificationAssignment {
+            id: "job-1".into(),
+            payload: json!({"head_sha":"a".repeat(40), "invalid":"must never be parsed or executed"}),
+            lease_expires_at_unix: 1000,
+            server_time_unix: 900,
+            deadline: Instant::now() + Duration::from_secs(100),
+        };
+        let path = outbox_path(&app, &assignment.id).unwrap();
+        save_result(
+            &path,
+            &SavedResult {
+                fingerprint: assignment_fingerprint(WORKER_ID, &assignment),
+                expires_at: 1000,
+                result: VerificationResult::failed(
+                    &"a".repeat(40),
+                    &anyhow::anyhow!("prep failed"),
+                    WORKER_ID,
+                ),
+            },
+        )
+        .unwrap();
+        let worker: Worker =
+            serde_json::from_value(json!({"id":WORKER_ID,"status":"online"})).unwrap();
+        let api = RustGridClient::for_tests(&url).with_single_attempts();
+        assert!(
+            execute_assignment(
+                &app,
+                &api,
+                &worker,
+                &assignment,
+                Arc::new(AtomicBool::new(true))
+            )
+            .is_err()
+        );
+        assert!(path.exists());
+        execute_assignment(
+            &app,
+            &api,
+            &worker,
+            &assignment,
+            Arc::new(AtomicBool::new(true)),
+        )
+        .unwrap();
+        assert!(!path.exists());
+        let expected =
+            format!("POST /agent-workers/{WORKER_ID}/verifications/job-1/result HTTP/1.1");
+        assert_eq!(requests.recv().unwrap(), expected);
+        assert_eq!(requests.recv().unwrap(), expected);
+    }
+
+    #[test]
+    fn fixed_deadline_cancels_independently_of_control_plane() {
+        let running = Arc::new(AtomicBool::new(true));
+        let timer = FixedDeadline::start(running.clone(), Duration::from_millis(20));
+        let started = Instant::now();
+        while running.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!running.load(Ordering::SeqCst));
+        assert!(timer.timed_out.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn saved_reports_are_private_bound_to_claim_and_expire_on_server_time() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let app = context(directory.path());
+        let assignment = VerificationAssignment {
+            id: "job-1".into(),
+            payload: json!({"head_sha":"a".repeat(40)}),
+            lease_expires_at_unix: 1000,
+            server_time_unix: 900,
+            deadline: Instant::now() + Duration::from_secs(100),
+        };
+        let fingerprint = assignment_fingerprint(WORKER_ID, &assignment);
+        let mut observed_again = assignment.clone();
+        observed_again.server_time_unix = 950;
+        assert_eq!(
+            fingerprint,
+            assignment_fingerprint(WORKER_ID, &observed_again)
+        );
+        let path = outbox_path(&app, &assignment.id).unwrap();
+        let result =
+            VerificationResult::failed(&"a".repeat(40), &anyhow::anyhow!("prep failed"), WORKER_ID);
+        save_result(
+            &path,
+            &SavedResult {
+                fingerprint: fingerprint.clone(),
+                expires_at: 1000,
+                result,
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        assert_eq!(
+            fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o077,
+            0
+        );
+        assert!(load_result(&path, "wrong claim", 900).is_err());
+        assert!(load_result(&path, &fingerprint, 999).unwrap().is_some());
+        assert!(load_result(&path, &fingerprint, 1000).unwrap().is_none());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn gate_and_log_bounds_keep_saved_reports_bounded() {
+        assert!(job(&"a".repeat(40), &vec!["true"; 101]).validate().is_err());
+        assert!(
+            job(&"a".repeat(40), &[&"x".repeat(4097)])
+                .validate()
+                .is_err()
+        );
+        assert!(log_tail(&"x".repeat(100_000)).len() < 8300);
     }
 
     #[test]
