@@ -1489,6 +1489,15 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn write_sandbox_fixture(workspace: &Path, script: &str) {
+        // Read fixtures through the installed shell instead of executing freshly
+        // written files, which Linux can refuse with ETXTBSY in concurrent tests.
+        for subcommand in ["rm", "create", "ls", "policy", "exec"] {
+            fs::write(workspace.join(subcommand), script).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn new_and_retained_sandboxes_allow_browser_installation_for_both_providers() {
         for provider in [AgentProvider::Codex, AgentProvider::Claude] {
@@ -1516,12 +1525,7 @@ case "$0" in
 esac
 "#
                 );
-                // Read generated fixtures through the installed shell instead of
-                // executing freshly written files, which Linux can refuse with
-                // ETXTBSY during concurrent process tests.
-                for subcommand in ["rm", "create", "ls", "policy", "exec"] {
-                    fs::write(workspace.join(subcommand), &script).unwrap();
-                }
+                write_sandbox_fixture(workspace, &script);
                 let executor = Executor::DockerSandbox {
                     command: "/bin/sh".into(),
                     template: "pinned-template".into(),
@@ -1588,29 +1592,22 @@ esac
     #[cfg(unix)]
     #[test]
     fn browser_policy_failure_preserves_retained_sandbox_and_prevents_execution() {
-        use std::os::unix::fs::PermissionsExt;
-
         let directory = tempfile::tempdir().unwrap();
         let workspace = directory.path();
         let name = sandbox_name("browser-install-test");
-        let script = workspace.join("fake-sbx");
-        fs::write(
-            &script,
-            format!(
-                r#"#!/bin/sh
-printf '%s\n' "$*" >> calls
-case "$1" in
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$0 $*" >> calls
+case "$0" in
     ls) printf '%s\n' '{{"sandboxes":[{{"name":"{name}"}}]}}' ;;
     policy) echo 'policy unavailable' >&2; exit 1 ;;
     *) exit 99 ;;
 esac
 "#
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        );
+        write_sandbox_fixture(workspace, &script);
         let executor = Executor::DockerSandbox {
-            command: script.to_str().unwrap().into(),
+            command: "/bin/sh".into(),
             template: "pinned-template".into(),
             codex_version: "1.2.3".into(),
             claude_template: None,
