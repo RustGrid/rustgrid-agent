@@ -155,7 +155,8 @@ explains the host-side credential proxy; the OpenAI credential is not copied
 into the sandbox.
 
 To also accept Claude Code runs, connect the tenant's Anthropic key in RustGrid
-and configure `executor.claude_template` and `executor.claude_version`, as
+and accept the Claude Code step of `rustgrid-agent setup` (below), which pins
+and checks `executor.claude_template` and `executor.claude_version`, as
 described in [Claude Code runs](docs/claude-code.md). Claude Code reaches
 Anthropic through RustGrid's model gateway with a run-scoped token, so no
 Anthropic key is stored on the worker host or in Docker Sandboxes.
@@ -170,11 +171,16 @@ settings:
 rustgrid-agent setup
 ```
 
-Press Enter to accept the recommendation or enter a different number. For an
-unattended host or a later capacity change, pass the basic setting directly:
+Press Enter to accept the recommendation or enter a different number. Setup
+then offers to configure Claude Code runs: it proposes a digest-pinned Claude
+Code template and version, starts a short-lived sandbox to check that the
+template reports that version, and writes both only when it does. Declining
+leaves the Claude Code settings unchanged. For an unattended host or a later
+capacity change, pass the settings directly:
 
 ```sh
 rustgrid-agent setup --max-concurrency 4
+rustgrid-agent setup --max-concurrency 4 --claude   # also configure Claude Code
 ```
 
 Setup writes the stable user configuration to
@@ -227,8 +233,11 @@ rustgrid-agent serve
 `status` verifies the configuration, credential, remote worker state, Docker
 Sandbox client and daemon, template and Codex pins, network policy, capacity,
 and RustGrid connectivity. It exits non-zero when the host is not production
-ready. `serve` then heartbeats the worker, recovers active assignments, consumes
-the durable queue, and runs up to `max_concurrency` isolated jobs.
+ready. It also reports whether the worker is ready for Claude Code runs and, if
+not, the exact `rustgrid-agent setup --claude ...` command that fixes it; a
+worker without Claude Code still runs Codex and stays healthy. `serve` then
+heartbeats the worker, recovers active assignments, consumes the durable queue,
+and runs up to `max_concurrency` isolated jobs.
 
 `serve` rides out a temporary RustGrid outage (`5xx`, `429`, timeouts,
 connection failures): it keeps retrying, and runs in flight survive short
@@ -302,7 +311,7 @@ development-only local executor unless `executor` is set.
 | `executor.command` | `sbx` | Docker Sandboxes executable. |
 | `executor.template` | Digest-pinned default | Production rejects mutable tags and requires a 64-character `@sha256:` digest. |
 | `executor.codex_version` | `0.142.4` | Exact numeric Codex CLI version, for example `0.142.4`. Must match the pinned template. |
-| `executor.claude_template`, `executor.claude_version` | Unset | Optional pair that enables Claude Code runs: a digest-pinned template that embeds Claude Code and its exact CLI version, for example `2.1.251`. Set both or neither. Without them, Claude runs stop for human intervention. |
+| `executor.claude_template`, `executor.claude_version` | Unset | Optional pair that enables Claude Code runs: a digest-pinned template that embeds Claude Code and its exact CLI version, for example `2.1.306`. Set both or neither; `setup --claude` writes a checked pair. Without them, Claude runs stop for human intervention. |
 | `executor.cpus`, `executor.memory` | `4`, `8g` | CPU and memory allocated to each run sandbox. |
 | `executor.capacity_cpus`, `executor.capacity_memory` | `4`, `8g` | Host capacity reserved for all concurrent worker sandboxes. Startup rejects overcommit. |
 | `lease_seconds` | `900`; range `30..=86400` | Requested run lease. Must exceed three heartbeat intervals. |
@@ -395,7 +404,8 @@ rustgrid-agent status --json
 
 Shows local and remote readiness without exposing secrets. JSON output uses
 schema version `1`, is printed even for an unhealthy worker, and exits non-zero
-when production checks fail.
+when production checks fail. `claude_code_ready`, `claude_code_error`, and
+`claude_code_fix` report Claude Code readiness and the command that fixes it.
 
 ### `run`
 
@@ -628,9 +638,10 @@ run and login boundaries used by the client.
   confirm the configured Codex version matches the pinned template.
 - **Codex cannot authenticate:** run `sbx secret set -g openai --oauth` as the
   same OS account that runs the worker. Sandboxes do not inherit `~/.codex`.
-- **Claude Code runs block with "not configured for Claude Code runs":** set
-  `executor.claude_template` and `executor.claude_version` together and restart
-  the worker. See [Claude Code runs](docs/claude-code.md).
+- **Claude Code runs block with "not configured for Claude Code runs":** run
+  the command `rustgrid-agent status` prints under `Claude Code` (for example
+  `rustgrid-agent setup --claude --max-concurrency 4`) and restart the worker.
+  See [Claude Code runs](docs/claude-code.md).
 - **Claude Code runs block with "Connect a valid Anthropic API key in
   RustGrid":** add or revalidate the tenant's Anthropic connection in AgentOps,
   then retry the run.
