@@ -581,11 +581,22 @@ impl<'a> Reporter<'a> {
             .borrow_mut()
             .checkpoint(self.phase.get(), sequence)?;
         self.publish_event("message", &event)?;
-        self.api.create_comment(
+        self.append_update_comment(message);
+        Ok(())
+    }
+
+    /// Mirrors an agent update onto the ticket as a comment. The update is
+    /// already recorded as a run event, so the comment is a courtesy for people
+    /// reading the ticket: when RustGrid refuses it (a busy idempotency key that
+    /// outlasts the retries, a rate limit, an outage) the run carries on.
+    fn append_update_comment(&self, message: &str) {
+        if let Err(error) = self.api.create_comment(
             self.ticket_id,
             &format!("🤖 **RustGrid Agent update**\n\n{message}"),
             &feedback_idempotency_key(self.run_id, message),
-        )
+        ) {
+            eprintln!("[warning] could not append agent update comment: {error:#}");
+        }
     }
 
     pub(crate) fn log(&self, message: &str) -> Result<()> {
@@ -985,6 +996,64 @@ mod tests {
             }
         });
         (RustGridClient::for_tests(&url), receiver)
+    }
+
+    #[test]
+    fn a_refused_update_comment_does_not_fail_the_run() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header.trim().is_empty() {
+                    break;
+                }
+                if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let _ = sender.send(request);
+            // A conflict the client does not retry, so the test stays fast.
+            let refusal = r#"{"code":"conflict","error":"comment refused"}"#;
+            let response = format!(
+                "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{refusal}",
+                refusal.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+        let api = RustGridClient::for_tests(&url);
+        let directory = tempfile::tempdir().unwrap();
+        let journal =
+            RunJournal::create(&directory.path().join("journal.json"), "run-1", "t-1").unwrap();
+        let reporter = Reporter::new(
+            &api,
+            "run-1",
+            Arc::new(AtomicI64::new(1)),
+            "t-1",
+            1,
+            journal,
+            directory.path(),
+        );
+
+        // Returns normally: the refusal is logged, not raised.
+        reporter.append_update_comment("Now the ports and the adapter.");
+
+        let request = receiver.recv().unwrap();
+        assert!(
+            request.starts_with("POST /tickets/t-1/comments "),
+            "{request}"
+        );
     }
 
     #[test]
