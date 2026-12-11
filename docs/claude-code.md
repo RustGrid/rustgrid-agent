@@ -29,35 +29,90 @@ separate image for each agent.
    connections). The worker does not need, and never receives, the key; see
    [Model gateway](#model-gateway).
 
-2. Choose a Docker Sandboxes Claude Code template release and pin it by digest,
-   for example a `docker.io/docker/sandbox-templates:claude-code-docker-<release>`
-   tag resolved to its `@sha256:` digest. Mutable tags are rejected in
-   production.
-
-3. Read the Claude Code version embedded in that template:
+2. Run setup and accept the Claude Code step:
 
    ```sh
-   sbx create --name claude-pin-check --template '<template>@sha256:<digest>' claude "$PWD"
-   sbx exec claude-pin-check claude --version   # for example: 2.1.251 (Claude Code)
-   sbx rm --force claude-pin-check
+   rustgrid-agent setup
    ```
 
-4. Add both pins to the executor configuration and restart the worker:
+   On a terminal, setup asks `Configure Claude Code runs? [Y/n]` when the
+   worker is not configured for Claude Code yet. It proposes the Docker
+   Sandboxes `claude-code-docker-0.10.0` template pinned by digest and the
+   Claude Code version it embeds:
 
-   ```json
-   "executor": {
-     "kind": "docker_sandbox",
-     "claude_template": "docker.io/docker/sandbox-templates@sha256:<digest>",
-     "claude_version": "2.1.251"
-   }
+   | Setting | Proposed value |
+   | --- | --- |
+   | `claude_template` | `docker.io/docker/sandbox-templates@sha256:4a94d9144a70df744fd9247e0c365a14cfb97024afab8db7597c8ba3e0637642` |
+   | `claude_version` | `2.1.306` |
+
+   Press Enter to accept each value or enter another digest-pinned template
+   and its version. Setup then starts a short-lived Docker Sandbox from the
+   template, checks that `claude --version` prints exactly
+   `<claude_version> (Claude Code)`, removes the sandbox, and only then writes
+   both pins to the configuration. Mutable tags are refused before any
+   sandbox starts.
+
+   On an unattended host, ask for the step explicitly:
+
+   ```sh
+   rustgrid-agent setup --max-concurrency 4 --claude
+   rustgrid-agent setup --max-concurrency 4 \
+     --claude-template 'docker.io/docker/sandbox-templates@sha256:<digest>' \
+     --claude-version 2.1.306
    ```
+
+   `--claude-template` and `--claude-version` imply `--claude`; the one you
+   leave out keeps the proposed value. `--no-claude` skips the step. Without a
+   terminal and without these options, setup does not start a sandbox.
+
+3. Check readiness and restart the worker:
+
+   ```sh
+   rustgrid-agent status
+   ```
+
+   `status` prints `Claude Code: ready (...)`, or what is missing followed by
+   the exact command that fixes it, for example
+   `rustgrid-agent setup --claude --max-concurrency 4`. `status --json`
+   reports the same as `claude_code_ready`, `claude_code_error`, and
+   `claude_code_fix`. A worker without Claude Code is still healthy, because it
+   runs Codex.
+
+Declining the step, or a template that fails the check, leaves the Claude Code
+settings as they were; setup reports a failed check and exits non-zero after
+saving the rest of the configuration. Rerunning setup keeps pins it already
+wrote without starting a sandbox; pass `--claude` to check and replace them.
+
+### Pinning a template by hand
+
+To pick another template release, resolve a
+`docker.io/docker/sandbox-templates:claude-code-docker-<release>` tag to its
+`@sha256:` digest and read the Claude Code version it embeds:
+
+```sh
+sbx create --name claude-pin-check --template '<template>@sha256:<digest>' claude "$PWD"
+sbx exec claude-pin-check claude --version   # for example: 2.1.306 (Claude Code)
+sbx rm --force claude-pin-check
+```
+
+Then pass both to setup as above, or add them to the executor configuration
+and restart the worker:
+
+```json
+"executor": {
+  "kind": "docker_sandbox",
+  "claude_template": "docker.io/docker/sandbox-templates@sha256:<digest>",
+  "claude_version": "2.1.306"
+}
+```
 
 `claude_template` and `claude_version` are set together or not at all. Before
 every Claude run, the worker checks that `claude --version` in the sandbox
 prints exactly `<claude_version> (Claude Code)`, and it never installs or
 upgrades Claude Code while a run starts. Update the template digest and the
 version together. A worker without the pins stops Claude runs for human
-intervention and still runs Codex.
+intervention with a message that names `rustgrid-agent setup --claude`, and
+still runs Codex.
 
 ## Execution semantics
 
