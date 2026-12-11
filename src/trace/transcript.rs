@@ -104,6 +104,20 @@ pub struct TranslatorState {
     /// The head branch the latest pull request creation named explicitly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pr_head: Option<String>,
+    /// Read-only tool calls finished since [`take_reads`] last asked; they
+    /// are not reported, but an L1 cycle counts them as reads.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    reads: u32,
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
+}
+
+/// Read-only tool calls finished since the last call, for the cycle the
+/// flush is collecting.
+pub fn take_reads(state: &mut TranslatorState) -> u32 {
+    std::mem::take(&mut state.reads)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -177,9 +191,10 @@ fn blocks(record: &Value) -> &[Value] {
 }
 
 /// A person typed this, as opposed to a tool result, an injected reminder,
-/// a compaction summary or a background notification.
+/// a compaction summary, a background notification or a subagent's prompt.
 fn is_human_prompt(record: &Value) -> bool {
     if record.get("toolUseResult").is_some()
+        || record.get("isSidechain").and_then(Value::as_bool) == Some(true)
         || record.get("isMeta").and_then(Value::as_bool) == Some(true)
         || record.get("isCompactSummary").and_then(Value::as_bool) == Some(true)
     {
@@ -296,7 +311,9 @@ fn user(
                     });
                 }
             }
-            _ if QUIET_TOOLS.contains(&tool_name(&item).as_str()) => {}
+            _ if QUIET_TOOLS.contains(&tool_name(&item).as_str()) => {
+                state.reads = state.reads.saturating_add(1);
+            }
             _ => items.push(TraceItem::Tool {
                 id: id.to_owned(),
                 tool: tool_name(&item),
