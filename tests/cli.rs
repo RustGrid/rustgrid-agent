@@ -325,6 +325,164 @@ fn login_reports_an_incompatible_server_without_falling_back_to_registration() {
     );
 }
 
+/// A fake `sbx` whose Claude Code sandboxes report `claude_version`. It logs
+/// every invocation to `sbx.log` next to itself.
+#[cfg(unix)]
+fn fake_sbx(directory: &Path, claude_version: &str) -> std::ffi::OsString {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = directory.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let script = bin.join("sbx");
+    let log = bin.join("sbx.log");
+    fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+echo "$*" >> '{log}'
+case "$1" in
+  version) echo "sbx version 0.40.0" ;;
+  ls) echo "[]" ;;
+  policy) echo "network allow example.com" ;;
+  exec) echo "{claude_version} (Claude Code)" ;;
+esac
+exit 0
+"#,
+            log = log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut path = std::ffi::OsString::from(&bin);
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    path
+}
+
+#[cfg(unix)]
+fn setup_with_fake_sbx(
+    config: &Path,
+    path: &std::ffi::OsStr,
+    args: &[&str],
+) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_rustgrid-agent"))
+        .env("RUSTGRID_AGENT_CONFIG", config)
+        .env("PATH", path)
+        .args(["setup", "--max-concurrency", "1"])
+        .args(args)
+        .output()
+        .expect("rustgrid-agent setup should run")
+}
+
+#[cfg(unix)]
+fn status_json(config: &Path, path: &std::ffi::OsStr) -> serde_json::Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_rustgrid-agent"))
+        .current_dir(config.parent().unwrap())
+        .env("PATH", path)
+        .env("RUSTGRID_CREDENTIAL_STORE", "file")
+        .env(
+            "RUSTGRID_CREDENTIALS_DIR",
+            config.with_file_name("credentials"),
+        )
+        .args(["--config", config.to_str().unwrap(), "status", "--json"])
+        .output()
+        .expect("rustgrid-agent status should run");
+    serde_json::from_slice(&output.stdout).expect("status should emit JSON")
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_with_claude_validates_the_template_and_status_reports_ready() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config.json");
+    let path = fake_sbx(directory.path(), "2.1.306");
+
+    let output = setup_with_fake_sbx(&config, &path, &["--claude"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stored: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    let template = stored["executor"]["claude_template"].as_str().unwrap();
+    assert!(template.contains("@sha256:"), "{template}");
+    assert_eq!(stored["executor"]["claude_version"], "2.1.306");
+    let log = fs::read_to_string(directory.path().join("bin/sbx.log")).unwrap();
+    assert!(log.contains(&format!("--template {template}")), "{log}");
+    assert!(log.contains("claude --version"), "{log}");
+    assert!(log.contains("rm --force rgsetup-claude-"), "{log}");
+
+    let status = status_json(&config, &path);
+    assert_eq!(status["claude_code_ready"], true, "{status}");
+    assert!(status["claude_code_fix"].is_null());
+
+    // Rerunning setup keeps the validated pins without checking them again.
+    let output = setup_with_fake_sbx(&config, &path, &[]);
+    assert!(output.status.success());
+    let rerun: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    assert_eq!(rerun["executor"]["claude_template"], template);
+    assert_eq!(rerun["executor"]["claude_version"], "2.1.306");
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_without_claude_leaves_it_unset_and_status_names_the_fix() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config.json");
+    let path = fake_sbx(directory.path(), "2.1.306");
+
+    let output = setup_with_fake_sbx(&config, &path, &["--no-claude"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stored: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    assert!(stored["executor"].get("claude_template").is_none());
+    assert!(stored["executor"].get("claude_version").is_none());
+    let log = fs::read_to_string(directory.path().join("bin/sbx.log")).unwrap_or_default();
+    assert!(!log.contains("create"), "{log}");
+
+    let status = status_json(&config, &path);
+    assert_eq!(status["claude_code_ready"], false, "{status}");
+    assert!(
+        status["claude_code_error"]
+            .as_str()
+            .unwrap()
+            .contains("executor.claude_template")
+    );
+    assert_eq!(
+        status["claude_code_fix"],
+        format!(
+            "rustgrid-agent setup --claude --max-concurrency 1 --config {}",
+            config.display()
+        )
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_does_not_write_a_claude_template_that_fails_validation() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config.json");
+    let path = fake_sbx(directory.path(), "2.1.200");
+
+    let output = setup_with_fake_sbx(&config, &path, &["--claude"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Claude Code was not configured"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("2.1.200 (Claude Code)"), "{stderr}");
+    assert!(stderr.contains("rustgrid-agent setup --claude"), "{stderr}");
+    let stored: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    assert_eq!(stored["executor"]["kind"], "docker_sandbox");
+    assert!(stored["executor"].get("claude_template").is_none());
+    assert!(stored["executor"].get("claude_version").is_none());
+    let log = fs::read_to_string(directory.path().join("bin/sbx.log")).unwrap();
+    assert!(log.contains("rm --force rgsetup-claude-"), "{log}");
+}
+
 #[test]
 fn status_ignores_legacy_worker_environment_credentials() {
     let directory = tempfile::tempdir().expect("temporary directory should be created");

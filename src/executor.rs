@@ -27,6 +27,8 @@ const SANDBOX_LIST_ATTEMPTS: u32 = 3;
 const SANDBOX_LIST_RETRY_DELAY: Duration = Duration::from_secs(2);
 const SANDBOX_LIST_EXCERPT_CHARS: usize = 400;
 pub(crate) const SANDBOX_PREPARE_TIMEOUT_SECONDS: u64 = 180;
+/// Why a Claude run cannot start on this worker, and the command that fixes it.
+const CLAUDE_NOT_CONFIGURED: &str = "This worker is not configured for Claude Code runs (executor.claude_template and executor.claude_version are unset). On the worker host, run `rustgrid-agent setup --claude`, restart the worker, then retry";
 const NPM_REGISTRY: &str = "https://registry.npmjs.org";
 // Playwright fetches browser revisions separately from its npm package. Include
 // its current/legacy CDNs, redirect targets and the apt repositories used by
@@ -277,7 +279,7 @@ impl Executor {
                         (Some(template), Some(version)) => (template.as_str(), version.as_str()),
                         _ => {
                             return Err(RunFailure::HumanIntervention {
-                                action: "This worker is not configured for Claude Code runs; set executor.claude_template to a digest-pinned Docker Sandboxes template that embeds Claude Code and executor.claude_version to its exact CLI version, then retry".into(),
+                                action: CLAUDE_NOT_CONFIGURED.into(),
                             }
                             .into());
                         }
@@ -930,6 +932,60 @@ fn verify_sandbox_agent_version(
     Ok(())
 }
 
+/// Starts a throwaway sandbox from `template` and checks that it reports
+/// Claude Code `version`, so `setup` only writes pins a run can use. The
+/// sandbox and its empty workspace are removed afterwards.
+pub(crate) fn check_claude_template(
+    command: &str,
+    template: &str,
+    version: &str,
+    cpus: u16,
+    memory: &str,
+) -> Result<()> {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    // Not `rustgrid-`: a running worker reconciles those as orphans.
+    let name = format!("rgsetup-claude-{}", &id[..16]);
+    let workspace = std::env::temp_dir()
+        .join("rustgrid-agent")
+        .join(format!("setup-{name}"));
+    fs::create_dir_all(&workspace)
+        .with_context(|| format!("could not create {}", workspace.display()))?;
+    let running = AtomicBool::new(true);
+    let args = [
+        "create".to_owned(),
+        "--name".to_owned(),
+        name.clone(),
+        "--template".to_owned(),
+        template.to_owned(),
+        "--cpus".to_owned(),
+        cpus.to_string(),
+        "--memory".to_owned(),
+        memory.to_owned(),
+        AgentProvider::Claude.sandbox_agent().to_owned(),
+        workspace.display().to_string(),
+    ];
+    let created = capture_sandbox_prepare_command(command, &args, &workspace, &running);
+    let result = match created {
+        Ok(output) if output.status.success() => verify_sandbox_agent_version(
+            command,
+            &name,
+            &workspace,
+            AgentProvider::Claude,
+            version,
+            &running,
+        ),
+        Ok(output) => Err(anyhow::anyhow!(
+            "could not start a Docker Sandbox from {template}: {}",
+            output.stderr.trim()
+        )),
+        Err(error) => Err(error),
+    };
+    let remove = ["rm".to_owned(), "--force".to_owned(), name];
+    let _ = capture_sandbox_prepare_command(command, &remove, &workspace, &running);
+    let _ = fs::remove_dir_all(&workspace);
+    result
+}
+
 /// Adds sandbox-scoped allow rules. Re-adding an existing rule is a no-op.
 fn allow_sandbox_hosts(
     command: &str,
@@ -1403,7 +1459,7 @@ mod tests {
             .unwrap_err();
         let failure = error.downcast_ref::<RunFailure>().unwrap();
         assert!(
-            matches!(failure, RunFailure::HumanIntervention { action } if action.contains("executor.claude_template"))
+            matches!(failure, RunFailure::HumanIntervention { action } if action.contains("executor.claude_template") && action.contains("rustgrid-agent setup --claude"))
         );
     }
 

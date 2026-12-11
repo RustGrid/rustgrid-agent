@@ -22,6 +22,19 @@ enum Commands {
         /// Maximum number of isolated jobs to run concurrently.
         #[arg(long, value_name = "JOBS")]
         max_concurrency: Option<usize>,
+        /// Configure Claude Code runs: check the template in a short-lived
+        /// Docker Sandbox and write it with its Claude Code version.
+        #[arg(long, conflicts_with = "no_claude")]
+        claude: bool,
+        /// Skip the Claude Code step and leave its settings unchanged.
+        #[arg(long)]
+        no_claude: bool,
+        /// Digest-pinned Claude Code template; implies --claude.
+        #[arg(long, value_name = "TEMPLATE", conflicts_with = "no_claude")]
+        claude_template: Option<String>,
+        /// Exact Claude Code version the template embeds; implies --claude.
+        #[arg(long, value_name = "VERSION", conflicts_with = "no_claude")]
+        claude_version: Option<String>,
     },
     /// Authenticate this worker using a browser and one-time code.
     Login {
@@ -269,9 +282,21 @@ fn run(cli: Cli) -> Result<()> {
     };
 
     match cli.command {
-        Commands::Setup { max_concurrency } => {
-            rustgrid_agent::setup::run(&config_path, max_concurrency)
-        }
+        Commands::Setup {
+            max_concurrency,
+            claude,
+            no_claude,
+            claude_template,
+            claude_version,
+        } => rustgrid_agent::setup::run(
+            &config_path,
+            max_concurrency,
+            rustgrid_agent::setup::ClaudeRequest {
+                configure: (claude || no_claude).then_some(claude),
+                template: claude_template,
+                version: claude_version,
+            },
+        ),
         Commands::Login {
             no_browser,
             instance,

@@ -7,13 +7,16 @@ use std::{
 use anyhow::{Context, Result, bail};
 
 use crate::config::{
-    Config, ExecutorConfig, first_login_config, parse_config, save_config, user_config_path,
+    Config, DEFAULT_CLAUDE_TEMPLATE, DEFAULT_CLAUDE_VERSION, ExecutorConfig, first_login_config,
+    parse_config, save_config, user_config_path, validate_claude_pins,
 };
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
 const TARGET_CPUS_PER_JOB: u16 = 4;
 const TARGET_MEMORY_PER_JOB: u64 = 8 * GIB;
+const CLAUDE_UNSET: &str =
+    "not configured (executor.claude_template and executor.claude_version are unset)";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HostResources {
@@ -30,13 +33,30 @@ struct ResourcePlan {
     capacity_memory_bytes: u64,
 }
 
+/// What the command line asked of the Claude Code step.
+#[derive(Clone, Debug, Default)]
+pub struct ClaudeRequest {
+    /// `Some(true)` configures Claude Code, `Some(false)` skips the step, and
+    /// `None` asks on a terminal when it is not configured yet.
+    pub configure: Option<bool>,
+    pub template: Option<String>,
+    pub version: Option<String>,
+}
+
+#[derive(Debug)]
+enum ClaudeStep {
+    Unchanged,
+    Configured { template: String, version: String },
+    Failed(anyhow::Error),
+}
+
 pub fn setup_config_path(explicit: Option<&Path>) -> Result<PathBuf> {
     explicit
         .map(Path::to_path_buf)
         .map_or_else(user_config_path, Ok)
 }
 
-pub fn run(path: &Path, requested_concurrency: Option<usize>) -> Result<()> {
+pub fn run(path: &Path, requested_concurrency: Option<usize>, claude: ClaudeRequest) -> Result<()> {
     let resources = detect_host_resources()?;
     let (mut config, imported_from) = load_base_config(path)?;
     let recommended = recommended_concurrency(resources);
@@ -64,12 +84,46 @@ pub fn run(path: &Path, requested_concurrency: Option<usize>) -> Result<()> {
     let plan = resource_plan(resources, max_concurrency)?;
 
     config.max_concurrency = plan.max_concurrency;
+    let claude_pins = config
+        .executor
+        .claude_pins()
+        .map(|(template, version)| (template.to_owned(), version.to_owned()));
+    let sandbox_memory = format_mebibytes(plan.memory_per_job_bytes);
     config.executor = ExecutorConfig::production_for_host(
         plan.cpus_per_job,
-        format_mebibytes(plan.memory_per_job_bytes),
+        sandbox_memory.clone(),
         plan.capacity_cpus,
         format_mebibytes(plan.capacity_memory_bytes),
     );
+    config.executor.set_claude_pins(claude_pins);
+    let ExecutorConfig::DockerSandbox { command, .. } = &config.executor else {
+        unreachable!("setup always configures a Docker Sandbox executor");
+    };
+    let sbx = command.clone();
+    let step = claude_step(
+        config.executor.claude_pins(),
+        &claude,
+        io::stdin().is_terminal(),
+        &mut prompt_answer,
+        |template, version| {
+            println!("Checking that {template} starts and reports Claude Code {version}...");
+            crate::executor::check_claude_template(
+                &sbx,
+                template,
+                version,
+                plan.cpus_per_job,
+                &sandbox_memory,
+            )
+        },
+    )?;
+    let claude_failure = match step {
+        ClaudeStep::Unchanged => None,
+        ClaudeStep::Configured { template, version } => {
+            config.executor.set_claude_pins(Some((template, version)));
+            None
+        }
+        ClaudeStep::Failed(error) => Some(error),
+    };
     if config.installation_id.is_none() {
         config.installation_id = Some(uuid::Uuid::new_v4().to_string());
     }
@@ -89,6 +143,19 @@ pub fn run(path: &Path, requested_concurrency: Option<usize>) -> Result<()> {
         plan.cpus_per_job,
         format_bytes(plan.memory_per_job_bytes)
     );
+    match claude_readiness(&config.executor) {
+        Ok(state) => println!("            Claude Code: {state}"),
+        Err(missing) => println!(
+            "            Claude Code: {missing}; to enable it run {}",
+            claude_setup_command(path, plan.max_concurrency)
+        ),
+    }
+    if let Some(error) = claude_failure {
+        bail!(
+            "Claude Code was not configured: {error:#}\nThe rest of the configuration was saved. Choose a template and version that match and run {} again.",
+            claude_setup_command(path, plan.max_concurrency)
+        );
+    }
     if config.worker_id.is_some() {
         println!("\nNext: rustgrid-agent status\n      rustgrid-agent serve");
     } else {
@@ -97,6 +164,97 @@ pub fn run(path: &Path, requested_concurrency: Option<usize>) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Decides the Claude Code pins. A configured worker keeps its pins unless
+/// asked to change them; new pins are written only after `validate` started
+/// a sandbox from the template and saw the version.
+fn claude_step(
+    current: Option<(&str, &str)>,
+    request: &ClaudeRequest,
+    interactive: bool,
+    ask: &mut dyn FnMut(&str, &str) -> Result<String>,
+    validate: impl FnOnce(&str, &str) -> Result<()>,
+) -> Result<ClaudeStep> {
+    let explicit_pin = request.template.is_some() || request.version.is_some();
+    let configure = match request.configure {
+        Some(configure) => configure,
+        None if explicit_pin => true,
+        None if interactive && current.is_none() => {
+            println!(
+                "\nClaude Code runs need a sandbox template that embeds Claude Code. Setup can check one now; it starts a short-lived Docker Sandbox."
+            );
+            let answer = ask("Configure Claude Code runs? [Y/n]", "y")?;
+            !answer.eq_ignore_ascii_case("n") && !answer.eq_ignore_ascii_case("no")
+        }
+        None => false,
+    };
+    if !configure {
+        return Ok(ClaudeStep::Unchanged);
+    }
+    let (default_template, default_version) =
+        current.unwrap_or((DEFAULT_CLAUDE_TEMPLATE, DEFAULT_CLAUDE_VERSION));
+    let template = match &request.template {
+        Some(template) => template.trim().to_owned(),
+        None if interactive => ask(
+            &format!("Claude Code template [{default_template}]"),
+            default_template,
+        )?,
+        None => default_template.to_owned(),
+    };
+    let version = match &request.version {
+        Some(version) => version.trim().to_owned(),
+        None if interactive => ask(
+            &format!("Claude Code version [{default_version}]"),
+            default_version,
+        )?,
+        None => default_version.to_owned(),
+    };
+    if let Err(error) = validate_claude_pins(&template, &version) {
+        return Ok(ClaudeStep::Failed(error));
+    }
+    Ok(match validate(&template, &version) {
+        Ok(()) => ClaudeStep::Configured { template, version },
+        Err(error) => ClaudeStep::Failed(error),
+    })
+}
+
+/// Whether this executor can start Claude Code runs: `Ok` describes how,
+/// `Err` says what is missing.
+pub(crate) fn claude_readiness(executor: &ExecutorConfig) -> std::result::Result<String, String> {
+    match executor {
+        ExecutorConfig::DockerSandbox { .. } => match executor.claude_pins() {
+            Some((template, version)) => validate_claude_pins(template, version)
+                .map(|()| format!("ready (Claude Code {version} in {template})"))
+                .map_err(|error| format!("{error:#}")),
+            None => Err(CLAUDE_UNSET.to_owned()),
+        },
+        // Neither runs Claude Code in a Docker Sandbox, so neither needs a template.
+        ExecutorConfig::Local | ExecutorConfig::DisposableVm { .. } => {
+            Ok("ready (runs without a Docker Sandbox template)".to_owned())
+        }
+    }
+}
+
+/// The exact command that configures Claude Code for the configuration at
+/// `path`, keeping its current concurrency.
+pub(crate) fn claude_setup_command(path: &Path, max_concurrency: usize) -> String {
+    let mut command = format!("rustgrid-agent setup --claude --max-concurrency {max_concurrency}");
+    if user_config_path().ok().as_deref() != Some(path) {
+        let path = path.display().to_string();
+        let quoted = shlex::try_join([path.as_str()]).unwrap_or_else(|_| path.clone());
+        command.push_str(&format!(" --config {quoted}"));
+    }
+    command
+}
+
+fn prompt_answer(question: &str, default: &str) -> Result<String> {
+    print!("{question}: ");
+    io::stdout().flush()?;
+    let mut input = String::new();
+    io::stdin().read_line(&mut input)?;
+    let value = input.trim();
+    Ok(if value.is_empty() { default } else { value }.to_owned())
 }
 
 fn load_base_config(path: &Path) -> Result<(Config, Option<PathBuf>)> {
@@ -265,6 +423,130 @@ mod tests {
         .unwrap();
         assert_eq!(plan.cpus_per_job, 2);
         assert_eq!(plan.memory_per_job_bytes, 4 * GIB);
+    }
+
+    fn pinned(byte: char) -> String {
+        format!(
+            "docker.io/docker/sandbox-templates@sha256:{}",
+            byte.to_string().repeat(64)
+        )
+    }
+
+    fn no_prompt(question: &str, _default: &str) -> Result<String> {
+        panic!("unexpected prompt: {question}")
+    }
+
+    fn no_sandbox(template: &str, _version: &str) -> Result<()> {
+        panic!("unexpected sandbox check of {template}")
+    }
+
+    #[test]
+    fn accepting_the_claude_step_validates_and_writes_the_proposed_pins() {
+        let mut questions = Vec::new();
+        // Pressing Enter at every prompt accepts the proposal.
+        let mut ask = |question: &str, default: &str| -> Result<String> {
+            questions.push(question.to_owned());
+            Ok(default.to_owned())
+        };
+        let mut checked = None;
+        let validate = |template: &str, version: &str| -> Result<()> {
+            checked = Some((template.to_owned(), version.to_owned()));
+            Ok(())
+        };
+        let step = claude_step(None, &ClaudeRequest::default(), true, &mut ask, validate).unwrap();
+        assert_eq!(questions.len(), 3, "{questions:?}");
+        let (template, version) = match step {
+            ClaudeStep::Configured { template, version } => (template, version),
+            other => panic!("expected Claude Code to be configured, got {other:?}"),
+        };
+        assert_eq!(template, DEFAULT_CLAUDE_TEMPLATE);
+        assert_eq!(version, DEFAULT_CLAUDE_VERSION);
+        assert_eq!(checked, Some((template, version)));
+    }
+
+    #[test]
+    fn declining_the_claude_step_changes_nothing_and_starts_no_sandbox() {
+        let mut ask = |_: &str, _: &str| -> Result<String> { Ok("n".to_owned()) };
+        let request = ClaudeRequest::default();
+        let step = claude_step(None, &request, true, &mut ask, no_sandbox).unwrap();
+        assert!(matches!(step, ClaudeStep::Unchanged));
+
+        // --no-claude
+        let skipped = ClaudeRequest {
+            configure: Some(false),
+            ..ClaudeRequest::default()
+        };
+        let step = claude_step(None, &skipped, false, &mut no_prompt, no_sandbox).unwrap();
+        assert!(matches!(step, ClaudeStep::Unchanged));
+
+        // Unattended setup never starts a sandbox unless asked to.
+        let unattended = ClaudeRequest::default();
+        let step = claude_step(None, &unattended, false, &mut no_prompt, no_sandbox).unwrap();
+        assert!(matches!(step, ClaudeStep::Unchanged));
+    }
+
+    #[test]
+    fn a_configured_worker_keeps_its_claude_pins_without_asking() {
+        let template = pinned('c');
+        let current = Some((template.as_str(), "2.1.1"));
+        let request = ClaudeRequest::default();
+        let step = claude_step(current, &request, true, &mut no_prompt, no_sandbox).unwrap();
+        assert!(matches!(step, ClaudeStep::Unchanged));
+    }
+
+    #[test]
+    fn a_template_that_fails_validation_is_not_written() {
+        let request = ClaudeRequest {
+            configure: Some(true),
+            template: Some(pinned('d')),
+            version: Some("2.1.306".into()),
+        };
+        let mismatch = |_: &str, _: &str| -> Result<()> {
+            bail!("Docker Sandbox has 2.1.200 (Claude Code), required 2.1.306 (Claude Code)")
+        };
+        let step = claude_step(None, &request, false, &mut no_prompt, mismatch).unwrap();
+        let error = match step {
+            ClaudeStep::Failed(error) => error,
+            other => panic!("expected the validation failure, got {other:?}"),
+        };
+        assert!(error.to_string().contains("required 2.1.306"));
+
+        // A mutable tag is refused before any sandbox starts.
+        let request = ClaudeRequest {
+            configure: Some(true),
+            template: Some("docker/sandbox-templates:claude-code".into()),
+            version: None,
+        };
+        let step = claude_step(None, &request, false, &mut no_prompt, no_sandbox).unwrap();
+        assert!(matches!(step, ClaudeStep::Failed(error) if error.to_string().contains("sha256")));
+    }
+
+    #[test]
+    fn claude_readiness_names_what_is_missing() {
+        let mut executor = ExecutorConfig::production_for_host(4, "8g".into(), 4, "8g".into());
+        let missing = claude_readiness(&executor).unwrap_err();
+        assert!(missing.contains("executor.claude_template"), "{missing}");
+        executor.set_claude_pins(Some((pinned('e'), "2.1.306".into())));
+        assert!(claude_readiness(&executor).unwrap().starts_with("ready"));
+        executor.set_claude_pins(Some(("claude:latest".into(), "2.1.306".into())));
+        assert!(claude_readiness(&executor).is_err());
+    }
+
+    #[test]
+    fn the_claude_fix_command_keeps_concurrency_and_names_a_custom_config() {
+        let command = claude_setup_command(Path::new("/etc/rustgrid agent/agent.json"), 3);
+        assert_eq!(
+            shlex::split(&command).unwrap(),
+            [
+                "rustgrid-agent",
+                "setup",
+                "--claude",
+                "--max-concurrency",
+                "3",
+                "--config",
+                "/etc/rustgrid agent/agent.json"
+            ]
+        );
     }
 
     #[test]
