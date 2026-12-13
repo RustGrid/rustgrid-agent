@@ -1,49 +1,83 @@
-//! Reporting a turn of a linked IDE session on its L1 cycle.
+//! The worker's half of an L1 cycle on a linked IDE session.
 //!
 //! RustGrid's L1 contract (API 3.37.0, `l1-cycles` under an agent run) splits
-//! a cycle between two principals. A person's signed-in session opens it with
-//! one instruction; API keys and worker credentials are refused with 403
-//! `l1_person_required`. The run's worker then declares the cycle's one
-//! action, reports its result with evidence, and hands control back.
+//! a cycle between two principals. A person opens it in RustGrid with their
+//! own signed-in session and one instruction; API keys and worker
+//! credentials are refused with 403 `l1_person_required`, so nothing here
+//! opens a cycle. The run's worker then declares the cycle's one action
+//! before anything runs, reports its result with evidence, and hands control
+//! back. Every call here is the worker's, sent with the worker credential
+//! `rustgrid-agent login` stored.
 //!
-//! This module is the worker's half. When a cycle's turn ends (Stop, the
-//! next prompt, the session's end or an unlink), the flush classifies what
-//! the transcript shows Claude did, reads the status lines Claude ended its
-//! reply with, and sends `action`, then `result`, then `close` (or
-//! `clarification`, then `close`). RustGrid answers each of them again with
-//! the stored cycle when it is repeated, so the flush retries after a
-//! network failure without a second report. A refusal RustGrid names with an
-//! `l1_…` code ends the reporting of that cycle; any other failure is an
-//! error and is retried.
+//! When a prompt reaches a session whose ticket's project works at autonomy
+//! level `l1`, [`on_prompt`] looks for the cycle a person opened on the run
+//! (a run holds at most one cycle that has not returned control):
 //!
-//! Nothing here opens a cycle, and no hook does: `rustgrid-agent` holds a
-//! worker credential and a personal API key, and RustGrid accepts neither as
-//! a person. Until it is decided how a person's instruction reaches the
-//! session, no cycle is tied to a turn and this module reports nothing. See
-//! `docs/ide-session-tracing.md`.
+//! - none: no L1 call is written, and Claude is told that a person must open
+//!   a cycle in RustGrid first;
+//! - `instructed`: the action is declared from the instruction before the
+//!   turn runs ([`declaration`]). RustGrid answers `executing` or
+//!   `recommending` (the turn carries it out), `awaiting_confirmation` (the
+//!   prompt waits for a person to confirm in RustGrid; nothing here confirms
+//!   or declines), or `reported` (denied: nothing runs, control is handed
+//!   back). An instruction that names no single catalogue kind gets one
+//!   question (`clarification`) instead of an action;
+//! - `reported` before any action (a limit, a cancellation): control is
+//!   handed back.
 //!
-//! The flush ties a cycle to its turn through the transcript: the first
-//! human prompt at or after the transcript length the cycle was tied at is
-//! the cycle's.
+//! When the turn ends (Stop, the next prompt, the session's end or an
+//! unlink), the flush reports what the transcript shows Claude did as the
+//! result, from the status lines Claude ended its reply with, then closes the
+//! cycle. RustGrid answers each call again with the stored cycle when it is
+//! repeated, so both halves retry after a network failure without a second
+//! report. A refusal RustGrid names with an `l1_…` code ends the reporting of
+//! that cycle; any other failure is an error and is retried.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Session, event_key, transcript::TraceItem};
-use crate::api::{L1Answer, L1Cycle, L1Refusal, RustGridClient};
+use super::{HookOutcome, Session, event_key, transcript::TraceItem};
+use crate::api::{L1Answer, L1Contract, L1Cycle, L1Refusal, RustGridClient};
 
 const MAX_EVIDENCE: usize = 50;
 /// RustGrid's limits: 2,000 characters for an action summary and for a
-/// question, 8,000 for an outcome summary, 4,000 for a recommendation.
+/// question, 8,000 for an outcome summary.
 const MAX_ACTION_SUMMARY_CHARS: usize = 2_000;
-const MAX_QUESTION_CHARS: usize = 2_000;
 const MAX_OUTCOME_CHARS: usize = 8_000;
 const MAX_LINE_CHARS: usize = 500;
 
 const MODE_RECOMMEND: &str = "recommend";
+/// The autonomy level at which a project's runs take L1 cycles.
+const LEVEL_L1: &str = "l1";
+/// How long a prompt waits on RustGrid for its cycle; the prompt hook has 15
+/// seconds in all.
+const PROMPT_BUDGET: Duration = Duration::from_secs(8);
+
+/// RustGrid's permitted-action catalogue (policy `rustgrid.l1.actions.v1`,
+/// `crates/ticket-app/src/application/l1_cycles/actions.rs`): every kind a
+/// run may declare, and its `L1ActionClass`.
+pub(super) const CATALOGUE: &[(&str, &str)] = &[
+    ("inspect", "read"),
+    ("recommend", "draft"),
+    ("command", "analyse"),
+    ("ticket_comment", "write_ticket"),
+    ("ticket_mutation", "write_ticket"),
+    ("file_change", "write_code"),
+    ("publish_to_git", "write_code"),
+    ("pull_request", "write_code"),
+    ("dependency_change", "write_code"),
+    ("ci_deploy_config", "privileged"),
+    ("migration", "privileged"),
+    ("protected_path", "privileged"),
+    ("objective_change", "objective_changing"),
+];
 
 /// What a turn did, from least to most consequential, as RustGrid's
 /// permitted-action catalogue names it. Where an action could fit two
@@ -99,21 +133,92 @@ impl Action {
             Self::ObjectiveChange => "objective_changing",
         }
     }
+}
 
-    fn describe(self, count: u32) -> String {
-        let (one, many) = match self {
-            Self::Inspect => ("read or search", "reads or searches"),
-            Self::Command => ("command or local tool", "commands or local tools"),
-            Self::FileChange => ("file change", "file changes"),
-            Self::TicketComment => ("ticket comment", "ticket comments"),
-            Self::PublishToGit => ("push", "pushes"),
-            Self::PullRequest => ("pull request", "pull requests"),
-            Self::External => ("call to another system", "calls to other systems"),
-            Self::Privileged => ("merge or publish", "merges or publishes"),
-            Self::ObjectiveChange => ("write to RustGrid", "writes to RustGrid"),
-        };
-        format!("{count} {}", if count == 1 { one } else { many })
+/// What the worker declares for an `instructed` cycle before its turn runs.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Declaration {
+    /// `ReportL1ActionRequest`: the catalogue kind the instruction names,
+    /// its class, and the instruction itself as the summary (its target and
+    /// its stated end).
+    Action {
+        kind: &'static str,
+        class: &'static str,
+        summary: String,
+    },
+    /// `RequestL1ClarificationRequest`: the instruction does not name one
+    /// action, so it is not executed and its one question goes back.
+    Question(String),
+}
+
+impl Declaration {
+    fn body(&self) -> Option<Value> {
+        match self {
+            Self::Action {
+                kind,
+                class,
+                summary,
+            } => Some(json!({
+                "action_kind": kind,
+                "action_class": class,
+                "action_summary": summary,
+            })),
+            Self::Question(_) => None,
+        }
     }
+}
+
+/// The declaration for a cycle's `instruction` in `mode`, taken from the
+/// instruction alone, since the turn has not run. RustGrid's specification
+/// (section 2.2) has an explicit instruction name its action as a catalogue
+/// kind, and its L1 contract has an instruction that does not name one
+/// action, or can be read as more than one, end with a question rather than
+/// a guess. A recommendation that names no kind is the `recommend` kind its
+/// mode asks for.
+pub(super) fn declaration(instruction: &str, mode: &str) -> Declaration {
+    let named = named_kinds(instruction);
+    let kind = match named.as_slice() {
+        [kind] => *kind,
+        [] if mode == MODE_RECOMMEND => "recommend",
+        [] => {
+            let kinds: Vec<&str> = CATALOGUE.iter().map(|(kind, _)| *kind).collect();
+            return Declaration::Question(format!(
+                "Which one action should this cycle take? The instruction names none of RustGrid's action kinds ({}). Instruct again naming exactly one, with its target and its end.",
+                kinds.join(", ")
+            ));
+        }
+        many => {
+            return Declaration::Question(format!(
+                "The instruction names more than one action ({}). Which one should this cycle take? Instruct again naming exactly one, with its target and its end.",
+                many.join(", ")
+            ));
+        }
+    };
+    let class = CATALOGUE
+        .iter()
+        .find(|(name, _)| *name == kind)
+        .map_or("read", |(_, class)| *class);
+    Declaration::Action {
+        kind,
+        class,
+        summary: truncate(instruction.trim(), MAX_ACTION_SUMMARY_CHARS),
+    }
+}
+
+/// The catalogue kinds `instruction` names as words, written with `_`, `-`
+/// or spaces between their parts.
+fn named_kinds(instruction: &str) -> Vec<&'static str> {
+    CATALOGUE
+        .iter()
+        .map(|(kind, _)| *kind)
+        .filter(|kind| {
+            let pattern = format!(
+                r"(?i)(?:^|[^a-z0-9_]){}(?:$|[^a-z0-9_])",
+                kind.replace('_', r"[_\- ]")
+            );
+            Regex::new(&pattern).is_ok_and(|pattern| pattern.is_match(instruction))
+        })
+        .collect()
 }
 
 /// How a turn ended, from the status line of Claude's reply.
@@ -348,60 +453,32 @@ impl Report {
         }
     }
 
-    /// The most consequential action the turn took. A turn that only
-    /// answered inspected.
-    pub(super) fn action(&self) -> Action {
-        self.actions
-            .keys()
-            .next_back()
-            .copied()
-            .unwrap_or(Action::Inspect)
-    }
-
     fn markers(&self) -> Markers {
         parse_markers(self.reply.as_deref().unwrap_or_default())
     }
 
-    /// Claude asked one question instead of acting: the turn ended
-    /// `NEEDS_CLARIFICATION` and did nothing beyond reading.
-    fn question(&self) -> Option<String> {
-        let markers = self.markers();
-        if markers.status != Some(Outcome::NeedsClarification) || self.action() > Action::Inspect {
-            return None;
-        }
-        Some(truncate(&self.summary(&markers, false), MAX_QUESTION_CHARS))
-    }
-
-    /// `ReportL1ActionRequest`: the cycle's one action. A cycle carries one,
-    /// so a turn that took several declares the most consequential and
-    /// counts the rest in its summary.
-    pub(super) fn action_body(&self) -> Value {
-        let action = self.action();
-        let summary = if self.actions.is_empty() {
-            "Answered without using a tool.".to_owned()
-        } else {
-            let parts: Vec<String> = self
-                .actions
-                .iter()
-                .map(|(action, count)| action.describe(*count))
-                .collect();
-            format!("The turn made {}.", parts.join(", "))
-        };
-        let mut body = json!({
-            "action_class": action.class(),
-            "action_summary": truncate(&summary, MAX_ACTION_SUMMARY_CHARS),
-        });
-        if let Some(kind) = action.kind() {
-            body["action_kind"] = json!(kind);
-        }
-        body
+    /// The most consequential thing the turn did beyond the action declared
+    /// as `declared_class`: a write of another class. Reading and running
+    /// commands belong to any action, so they are never beyond it.
+    pub(super) fn beyond(&self, declared_class: &str) -> Option<Action> {
+        self.actions.keys().rev().copied().find(|action| {
+            !matches!(action.class(), "read" | "analyse") && action.class() != declared_class
+        })
     }
 
     /// `ReportL1ResultRequest` for a cycle RustGrid answered `executing`, or
     /// `recommending` when `recommending`. Only what Claude said is claimed: a
     /// turn that was interrupted, or ended without a status line, is
-    /// reported `failed` with that as its summary, never `completed`.
-    pub(super) fn result_body(&self, recommending: bool, interrupted: bool) -> Value {
+    /// reported `failed` with that as its summary, never `completed`. A turn
+    /// that went beyond the declared action names what it did, so RustGrid
+    /// checks it against the declared one (a scope violation is never
+    /// accepted as the result).
+    pub(super) fn result_body(
+        &self,
+        recommending: bool,
+        interrupted: bool,
+        declared_class: Option<&str>,
+    ) -> Value {
         let markers = self.markers();
         let unfinished = interrupted || self.reply.is_none();
         let reason = match markers.status {
@@ -423,6 +500,12 @@ impl Report {
         });
         if let Some(next) = markers.next_step {
             body["next_recommendation"] = json!(next);
+        }
+        if let Some(performed) = declared_class.and_then(|class| self.beyond(class)) {
+            if let Some(kind) = performed.kind() {
+                body["action_kind"] = json!(kind);
+            }
+            body["action_class"] = json!(performed.class());
         }
         body
     }
@@ -453,14 +536,28 @@ impl Report {
     }
 }
 
-/// An L1 cycle tied to one turn of the session, until the flush reported it.
+/// An L1 cycle whose action this session declared, until it handed control
+/// back.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub(super) struct Cycle {
     pub id: String,
     pub run_id: String,
-    /// The transcript's length when the cycle was tied to the session: the
-    /// turn's prompt record comes at or after it.
+    /// 1-based position among the run's cycles, as people see it.
+    #[serde(default)]
+    pub sequence: i64,
+    /// The transcript's length when the cycle was tied to a turn: the turn's
+    /// prompt record comes at or after it.
     pub from_offset: u64,
+    /// The `L1ActionClass` declared for the cycle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_class: Option<String>,
+    /// The cycle prepares a recommendation and changes nothing.
+    #[serde(default)]
+    pub recommending: bool,
+    /// RustGrid holds the declared action for a person's confirmation: no
+    /// turn carries it out until a person confirmed it (hook-owned).
+    #[serde(default)]
+    pub held: bool,
     /// Claude Code reported the turn over (hook-owned).
     #[serde(default)]
     pub turn_ended: bool,
@@ -473,8 +570,7 @@ pub(super) struct Cycle {
     /// What the flush reads now belongs to this cycle's turn.
     #[serde(default)]
     pub collecting: bool,
-    /// The flush is done with the cycle: reported and handed back, held by
-    /// RustGrid for a person, or refused.
+    /// Done with: handed back, or refused.
     #[serde(default)]
     pub closed: bool,
     #[serde(default)]
@@ -482,10 +578,14 @@ pub(super) struct Cycle {
 }
 
 impl Session {
-    /// Marks every open cycle's turn over. `interrupted` when it ended
-    /// without a Stop.
+    /// Marks the turn of every cycle being carried out over. `interrupted`
+    /// when it ended without a Stop. A held cycle has no turn.
     pub(super) fn end_cycle_turns(&mut self, interrupted: bool) {
-        for cycle in self.cycles.iter_mut().filter(|cycle| !cycle.turn_ended) {
+        for cycle in self
+            .cycles
+            .iter_mut()
+            .filter(|cycle| !cycle.turn_ended && !cycle.held)
+        {
             cycle.turn_ended = true;
             cycle.interrupted = interrupted;
         }
@@ -505,6 +605,7 @@ pub(super) fn bind_prompt(cycles: &mut [Cycle], run_id: &str, line_start: u64) {
             cycle.run_id == run_id
                 && !cycle.bound
                 && !cycle.closed
+                && !cycle.held
                 && cycle.from_offset <= line_start
         })
         .collect();
@@ -541,14 +642,6 @@ fn collecting<'a>(cycles: &'a mut [Cycle], run_id: &str) -> Option<&'a mut Cycle
         .find(|cycle| cycle.run_id == run_id && cycle.collecting && !cycle.closed)
 }
 
-/// Why the flush stopped reporting a cycle before handing it back.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Stopped {
-    /// RustGrid holds the declared action for a person's confirmation.
-    Held,
-    Refused(L1Refusal),
-}
-
 /// What a person reads about an L1 refusal: the code's meaning where this
 /// version knows it, and always RustGrid's own code and message.
 pub(super) fn refusal_text(refusal: &L1Refusal) -> String {
@@ -575,6 +668,9 @@ pub(super) fn refusal_text(refusal: &L1Refusal) -> String {
         "l1_evidence_required" => "a completed action needs at least one evidence reference",
         "l1_result_summary_required" | "l1_result_invalid" => "RustGrid did not accept the result",
         "l1_reason_set_by_person" => "only a person sets that termination reason",
+        "l1_action_kind_invalid" | "l1_action_class_mismatch" | "l1_action_required" => {
+            "RustGrid did not accept the declared action"
+        }
         "l1_person_required" => {
             "RustGrid takes this only from a person's signed-in session, never from rustgrid-agent"
         }
@@ -586,47 +682,366 @@ pub(super) fn refusal_text(refusal: &L1Refusal) -> String {
     )
 }
 
-/// Reports one finished turn on its cycle: `action`, `result`, `close`, or
-/// `clarification`, `close`. Every call is the run's worker's, sent with the
-/// worker credential `client` holds. `Ok(None)`: reported and handed back.
-pub(super) fn report_turn(client: &RustGridClient, cycle: &Cycle) -> Result<Option<Stopped>> {
-    let (run_id, id) = (cycle.run_id.as_str(), cycle.id.as_str());
-    let declared = match cycle.report.question() {
-        Some(question) => client.request_l1_clarification(run_id, id, &question)?,
-        None => client.report_l1_action(run_id, id, cycle.report.action_body())?,
-    };
-    let declared = match declared {
-        L1Answer::Cycle(declared) => declared,
-        L1Answer::Refused(refusal) => return Ok(Some(Stopped::Refused(refusal))),
-    };
-    let reported = match declared.state.as_str() {
-        "executing" | "recommending" => {
-            let recommending = declared.state == "recommending" || declared.mode == MODE_RECOMMEND;
-            let body = cycle.report.result_body(recommending, cycle.interrupted);
-            match client.report_l1_result(run_id, id, body)? {
-                L1Answer::Cycle(reported) => reported,
-                L1Answer::Refused(refusal) => return Ok(Some(Stopped::Refused(refusal))),
-            }
+/// The calls a prompt makes share [`PROMPT_BUDGET`].
+struct Budget(Instant);
+
+impl Budget {
+    fn check(&self) -> Result<()> {
+        if self.0.elapsed() > PROMPT_BUDGET {
+            bail!("RustGrid answered too slowly for the prompt to wait");
         }
-        // The action waits for a person holding its permission. The run
-        // never confirms its own action, and sends no result for one that
-        // was not confirmed.
-        "awaiting_confirmation" => return Ok(Some(Stopped::Held)),
-        _ => declared,
-    };
-    match reported.state.as_str() {
-        "returned" => Ok(None),
-        "reported" => match client.close_l1_cycle(run_id, id)? {
-            L1Answer::Cycle(closed) => check_returned(&closed),
-            L1Answer::Refused(refusal) => Ok(Some(Stopped::Refused(refusal))),
-        },
-        state => bail!("RustGrid left L1 cycle {id} in state {state} after its report"),
+        Ok(())
     }
 }
 
-fn check_returned(cycle: &L1Cycle) -> Result<Option<Stopped>> {
+/// Runs before a prompt reaches Claude: finds the L1 cycle a person opened
+/// on the session's run and declares its action before the turn runs (see
+/// the module's documentation). `transcript_len` is the transcript's length
+/// now; the turn's prompt is written after it. Returns what Claude, or the
+/// person when the prompt must wait, is told; `None` for a session that is
+/// not at L1. Never fails: RustGrid being unreachable is told, not blocking.
+pub(super) fn on_prompt(
+    client: &RustGridClient,
+    session: &mut Session,
+    transcript_len: u64,
+) -> Option<HookOutcome> {
+    let run_id = session.run_id.clone()?;
+    if session.refused_run.as_deref() == Some(run_id.as_str()) {
+        return None;
+    }
+    let budget = Budget(Instant::now());
+    prompt_cycle(client, session, &run_id, transcript_len, &budget).unwrap_or_else(|error| {
+        Some(HookOutcome::Context(format!(
+            "rustgrid-agent could not settle this run's L1 cycle with RustGrid ({error:#}). This turn is not reported as an L1 cycle, and the next prompt tries again. Tell the user so plainly in one sentence, and do not carry out an L1 instruction in this turn."
+        )))
+    })
+}
+
+fn prompt_cycle(
+    client: &RustGridClient,
+    session: &mut Session,
+    run_id: &str,
+    transcript_len: u64,
+    budget: &Budget,
+) -> Result<Option<HookOutcome>> {
+    if let Some(index) = session
+        .cycles
+        .iter()
+        .position(|cycle| cycle.run_id == run_id && cycle.held && !cycle.closed)
+    {
+        return resume_held(client, session, index, transcript_len, budget).map(Some);
+    }
+    if let Some(running) = session
+        .cycles
+        .iter()
+        .find(|cycle| cycle.run_id == run_id && !cycle.closed)
+    {
+        return Ok(Some(HookOutcome::Context(format!(
+            "L1 cycle {} of this run is still being reported from the previous turn. This turn is not part of an L1 cycle: do not carry out an L1 instruction in it. Tell the user so in one short sentence.",
+            running.sequence
+        ))));
+    }
+    // Only a project at L1 has cycles; any other session is left alone, and
+    // so is one whose level cannot be read now.
+    if !matches!(l1_enabled(client, session), Ok(true)) {
+        return Ok(None);
+    }
+    budget.check()?;
+    // A run holds at most one cycle that has not returned control.
+    let Some(open) = client
+        .l1_cycles(run_id)?
+        .into_iter()
+        .find(|cycle| cycle.state != "returned")
+    else {
+        return Ok(Some(HookOutcome::Context(format!(
+            "This session's ticket is in a project at autonomy level L1, but no L1 cycle waits for it. A person must open a cycle for this run ({run_id}) in RustGrid first, with their own signed-in session; rustgrid-agent cannot open one. Until then this turn is traced as usual and is not reported as an L1 cycle. Tell the user so plainly in one or two sentences, then work on their prompt."
+        ))));
+    };
+    if open.state == "reported" {
+        // Ended before any action (a limit, a cancellation): hand it back.
+        hand_back(client, run_id, &open, budget)?;
+        return Ok(Some(HookOutcome::Context(ended_text(&open))));
+    }
+    declare(client, session, run_id, &open, transcript_len, budget).map(Some)
+}
+
+/// Whether the project of the session's ticket works at autonomy level L1.
+fn l1_enabled(client: &RustGridClient, session: &mut Session) -> Result<bool> {
+    let project_id = match session.project_id.clone() {
+        Some(project_id) => project_id,
+        None => {
+            let Some(ticket_id) = session.ticket.as_ref().and_then(|ticket| ticket.id.clone())
+            else {
+                return Ok(false);
+            };
+            let project_id = client.ticket_project_id(&ticket_id)?;
+            session.project_id = Some(project_id.clone());
+            project_id
+        }
+    };
+    Ok(client.project_autonomy(&project_id)?.autonomy_level == LEVEL_L1)
+}
+
+/// Declares the action of `cycle`, which this session has not taken up yet,
+/// before its turn. A cycle that already carries an action (a declaration
+/// whose answer was lost) gets the same declaration again, which RustGrid
+/// answers with the cycle unchanged.
+fn declare(
+    client: &RustGridClient,
+    session: &mut Session,
+    run_id: &str,
+    cycle: &L1Cycle,
+    transcript_len: u64,
+    budget: &Budget,
+) -> Result<HookOutcome> {
+    let declaration = declaration(&cycle.instruction, &cycle.mode);
+    budget.check()?;
+    let Some(body) = declaration.body() else {
+        let Declaration::Question(question) = declaration else {
+            unreachable!("a declaration without a body is a question");
+        };
+        let asked = match client.request_l1_clarification(run_id, &cycle.id, &question)? {
+            L1Answer::Cycle(asked) => asked,
+            L1Answer::Refused(refusal) => return Ok(refused(cycle, &refusal)),
+        };
+        hand_back(client, run_id, &asked, budget)?;
+        return Ok(HookOutcome::Context(format!(
+            "The instruction of L1 cycle {} (\"{}\") does not name exactly one action, so rustgrid-agent asked RustGrid this question instead of acting, and handed control back: \"{question}\" Nothing of the instruction runs: do not carry it out in this turn. Tell the user the question plainly; they answer it by opening a new cycle in RustGrid.",
+            cycle.sequence, cycle.instruction
+        )));
+    };
+    let declared = match client.report_l1_action(run_id, &cycle.id, body.clone())? {
+        L1Answer::Cycle(declared) => declared,
+        L1Answer::Refused(refusal) => return Ok(refused(cycle, &refusal)),
+    };
+    let mut tracked = Cycle {
+        id: cycle.id.clone(),
+        run_id: run_id.to_owned(),
+        sequence: cycle.sequence,
+        from_offset: transcript_len,
+        declared_class: body["action_class"].as_str().map(str::to_owned),
+        recommending: declared.state == "recommending" || cycle.mode == MODE_RECOMMEND,
+        ..Cycle::default()
+    };
+    let kind = body["action_kind"].as_str().unwrap_or_default().to_owned();
+    match declared.state.as_str() {
+        "executing" | "recommending" => {
+            session.cycles.push(tracked);
+            let contract = budget
+                .check()
+                .and_then(|()| client.l1_contract(run_id))
+                .ok();
+            Ok(HookOutcome::Context(carry_out_text(
+                &declared,
+                &kind,
+                contract.as_ref(),
+                false,
+            )))
+        }
+        "awaiting_confirmation" => {
+            tracked.held = true;
+            session.cycles.push(tracked);
+            Ok(held(client, run_id, &declared, &kind, budget))
+        }
+        "reported" => {
+            hand_back(client, run_id, &declared, budget)?;
+            Ok(HookOutcome::Context(ended_text(&declared)))
+        }
+        state => bail!(
+            "RustGrid left L1 cycle {} in state {state} after its action",
+            cycle.id
+        ),
+    }
+}
+
+/// A prompt after RustGrid held the cycle's action: whether a person decided.
+fn resume_held(
+    client: &RustGridClient,
+    session: &mut Session,
+    index: usize,
+    transcript_len: u64,
+    budget: &Budget,
+) -> Result<HookOutcome> {
+    let (run_id, id) = {
+        let tracked = &session.cycles[index];
+        (tracked.run_id.clone(), tracked.id.clone())
+    };
+    let cycle = client.l1_cycle(&run_id, &id)?;
+    let kind = cycle.action_class.clone().unwrap_or_default();
+    match cycle.state.as_str() {
+        "awaiting_confirmation" => Ok(held(client, &run_id, &cycle, &kind, budget)),
+        // A person confirmed: this turn carries the action out.
+        "executing" | "recommending" => {
+            let tracked = &mut session.cycles[index];
+            tracked.held = false;
+            tracked.from_offset = transcript_len;
+            let contract = budget
+                .check()
+                .and_then(|()| client.l1_contract(&run_id))
+                .ok();
+            Ok(HookOutcome::Context(carry_out_text(
+                &cycle,
+                &kind,
+                contract.as_ref(),
+                true,
+            )))
+        }
+        // Declined, expired or cancelled: nothing runs.
+        "reported" | "returned" => {
+            hand_back(client, &run_id, &cycle, budget)?;
+            let tracked = &mut session.cycles[index];
+            tracked.held = false;
+            tracked.closed = true;
+            Ok(HookOutcome::Context(ended_text(&cycle)))
+        }
+        state => bail!("RustGrid has L1 cycle {id} in state {state}"),
+    }
+}
+
+/// Hands a `reported` cycle back (`close`). A returned one is done already.
+fn hand_back(
+    client: &RustGridClient,
+    run_id: &str,
+    cycle: &L1Cycle,
+    budget: &Budget,
+) -> Result<()> {
+    if cycle.state != "reported" {
+        return Ok(());
+    }
+    budget.check()?;
+    match client.close_l1_cycle(run_id, &cycle.id)? {
+        L1Answer::Cycle(closed) => check_returned(&closed),
+        L1Answer::Refused(refusal) => bail!(
+            "L1 cycle {} was not handed back: {}",
+            cycle.id,
+            refusal_text(&refusal)
+        ),
+    }
+}
+
+/// The prompt waits: RustGrid holds the cycle's action until a person with
+/// its permission confirms or declines it there. Nothing here decides it.
+fn held(
+    client: &RustGridClient,
+    run_id: &str,
+    cycle: &L1Cycle,
+    kind: &str,
+    budget: &Budget,
+) -> HookOutcome {
+    let who = budget
+        .check()
+        .and_then(|()| client.l1_confirmation(run_id, &cycle.id))
+        .map(|confirmation| {
+            format!(
+                ": a person holding `{}` in the project must confirm or decline it in RustGrid before {}",
+                confirmation.permission, confirmation.expires_at
+            )
+        })
+        .unwrap_or_else(|_| ": a person must confirm or decline it in RustGrid".to_owned());
+    HookOutcome::Block(format!(
+        "RustGrid holds the action of L1 cycle {} (`{kind}`) for a person's confirmation{who}. rustgrid-agent never confirms or declines an action, and nothing of it runs before then. Once it is decided, send your prompt again.",
+        cycle.sequence
+    ))
+}
+
+/// What Claude is told about the cycle its turn carries out.
+fn carry_out_text(
+    cycle: &L1Cycle,
+    kind: &str,
+    contract: Option<&L1Contract>,
+    confirmed: bool,
+) -> String {
+    let what = if cycle.state == "recommending" {
+        "Recommend that one action only: change nothing."
+    } else {
+        "Perform that one action only."
+    };
+    let accepted = if confirmed {
+        "and a person confirmed it"
+    } else {
+        "and RustGrid accepted it"
+    };
+    let mut text = format!(
+        "This prompt carries out L1 cycle {} of this run. A person instructed it in RustGrid: \"{}\". Before this turn, rustgrid-agent declared its one action to RustGrid as `{kind}`, {accepted}. {what} Work the instruction does not ask for is not done: name it as the next step instead.",
+        cycle.sequence, cycle.instruction
+    );
+    if let Some(contract) = contract {
+        text.push_str(&format!(
+            "\n\nRustGrid's L1 contract ({}), which rustgrid-agent follows for you: it makes the calls the contract names, so do not call them yourself.\n{}",
+            contract.version, contract.text
+        ));
+    }
+    text.push_str(&format!(
+        "\n\nEnd your reply with these lines; rustgrid-agent reports them to RustGrid as the cycle's result, then hands control back:\nRUSTGRID_AGENT_STATUS: COMPLETED, BLOCKED, ESCALATE or NEEDS_CLARIFICATION\nRUSTGRID_RESULT: what the action came to, in one line\nRUSTGRID_NEXT_STEP: what you would recommend next, if anything\nTell the user in one short sentence that this turn is L1 cycle {}.",
+        cycle.sequence
+    ));
+    text
+}
+
+/// What Claude is told about a cycle that ended before anything ran.
+fn ended_text(cycle: &L1Cycle) -> String {
+    let reason = cycle
+        .termination_reason
+        .as_deref()
+        .unwrap_or("without a reason");
+    let summary = cycle
+        .outcome_summary
+        .as_deref()
+        .map(|summary| format!(" ({summary})"))
+        .unwrap_or_default();
+    format!(
+        "L1 cycle {} ended `{reason}` in RustGrid before anything ran{summary}, and rustgrid-agent handed control back. Do not carry out its instruction (\"{}\") in this turn; that needs a new cycle a person opens in RustGrid. Tell the user so plainly in one or two sentences.",
+        cycle.sequence, cycle.instruction
+    )
+}
+
+fn refused(cycle: &L1Cycle, refusal: &L1Refusal) -> HookOutcome {
+    HookOutcome::Context(format!(
+        "RustGrid refused what rustgrid-agent declared for L1 cycle {}: {}. This turn is not part of the cycle: do not carry out its instruction. Tell the user so plainly in one sentence.",
+        cycle.sequence,
+        refusal_text(refusal)
+    ))
+}
+
+/// Reports one finished turn on its cycle: `result`, then `close`. Every call
+/// is the run's worker's, sent with the worker credential `client` holds.
+/// `Ok(None)`: reported and handed back.
+pub(super) fn report_turn(client: &RustGridClient, cycle: &Cycle) -> Result<Option<L1Refusal>> {
+    let (run_id, id) = (cycle.run_id.as_str(), cycle.id.as_str());
+    let body = cycle.report.result_body(
+        cycle.recommending,
+        cycle.interrupted,
+        cycle.declared_class.as_deref(),
+    );
+    let reported = match client.report_l1_result(run_id, id, body)? {
+        L1Answer::Cycle(reported) => reported,
+        L1Answer::Refused(refusal) => {
+            // The cycle may have ended without this result (RustGrid ended
+            // it when its session or a limit did): it still goes back.
+            let current = client.l1_cycle(run_id, id)?;
+            if current.state == "reported" {
+                close(client, run_id, id)?;
+            }
+            return Ok(Some(refusal));
+        }
+    };
+    match reported.state.as_str() {
+        "returned" => Ok(None),
+        "reported" => close(client, run_id, id),
+        state => bail!("RustGrid left L1 cycle {id} in state {state} after its result"),
+    }
+}
+
+fn close(client: &RustGridClient, run_id: &str, id: &str) -> Result<Option<L1Refusal>> {
+    match client.close_l1_cycle(run_id, id)? {
+        L1Answer::Cycle(closed) => check_returned(&closed).map(|()| None),
+        L1Answer::Refused(refusal) => Ok(Some(refusal)),
+    }
+}
+
+fn check_returned(cycle: &L1Cycle) -> Result<()> {
     if cycle.state == "returned" {
-        Ok(None)
+        Ok(())
     } else {
         bail!(
             "RustGrid left L1 cycle {} in state {} after closing it",
@@ -638,7 +1053,7 @@ fn check_returned(cycle: &L1Cycle) -> Result<Option<Stopped>> {
 
 /// Reports every cycle whose turn is over, of run `only` when given. Run by
 /// the flush after it read the transcript, so each turn is complete. Returns
-/// what a person should know: cycles RustGrid holds or refused.
+/// what a person should know: cycles RustGrid refused.
 pub(super) fn report_finished(
     client: &RustGridClient,
     session: &mut Session,
@@ -647,25 +1062,24 @@ pub(super) fn report_finished(
     let refused_run = session.refused_run.clone();
     let mut problems = Vec::new();
     for cycle in &mut session.cycles {
-        if !cycle.turn_ended || cycle.closed || only.is_some_and(|run| run != cycle.run_id) {
+        if !cycle.turn_ended
+            || cycle.closed
+            || cycle.held
+            || only.is_some_and(|run| run != cycle.run_id)
+        {
             continue;
         }
         // A run RustGrid refuses this sign-in's writes to takes no report.
-        if refused_run.as_deref() != Some(cycle.run_id.as_str()) {
-            match report_turn(client, cycle)
-                .map_err(|error| anyhow!("could not report L1 cycle {}: {error:#}", cycle.id))?
-            {
-                None => {}
-                Some(Stopped::Held) => problems.push(format!(
-                    "L1 cycle {} waits for a person to confirm its action in RustGrid, but its turn already ran: the action was declared after the turn, not before it",
-                    cycle.id
-                )),
-                Some(Stopped::Refused(refusal)) => problems.push(format!(
-                    "L1 cycle {} was not reported: {}",
-                    cycle.id,
-                    refusal_text(&refusal)
-                )),
-            }
+        if refused_run.as_deref() != Some(cycle.run_id.as_str())
+            && let Some(refusal) = report_turn(client, cycle).map_err(|error| {
+                anyhow::anyhow!("could not report L1 cycle {}: {error:#}", cycle.id)
+            })?
+        {
+            problems.push(format!(
+                "L1 cycle {} was not reported: {}",
+                cycle.id,
+                refusal_text(&refusal)
+            ));
         }
         cycle.closed = true;
         cycle.collecting = false;
@@ -674,7 +1088,8 @@ pub(super) fn report_finished(
 }
 
 /// The session's cycles after a flush: the hook's list, with what the flush
-/// collected and reported. The hook owns the turn's end.
+/// collected and reported. The hook owns the turn's end, the hold and when
+/// the turn starts.
 pub(super) fn merge(current: &[Cycle], flushed: &[Cycle]) -> Vec<Cycle> {
     current
         .iter()
@@ -685,6 +1100,9 @@ pub(super) fn merge(current: &[Cycle], flushed: &[Cycle]) -> Vec<Cycle> {
             Cycle {
                 turn_ended: hook.turn_ended || flush.turn_ended,
                 interrupted: hook.interrupted || flush.interrupted,
+                closed: hook.closed || flush.closed,
+                held: hook.held,
+                from_offset: hook.from_offset,
                 ..flush.clone()
             }
         })
@@ -744,6 +1162,10 @@ pub(super) mod contract {
                 Some("string") => assert!(value.is_string(), "{schema}.{name} is a string"),
                 Some("array") => assert!(value.is_array(), "{schema}.{name} is an array"),
                 _ => {}
+            }
+            if let Some(max) = property["maxLength"].as_u64() {
+                let length = value.as_str().map_or(0, |text| text.chars().count());
+                assert!(length as u64 <= max, "{schema}.{name} is too long");
             }
         }
     }
@@ -831,57 +1253,145 @@ mod tests {
         );
     }
 
-    /// Every action this module can declare is a valid `ReportL1ActionRequest`
-    /// and names a class of `L1ActionClass`; a kind is one of the catalogue's
-    /// (RustGrid `crates/ticket-app/src/application/l1_cycles/actions.rs`).
+    /// The catalogue is RustGrid's: every kind is one its contract lists for
+    /// `action_kind`, with an `L1ActionClass` of the contract, and every
+    /// action a turn can show maps onto it.
     #[test]
-    fn every_action_is_declared_as_the_contract_defines_it() {
-        let description = contract::document()["components"]["schemas"]["ReportL1ActionRequest"]
-            ["properties"]["action_kind"]["description"]
+    fn the_catalogue_is_the_contracts() {
+        let document = contract::document();
+        let description = document["components"]["schemas"]["ReportL1ActionRequest"]["properties"]
+            ["action_kind"]["description"]
             .as_str()
             .unwrap()
             .to_owned();
-        for (action, kind, class) in [
-            (Action::Inspect, Some("inspect"), "read"),
-            (Action::Command, Some("command"), "analyse"),
-            (Action::FileChange, Some("file_change"), "write_code"),
+        let classes = document["components"]["schemas"]["L1ActionClass"]["enum"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let listed: Vec<&str> = description
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|word| !matches!(*word, "action_kind" | "action_class"))
+            .collect();
+        let kinds: Vec<&str> = CATALOGUE.iter().map(|(kind, _)| *kind).collect();
+        assert_eq!(listed, kinds);
+        for (_, class) in CATALOGUE {
+            assert!(classes.contains(&json!(class)), "{class}");
+        }
+        for action in [
+            Action::Inspect,
+            Action::Command,
+            Action::FileChange,
+            Action::TicketComment,
+            Action::PublishToGit,
+            Action::PullRequest,
+            Action::External,
+            Action::Privileged,
+            Action::ObjectiveChange,
+        ] {
+            assert!(classes.contains(&json!(action.class())), "{action:?}");
+            if let Some(kind) = action.kind() {
+                assert!(
+                    CATALOGUE.contains(&(kind, action.class())),
+                    "{action:?} is not {kind} of class {}",
+                    action.class()
+                );
+            }
+        }
+    }
+
+    /// The action is declared from the instruction, before the turn: the
+    /// one catalogue kind it names, with the instruction as its summary.
+    #[test]
+    fn an_instruction_that_names_one_kind_declares_it() {
+        for (instruction, mode, kind, class) in [
             (
-                Action::TicketComment,
-                Some("ticket_comment"),
+                "file_change: rename --fast to --quick in src/cli.rs, nothing else.",
+                "execute",
+                "file_change",
+                "write_code",
+            ),
+            (
+                "Post a ticket comment summarising the failing test.",
+                "execute",
+                "ticket_comment",
                 "write_ticket",
             ),
-            (Action::PublishToGit, Some("publish_to_git"), "write_code"),
-            (Action::PullRequest, Some("pull_request"), "write_code"),
-            (Action::External, None, "write_external"),
-            (Action::Privileged, None, "privileged"),
             (
-                Action::ObjectiveChange,
-                Some("objective_change"),
-                "objective_changing",
+                "Run the command `cargo test -p ticket-core` once.",
+                "execute",
+                "command",
+                "analyse",
+            ),
+            (
+                "Open the pull-request for this branch.",
+                "execute",
+                "pull_request",
+                "write_code",
+            ),
+            // A recommendation that names no kind is the kind its mode asks for.
+            (
+                "How should the retry helper be split?",
+                "recommend",
+                "recommend",
+                "draft",
             ),
         ] {
-            let mut report = Report::default();
-            report.actions.insert(action, 2);
-            let body = report.action_body();
-            assert_conforms("ReportL1ActionRequest", &body);
-            assert_eq!(body["action_class"], class, "{action:?}");
-            assert_eq!(body.get("action_kind").and_then(Value::as_str), kind);
-            if let Some(kind) = kind {
-                assert!(description.contains(&format!("`{kind}`")), "{kind}");
-            }
-            assert!(!body["action_summary"].as_str().unwrap().is_empty());
+            let declaration = declaration(instruction, mode);
+            assert_eq!(
+                declaration,
+                Declaration::Action {
+                    kind,
+                    class,
+                    summary: instruction.into()
+                },
+                "{instruction}"
+            );
+            assert_conforms("ReportL1ActionRequest", &declaration.body().unwrap());
         }
-        // A turn that only answered inspected.
-        let body = Report::default().action_body();
+        // The summary is RustGrid's at most 2,000 characters.
+        let long = format!("command: {}", "x".repeat(3_000));
+        let body = declaration(&long, "execute").body().unwrap();
+        assert_eq!(
+            body["action_summary"].as_str().unwrap().chars().count(),
+            2_000
+        );
         assert_conforms("ReportL1ActionRequest", &body);
-        assert_eq!(body["action_kind"], "inspect");
+    }
+
+    /// RustGrid's contract: an instruction that does not name the action, or
+    /// can be read as more than one, is not executed and gets one question.
+    #[test]
+    fn an_instruction_without_one_kind_gets_a_question() {
+        for (instruction, names) in [
+            ("Fix whatever you find in the CLI.", None),
+            // Words that only contain a kind do not name it.
+            ("Run the commands and the migrations.", None),
+            (
+                "Inspect the logs, then post a ticket_comment.",
+                Some("inspect, ticket_comment"),
+            ),
+        ] {
+            let Declaration::Question(question) = declaration(instruction, "execute") else {
+                panic!("{instruction} declared an action");
+            };
+            assert_conforms(
+                "RequestL1ClarificationRequest",
+                &json!({"question": question}),
+            );
+            assert!(question.chars().count() <= 2_000);
+            match names {
+                Some(names) => assert!(question.contains(names), "{question}"),
+                None => assert!(question.contains("file_change"), "{question}"),
+            }
+        }
     }
 
     #[test]
-    fn a_report_declares_the_most_consequential_action_with_its_evidence() {
+    fn a_result_carries_the_turns_evidence() {
         let mut report = Report::default();
         report.record_reads(3);
-        assert_eq!(report.action(), Action::Inspect);
         report.record("run-1", &command("toolu_1", "cargo test", 0));
         for id in ["toolu_2", "toolu_3"] {
             report.record(
@@ -892,17 +1402,13 @@ mod tests {
                 },
             );
         }
-        assert_eq!(report.action(), Action::FileChange);
-        let action = report.action_body();
-        assert_eq!(action["action_kind"], "file_change");
-        assert_eq!(
-            action["action_summary"],
-            "The turn made 3 reads or searches, 1 command or local tool, 2 file changes."
-        );
         // No reply yet: the turn did not finish, and is not claimed complete.
-        let body = report.result_body(false, false);
+        let body = report.result_body(false, false, Some("write_code"));
         assert_conforms("ReportL1ResultRequest", &body);
         assert_eq!(body["termination_reason"], "failed");
+        // Within the declared action: the declared action is reported.
+        assert!(body.get("action_kind").is_none());
+        assert!(body.get("action_class").is_none());
         // The same file twice is one piece of evidence.
         assert_eq!(
             body["evidence"],
@@ -912,6 +1418,42 @@ mod tests {
                 {"kind": "file", "ref": "src/a.rs"}
             ])
         );
+    }
+
+    /// A turn that went beyond its declared action says what it did, so
+    /// RustGrid's scope check sees it; reads and commands never count.
+    #[test]
+    fn a_turn_beyond_its_declared_action_names_what_it_did() {
+        let mut report = Report::default();
+        report.record_reads(2);
+        report.record("run-1", &command("c-1", "cargo test", 0));
+        // Declared `inspect`: reading and a command stay within it.
+        assert_eq!(report.beyond("read"), None);
+        report.record(
+            "run-1",
+            &TraceItem::FileChange {
+                id: "f".into(),
+                paths: vec!["src/a.rs".into()],
+            },
+        );
+        report.record("run-1", &reply("Done.\nRUSTGRID_AGENT_STATUS: COMPLETED"));
+        let body = report.result_body(false, false, Some("read"));
+        assert_conforms("ReportL1ResultRequest", &body);
+        assert_eq!(body["action_kind"], "file_change");
+        assert_eq!(body["action_class"], "write_code");
+        // Declared as a code change, an edit is within it.
+        assert!(
+            report
+                .result_body(false, false, Some("write_code"))
+                .get("action_kind")
+                .is_none()
+        );
+        // Another system has no catalogue kind: its class alone is named.
+        report.record("run-1", &tool("mcp__linear__save_issue"));
+        let body = report.result_body(false, false, Some("write_code"));
+        assert_conforms("ReportL1ResultRequest", &body);
+        assert!(body.get("action_kind").is_none());
+        assert_eq!(body["action_class"], "write_external");
     }
 
     #[test]
@@ -934,7 +1476,7 @@ mod tests {
 
         let mut report = Report::default();
         report.record("run-1", &reply(text));
-        let body = report.result_body(false, false);
+        let body = report.result_body(false, false, None);
         assert_conforms("ReportL1ResultRequest", &body);
         assert_eq!(body["termination_reason"], "completed");
         assert_eq!(
@@ -953,11 +1495,11 @@ mod tests {
         );
         // A recommendation changed nothing.
         assert_eq!(
-            report.result_body(true, false)["termination_reason"],
+            report.result_body(true, false, None)["termination_reason"],
             "recommended_only"
         );
         // Interrupted, the turn is not claimed complete whatever it said.
-        let body = report.result_body(false, true);
+        let body = report.result_body(false, true, None);
         assert_eq!(body["termination_reason"], "failed");
         assert!(
             body["outcome_summary"]
@@ -966,9 +1508,13 @@ mod tests {
                 .starts_with("The turn was interrupted"),
         );
 
+        // Too late to ask once the action is declared
+        // (`l1_clarification_after_action`): the question is the result of
+        // a blocked action.
         for (status, executing, recommending) in [
             ("BLOCKED", "blocked", "failed"),
             ("ESCALATE", "escalated", "failed"),
+            ("NEEDS_CLARIFICATION", "blocked", "failed"),
         ] {
             let mut report = Report::default();
             report.record(
@@ -976,7 +1522,7 @@ mod tests {
                 &reply(&format!("No.\nRUSTGRID_AGENT_STATUS: {status}")),
             );
             for (mode, reason) in [(false, executing), (true, recommending)] {
-                let body = report.result_body(mode, false);
+                let body = report.result_body(mode, false, None);
                 assert_conforms("ReportL1ResultRequest", &body);
                 assert_eq!(body["termination_reason"], reason, "{status}");
                 assert_eq!(body["outcome_summary"], "No.");
@@ -986,41 +1532,13 @@ mod tests {
         // no reason a person sets (`cancelled`, `declined`) is ever sent.
         let mut report = Report::default();
         report.record("run-1", &reply("I looked, the flag is fine."));
-        let body = report.result_body(false, false);
+        let body = report.result_body(false, false, None);
         assert_eq!(body["termination_reason"], "failed");
         assert_eq!(
             body["outcome_summary"],
             "Claude ended the turn without a status line. Its reply: I looked, the flag is fine."
         );
         assert!(body.get("next_recommendation").is_none());
-    }
-
-    #[test]
-    fn only_a_turn_that_did_nothing_but_read_asks_a_question() {
-        let ask = "Which flag?\nRUSTGRID_AGENT_STATUS: NEEDS_CLARIFICATION\nRUSTGRID_RESULT: Which of the two --fast flags should be renamed?";
-        let mut report = Report::default();
-        report.record_reads(2);
-        report.record("run-1", &reply(ask));
-        let question = report.question().unwrap();
-        assert_eq!(question, "Which of the two --fast flags should be renamed?");
-        assert_conforms(
-            "RequestL1ClarificationRequest",
-            &json!({"question": question}),
-        );
-        // After an edit it is too late to ask (`l1_clarification_after_action`):
-        // the edit is declared and the turn reported blocked on the question.
-        report.record(
-            "run-1",
-            &TraceItem::FileChange {
-                id: "f".into(),
-                paths: vec!["src/a.rs".into()],
-            },
-        );
-        assert_eq!(report.question(), None);
-        assert_eq!(
-            report.result_body(false, false)["termination_reason"],
-            "blocked"
-        );
     }
 
     #[test]
@@ -1073,14 +1591,22 @@ mod tests {
         bind_prompt(&mut cycles, "run-1", 320);
         assert!(cycles[0].bound && cycles[0].turn_ended && cycles[0].interrupted);
         assert!(cycles[1].collecting);
+
+        // A held cycle has no turn: no prompt binds it and no Stop ends it.
+        let mut held = cycle("c-3", 100);
+        held.held = true;
+        let mut cycles = vec![held];
+        bind_prompt(&mut cycles, "run-1", 120);
+        assert!(!cycles[0].bound);
     }
 
     #[test]
-    fn merging_keeps_the_hooks_turn_end_and_the_flushes_report() {
-        let mut hook = cycle("c-1", 0);
+    fn merging_keeps_the_hooks_turn_end_and_hold_and_the_flushes_report() {
+        let mut hook = cycle("c-1", 40);
         hook.turn_ended = true;
         let added = cycle("c-2", 10);
         let mut flush = cycle("c-1", 0);
+        flush.held = true;
         flush.bound = true;
         flush.report.record_reads(2);
         let mut closed = cycle("c-0", 0);
@@ -1089,6 +1615,9 @@ mod tests {
         let merged = merge(&[hook, added.clone()], &[closed, flush]);
         assert_eq!(merged.len(), 2);
         assert!(merged[0].turn_ended && merged[0].bound);
+        // The hook released the hold and tied the turn while the flush ran.
+        assert!(!merged[0].held);
+        assert_eq!(merged[0].from_offset, 40);
         assert_eq!(merged[0].report.actions.get(&Action::Inspect), Some(&2));
         assert_eq!(merged[1], added);
     }
