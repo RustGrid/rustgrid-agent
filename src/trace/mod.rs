@@ -3277,8 +3277,9 @@ mod tests {
             && item["exit_code"] == 0));
         // Closing has no body.
         assert_eq!(calls[1].1.body, Value::Null);
-        // No L1 write needs `If-Match` (RustGrid's `if_match` middleware
-        // lists none of them), and none is sent.
+        // No L1 write needs `If-Match`: RustGrid's middleware asks it of
+        // POST only for a ticket's `assign` and `labels`
+        // (`requires_if_match`), and none is sent.
         assert!(after.iter().all(|request| request.if_match.is_none()));
         assert_worker_calls(&before);
         assert_worker_calls(&after);
