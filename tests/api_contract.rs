@@ -860,6 +860,31 @@ fn reads_a_linked_tickets_description() {
     assert_eq!(ticket.kind.as_deref(), Some("task"));
 }
 
+/// The project of a linked ticket, whose autonomy level decides whether its
+/// prompts look for an L1 cycle: `project_id` of `TicketResponse` (RustGrid
+/// API 3.37.0; this repository's snapshot predates the field).
+#[test]
+fn reads_a_linked_tickets_project() {
+    let spec: serde_json::Value =
+        serde_json::from_str(include_str!("../openapi.current.json")).expect("valid OpenAPI JSON");
+    assert!(spec["paths"]["/api/v1/tickets/{id}"]["get"].is_object());
+    let Some((url, request)) = server(json!({
+        "id": "5145bdf2-ae11-4696-9195-5037d023f67e",
+        "project_id": "5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a",
+        "title": "Show the full ticket",
+        "row_version": 3
+    })) else {
+        return;
+    };
+    let project_id = RustGridClient::new(&context(url))
+        .unwrap()
+        .ticket_project_id("5145bdf2-ae11-4696-9195-5037d023f67e")
+        .unwrap();
+    let request = request.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(request.starts_with("GET /tickets/5145bdf2-ae11-4696-9195-5037d023f67e HTTP/1.1"));
+    assert_eq!(project_id, "5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a");
+}
+
 #[test]
 fn lists_a_linked_tickets_attachments() {
     let Some((url, request)) = server(json!({
@@ -1025,6 +1050,46 @@ fn l1_reads_match_the_contract() {
     assert_eq!(
         l1_operation(line).as_deref(),
         Some("/api/v1/agent-runs/{run_id}/l1-cycles")
+    );
+
+    let Some((url, request)) = server(l1_example("L1CycleResponse")) else {
+        return;
+    };
+    let cycle = RustGridClient::new(&context(url))
+        .unwrap()
+        .l1_cycle(L1_RUN, L1_CYCLE)
+        .unwrap();
+    assert_eq!(cycle.id, L1_CYCLE);
+    assert_eq!(cycle.action_class.as_deref(), Some("write_ticket"));
+    let request = request.recv_timeout(Duration::from_secs(5)).unwrap();
+    let line = request.lines().next().unwrap();
+    assert!(line.starts_with("GET "), "{line}");
+    assert_eq!(
+        l1_operation(line).as_deref(),
+        Some("/api/v1/agent-runs/{run_id}/l1-cycles/{cycle_id}")
+    );
+    assert_eq!(
+        header_value(&request, "authorization"),
+        Some("Bearer rgk_test")
+    );
+
+    // The confirmation a held action waits for is read, never decided.
+    let Some((url, request)) = server(l1_example("L1ConfirmationResponse")) else {
+        return;
+    };
+    let confirmation = RustGridClient::new(&context(url))
+        .unwrap()
+        .l1_confirmation(L1_RUN, L1_CYCLE)
+        .unwrap();
+    assert_eq!(confirmation.permission, "comments:create");
+    assert_eq!(confirmation.action_kind, "ticket_comment");
+    assert_eq!(confirmation.decision, None);
+    let request = request.recv_timeout(Duration::from_secs(5)).unwrap();
+    let line = request.lines().next().unwrap();
+    assert!(line.starts_with("GET "), "{line}");
+    assert_eq!(
+        l1_operation(line).as_deref(),
+        Some("/api/v1/agent-runs/{run_id}/l1-cycles/{cycle_id}/confirmation")
     );
 
     let Some((url, request)) = server(l1_example("ProjectAutonomyResponse")) else {

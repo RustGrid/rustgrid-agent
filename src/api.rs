@@ -411,6 +411,26 @@ pub struct L1Cycle {
     pub termination_reason: Option<String>,
     #[serde(default)]
     pub outcome_summary: Option<String>,
+    /// `L1ActionClass` of the declared action, once one is declared.
+    #[serde(default)]
+    pub action_class: Option<String>,
+    /// The question the run asked instead of acting (`needs_clarification`).
+    #[serde(default)]
+    pub clarification_question: Option<String>,
+}
+
+/// `L1ConfirmationResponse`: what a person must confirm or decline before a
+/// held action runs. Only the fields the trace reads.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct L1Confirmation {
+    /// The held action's catalogue kind, or its class.
+    pub action_kind: String,
+    /// The permission a person needs in the ticket's project to decide.
+    pub permission: String,
+    pub expires_at: String,
+    /// `confirmed`, `declined`, `expired` or `void`; null while undecided.
+    #[serde(default)]
+    pub decision: Option<String>,
 }
 
 /// `L1ContractResponse`: the rules the run's agent follows in every cycle.
@@ -1398,6 +1418,51 @@ impl RustGridClient {
             QUICK_RETRY_POLICY,
         )?;
         deserialize_envelope(value, &["items"])
+    }
+
+    /// One cycle of the run (`GET /agent-runs/{run_id}/l1-cycles/{cycle_id}`).
+    pub fn l1_cycle(&self, run_id: &str, cycle_id: &str) -> Result<L1Cycle> {
+        let value = self.send_value_with_policy(
+            Method::GET,
+            &format!("{RUNS}/{run_id}/l1-cycles/{cycle_id}"),
+            None,
+            None,
+            None,
+            QUICK_RETRY_POLICY,
+        )?;
+        deserialize_envelope(value, &[])
+    }
+
+    /// The confirmation a cycle's held action waits for
+    /// (`GET /agent-runs/{run_id}/l1-cycles/{cycle_id}/confirmation`). Only
+    /// read: confirming and declining are a person's.
+    pub fn l1_confirmation(&self, run_id: &str, cycle_id: &str) -> Result<L1Confirmation> {
+        let value = self.send_value_with_policy(
+            Method::GET,
+            &format!("{RUNS}/{run_id}/l1-cycles/{cycle_id}/confirmation"),
+            None,
+            None,
+            None,
+            QUICK_RETRY_POLICY,
+        )?;
+        deserialize_envelope(value, &[])
+    }
+
+    /// The project a ticket belongs to (`GET /tickets/{id}`, `tickets:read`).
+    pub fn ticket_project_id(&self, ticket_id: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        struct TicketProject {
+            project_id: String,
+        }
+        let value = self.send_value_with_policy(
+            Method::GET,
+            &format!("tickets/{ticket_id}"),
+            None,
+            None,
+            None,
+            SINGLE_ATTEMPT_POLICY,
+        )?;
+        deserialize_envelope::<TicketProject>(value, &[]).map(|ticket| ticket.project_id)
     }
 
     // Opening a cycle (`POST /agent-runs/{run_id}/l1-cycles`) is not here on
