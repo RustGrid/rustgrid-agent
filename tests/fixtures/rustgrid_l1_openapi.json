@@ -1,0 +1,2449 @@
+{
+  "components": {
+    "schemas": {
+      "ConfirmL1CycleRequest": {
+        "additionalProperties": false,
+        "description": "A person confirms the exact held action, by its digest.",
+        "example": {
+          "action_digest": "3f0c6b1e9a7d2c4b8e5f1a0d9c7b6e5f4a3d2c1b0e9f8a7d6c5b4a3f2e1d0c9b",
+          "note": "Checked the comment text; post it."
+        },
+        "properties": {
+          "action_digest": {
+            "description": "The `action_digest` of the held action the person was shown. A\ndigest that is not the held action's voids the confirmation.",
+            "type": "string"
+          },
+          "note": {
+            "description": "Why, in the person's words.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "action_digest"
+        ],
+        "type": "object"
+      },
+      "DeclineL1CycleRequest": {
+        "additionalProperties": false,
+        "description": "A person declines the held action; the cycle ends `declined`.",
+        "example": {
+          "note": "Not this comment; I will write it myself."
+        },
+        "properties": {
+          "note": {
+            "description": "Why, in the person's words.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ErrorCode": {
+        "description": "The base error codes, one per error class. An error response's `code` is\none of these unless the operation documents a more specific one.",
+        "enum": [
+          "not_found",
+          "method_not_allowed",
+          "bad_request",
+          "conflict",
+          "forbidden",
+          "plan_limit_exceeded",
+          "unauthorized",
+          "upstream",
+          "gateway_timeout",
+          "internal",
+          "too_many_requests",
+          "precondition_required",
+          "precondition_failed"
+        ],
+        "type": "string"
+      },
+      "ErrorEnvelope": {
+        "description": "The error body every 4xx/5xx response carries. The server serializes\nthis type and the published `ErrorEnvelope` schema is derived from it, so\nthe two cannot drift.",
+        "example": {
+          "code": "not_found",
+          "error": "not found",
+          "message": "not found",
+          "request_id": "04ab1641-e2ac-40fe-857b-9ef8306bbd7d"
+        },
+        "properties": {
+          "code": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorCode"
+              },
+              {
+                "description": "A more specific code the operation documents.",
+                "pattern": "^[a-z][a-z0-9_]*$",
+                "type": "string"
+              }
+            ],
+            "description": "Stable machine-readable code (snake_case): one of the base\n`ErrorCode` values, or a more specific code the operation documents\n(`ai_provider_invalid_request`, `impact_map_schema_mismatch`, ...).",
+            "example": "not_found",
+            "type": "string"
+          },
+          "details": {
+            "description": "Optional bounded machine-readable diagnostics. Only explicitly safe\nfields are exposed.",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "error": {
+            "deprecated": true,
+            "description": "Deprecated alias of `message`, kept so clients written against the\noriginal body keep parsing. Read `message` instead.",
+            "example": "not found",
+            "type": "string"
+          },
+          "message": {
+            "description": "Human-readable message. Do not parse it: branch on `code`.",
+            "example": "not found",
+            "type": "string"
+          },
+          "request_id": {
+            "description": "The request's correlation id, the same value as the `x-request-id`\nresponse header. Null only for an error produced outside a request.",
+            "example": "04ab1641-e2ac-40fe-857b-9ef8306bbd7d",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "where_": {
+            "deprecated": true,
+            "description": "Debugging breadcrumb, sent only outside production. Do not depend on\nit: it is never sent in production and its values change without\nnotice.",
+            "example": "http.tickets.create",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "error"
+        ],
+        "type": "object"
+      },
+      "L1ActionClass": {
+        "description": "The class of an L1 cycle's one action, which decides its policy: `allow`, `confirm` or `deny` (escalate).",
+        "enum": [
+          "read",
+          "analyse",
+          "draft",
+          "write_ticket",
+          "write_code",
+          "write_external",
+          "privileged",
+          "objective_changing"
+        ],
+        "examples": [
+          "write_ticket"
+        ],
+        "type": "string"
+      },
+      "L1AuditPageResponse": {
+        "description": "A page of a ticket's L1 cycle audit records.",
+        "example": {
+          "items": [],
+          "page": 1,
+          "size": 20,
+          "total": 0
+        },
+        "properties": {
+          "items": {
+            "description": "Audit records (`rustgrid.l1.cycle.v1`), newest cycle first.",
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "page": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "size": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "total": {
+            "description": "Cycles that match the filters, over all pages.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "page",
+          "size",
+          "total"
+        ],
+        "type": "object"
+      },
+      "L1ConfirmationDecision": {
+        "description": "How a confirmation request ended. Expiry is never consent.",
+        "enum": [
+          "confirmed",
+          "declined",
+          "expired",
+          "void"
+        ],
+        "examples": [
+          "confirmed"
+        ],
+        "type": "string"
+      },
+      "L1ConfirmationResponse": {
+        "description": "The confirmation a `confirm`-class cycle's held action waits for.",
+        "example": {
+          "action_class": "write_ticket",
+          "action_digest": "3f0c6b1e9a7d2c4b8e5f1a0d9c7b6e5f4a3d2c1b0e9f8a7d6c5b4a3f2e1d0c9b",
+          "action_kind": "ticket_comment",
+          "content_digest": null,
+          "decided_at": null,
+          "decided_by": null,
+          "decision": null,
+          "expires_at": "2026-11-02T10:15:10Z",
+          "l1_cycle_id": "6f1d1c2a-6a43-4f0e-9a51-2a8f4f7f0b11",
+          "note": null,
+          "permission": "comments:create",
+          "requested_at": "2026-11-02T09:15:10Z",
+          "voided_at": null
+        },
+        "properties": {
+          "action_class": {
+            "$ref": "#/components/schemas/L1ActionClass"
+          },
+          "action_digest": {
+            "description": "SHA-256 of the held action: its kind, class, summary and content\ndigest. Confirming sends it back; a confirmation is bound to it.",
+            "type": "string"
+          },
+          "action_kind": {
+            "description": "The catalogue kind of the held action, or its class when the run\nnamed only the class.",
+            "type": "string"
+          },
+          "content_digest": {
+            "description": "SHA-256 of the action's concrete form, as the run reported it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decided_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decided_by": {
+            "description": "The person who confirmed or declined.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decision": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/L1ConfirmationDecision",
+                "description": "Null while a person may still decide."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "expires_at": {
+            "description": "Undecided by then, the request expires and the cycle ends `declined`.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "l1_cycle_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "permission": {
+            "description": "The permission a person needs in the ticket's project to decide.",
+            "type": "string"
+          },
+          "requested_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "voided_at": {
+            "description": "Set when a given confirmation was voided as the action changed.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "l1_cycle_id",
+          "action_kind",
+          "action_class",
+          "permission",
+          "action_digest",
+          "requested_at",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "L1ContractResponse": {
+        "description": "The L1 contract text the run's agent follows, and its version.",
+        "example": {
+          "text": "You perform or recommend exactly one action per cycle...",
+          "version": "rustgrid.l1.contract.v1"
+        },
+        "properties": {
+          "text": {
+            "description": "The rules the run's agent follows in every L1 cycle: ambiguous\ninstructions end `needs_clarification` with a question, a cycle\ncarries one action, and work that was not instructed is only\nrecommended.",
+            "type": "string"
+          },
+          "version": {
+            "description": "The contract's version; it changes whenever the text does.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "text"
+        ],
+        "type": "object"
+      },
+      "L1CycleListResponse": {
+        "description": "A run's or a ticket's L1 cycles.",
+        "example": {
+          "items": []
+        },
+        "properties": {
+          "items": {
+            "description": "At most 500 cycles: in order for a run, newest first for a ticket.",
+            "items": {
+              "$ref": "#/components/schemas/L1CycleResponse"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "L1CycleResponse": {
+        "description": "One L1 cycle: one instruction, at most one action, and its outcome.",
+        "example": {
+          "action_class": "write_ticket",
+          "action_summary": "Comment on the ticket with the failing test and its error.",
+          "adopted_recommendation_of": null,
+          "agent_run_id": "0b5c9d3e-1f2a-4c7b-8e6d-5a4b3c2d1e0f",
+          "cancel_requested_at": null,
+          "clarification_question": null,
+          "cost_micros": 12000,
+          "created_at": "2026-11-02T09:15:00Z",
+          "ended_at": "2026-11-02T09:18:30Z",
+          "evidence": [
+            {
+              "kind": "run_event",
+              "ref": "l1_cycle.executing"
+            }
+          ],
+          "id": "6f1d1c2a-6a43-4f0e-9a51-2a8f4f7f0b11",
+          "instructed_by": "9e8d7c6b-5a4f-4e3d-2c1b-0a9f8e7d6c5b",
+          "instruction": "Post a comment on the ticket summarising the failing test in the latest CI run.",
+          "mode": "execute",
+          "next_recommendation": "Fix the timeout in the payment client test.",
+          "outcome_summary": "Posted the comment naming the failing test.",
+          "project_id": "5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a",
+          "row_version": 6,
+          "sequence": 1,
+          "started_at": "2026-11-02T09:15:00Z",
+          "state": "returned",
+          "termination_reason": "completed",
+          "ticket_id": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+          "updated_at": "2026-11-02T09:18:30Z"
+        },
+        "properties": {
+          "action_class": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/L1ActionClass"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "action_summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "adopted_recommendation_of": {
+            "description": "The earlier cycle whose recommendation this cycle's instruction was\ntaken from; null when the person instructed it independently.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "agent_run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "cancel_requested_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "clarification_question": {
+            "description": "The question the run asked when it found the instruction ambiguous\n(`needs_clarification`); the person answers it with a new\ninstruction. Null for any other cycle.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cost_micros": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "ended_at": {
+            "description": "When control was handed back (`returned`).",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "evidence": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "instructed_by": {
+            "description": "The person who gave the instruction.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "instruction": {
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/L1Mode"
+          },
+          "next_recommendation": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome_summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "row_version": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "sequence": {
+            "description": "1-based position among the run's cycles.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/L1CycleState"
+          },
+          "termination_reason": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/L1TerminationReason",
+                "description": "Set when the cycle is reported, and never changed afterwards."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ticket_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "agent_run_id",
+          "ticket_id",
+          "project_id",
+          "sequence",
+          "instruction",
+          "instructed_by",
+          "mode",
+          "state",
+          "evidence",
+          "started_at",
+          "created_at",
+          "updated_at",
+          "row_version"
+        ],
+        "type": "object"
+      },
+      "L1CycleState": {
+        "description": "Where an L1 cycle is: `instructed` to `returned`, which is terminal.",
+        "enum": [
+          "instructed",
+          "validating",
+          "awaiting_confirmation",
+          "executing",
+          "recommending",
+          "reported",
+          "returned"
+        ],
+        "examples": [
+          "awaiting_confirmation"
+        ],
+        "type": "string"
+      },
+      "L1LimitsResponse": {
+        "description": "A session's limits, each with where it came from.",
+        "example": {
+          "chain_guard_threshold": 3,
+          "maximum_cost_micros": 5000000,
+          "maximum_cost_source": "l1_default",
+          "maximum_cycles": 5,
+          "maximum_cycles_source": "l1_default",
+          "maximum_wall_time_seconds": 3600,
+          "maximum_wall_time_source": "project_default",
+          "repeated_failure_threshold": 3
+        },
+        "properties": {
+          "chain_guard_threshold": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "maximum_cost_micros": {
+            "description": "In millionths of a US dollar.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "maximum_cost_source": {
+            "type": "string"
+          },
+          "maximum_cycles": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "maximum_cycles_source": {
+            "description": "`request`, `project_default` or `l1_default`.",
+            "type": "string"
+          },
+          "maximum_wall_time_seconds": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "maximum_wall_time_source": {
+            "type": "string"
+          },
+          "repeated_failure_threshold": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "maximum_cycles",
+          "maximum_cycles_source",
+          "maximum_wall_time_seconds",
+          "maximum_wall_time_source",
+          "maximum_cost_micros",
+          "maximum_cost_source",
+          "repeated_failure_threshold",
+          "chain_guard_threshold"
+        ],
+        "type": "object"
+      },
+      "L1Mode": {
+        "description": "`execute` to have the one action performed, `recommend` for a recommendation only.",
+        "enum": [
+          "execute",
+          "recommend"
+        ],
+        "examples": [
+          "execute"
+        ],
+        "type": "string"
+      },
+      "L1TerminationReason": {
+        "description": "Why an L1 cycle ended. Set once, on the move into `reported`; each reason names a human next actor.",
+        "enum": [
+          "completed",
+          "recommended_only",
+          "needs_clarification",
+          "rejected_unauthorized",
+          "declined",
+          "cancelled",
+          "failed",
+          "blocked",
+          "escalated",
+          "limit_reached"
+        ],
+        "examples": [
+          "completed"
+        ],
+        "type": "string"
+      },
+      "OpenL1CycleRequest": {
+        "additionalProperties": false,
+        "description": "A person's instruction for one bounded action on the run's ticket. The\nlimits and guard thresholds are read only by the cycle that opens the\nsession.",
+        "example": {
+          "instruction": "Post a comment on the ticket summarising the failing test in the latest CI run.",
+          "maximum_cycles": 5,
+          "mode": "execute"
+        },
+        "properties": {
+          "adopted_recommendation_of": {
+            "description": "Set when the instruction is taken from the recommendation of the\nrun's previous cycle (its id). Recorded for the audit trail only: a\nrecommendation never starts a cycle, this request does.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "chain_guard_threshold": {
+            "description": "Chain guard: this many consecutive cycles whose instruction is the\nprevious recommendation, unmodified, need `confirm_chain` (default 3).",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "confirm_chain": {
+            "description": "Confirms continuing a chain of unmodified recommendations; without it\nthe chain guard answers 409 `l1_chain_confirmation_required`.",
+            "type": "boolean"
+          },
+          "instruction": {
+            "description": "The person's instruction: one explicit, bounded action on the run's\nticket, as given. Stored with credential-shaped values redacted.",
+            "type": "string"
+          },
+          "maximum_cost_micros": {
+            "description": "Session limit: estimated spend in millionths of a US dollar, as\n`maximum_cycles` (platform default 5000000).",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "maximum_cycles": {
+            "description": "Session limit: the most cycles. Read only by the instruction that opens\nthe session; without one the project default, then the platform\ndefault (5), applies. A limit is never absent.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "maximum_wall_time_seconds": {
+            "description": "Session limit: wall time in seconds, as `maximum_cycles` (platform\ndefault 3600).",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "mode": {
+            "$ref": "#/components/schemas/L1Mode",
+            "description": "`execute` to have the action performed, `recommend` for a\nrecommendation only."
+          },
+          "repeated_failure_threshold": {
+            "description": "Repeated-failure guard: the same action on the same target failing\nthis many times in a row ends the next attempt `escalated` (default 3).",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "instruction",
+          "mode"
+        ],
+        "type": "object"
+      },
+      "ProjectAutonomyResponse": {
+        "description": "A project's autonomy settings.",
+        "example": {
+          "autonomy_level": "l1",
+          "l1_default_maximum_cycles": 5,
+          "l1_default_maximum_duration_seconds": 3600
+        },
+        "properties": {
+          "autonomy_level": {
+            "description": "`off` (the default: today's behaviour) or `l1` (assisted execution).",
+            "type": "string"
+          },
+          "l1_default_maximum_cycles": {
+            "description": "Default maximum cycles of an L1 session; `null` for the platform\ndefault.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "l1_default_maximum_duration_seconds": {
+            "description": "Default maximum wall time, in seconds, of an L1 session; `null` for\nthe platform default.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "autonomy_level"
+        ],
+        "type": "object"
+      },
+      "RaiseL1LimitsRequest": {
+        "additionalProperties": false,
+        "description": "The limits a person raises on a session. Each value named must be higher\nthan the current limit.",
+        "example": {
+          "maximum_cycles": 10,
+          "maximum_wall_time_seconds": 7200
+        },
+        "properties": {
+          "maximum_cost_micros": {
+            "description": "Estimated spend in millionths of a US dollar.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "maximum_cycles": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "maximum_wall_time_seconds": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ReportL1ActionRequest": {
+        "additionalProperties": false,
+        "description": "The run declares the cycle's one action before it performs or\nrecommends it.",
+        "example": {
+          "action_class": "write_ticket",
+          "action_kind": "ticket_comment",
+          "action_summary": "Comment on the ticket with the failing test and its error."
+        },
+        "properties": {
+          "action_class": {
+            "$ref": "#/components/schemas/L1ActionClass",
+            "description": "The class of the one action (section 5.1 of the specification). With\n`action_kind` it must be the kind's class."
+          },
+          "action_digest": {
+            "description": "SHA-256 (64 hexadecimal digits) of the action's concrete form: the\npatch, field values or request body it would apply. Part of the\ndigest a confirmation is bound to.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "action_kind": {
+            "description": "The kind of the one action, from the permitted-action catalogue:\n`inspect`, `recommend`, `command`, `ticket_comment`,\n`ticket_mutation`, `file_change`, `publish_to_git`, `pull_request`,\n`dependency_change`, `ci_deploy_config`, `migration`,\n`protected_path` or `objective_change`. A kind outside the catalogue\nis denied: the cycle escalates. At least one of `action_kind` and\n`action_class` is required.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "action_summary": {
+            "description": "What the action is: its target and its stated end.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action_summary"
+        ],
+        "type": "object"
+      },
+      "ReportL1ResultRequest": {
+        "additionalProperties": false,
+        "description": "The run reports how the cycle's action ended, with its evidence.",
+        "example": {
+          "cost_micros": 12000,
+          "evidence": [
+            {
+              "kind": "run_event",
+              "ref": "l1_cycle.executing"
+            }
+          ],
+          "next_recommendation": "Fix the timeout in the payment client test.",
+          "outcome_summary": "Posted the comment naming the failing test.",
+          "termination_reason": "completed"
+        },
+        "properties": {
+          "action_class": {
+            "$ref": "#/components/schemas/L1ActionClass",
+            "description": "The class of the action the run performed or recommended."
+          },
+          "action_digest": {
+            "description": "SHA-256 of the concrete form of the action performed. For a\nconfirmed action it must be the one confirmed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "action_kind": {
+            "description": "The action the run performed or recommended, as a catalogue kind.\nChecked again against the declared action: one outside it is a scope\nviolation. Omit both `action_kind` and `action_class` to report the\ndeclared action.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cost_micros": {
+            "description": "Estimated spend of the cycle, in millionths of a US dollar.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "evidence": {
+            "description": "References backing the outcome: commits, pull request, quality-gate\nresults, run events.",
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "next_recommendation": {
+            "description": "What the person might instruct next. A recommendation: RustGrid never\nacts on it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome_summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "termination_reason": {
+            "$ref": "#/components/schemas/L1TerminationReason",
+            "description": "Why the cycle ends. `cancelled` and `declined` are a person's and are\nrefused here."
+          }
+        },
+        "required": [
+          "termination_reason"
+        ],
+        "type": "object"
+      },
+      "RequestL1ClarificationRequest": {
+        "additionalProperties": false,
+        "description": "The run's one question about an ambiguous instruction; the cycle ends\n`needs_clarification` and nothing runs.",
+        "example": {
+          "question": "Which of the two failing tests should the comment cover?"
+        },
+        "properties": {
+          "question": {
+            "description": "One question for the person whose answer would make the instruction\nexplicit and bounded. Stored with credential-shaped values redacted.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "question"
+        ],
+        "type": "object"
+      },
+      "UpdateProjectAutonomyRequest": {
+        "additionalProperties": false,
+        "description": "The autonomy settings to save: a full replacement.",
+        "example": {
+          "autonomy_level": "l1",
+          "l1_default_maximum_cycles": 5,
+          "l1_default_maximum_duration_seconds": 3600
+        },
+        "properties": {
+          "autonomy_level": {
+            "description": "`off` or `l1`. `l2`..`l5` are reserved and rejected with `400`.",
+            "type": "string"
+          },
+          "l1_default_maximum_cycles": {
+            "description": "Default maximum cycles of an L1 session, 1 to 100; `null` for the\nplatform default.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "l1_default_maximum_duration_seconds": {
+            "description": "Default maximum wall time, in seconds, of an L1 session, at least 60;\n`null` for the platform default.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "autonomy_level"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "title": "RustGrid API",
+    "version": "3.37.0",
+    "x-source": "RustGrid apps/openapi.current.json at 96504c7c: the L1 and project-autonomy paths and the schemas they reference, copied unchanged"
+  },
+  "paths": {
+    "/api/v1/agent-runs/{run_id}/l1-contract": {
+      "get": {
+        "description": "The rules the run's agent follows in every L1 cycle, kept in one place on the server: an ambiguous instruction is not executed but ends `needs_clarification` with a question; a cycle carries exactly one action, and a second one is rejected and audited; work the agent judges useful but that was not instructed is only reported as the cycle's `next_recommendation`. Clients fetch the text rather than keep a copy; `version` changes whenever it does. A worker credential reads only its own runs.",
+        "operationId": "getL1Contract",
+        "parameters": [
+          {
+            "description": "Agent run id",
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/L1ContractResponse"
+                }
+              }
+            },
+            "description": "The L1 contract"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing agents:runs:read, or a worker credential of another run"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "No such run in the tenant"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Reads the L1 contract the run's agent follows.",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/api/v1/agent-runs/{run_id}/l1-cycles": {
+      "get": {
+        "description": "The run's L1 cycles in order (at most 500). A run of another tenant is 404.",
+        "operationId": "listRunL1Cycles",
+        "parameters": [
+          {
+            "description": "Agent run id",
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/L1CycleListResponse"
+                }
+              }
+            },
+            "description": "The run's cycles"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing agents:runs:read, or a worker credential of another run"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "No such run in the tenant"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Lists a run's cycles.",
+        "tags": [
+          "agents"
+        ]
+      },
+      "post": {
+        "description": "Opens an L1 assisted-execution cycle (state `instructed`) on a running Claude Code IDE session for one instruction of the signed-in person. Only a person's session can instruct: API keys and worker credentials get 403 `l1_person_required`. The project's autonomy level must be `l1` (otherwise 409 `l1_autonomy_level_off`). A run holds at most one cycle that has not returned control; the database refuses a second one with 409 `l1_cycle_already_open`. The session always has a cycle, wall-time and cost limit: the instruction that opens it may name them, else the project default, else the platform default applies. A cycle past a limit is stored `reported` with `limit_reached` and nothing runs; an instruction that is the previous recommendation, unmodified, for the chain guard's threshold-th time in a row needs `confirm_chain` (409 `l1_chain_confirmation_required`). Emits the run event `l1_cycle.instructed`. A retry with the same Idempotency-Key replays the first response.",
+        "operationId": "openL1Cycle",
+        "parameters": [
+          {
+            "description": "Agent run id",
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OpenL1CycleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/L1CycleResponse"
+                }
+              }
+            },
+            "description": "Cycle opened"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "No instruction (l1_instruction_required)"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Not a person's session, or missing agents:runs:create"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "No such run in the tenant, or its project is not visible"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Autonomy level off, not an interactive or running run, a cycle already open, or the chain guard needs confirmation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Opens a cycle on an interactive run for a person's instruction.",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/api/v1/agent-runs/{run_id}/l1-cycles/{cycle_id}": {
+      "get": {
+        "description": "One L1 cycle of the run, with an ETag carrying its row version. A cycle of another run or tenant is 404.",
+        "operationId": "getL1Cycle",
+        "parameters": [
+          {
+            "description": "Agent run id",
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "L1 cycle id",
+            "in": "path",
+            "name": "cycle_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/L1CycleResponse"
+                }
+              }
+            },
+            "description": "The cycle",
+            "headers": {
+              "ETag": {
+                "description": "Strong ETag for the cycle's row version.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing agents:runs:read, or a worker credential of another run"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "No such cycle on the run in the tenant"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Reads one cycle of a run.",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/api/v1/agent-runs/{run_id}/l1-cycles/{cycle_id}/action": {
+      "post": {
+        "description": "Records the one action an `instructed` cycle declares and checks it before anything runs, against the permitted-action catalogue: the class policy, made stricter (never looser) by the run's architecture guardrails and the ticket's protected boundaries, then the RBAC permission the instructing person would need to do it by hand. The cycle moves through `validating` to `executing` (allow), `awaiting_confirmation` (confirm), `recommending` (mode recommend), or, without acting, `reported` with `escalated` (a denied action, including any kind outside the catalogue) or `rejected_unauthorized` (the person lacks the permission). The decision is recorded as `policy` on the run event of that move. Each state change emits an `l1_cycle.<state>` run event. Requires the run's worker credential. A cycle carries one action: reporting the same action again (class and summary) after the cycle moved on returns it unchanged, and any other action is refused with 409 `l1_cycle_second_action` and recorded as an `l1_cycle.action_rejected` run event; work beyond the instructed action is reported as the result's `next_recommendation`. An action awaiting confirmation is held as a confirmation request bound to the SHA-256 digest of the declared action (its kind, class, summary and optional content `action_digest`), emits `l1_confirmation.requested` and notifies the ticket's activity. While the cycle holds a confirmation and waits or executes, declaring another action is not refused but voids the confirmation without performing either: still waiting, the cycle ends `declined`; confirmed and executing, it ends `escalated`.",
+        "operationId": "reportL1CycleAction",
+        "parameters": [
+          {
+            "description": "Agent run id",
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "L1 cycle id",
+            "in": "path",
+            "name": "cycle_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReportL1ActionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/L1CycleResponse"
+                }
+              }
+            },
+            "description": "The cycle after the action was classified"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "No action named, a malformed action_kind or action_digest, or a kind and class that disagree (l1_action_required, l1_action_kind_invalid, l1_action_digest_invalid, l1_action_class_mismatch)"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Not the run's worker credential (l1_worker_required, l1_cycle_worker_mismatch)"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "No such cycle on the run in the tenant"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "A second action for a cycle that carries one (l1_cycle_second_action), or a cycle that ended without an action (l1_cycle_illegal_transition)"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Reports the cycle's one action.",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/api/v1/agent-runs/{run_id}/l1-cycles/{cycle_id}/audit": {
+      "get": {
+        "description": "The audit record (`rustgrid.l1.cycle.v1`) of one cycle: instruction, instructing person, action, result, evidence references, termination (handoff) reason and transitions. Requires `audit:logs:read`. A cycle of another run or tenant is 404.",
+        "operationId": "auditL1Cycle",
+        "parameters": [
+          {
+            "description": "Agent run id",
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "L1 cycle id",
+            "in": "path",
+            "name": "cycle_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The cycle's audit record"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing audit:logs:read"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "No such cycle on the run in the tenant"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Reads one cycle's audit record.",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/api/v1/agent-runs/{run_id}/l1-cycles/{cycle_id}/clarification": {
+      "post": {
+        "description": "The run found the instruction of an `instructed` cycle not explicit or not bounded: the cycle moves through `validating` to `reported` with `needs_clarification` (T8) and stores the question as `clarification_question` (and `outcome_summary`) for the person, who answers with a new instruction. No action is declared or recorded and nothing runs. Once the cycle has declared its action it is too late to ask (409 l1_clarification_after_action). Emits `l1_cycle.validating` and `l1_cycle.reported`. Requires the run's worker credential. Asking again after the cycle ended `needs_clarification` returns it unchanged.",
+        "operationId": "requestL1CycleClarification",
+        "parameters": [
+          {
+            "description": "Agent run id",
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "L1 cycle id",
+            "in": "path",
+            "name": "cycle_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RequestL1ClarificationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/L1CycleResponse"
+                }
+              }
+            },
+            "description": "The cycle, reported needs_clarification"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "A blank or oversized question (l1_clarification_question_invalid)"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Not the run's worker credential (l1_worker_required, l1_cycle_worker_mismatch)"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "No such cycle on the run in the tenant"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The cycle already declared its action (l1_clarification_after_action), or its cancellation was requested"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Ends the cycle with a question when its instruction is ambiguous.",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/api/v1/agent-runs/{run_id}/l1-cycles/{cycle_id}/close": {
+      "post": {
+        "description": "Moves a `reported` cycle to `returned`: control is back with the next actor and the run may hold its next cycle. Emits `l1_cycle.returned`. Requires the run's worker credential. Closing a cycle that already returned returns it unchanged.",
+        "operationId": "closeL1Cycle",
+        "parameters": [
+          {
+            "description": "Agent run id",
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "L1 cycle id",
+            "in": "path",
+            "name": "cycle_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/L1CycleResponse"
+                }
+              }
+            },
+            "description": "The returned cycle"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Not the run's worker credential"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "No such cycle on the run in the tenant"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The cycle is not reported yet (l1_cycle_illegal_transition)"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Hands control back once the cycle is reported.",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/api/v1/agent-runs/{run_id}/l1-cycles/{cycle_id}/confirm": {
+      "post": {
+        "description": "A person confirms the exact action an `awaiting_confirmation` cycle holds: the cycle moves to `executing` (T13) and the run performs that one action. Only a person's signed-in session holding the action's permission in the ticket's project may confirm (403 `l1_person_required` for API keys, worker and agent credentials; 403 `l1_confirmation_permission_denied` without the permission). `action_digest` must be the held action's: another digest voids the confirmation and the cycle ends `declined` (409 `l1_confirmation_action_changed`). A request past its expiry ends the cycle `declined` (409 `l1_confirmation_expired`). Emits `l1_cycle.executing` and `l1_confirmation.decided`, and notifies the ticket's activity. Confirming the same action again returns the cycle unchanged.",
+        "operationId": "confirmL1Cycle",
+        "parameters": [
+          {
+            "description": "Agent run id",
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "L1 cycle id",
+            "in": "path",
+            "name": "cycle_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfirmL1CycleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/L1CycleResponse"
+                }
+              }
+            },
+            "description": "The confirmed cycle, now executing"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "A malformed digest or an overlong note (l1_action_digest_invalid, l1_confirmation_note_too_long)"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Not a person, or without the held action's permission (l1_person_required, l1_confirmation_permission_denied)"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "No such cycle on the run, or it needed no confirmation"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Not awaiting confirmation, expired, or another action than the one held (l1_cycle_not_awaiting_confirmation, l1_confirmation_expired, l1_confirmation_action_changed)"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Confirms the cycle's held action.",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/api/v1/agent-runs/{run_id}/l1-cycles/{cycle_id}/confirmation": {
+      "get": {
+        "description": "The confirmation request of a cycle whose `confirm`-class action entered `awaiting_confirmation`: the exact action RustGrid holds (kind, class, the permission a person needs to decide it, and its `action_digest`), when the request expires, and the decision once made (`confirmed`, `declined`, `expired` or `void`). Confirming sends `action_digest` back. A cycle that never needed a confirmation, or of another run or tenant, is 404.",
+        "operationId": "getL1CycleConfirmation",
+        "parameters": [
+          {
+            "description": "Agent run id",
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "L1 cycle id",
+            "in": "path",
+            "name": "cycle_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/L1ConfirmationResponse"
+                }
+              }
+            },
+            "description": "The confirmation request"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing agents:runs:read, or a worker credential of another run"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "No such cycle on the run, or it needed no confirmation (l1_confirmation_not_found)"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Reads the confirmation a cycle's held action waits for.",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/api/v1/agent-runs/{run_id}/l1-cycles/{cycle_id}/decline": {
+      "post": {
+        "description": "A person declines the action an `awaiting_confirmation` cycle holds: the cycle is reported `declined` (T14) and nothing is performed. Who may decline is who may confirm: a person's signed-in session holding the action's permission in the ticket's project. Emits `l1_cycle.reported` and `l1_confirmation.decided`, and notifies the ticket's activity. Declining again returns the cycle unchanged.",
+        "operationId": "declineL1Cycle",
+        "parameters": [
+          {
+            "description": "Agent run id",
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "L1 cycle id",
+            "in": "path",
+            "name": "cycle_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeclineL1CycleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/L1CycleResponse"
+                }
+              }
+            },
+            "description": "The declined cycle"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "An overlong note (l1_confirmation_note_too_long)"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Not a person, or without the held action's permission (l1_person_required, l1_confirmation_permission_denied)"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "No such cycle on the run, or it needed no confirmation"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Not awaiting confirmation (l1_cycle_not_awaiting_confirmation)"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Declines the cycle's held action.",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/api/v1/agent-runs/{run_id}/l1-cycles/{cycle_id}/result": {
+      "post": {
+        "description": "Reports the result of an `executing` or `recommending` cycle and moves it to `reported` with its termination reason, outcome, next recommendation, evidence and cost. Only reasons RustGrid sets are accepted; `cancelled` and `declined` are a person's (400 l1_reason_set_by_person). A cycle whose cancellation was requested can only end `cancelled`. With `action_kind` or `action_class`, the action performed is checked again against the declared one: an action of another class, outside the catalogue, or no longer permitted is a scope violation and is never accepted as the result; the cycle ends `escalated` (`failed` for a recommendation) and its run event records the `scope_violation` and the reason the run reported. A `confirm`-class action must have run under a person's standing confirmation of that action: a result without one, or naming another `action_kind` or content `action_digest` than the one confirmed, ends the cycle `escalated`, voids the confirmation and records `confirmation_violation` on the run event. Emits `l1_cycle.reported`. Requires the run's worker credential. Reporting the reason the cycle already ended with returns it unchanged.",
+        "operationId": "reportL1CycleResult",
+        "parameters": [
+          {
+            "description": "Agent run id",
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "L1 cycle id",
+            "in": "path",
+            "name": "cycle_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReportL1ResultRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/L1CycleResponse"
+                }
+              }
+            },
+            "description": "The reported cycle"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid result, a reason a person sets, or a malformed action (l1_action_kind_invalid, l1_action_class_mismatch)"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Not the run's worker credential"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "No such cycle on the run in the tenant"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The cycle is not acting or recommending, or the reason is illegal from its state"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Reports the result of the cycle's action.",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/api/v1/agent-runs/{run_id}/l1-limits": {
+      "post": {
+        "description": "Raises the cycle, wall-time or cost limit of the run's L1 session after it reached one. Only a person's session can raise a limit (403 `l1_person_required`), with `agents:runs:update` and access to the run's project. Each value named must be higher than the current limit (400 `l1_limit_raise_invalid`). The change and its audit run event `l1_session.limits_raised` (who, from, to) commit together. A limit is never raised by anything else.",
+        "operationId": "raiseL1Limits",
+        "parameters": [
+          {
+            "description": "Agent run id",
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RaiseL1LimitsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/L1LimitsResponse"
+                }
+              }
+            },
+            "description": "The session's limits after the raise"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "No limit named, or a value that is not higher (l1_limit_raise_invalid)"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Not a person's session, or missing agents:runs:update"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "No such run in the tenant, or its project is not visible"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The run holds no L1 session yet (l1_session_not_opened)"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Raises the limits of a run's L1 session: a person's action.",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/autonomy": {
+      "get": {
+        "description": "`autonomy_level` is `off` unless set; `l1` lets a person run L1\nassisted-execution cycles on the project's interactive runs. The L1\nlimit defaults are `null` when the platform default applies.",
+        "operationId": "getProjectAutonomy",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional client-supplied correlation id. If omitted, RustGrid creates one and returns it in the response.",
+            "in": "header",
+            "name": "x-request-id",
+            "required": false,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectAutonomyResponse"
+                }
+              }
+            },
+            "description": "The settings (`off` unless set)",
+            "headers": {
+              "x-request-id": {
+                "description": "Request correlation id for audit and support.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "headers": {
+              "x-request-id": {
+                "description": "Request correlation id for audit and support.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden (`projects:read` required)",
+            "headers": {
+              "x-request-id": {
+                "description": "Request correlation id for audit and support.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Project not found in tenant",
+            "headers": {
+              "x-request-id": {
+                "description": "Request correlation id for audit and support.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read a project's autonomy settings",
+        "tags": [
+          "projects"
+        ]
+      },
+      "put": {
+        "description": "A full replacement, so no `If-Match`. Changing the level takes\n`projects:autonomy:manage`; a caller without it, an API key included,\ngets `403` and nothing changes. The change is written to the activity log\nwith the old and new values.",
+        "operationId": "updateProjectAutonomy",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional client-supplied correlation id. If omitted, RustGrid creates one and returns it in the response.",
+            "in": "header",
+            "name": "x-request-id",
+            "required": false,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateProjectAutonomyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectAutonomyResponse"
+                }
+              }
+            },
+            "description": "Saved",
+            "headers": {
+              "x-request-id": {
+                "description": "Request correlation id for audit and support.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid body, or a reserved level (`l2`..`l5`)",
+            "headers": {
+              "x-request-id": {
+                "description": "Request correlation id for audit and support.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "headers": {
+              "x-request-id": {
+                "description": "Request correlation id for audit and support.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden (`projects:autonomy:manage` required)",
+            "headers": {
+              "x-request-id": {
+                "description": "Request correlation id for audit and support.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Project not found in tenant",
+            "headers": {
+              "x-request-id": {
+                "description": "Request correlation id for audit and support.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Set a project's autonomy settings",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/api/v1/tickets/{id}/l1-cycles": {
+      "get": {
+        "description": "The ticket's L1 cycles across its runs, newest first (at most 500). A ticket of another tenant is 404.",
+        "operationId": "listTicketL1Cycles",
+        "parameters": [
+          {
+            "description": "Ticket id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/L1CycleListResponse"
+                }
+              }
+            },
+            "description": "The ticket's cycles"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing agents:runs:read"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "No such ticket in the tenant"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Lists a ticket's cycles across its runs.",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/api/v1/tickets/{id}/l1-cycles/audit": {
+      "get": {
+        "description": "The audit records of the ticket's L1 cycles, newest first: for each cycle the instruction and the person who gave it, the action attempted, the result with its evidence references, the termination (handoff) reason and every transition. Filter by `outcome` (termination reason) and `actor` (the instructing person). Requires `audit:logs:read`. A ticket of another tenant is 404.",
+        "operationId": "auditTicketL1Cycles",
+        "parameters": [
+          {
+            "description": "Ticket id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Page number (1-based).",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "maximum": 1000000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Page size, at most 100; 20 when omitted.",
+            "in": "query",
+            "name": "size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Only cycles that ended with this termination reason.",
+            "in": "query",
+            "name": "outcome",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/L1TerminationReason"
+            }
+          },
+          {
+            "description": "Only cycles instructed by this person.",
+            "in": "query",
+            "name": "actor",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/L1AuditPageResponse"
+                }
+              }
+            },
+            "description": "A page of audit records"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid paging or filter"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing audit:logs:read"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "No such ticket in the tenant"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Reads the audit view of a ticket's cycles.",
+        "tags": [
+          "agents"
+        ]
+      }
+    }
+  }
+}

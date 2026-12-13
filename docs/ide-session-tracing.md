@@ -195,9 +195,9 @@ Claude Code runs `rustgrid-agent trace hook <event>` for `SessionStart`,
     be reached, the session carries on with the copy it already has and
     Claude says so once, not on every prompt. `trace check` runs the same
     check by hand; what it finds reaches Claude with the next prompt.
-  - **L1 assisted execution:** see [below](#l1-assisted-execution). A
-    project whose autonomy level is `off`, or a RustGrid that sends no
-    autonomy level, is traced as described here and nothing else changes.
+  - **L1 assisted execution:** see [below](#l1-assisted-execution). Today
+    nothing changes for a session in an L1 project: it is traced as
+    described here.
   - **Unlinked:** until a session is linked, the hook blocks prompts with
     instructions. It also blocks prompts until the computer is signed in.
   - **Relinking:** linking another ticket mid-session ends the first ticket's
@@ -220,68 +220,92 @@ Claude Code runs `rustgrid-agent trace hook <event>` for `SessionStart`,
 
 ## L1 assisted execution
 
-In a project at autonomy level L1, the person owns the objective and every
-decision. Claude carries out the one action a prompt asks for, reports the
-result with its evidence, and hands control back. Each human prompt is one
-**cycle** on the run.
+In a project at autonomy level L1 (RustGrid API 3.37.0), a person owns the
+objective and every decision. They give one instruction, the run performs or
+recommends one action, reports the result with its evidence, and hands control
+back. That is one **cycle** on the run.
 
-- **The contract:** RustGrid sends the project's autonomy settings when the
-  session links (`autonomy` in `POST /api/v1/agent-runs/interactive`:
-  `{"level": "l1", "contract": "…"}`). The link writes the L1 contract to
-  `l1.md` next to `ticket.md` and gives it to Claude, the same way it does the
-  architecture contract. Claude is also told to end every reply with:
+RustGrid splits a cycle between two principals:
 
-  ```text
-  RUSTGRID_AGENT_STATUS: COMPLETED | BLOCKED | ESCALATE | NEEDS_CLARIFICATION
-  RUSTGRID_RESULT: <one line: what the action did, with its evidence>
-  RUSTGRID_NEXT_STEP: <one line: the next step it recommends>
-  ```
+| Step | Call | Who RustGrid accepts |
+|---|---|---|
+| Instruct | `POST /api/v1/agent-runs/{run_id}/l1-cycles` (`instruction`, `mode`) | A person's signed-in session. An API key or a worker credential gets `403 l1_person_required`. |
+| Declare the one action | `POST …/l1-cycles/{cycle_id}/action` | The run's worker credential |
+| Ask instead of acting | `POST …/l1-cycles/{cycle_id}/clarification` | The run's worker credential |
+| Report the result | `POST …/l1-cycles/{cycle_id}/result` | The run's worker credential |
+| Hand control back | `POST …/l1-cycles/{cycle_id}/close` (no body) | The run's worker credential |
+| Confirm or decline a held action | `POST …/l1-cycles/{cycle_id}/confirm`, `…/decline` | A person's signed-in session holding the action's permission |
 
-- **Opening a cycle:** before Claude sees a prompt, the hook checks the run's
-  live updates and then opens the cycle with what the person typed (without
-  the IDE's file and selection context) as the instruction:
-  `POST /api/v1/agent-runs/{run_id}/cycles` with `instruction`, `source`,
-  `claude_session_id` and `sequence`. The idempotency key is derived from the
-  run, the session, the cycle's sequence number and the instruction, so a
-  retry never opens a second cycle. Only prompts a person sends to the
-  `UserPromptSubmit` hook open cycles. Subagent prompts, Claude Code's own
-  messages, and `/rustgrid-link` never do.
-- **Refused:** when RustGrid refuses the cycle (a validation error, a limit,
-  or autonomy turned off), or cannot be reached, the prompt is blocked with the
-  reason. Claude never sees it, so it uses no tools.
-- **Confirmation:** when RustGrid answers `awaiting_confirmation`, the prompt
-  is blocked and the person is told that the instruction waits for a person to
-  confirm it in RustGrid. Each later prompt checks the run's updates (`cycles`
-  in `GET /api/v1/agent-runs/{run_id}/updates`). While the cycle is still
-  waiting, the prompt is blocked again and no new cycle opens. Once the cycle
-  is confirmed, that prompt runs the held instruction as its turn. If the cycle
-  is rejected or cancelled, Claude says so and the prompt opens its own cycle.
-- **Cancellation:** a cycle RustGrid cancels is honoured on the next prompt's
-  poll. Claude is told to stop that work and not continue it, and the flush
-  sends no report for it.
-- **Closing a cycle:** the turn ends with Claude Code's `Stop`, the next
-  prompt (an interrupted turn), the session's end, or an unlink. Then the
-  flush reports the turn and closes its cycle:
-  `POST /api/v1/agent-runs/{run_id}/cycles/{cycle_id}/close`, with idempotency
-  key `ide-cycle-close-{cycle_id}`. If the network fails, the next flush sends
-  the same report again and RustGrid records it once. The report carries:
-  - `outcome`, from the status line: `completed`, `blocked`, `escalated` or
-    `needs_clarification`. When there is no status line, it is `interrupted`
-    if the turn did not finish and `unreported` if it did;
-  - `action`, the most consequential class the turn's actions fall into, and
-    `action_classes` with a count for each. The classes, from least to most
-    consequential, are `read` (reading, searching, the web, `rustgrid-agent
-    api GET`), `command`, `edit`, `delegate` (subagents), `external` (MCP
-    tools and other `rustgrid-agent api` calls) and `publish` (`git push`,
-    creating or merging a pull request, releases and package publishes). A
-    turn that only answered reports `none`;
-  - `result`, from `RUSTGRID_RESULT` or else the reply without its status
-    lines;
-  - `evidence`: changed files, pull requests, and references to the command
-    and tool events already on the run's timeline (their idempotency keys);
-  - `recommended_next_step`, from `RUSTGRID_NEXT_STEP`.
-- A cycle whose prompt never reached the transcript is closed with no actions
-  and the outcome `interrupted`, so every cycle is closed.
+**Not working yet: no cycle is opened from the IDE.** `rustgrid-agent` holds
+two credentials: the worker credential from `rustgrid-agent login`, which the
+hooks and the flush use, and the personal API key from `rustgrid-agent api-key
+set`, which `rustgrid-agent api` uses. RustGrid accepts neither as a person,
+so `rustgrid-agent` does not open cycles, and never confirms or declines an
+action. How a person's instruction reaches the session is not decided. Until
+it is, no turn is tied to a cycle, nothing below runs, and a session in an L1
+project is traced like any other.
+
+What is built is the worker's half. For a turn tied to a cycle, when the turn
+ends (Claude Code's `Stop`, the next prompt, the session's end, or an unlink),
+the flush reports it with the worker credential:
+
+1. **The action** (`ReportL1ActionRequest`). A cycle carries exactly one
+   action, so the flush declares the most consequential thing the transcript
+   shows the turn did, and counts the rest in `action_summary`:
+
+   | The turn | `action_kind` | `action_class` |
+   |---|---|---|
+   | only answered, read, searched, used the web, or ran `rustgrid-agent api GET` | `inspect` | `read` |
+   | ran a shell command, another local tool, or a subagent | `command` | `analyse` |
+   | changed files | `file_change` | `write_code` |
+   | ran `rustgrid-agent api POST …/comments` | `ticket_comment` | `write_ticket` |
+   | ran `git push` | `publish_to_git` | `write_code` |
+   | opened a pull request | `pull_request` | `write_code` |
+   | called an MCP tool | none | `write_external` |
+   | merged a pull request, or published a release or a package | none | `privileged` |
+   | made any other `rustgrid-agent api` write | `objective_change` | `objective_changing` |
+
+   Where the transcript cannot tell two classes apart, the stricter one is
+   declared. A subagent's own tool calls are not in the transcript.
+2. **The result** (`ReportL1ResultRequest`), when RustGrid answers the action
+   with the cycle `executing` or `recommending`:
+   - `termination_reason`, from the status line Claude ended its reply with
+     (`RUSTGRID_AGENT_STATUS: COMPLETED | BLOCKED | ESCALATE |
+     NEEDS_CLARIFICATION`): `completed` (`recommended_only` for a
+     recommendation), `blocked`, `escalated`. A turn that was interrupted, or
+     ended without a status line, is reported `failed` with that as its
+     summary; it is never claimed `completed`. `cancelled` and `declined` are
+     a person's and are never sent;
+   - `outcome_summary`, from `RUSTGRID_RESULT` or else the reply without its
+     status lines;
+   - `evidence`: changed files, pull requests, and the command, tool and reply
+     events already on the run's timeline (their idempotency keys);
+   - `next_recommendation`, from `RUSTGRID_NEXT_STEP`.
+3. **The handoff:** `close`, once the cycle is `reported`.
+
+A turn that ended `NEEDS_CLARIFICATION` and did nothing but read sends its
+question to `clarification` instead of an action, then closes.
+
+RustGrid answers each of these calls again with the stored cycle when it is
+repeated, so a flush that failed half-way sends them again without a second
+report.
+
+When RustGrid does not take the report:
+
+| RustGrid answers | What happens |
+|---|---|
+| The action with the cycle `awaiting_confirmation` | No result and no close are sent. The flush reports once that the cycle waits for a person to confirm in RustGrid, and that its turn already ran. |
+| The action with the cycle already `reported` (`escalated`, `rejected_unauthorized`) | The cycle is closed; RustGrid's reason stands. |
+| A `4xx` with an `l1_…` code, such as `l1_worker_required`, `l1_cycle_worker_mismatch`, `l1_cycle_second_action`, `l1_clarification_after_action`, `l1_cycle_not_acting` or `l1_evidence_required` | A refusal. Nothing more is sent for that cycle, and the flush reports it once with RustGrid's status, code and message. |
+| Anything else, such as `404`, a `403` without an L1 code, or `5xx` | An error, not a refusal. The cycle stays unreported and the next flush tries again. |
+
+These reach `trace status` through the upload problem described under
+[Troubleshooting](#troubleshooting).
+
+Known gap in the worker's half: the action is declared after the turn, from
+what the turn did. RustGrid expects it before the action runs, so that a
+`write_ticket` or `write_code` action can wait for a person's confirmation.
+Declaring first needs a hook before every tool call, which is not built.
 
 ## Rolling it out to a team
 
