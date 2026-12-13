@@ -255,9 +255,6 @@ fn apply(
             found.lines.push(comment_line(key, comment, edited));
         }
     }
-    found
-        .lines
-        .extend(super::cycle::apply_updates(session, &updates.cycles));
     Ok(())
 }
 

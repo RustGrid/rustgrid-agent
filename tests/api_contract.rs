@@ -883,3 +883,200 @@ fn lists_a_linked_tickets_attachments() {
     assert_eq!(attachments[0].size_bytes, Some(2048));
     assert_eq!(attachments[0].virus_status.as_deref(), Some("clean"));
 }
+
+/// The L1 part of RustGrid's OpenAPI document (3.37.0), copied unchanged
+/// into `tests/fixtures/rustgrid_l1_openapi.json`.
+fn l1_contract() -> serde_json::Value {
+    serde_json::from_str(include_str!("fixtures/rustgrid_l1_openapi.json"))
+        .expect("the L1 contract fixture is JSON")
+}
+
+/// The contract's example of `schema`.
+fn l1_example(schema: &str) -> serde_json::Value {
+    let example = l1_contract()["components"]["schemas"][schema]["example"].clone();
+    assert!(example.is_object(), "{schema} has no example");
+    example
+}
+
+/// The path template of the contract that `line` (a request line) calls
+/// with `method`, when the contract has that operation.
+fn l1_operation(line: &str) -> Option<String> {
+    let mut parts = line.split_whitespace();
+    let method = parts.next()?.to_ascii_lowercase();
+    let path = parts.next()?;
+    let contract = l1_contract();
+    contract["paths"]
+        .as_object()?
+        .iter()
+        .find(|(template, operations)| {
+            let template = template.trim_start_matches("/api/v1");
+            let wanted: Vec<&str> = template.split('/').collect();
+            let given: Vec<&str> = path.split('/').collect();
+            operations[&method].is_object()
+                && wanted.len() == given.len()
+                && wanted
+                    .iter()
+                    .zip(&given)
+                    .all(|(want, got)| want.starts_with('{') || want == got)
+        })
+        .map(|(template, _)| template.clone())
+}
+
+const L1_RUN: &str = "0b5c9d3e-1f2a-4c7b-8e6d-5a4b3c2d1e0f";
+const L1_CYCLE: &str = "6f1d1c2a-6a43-4f0e-9a51-2a8f4f7f0b11";
+
+/// The worker's half of an L1 cycle goes to the contract's paths with the
+/// worker credential: `context` holds what `rustgrid-agent login` stored
+/// (`rgk_test` here), the only credential `RustGridClient` ever sends.
+/// RustGrid's handlers for these calls ask for exactly that
+/// (`require_worker`, `crates/ticket-http/src/l1_cycles.rs`).
+#[test]
+fn l1_reports_go_to_the_contracts_paths_with_the_worker_credential() {
+    use rustgrid_agent::api::L1Answer;
+    type Call = fn(&RustGridClient) -> anyhow::Result<L1Answer>;
+    let calls: [(&str, Call); 4] = [
+        (
+            "/api/v1/agent-runs/{run_id}/l1-cycles/{cycle_id}/action",
+            |client| client.report_l1_action(L1_RUN, L1_CYCLE, l1_example("ReportL1ActionRequest")),
+        ),
+        (
+            "/api/v1/agent-runs/{run_id}/l1-cycles/{cycle_id}/result",
+            |client| client.report_l1_result(L1_RUN, L1_CYCLE, l1_example("ReportL1ResultRequest")),
+        ),
+        (
+            "/api/v1/agent-runs/{run_id}/l1-cycles/{cycle_id}/clarification",
+            |client| {
+                client.request_l1_clarification(
+                    L1_RUN,
+                    L1_CYCLE,
+                    "Which of the two failing tests should the comment cover?",
+                )
+            },
+        ),
+        (
+            "/api/v1/agent-runs/{run_id}/l1-cycles/{cycle_id}/close",
+            |client| client.close_l1_cycle(L1_RUN, L1_CYCLE),
+        ),
+    ];
+    for (template, call) in calls {
+        let Some((url, request)) = server(l1_example("L1CycleResponse")) else {
+            return;
+        };
+        let answer = call(&RustGridClient::new(&context(url)).unwrap()).unwrap();
+        let L1Answer::Cycle(cycle) = answer else {
+            panic!("{template}: the contract's example cycle is not a refusal");
+        };
+        assert_eq!(cycle.id, L1_CYCLE);
+        assert_eq!(cycle.state, "returned");
+        assert_eq!(cycle.mode, "execute");
+        assert_eq!(cycle.termination_reason.as_deref(), Some("completed"));
+        let request = request.recv_timeout(Duration::from_secs(5)).unwrap();
+        let line = request.lines().next().unwrap();
+        assert!(line.starts_with("POST "), "{line}");
+        assert_eq!(l1_operation(line).as_deref(), Some(template), "{line}");
+        assert_eq!(
+            header_value(&request, "authorization"),
+            Some("Bearer rgk_test"),
+            "{template} is sent with the worker credential"
+        );
+        let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
+        if template.ends_with("/close") {
+            assert!(body.is_empty(), "closing has no body: {body}");
+        } else if template.ends_with("/clarification") {
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(body).unwrap(),
+                l1_example("RequestL1ClarificationRequest")
+            );
+        }
+    }
+}
+
+/// What the worker credential may read, by the contract: the L1 contract
+/// text and the cycles of its own run, and the project's autonomy level.
+#[test]
+fn l1_reads_match_the_contract() {
+    let Some((url, request)) = server(l1_example("L1ContractResponse")) else {
+        return;
+    };
+    let contract = RustGridClient::new(&context(url))
+        .unwrap()
+        .l1_contract(L1_RUN)
+        .unwrap();
+    assert_eq!(contract.version, "rustgrid.l1.contract.v1");
+    assert!(contract.text.starts_with("You perform or recommend"));
+    let request = request.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        l1_operation(request.lines().next().unwrap()).as_deref(),
+        Some("/api/v1/agent-runs/{run_id}/l1-contract")
+    );
+
+    let Some((url, request)) = server(json!({"items": [l1_example("L1CycleResponse")]})) else {
+        return;
+    };
+    let cycles = RustGridClient::new(&context(url))
+        .unwrap()
+        .l1_cycles(L1_RUN)
+        .unwrap();
+    assert_eq!(cycles.len(), 1);
+    assert_eq!(cycles[0].sequence, 1);
+    let request = request.recv_timeout(Duration::from_secs(5)).unwrap();
+    let line = request.lines().next().unwrap();
+    assert!(line.starts_with("GET "), "{line}");
+    assert_eq!(
+        l1_operation(line).as_deref(),
+        Some("/api/v1/agent-runs/{run_id}/l1-cycles")
+    );
+
+    let Some((url, request)) = server(l1_example("ProjectAutonomyResponse")) else {
+        return;
+    };
+    let autonomy = RustGridClient::new(&context(url))
+        .unwrap()
+        .project_autonomy("5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a")
+        .unwrap();
+    assert_eq!(autonomy.autonomy_level, "l1");
+    let request = request.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        l1_operation(request.lines().next().unwrap()).as_deref(),
+        Some("/api/v1/projects/{project_id}/autonomy")
+    );
+}
+
+/// The contract leaves opening a cycle, and confirming or declining its
+/// action, to a person's signed-in session. `rustgrid-agent` holds a worker
+/// credential and a personal API key, and the contract refuses both, so the
+/// client has no call for any of them.
+#[test]
+fn the_contract_keeps_opening_and_confirming_a_cycle_for_a_person() {
+    let contract = l1_contract();
+    let paths = &contract["paths"];
+    let open = &paths["/api/v1/agent-runs/{run_id}/l1-cycles"]["post"];
+    assert!(
+        open["description"]
+            .as_str()
+            .unwrap()
+            .contains("Only a person's session can instruct: API keys and worker credentials get 403 `l1_person_required`")
+    );
+    for operation in ["confirm", "decline"] {
+        let decide = &paths
+            [format!("/api/v1/agent-runs/{{run_id}}/l1-cycles/{{cycle_id}}/{operation}")]["post"];
+        assert!(
+            decide["responses"]["403"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("l1_person_required"),
+            "{operation}"
+        );
+    }
+    for operation in ["action", "result", "clarification", "close"] {
+        let report = &paths
+            [format!("/api/v1/agent-runs/{{run_id}}/l1-cycles/{{cycle_id}}/{operation}")]["post"];
+        assert!(
+            report["description"]
+                .as_str()
+                .unwrap()
+                .contains("Requires the run's worker credential"),
+            "{operation}"
+        );
+    }
+}
