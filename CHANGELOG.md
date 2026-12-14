@@ -3,6 +3,32 @@
 All notable changes to rustgrid-agent are documented here. The project follows
 Semantic Versioning.
 
+## 1.20.0 - 2026-12-14
+
+### Added
+
+- `rustgrid-agent setup` offers to configure Claude Code: it proposes the
+  documented digest-pinned template and version, checks in a short-lived
+  sandbox that the template reports that version, and only then writes the
+  pins. Declining leaves the config unchanged. `rustgrid-agent status`
+  reports whether the worker is ready for Claude Code runs and the command
+  that fixes it when it is not; a run that fails for that reason points to
+  the same command.
+- L1 assisted execution in traced Claude Code sessions. A person opens each
+  L1 cycle in RustGrid, choosing its action kind; the session's hooks take up
+  that cycle, declare the chosen kind before the turn runs, then report the
+  result and close the cycle. The agent never opens, confirms or declines a
+  cycle. An action RustGrid holds for confirmation holds the prompt until a
+  person confirms or declines it in RustGrid. Requires RustGrid API 3.38.0 or
+  later; projects below L1 are unaffected.
+
+### Fixed
+
+- A refused progress comment no longer fails the run. The update is already
+  saved as a run event; mirroring it onto the ticket is now best effort and a
+  refusal is logged as a warning.
+- serde moves off the yanked 1.0.229 (lockfile only).
+
 ## 1.19.4 - 2026-12-08
 
 ### Fixed
