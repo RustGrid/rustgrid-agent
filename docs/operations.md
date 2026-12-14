@@ -6,7 +6,8 @@ Production uses the standalone Docker Sandboxes CLI. Install `sbx` using
 Docker's current instructions for a supported macOS or Ubuntu Linux host,
 authenticate Codex through Docker's credential proxy, and configure
 `executor.kind` as `docker_sandbox`. To accept Claude Code runs, pin
-`claude_template` and `claude_version` and connect the tenant's Anthropic key in
+`claude_template` and `claude_version` with `rustgrid-agent setup --claude`
+(`status` prints the exact command) and connect the tenant's Anthropic key in
 RustGrid; Claude Code uses RustGrid's model gateway, so the worker needs no
 Anthropic credential. See [Claude Code runs](claude-code.md).
 

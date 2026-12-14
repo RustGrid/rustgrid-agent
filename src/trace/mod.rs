@@ -12,8 +12,11 @@
 //! even on a branch that names a ticket; a resumed or compacted one keeps its
 //! link.
 //! RustGrid being unreachable never blocks: data waits on disk and is retried.
+//! In a project at autonomy level L1, a prompt takes up the cycle a person
+//! opened on the run, and the flush reports its turn on it; see [`cycle`].
 
 pub mod architecture;
+pub mod cycle;
 pub mod install;
 pub mod redact;
 pub mod ticket;
@@ -217,6 +220,14 @@ struct Session {
     /// ticket's history, not steering, and are not told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     comments_since: Option<String>,
+    /// L1 cycles a person opened on the run whose action a prompt declared,
+    /// until they are handed back (see [`cycle`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cycles: Vec<cycle::Cycle>,
+    /// The project of the linked ticket, read once to check its autonomy
+    /// level on each prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -474,7 +485,8 @@ fn start_body(session: &Session, key: &str) -> Value {
 }
 
 /// Handles one Claude Code hook. Never fails the hook for a tracing problem:
-/// only a missing ticket link or login blocks a prompt.
+/// only a missing ticket link or login, or an L1 action RustGrid holds for a
+/// person's confirmation, blocks a prompt.
 pub fn hook(config_path: &Path, event: &str, input: HookInput) -> Result<HookOutcome> {
     hook_in(&trace_dir()?, config_path, event, input, true)
 }
@@ -495,6 +507,7 @@ fn hook_in(
     let dir = dir.to_path_buf();
     let _guard = SessionLock::acquire(&dir, &input.session_id, "state", true)?;
     let mut session = Session::load(&dir, &input.session_id)?;
+    session.cycles.retain(|cycle| !cycle.closed);
     if input.transcript_path.is_some() {
         session.transcript_path = input.transcript_path.clone();
     }
@@ -551,13 +564,35 @@ fn hook_in(
                     None => "Link this session to the RustGrid ticket you are working on: /rustgrid-link ADD-123".to_owned(),
                 })
             } else {
-                session.prompts += 1;
                 match spawn
-                    .then(|| prompt_updates(config_path, &mut session))
+                    .then(|| prompt_cycle(config_path, &mut session))
                     .flatten()
                 {
-                    Some(text) => HookOutcome::Context(text),
-                    None => HookOutcome::Continue,
+                    // The prompt waits for a person to decide in RustGrid.
+                    Some(HookOutcome::Block(reason)) => HookOutcome::Block(reason),
+                    cycle => {
+                        session.prompts += 1;
+                        // What the prompt declared on its cycle is kept even
+                        // if checking for updates outlasts the hook.
+                        session.save(&dir)?;
+                        let texts: Vec<String> = [
+                            match cycle {
+                                Some(HookOutcome::Context(text)) => Some(text),
+                                _ => None,
+                            },
+                            spawn
+                                .then(|| prompt_updates(config_path, &mut session))
+                                .flatten(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                        if texts.is_empty() {
+                            HookOutcome::Continue
+                        } else {
+                            HookOutcome::Context(texts.join("\n\n"))
+                        }
+                    }
                 }
             }
         }
@@ -573,11 +608,13 @@ fn hook_in(
         }
         "Stop" => {
             session.stops += 1;
+            session.end_cycle_turns(false);
             HookOutcome::Continue
         }
         "SessionEnd" => {
             session.ended = true;
             session.stops += 1;
+            session.end_cycle_turns(true);
             HookOutcome::Continue
         }
         _ => HookOutcome::Continue,
@@ -604,6 +641,23 @@ fn prompt_updates(config_path: &Path, session: &mut Session) -> Option<String> {
     updates::on_prompt(client, session, &dir)
 }
 
+/// Takes up the L1 cycle a person opened on the run before the prompt
+/// reaches Claude; see [`cycle::on_prompt`]. `None` outside L1, or when this
+/// computer cannot reach RustGrid with its worker credential.
+fn prompt_cycle(config_path: &Path, session: &mut Session) -> Option<HookOutcome> {
+    session.ticket.as_ref()?;
+    let client = AppContext::load(config_path)
+        .and_then(|context| RustGridClient::with_timeout(&context, updates::POLL_TIMEOUT))
+        .ok()?
+        .with_single_attempts();
+    let transcript_len = session
+        .transcript_path
+        .as_deref()
+        .and_then(|path| fs::metadata(path).ok())
+        .map_or(0, |metadata| metadata.len());
+    cycle::on_prompt(&client, session, transcript_len)
+}
+
 /// Whether `SessionStart` began a new conversation rather than continuing one.
 /// Claude Code versions that send no source are treated as continuing, so a
 /// resumed session is never unlinked by mistake.
@@ -616,6 +670,7 @@ impl Session {
     /// transcript written so far, as on a relink; the next prompt is blocked
     /// until `/rustgrid-link` links a ticket again.
     fn unlink(&mut self) {
+        self.end_cycle_turns(true);
         match self.run_id.take() {
             Some(run_id) if !self.finalized => self.retire_run(run_id),
             _ => {}
@@ -643,11 +698,15 @@ impl Session {
         self.decided_before_pending = false;
         self.known_comments = None;
         self.comments_since = None;
+        self.project_id = None;
     }
 
     /// Hands the session's run over to the flush to end once the transcript
     /// written so far is reported. Later changes are counted from HEAD.
     fn retire_run(&mut self, run_id: String) {
+        // A held action has no turn in this session any more; RustGrid ends
+        // its cycle with the run.
+        self.cycles.retain(|cycle| !cycle.held);
         let until_offset = self
             .transcript_path
             .as_deref()
@@ -740,6 +799,7 @@ fn end_left_behind(dir: &Path, started: &Session) -> Vec<String> {
         } else if session.left_behind(started, idle) {
             session.ended = true;
             session.stops += 1;
+            session.end_cycle_turns(true);
             if session.save(dir).is_ok()
                 && fs::write(dir.join(format!("{session_id}.dirty")), b"").is_ok()
             {
@@ -1224,6 +1284,8 @@ fn flush_pass(client: &RustGridClient, dir: &Path, session_id: &str) -> Result<(
         return Ok(());
     }
     let ticket_id = session.ticket.as_ref().and_then(|ticket| ticket.id.clone());
+    // L1 cycles RustGrid holds or refused: told once, after the transcript.
+    let mut cycle_problems: Vec<String> = Vec::new();
     // A branch RustGrid has not recorded is retried on every flush. Its
     // failure does not hold up the transcript; it is reported after it.
     let branch_problem = branch_unreported(&session)
@@ -1256,8 +1318,11 @@ fn flush_pass(client: &RustGridClient, dir: &Path, session_id: &str) -> Result<(
                 && session.offset >= previous.until_offset
             {
                 if let Some(reply) = transcript::finish_turn(&mut session.translator) {
-                    report_item(client, &mut session, &previous.run_id, None, &reply)?;
+                    report_and_collect(client, &mut session, &previous.run_id, None, &reply)?;
                 }
+                let unreported =
+                    cycle::report_finished(client, &mut session, Some(previous.run_id.as_str()))?;
+                cycle_problems.extend(unreported);
                 end_run(
                     client,
                     &session,
@@ -1272,11 +1337,17 @@ fn flush_pass(client: &RustGridClient, dir: &Path, session_id: &str) -> Result<(
                 Some(previous) => (previous.run_id.clone(), None),
                 None => (run_id.clone(), ticket_id.clone()),
             };
+            let line_start = session.offset;
             let mut translator = session.translator.clone();
             let items = transcript::translate(&mut translator, &line);
             for item in &items {
-                report_item(client, &mut session, &run, ticket.as_deref(), item)?;
+                if matches!(item, TraceItem::Prompt { .. }) {
+                    cycle::bind_prompt(&mut session.cycles, &run, line_start);
+                }
+                report_and_collect(client, &mut session, &run, ticket.as_deref(), item)?;
             }
+            let reads = transcript::take_reads(&mut translator);
+            cycle::record_reads(&mut session.cycles, &run, reads);
             session.translator = translator;
             consumed = line_end;
             session.offset += (newline + 1) as u64;
@@ -1296,7 +1367,7 @@ fn flush_pass(client: &RustGridClient, dir: &Path, session_id: &str) -> Result<(
                 Some(previous) => (previous.run_id.clone(), None),
                 None => (run_id.clone(), ticket_id.clone()),
             };
-            report_item(client, &mut session, &run, ticket.as_deref(), &reply)?;
+            report_and_collect(client, &mut session, &run, ticket.as_deref(), &reply)?;
             // A reply that asks for an architecture escalation raises it.
             if session.previous_run.is_none()
                 && let TraceItem::AgentMessage { text, .. } = &reply
@@ -1308,6 +1379,7 @@ fn flush_pass(client: &RustGridClient, dir: &Path, session_id: &str) -> Result<(
         }
         session.stops_handled = session.stops;
         save_merged(dir, &session)?;
+        cycle_problems.extend(report_cycles(client, dir, &mut session)?);
         // A pull request is the session's deliverable: the turn that opened
         // it closes the run, with its summary. Another prompt reopens it.
         if session.previous_run.is_none()
@@ -1317,6 +1389,8 @@ fn flush_pass(client: &RustGridClient, dir: &Path, session_id: &str) -> Result<(
         }
     }
 
+    // A turn that ended without a Stop (the next prompt, an unlink).
+    cycle_problems.extend(report_cycles(client, dir, &mut session)?);
     if let Some(previous) = session.previous_run.clone()
         && (session.offset >= previous.until_offset || session.ended)
     {
@@ -1344,7 +1418,31 @@ fn flush_pass(client: &RustGridClient, dir: &Path, session_id: &str) -> Result<(
         session.finalized = true;
         save_merged(dir, &session)?;
     }
-    branch_problem.map_or(Ok(()), Err)
+    branch_problem.map_or(Ok(()), Err)?;
+    if cycle_problems.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(cycle_problems.join("; ")))
+    }
+}
+
+/// Reports the L1 cycles whose turn is over with what their turn did.
+/// Returns what a person should know about cycles that were not handed back.
+fn report_cycles(
+    client: &RustGridClient,
+    dir: &Path,
+    session: &mut Session,
+) -> Result<Vec<String>> {
+    if !session
+        .cycles
+        .iter()
+        .any(|cycle| cycle.turn_ended && !cycle.closed)
+    {
+        return Ok(Vec::new());
+    }
+    let problems = cycle::report_finished(client, session, None)?;
+    save_merged(dir, session)?;
+    Ok(problems)
 }
 
 /// Ends the session because a turn opened a pull request, unless a hook
@@ -1388,10 +1486,16 @@ fn flush_retired_run(client: &RustGridClient, dir: &Path, mut session: Session) 
             while let Some(newline) = buffer[consumed..].iter().position(|byte| *byte == b'\n') {
                 let line_end = consumed + newline + 1;
                 let line = String::from_utf8_lossy(&buffer[consumed..line_end - 1]).into_owned();
+                let line_start = session.offset;
                 let mut translator = session.translator.clone();
                 for item in &transcript::translate(&mut translator, &line) {
-                    report_item(client, &mut session, &previous.run_id, None, item)?;
+                    if matches!(item, TraceItem::Prompt { .. }) {
+                        cycle::bind_prompt(&mut session.cycles, &previous.run_id, line_start);
+                    }
+                    report_and_collect(client, &mut session, &previous.run_id, None, item)?;
                 }
+                let reads = transcript::take_reads(&mut translator);
+                cycle::record_reads(&mut session.cycles, &previous.run_id, reads);
                 session.translator = translator;
                 consumed = line_end;
                 session.offset += (newline + 1) as u64;
@@ -1400,9 +1504,11 @@ fn flush_retired_run(client: &RustGridClient, dir: &Path, mut session: Session) 
         }
     }
     if let Some(reply) = transcript::finish_turn(&mut session.translator) {
-        report_item(client, &mut session, &previous.run_id, None, &reply)?;
+        report_and_collect(client, &mut session, &previous.run_id, None, &reply)?;
     }
     session.stops_handled = session.stops;
+    // What RustGrid holds or refused of a retired run's cycles is final.
+    cycle::report_finished(client, &mut session, Some(previous.run_id.as_str()))?;
     end_run(
         client,
         &session,
@@ -1447,8 +1553,28 @@ fn save_merged(dir: &Path, flushed: &Session) -> Result<()> {
     current.turn = flushed.turn;
     current.calls = flushed.calls;
     current.totals = flushed.totals.clone();
+    current.cycles = cycle::merge(&current.cycles, &flushed.cycles);
     current.execution_reported = flushed.execution_reported && !relinked;
     current.save(dir)
+}
+
+/// The idempotency key of the event an item with `id` is reported as, which
+/// an L1 cycle's evidence refers to.
+fn event_key(run_id: &str, id: &str) -> String {
+    format!("ide-{}", stable_uuid(&format!("{run_id}:{id}")))
+}
+
+/// Reports an item and adds it to the L1 cycle collecting its run's turn.
+fn report_and_collect(
+    client: &RustGridClient,
+    session: &mut Session,
+    run_id: &str,
+    ticket_id: Option<&str>,
+    item: &TraceItem,
+) -> Result<()> {
+    report_item(client, session, run_id, ticket_id, item)?;
+    cycle::record(&mut session.cycles, run_id, item);
+    Ok(())
 }
 
 fn report_item(
@@ -1458,7 +1584,7 @@ fn report_item(
     ticket_id: Option<&str>,
     item: &TraceItem,
 ) -> Result<()> {
-    let key = |id: &str| format!("ide-{}", stable_uuid(&format!("{run_id}:{id}")));
+    let key = |id: &str| event_key(run_id, id);
     match item {
         TraceItem::Prompt {
             id,
@@ -2152,6 +2278,7 @@ mod tests {
         /// `METHOD path`.
         line: String,
         if_match: Option<String>,
+        authorization: Option<String>,
         body: Value,
     }
 
@@ -2180,6 +2307,7 @@ mod tests {
                 reader.read_line(&mut request_line).unwrap();
                 let mut length = 0usize;
                 let mut if_match = None;
+                let mut authorization = None;
                 loop {
                     let mut header = String::new();
                     reader.read_line(&mut header).unwrap();
@@ -2191,6 +2319,8 @@ mod tests {
                             length = value.trim().parse().unwrap();
                         } else if name.eq_ignore_ascii_case("if-match") {
                             if_match = Some(value.trim().to_owned());
+                        } else if name.eq_ignore_ascii_case("authorization") {
+                            authorization = Some(value.trim().to_owned());
                         }
                     }
                 }
@@ -2204,6 +2334,7 @@ mod tests {
                         parts.next().unwrap_or_default()
                     ),
                     if_match,
+                    authorization,
                     body: serde_json::from_slice(&body).unwrap_or(Value::Null),
                 };
                 let (status, text) = respond(&received);
@@ -2850,6 +2981,733 @@ mod tests {
         let requests = report_pull_request("RustGrid/app", "rustgrid/add-499-run-sessions");
         assert!(!attached(&requests));
         assert!(opened_event(&requests));
+    }
+
+    /// A session linked to ADD-610's run, with a transcript holding the
+    /// link's prompt. No cycle is tied to it yet: a person opens cycles in
+    /// RustGrid, and a prompt takes the open one up.
+    fn l1_session(dir: &Path, repo: &Path) -> Session {
+        let transcript = dir.join("transcript.jsonl");
+        fs::write(
+            &transcript,
+            format!(
+                "{}\n",
+                json!({"type": "user", "uuid": "u-link", "message": {"role": "user", "content": "/rustgrid-link ADD-610"}})
+            ),
+        )
+        .unwrap();
+        let session = Session {
+            session_id: "s-1".into(),
+            transcript_path: Some(transcript),
+            cwd: Some(repo.to_path_buf()),
+            ticket: Some(LinkedTicket {
+                key: "ADD-610".into(),
+                id: Some("ticket-1".into()),
+                title: Some("Rename the flag".into()),
+                unconfirmed: false,
+            }),
+            run_id: Some("run-1".into()),
+            execution_reported: true,
+            prompts: 1,
+            ..Session::default()
+        };
+        session.save(dir).unwrap();
+        session
+    }
+
+    /// Claude Code's `UserPromptSubmit` for an L1 session, as `hook_in` runs
+    /// it once the session is linked: the cycle is taken up before the
+    /// prompt reaches Claude, and the session saved.
+    fn l1_prompt(client: &RustGridClient, dir: &Path) -> Option<HookOutcome> {
+        let mut session = Session::load(dir, "s-1").unwrap();
+        session.cycles.retain(|cycle| !cycle.closed);
+        let length = fs::metadata(session.transcript_path.as_ref().unwrap())
+            .unwrap()
+            .len();
+        let outcome = cycle::on_prompt(client, &mut session, length);
+        if !matches!(outcome, Some(HookOutcome::Block(_))) {
+            session.prompts += 1;
+        }
+        session.save(dir).unwrap();
+        outcome
+    }
+
+    fn append(path: &Path, records: &[Value]) {
+        let mut file = OpenOptions::new().append(true).open(path).unwrap();
+        for record in records {
+            writeln!(file, "{record}").unwrap();
+        }
+    }
+
+    /// One turn: the prompt, a read, an edit, a test run and Claude's reply
+    /// with `status`.
+    fn turn(transcript: &Path, status: &str) {
+        append(
+            transcript,
+            &[
+                json!({"type": "user", "uuid": "u-1", "message": {"role": "user", "content": "Go ahead with the L1 cycle"}}),
+                json!({"type": "assistant", "uuid": "a-1", "message": {"id": "m-1", "content": [
+                    {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": "src/cli.rs"}},
+                    {"type": "tool_use", "id": "toolu_edit", "name": "Edit", "input": {"file_path": "src/cli.rs"}}
+                ]}}),
+                json!({"type": "user", "uuid": "u-2", "toolUseResult": {}, "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_read", "content": "fn main() {}"},
+                    {"type": "tool_result", "tool_use_id": "toolu_edit", "content": "ok"}
+                ]}}),
+                // A subagent's prompt is not a human prompt.
+                json!({"type": "user", "uuid": "u-side", "isSidechain": true, "message": {"role": "user", "content": "Find every use of --fast"}}),
+                json!({"type": "assistant", "uuid": "a-2", "message": {"id": "m-2", "content": [
+                    {"type": "tool_use", "id": "toolu_bash", "name": "Bash", "input": {"command": "cargo test"}}
+                ]}}),
+                json!({"type": "user", "uuid": "u-3", "toolUseResult": {}, "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_bash", "content": "test result: ok"}
+                ]}}),
+                json!({"type": "assistant", "uuid": "a-3", "message": {"id": "m-3", "content": [
+                    {"type": "text", "text": format!("Renamed it.\nRUSTGRID_AGENT_STATUS: {status}\nRUSTGRID_RESULT: Renamed --fast to --quick; cargo test passed.\nRUSTGRID_NEXT_STEP: Review the diff and commit it.")}
+                ]}}),
+            ],
+        );
+    }
+
+    /// Claude Code's Stop hook, as `hook_in` records it.
+    fn stop(dir: &Path) {
+        let mut session = Session::load(dir, "s-1").unwrap();
+        session.stops += 1;
+        session.end_cycle_turns(false);
+        session.save(dir).unwrap();
+    }
+
+    const INSTRUCTION: &str = "Rename --fast to --quick in src/cli.rs, nothing else.";
+    /// The action kind the person chose when opening `cycle-1`.
+    const CHOSEN: &str = "file_change";
+
+    /// `L1CycleResponse` for `cycle-1`: the example of RustGrid's contract
+    /// with this `state`, `termination_reason`, the person's instruction and
+    /// the action kind they chose.
+    fn l1_cycle(state: &str, reason: Option<&str>) -> Value {
+        let mut cycle =
+            cycle::contract::document()["components"]["schemas"]["L1CycleResponse"]["example"]
+                .clone();
+        cycle["id"] = json!("cycle-1");
+        cycle["state"] = json!(state);
+        cycle["termination_reason"] = json!(reason);
+        cycle["instruction"] = json!(INSTRUCTION);
+        cycle["chosen_action_kind"] = json!(CHOSEN);
+        cycle["action_class"] = json!("write_code");
+        cycle
+    }
+
+    /// `ErrorEnvelope` as RustGrid sends it.
+    fn envelope(code: &str, message: &str) -> String {
+        json!({"code": code, "message": message, "error": message, "request_id": null}).to_string()
+    }
+
+    /// RustGrid for an L1 session: the ticket's project is at `level`, the
+    /// run's cycles are `cycles`, and every other answer comes from
+    /// `respond`, falling back to `200 {}`.
+    fn l1_rustgrid(
+        level: &'static str,
+        cycles: impl Fn() -> Vec<Value> + Send + 'static,
+        respond: impl Fn(&str) -> Option<(u16, String)> + Send + 'static,
+    ) -> (RustGridClient, std::sync::mpsc::Receiver<Received>) {
+        let (url, requests) = scripted_rustgrid(move |request| {
+            if let Some(answer) = respond(&request.line) {
+                return answer;
+            }
+            match request.line.as_str() {
+                "GET /tickets/ticket-1" => (
+                    200,
+                    json!({"id": "ticket-1", "project_id": "project-1", "title": "Rename the flag"})
+                        .to_string(),
+                ),
+                "GET /projects/project-1/autonomy" => (
+                    200,
+                    json!({"autonomy_level": level, "l1_default_maximum_cycles": null, "l1_default_maximum_duration_seconds": null}).to_string(),
+                ),
+                "GET /agent-runs/run-1/l1-cycles" => {
+                    (200, json!({"items": cycles()}).to_string())
+                }
+                "GET /agent-runs/run-1/l1-contract" => (
+                    200,
+                    cycle::contract::document()["components"]["schemas"]["L1ContractResponse"]
+                        ["example"]
+                        .to_string(),
+                ),
+                _ => (200, "{}".into()),
+            }
+        });
+        (RustGridClient::for_tests(&url), requests)
+    }
+
+    /// The L1 calls among `requests`, as `METHOD path-after-the-run`.
+    fn l1_calls(requests: &[Received]) -> Vec<(String, &Received)> {
+        requests
+            .iter()
+            .filter_map(|request| {
+                let (method, path) = request.line.split_once(' ')?;
+                let rest = path.strip_prefix("/agent-runs/run-1/l1-")?;
+                Some((format!("{method} l1-{rest}"), request))
+            })
+            .collect()
+    }
+
+    fn l1_lines(requests: &[Received]) -> Vec<String> {
+        l1_calls(requests)
+            .into_iter()
+            .map(|(line, _)| line)
+            .collect()
+    }
+
+    /// Every L1 call is an operation of RustGrid's contract, sent with the
+    /// worker credential, and none is one a person's session alone may make:
+    /// opening a cycle, confirming or declining its action.
+    fn assert_worker_calls(requests: &[Received]) {
+        for (line, request) in l1_calls(requests) {
+            let (method, rest) = line.split_once(' ').unwrap();
+            let template = rest
+                .replace("l1-cycles/cycle-1", "l1-cycles/{cycle_id}")
+                .to_owned();
+            cycle::contract::assert_operation(
+                &method.to_ascii_lowercase(),
+                &format!("/agent-runs/{{run_id}}/{template}"),
+            );
+            assert_eq!(request.authorization.as_deref(), Some(WORKER_CREDENTIAL));
+            assert!(
+                !matches!(
+                    line.as_str(),
+                    "POST l1-cycles"
+                        | "POST l1-cycles/cycle-1/confirm"
+                        | "POST l1-cycles/cycle-1/decline"
+                ),
+                "{line} is a person's"
+            );
+        }
+    }
+
+    /// What the tracer's client authenticates with: the worker credential
+    /// `rustgrid-agent login` stored (`AppContext::require_api_key`), here
+    /// the test client's stand-in for it.
+    const WORKER_CREDENTIAL: &str = "Bearer test-key";
+
+    #[test]
+    fn the_cycle_a_person_opened_is_declared_before_its_turn_then_reported_and_handed_back() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_path_buf();
+        let repo = repo_on("agent/add-610-rename-the-flag");
+        let (client, requests) = l1_rustgrid(
+            "l1",
+            || vec![l1_cycle("instructed", None)],
+            |line| match line {
+                "POST /agent-runs/run-1/l1-cycles/cycle-1/action" => {
+                    Some((200, l1_cycle("executing", None).to_string()))
+                }
+                "POST /agent-runs/run-1/l1-cycles/cycle-1/result" => {
+                    Some((200, l1_cycle("reported", Some("completed")).to_string()))
+                }
+                "POST /agent-runs/run-1/l1-cycles/cycle-1/close" => {
+                    Some((200, l1_cycle("returned", Some("completed")).to_string()))
+                }
+                _ => None,
+            },
+        );
+        let session = l1_session(&dir, repo.path());
+        let transcript = session.transcript_path.clone().unwrap();
+
+        // Before the prompt reaches Claude: the action is declared.
+        let Some(HookOutcome::Context(text)) = l1_prompt(&client, &dir) else {
+            panic!("the prompt goes on, told about its cycle");
+        };
+        assert!(text.contains("L1 cycle 1"), "{text}");
+        assert!(text.contains(INSTRUCTION), "{text}");
+        assert!(text.contains("`file_change`"), "{text}");
+        assert!(text.contains("rustgrid.l1.contract.v1"), "{text}");
+        assert!(text.contains("RUSTGRID_AGENT_STATUS:"), "{text}");
+        let before: Vec<Received> = requests.try_iter().collect();
+        assert_eq!(
+            l1_lines(&before),
+            [
+                "GET l1-cycles",
+                "POST l1-cycles/cycle-1/action",
+                "GET l1-contract"
+            ]
+        );
+        let action = &l1_calls(&before)[1].1.body;
+        cycle::contract::assert_conforms("ReportL1ActionRequest", action);
+        assert_eq!(
+            action,
+            &json!({
+                "action_kind": "file_change",
+                "action_class": "write_code",
+                "action_summary": INSTRUCTION,
+            })
+        );
+        // Only RustGrid's digest of the concrete form is optional, and
+        // before the turn there is no concrete form to digest.
+        assert!(action.get("action_digest").is_none());
+
+        // The turn runs: nothing more is sent on the cycle until it ends.
+        turn(&transcript, "COMPLETED");
+        flush_pass(&client, &dir, "s-1").unwrap();
+        let during: Vec<Received> = requests.try_iter().collect();
+        assert!(l1_calls(&during).is_empty());
+
+        stop(&dir);
+        flush_pass(&client, &dir, "s-1").unwrap();
+        let after: Vec<Received> = requests.try_iter().collect();
+        assert_eq!(
+            l1_lines(&after),
+            [
+                "POST l1-cycles/cycle-1/result",
+                "POST l1-cycles/cycle-1/close"
+            ]
+        );
+        let calls = l1_calls(&after);
+        let result = &calls[0].1.body;
+        cycle::contract::assert_conforms("ReportL1ResultRequest", result);
+        assert_eq!(result["termination_reason"], "completed");
+        assert_eq!(
+            result["outcome_summary"],
+            "Renamed --fast to --quick; cargo test passed."
+        );
+        assert_eq!(
+            result["next_recommendation"],
+            "Review the diff and commit it."
+        );
+        // The edit was the declared action, so the result names none.
+        assert!(result.get("action_kind").is_none());
+        let evidence = result["evidence"].as_array().unwrap();
+        assert!(evidence.contains(&json!({"kind": "file", "ref": "src/cli.rs"})));
+        assert!(evidence.iter().any(|item| item["kind"] == "command"
+            && item["ref"] == event_key("run-1", "toolu_bash")
+            && item["exit_code"] == 0));
+        // Closing has no body.
+        assert_eq!(calls[1].1.body, Value::Null);
+        // No L1 write needs `If-Match`: RustGrid's middleware asks it of
+        // POST only for a ticket's `assign` and `labels`
+        // (`requires_if_match`), and none is sent.
+        assert!(after.iter().all(|request| request.if_match.is_none()));
+        assert_worker_calls(&before);
+        assert_worker_calls(&after);
+
+        // Flushing again reports nothing twice, and the next prompt finds
+        // the cycle returned: no other cycle waits.
+        flush_pass(&client, &dir, "s-1").unwrap();
+        assert!(l1_calls(&requests.try_iter().collect::<Vec<_>>()).is_empty());
+    }
+
+    #[test]
+    fn without_an_open_cycle_nothing_is_written_and_the_person_is_told() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_path_buf();
+        let repo = repo_on("main");
+        let (client, requests) = l1_rustgrid(
+            "l1",
+            || vec![l1_cycle("returned", Some("completed"))],
+            |_| None,
+        );
+        l1_session(&dir, repo.path());
+        let Some(HookOutcome::Context(text)) = l1_prompt(&client, &dir) else {
+            panic!("the prompt goes on, told why it is not a cycle");
+        };
+        assert!(
+            text.contains("A person must open a cycle for this run (run-1) in RustGrid first"),
+            "{text}"
+        );
+        let received: Vec<Received> = requests.try_iter().collect();
+        assert!(
+            received
+                .iter()
+                .all(|request| request.line.starts_with("GET ")),
+            "nothing is written"
+        );
+        assert_eq!(l1_lines(&received), ["GET l1-cycles"]);
+        assert!(Session::load(&dir, "s-1").unwrap().cycles.is_empty());
+        // The ticket's project is read once.
+        l1_prompt(&client, &dir);
+        let received: Vec<Received> = requests.try_iter().collect();
+        assert!(
+            !received
+                .iter()
+                .any(|request| request.line == "GET /tickets/ticket-1")
+        );
+
+        // A session in a project that is not at L1 is not told anything, and
+        // its run's cycles are not read.
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_path_buf();
+        let (client, requests) = l1_rustgrid("off", Vec::new, |_| None);
+        l1_session(&dir, repo.path());
+        assert_eq!(l1_prompt(&client, &dir), None);
+        let received: Vec<Received> = requests.try_iter().collect();
+        assert!(l1_calls(&received).is_empty());
+        // Nor is one whose project RustGrid cannot be asked about now.
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_path_buf();
+        let (client, requests) = l1_rustgrid("l1", Vec::new, |line| {
+            (line == "GET /projects/project-1/autonomy")
+                .then(|| (503, envelope("unavailable", "try later")))
+        });
+        l1_session(&dir, repo.path());
+        assert_eq!(l1_prompt(&client, &dir), None);
+        assert!(l1_calls(&requests.try_iter().collect::<Vec<_>>()).is_empty());
+    }
+
+    #[test]
+    fn a_cycle_opened_without_a_kind_gets_a_question_and_no_action() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_path_buf();
+        let repo = repo_on("main");
+        let vague = || {
+            let mut cycle = l1_cycle("instructed", None);
+            // The person left the action kind open: nothing is guessed, even
+            // from an instruction whose words name one.
+            cycle["chosen_action_kind"] = Value::Null;
+            cycle["instruction"] = json!("file_change: fix whatever you find in the CLI.");
+            cycle
+        };
+        let (client, requests) = l1_rustgrid(
+            "l1",
+            move || vec![vague()],
+            |line| match line {
+                "POST /agent-runs/run-1/l1-cycles/cycle-1/clarification" => Some((
+                    200,
+                    l1_cycle("reported", Some("needs_clarification")).to_string(),
+                )),
+                "POST /agent-runs/run-1/l1-cycles/cycle-1/close" => Some((
+                    200,
+                    l1_cycle("returned", Some("needs_clarification")).to_string(),
+                )),
+                _ => None,
+            },
+        );
+        l1_session(&dir, repo.path());
+        let Some(HookOutcome::Context(text)) = l1_prompt(&client, &dir) else {
+            panic!("the prompt goes on, told the question");
+        };
+        assert!(text.contains(cycle::CHOOSE_A_KIND), "{text}");
+        assert!(text.contains("choosing exactly one action kind"), "{text}");
+        assert!(text.contains("do not carry it out"), "{text}");
+        let received: Vec<Received> = requests.try_iter().collect();
+        assert_eq!(
+            l1_lines(&received),
+            [
+                "GET l1-cycles",
+                "POST l1-cycles/cycle-1/clarification",
+                "POST l1-cycles/cycle-1/close"
+            ]
+        );
+        cycle::contract::assert_conforms(
+            "RequestL1ClarificationRequest",
+            &l1_calls(&received)[1].1.body,
+        );
+        assert_worker_calls(&received);
+        // No action was declared, and no turn is tied to the cycle.
+        assert!(Session::load(&dir, "s-1").unwrap().cycles.is_empty());
+    }
+
+    #[test]
+    fn an_action_held_for_confirmation_waits_for_a_person_and_is_never_confirmed_here() {
+        use std::sync::{Arc, Mutex};
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_path_buf();
+        let repo = repo_on("main");
+        let state = Arc::new(Mutex::new("awaiting_confirmation"));
+        let current = state.clone();
+        let (client, requests) = l1_rustgrid(
+            "l1",
+            || vec![l1_cycle("instructed", None)],
+            move |line| {
+                let state = *current.lock().unwrap();
+                match line {
+                    "POST /agent-runs/run-1/l1-cycles/cycle-1/action" => {
+                        Some((200, l1_cycle("awaiting_confirmation", None).to_string()))
+                    }
+                    "GET /agent-runs/run-1/l1-cycles/cycle-1" => {
+                        let mut cycle = l1_cycle(state, None);
+                        cycle["action_class"] = json!("write_code");
+                        Some((200, cycle.to_string()))
+                    }
+                    "GET /agent-runs/run-1/l1-cycles/cycle-1/confirmation" => Some((
+                        200,
+                        cycle::contract::document()["components"]["schemas"]
+                            ["L1ConfirmationResponse"]["example"]
+                            .to_string(),
+                    )),
+                    "POST /agent-runs/run-1/l1-cycles/cycle-1/result" => {
+                        Some((200, l1_cycle("reported", Some("completed")).to_string()))
+                    }
+                    "POST /agent-runs/run-1/l1-cycles/cycle-1/close" => {
+                        Some((200, l1_cycle("returned", Some("completed")).to_string()))
+                    }
+                    _ => None,
+                }
+            },
+        );
+        let session = l1_session(&dir, repo.path());
+        let transcript = session.transcript_path.clone().unwrap();
+
+        // The prompt waits: a person decides in RustGrid, never this tool.
+        let Some(HookOutcome::Block(reason)) = l1_prompt(&client, &dir) else {
+            panic!("a held action holds the prompt");
+        };
+        assert!(reason.contains("for a person's confirmation"), "{reason}");
+        assert!(reason.contains("`comments:create`"), "{reason}");
+        assert!(reason.contains("never confirms or declines"), "{reason}");
+        let received: Vec<Received> = requests.try_iter().collect();
+        assert_eq!(
+            l1_lines(&received),
+            [
+                "GET l1-cycles",
+                "POST l1-cycles/cycle-1/action",
+                "GET l1-cycles/cycle-1/confirmation"
+            ]
+        );
+        assert_worker_calls(&received);
+        // A Stop of another turn does not end a held cycle's turn, and the
+        // flush sends it no result.
+        stop(&dir);
+        flush_pass(&client, &dir, "s-1").unwrap();
+        assert!(l1_calls(&requests.try_iter().collect::<Vec<_>>()).is_empty());
+
+        // Still undecided: the next prompt waits again, with nothing written.
+        assert!(matches!(
+            l1_prompt(&client, &dir),
+            Some(HookOutcome::Block(_))
+        ));
+        let received: Vec<Received> = requests.try_iter().collect();
+        assert!(
+            received
+                .iter()
+                .all(|request| request.line.starts_with("GET "))
+        );
+
+        // A person confirmed in RustGrid: this prompt's turn carries it out.
+        *state.lock().unwrap() = "executing";
+        let Some(HookOutcome::Context(text)) = l1_prompt(&client, &dir) else {
+            panic!("a confirmed action runs");
+        };
+        assert!(text.contains("a person confirmed it"), "{text}");
+        requests.try_iter().count();
+        turn(&transcript, "COMPLETED");
+        stop(&dir);
+        flush_pass(&client, &dir, "s-1").unwrap();
+        let received: Vec<Received> = requests.try_iter().collect();
+        assert_eq!(
+            l1_lines(&received),
+            [
+                "POST l1-cycles/cycle-1/result",
+                "POST l1-cycles/cycle-1/close"
+            ]
+        );
+        assert_worker_calls(&received);
+        // The turn after the confirmation is the cycle's, not the turn that
+        // ran while it waited.
+        let result = &l1_calls(&received)[0].1.body;
+        assert_eq!(result["termination_reason"], "completed");
+        assert!(
+            result["evidence"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({"kind": "file", "ref": "src/cli.rs"}))
+        );
+    }
+
+    #[test]
+    fn a_held_action_a_person_declined_is_handed_back_without_running() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_path_buf();
+        let repo = repo_on("main");
+        let (client, requests) = l1_rustgrid(
+            "l1",
+            || vec![l1_cycle("instructed", None)],
+            |line| match line {
+                "POST /agent-runs/run-1/l1-cycles/cycle-1/action" => {
+                    Some((200, l1_cycle("awaiting_confirmation", None).to_string()))
+                }
+                "GET /agent-runs/run-1/l1-cycles/cycle-1" => {
+                    Some((200, l1_cycle("reported", Some("declined")).to_string()))
+                }
+                "POST /agent-runs/run-1/l1-cycles/cycle-1/close" => {
+                    Some((200, l1_cycle("returned", Some("declined")).to_string()))
+                }
+                _ => None,
+            },
+        );
+        l1_session(&dir, repo.path());
+        assert!(matches!(
+            l1_prompt(&client, &dir),
+            Some(HookOutcome::Block(_))
+        ));
+        requests.try_iter().count();
+        let Some(HookOutcome::Context(text)) = l1_prompt(&client, &dir) else {
+            panic!("the prompt goes on");
+        };
+        assert!(text.contains("ended `declined`"), "{text}");
+        assert!(text.contains("Do not carry out its instruction"), "{text}");
+        let received: Vec<Received> = requests.try_iter().collect();
+        assert_eq!(
+            l1_lines(&received),
+            ["GET l1-cycles/cycle-1", "POST l1-cycles/cycle-1/close"]
+        );
+        // No result for an action that never ran.
+        let session = Session::load(&dir, "s-1").unwrap();
+        assert!(session.cycles.iter().all(|cycle| cycle.closed));
+    }
+
+    #[test]
+    fn refusals_and_errors_from_rustgrid_are_told_and_never_invent_a_report() {
+        use std::sync::{Arc, Mutex};
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_path_buf();
+        let repo = repo_on("main");
+        let action = Arc::new(Mutex::new((
+            403,
+            envelope(
+                "l1_cycle_worker_mismatch",
+                "this worker cannot report on the run's L1 cycles",
+            ),
+        )));
+        let answer = action.clone();
+        let list = Arc::new(Mutex::new((200u16, String::new())));
+        let listed = list.clone();
+        let result = Arc::new(Mutex::new((404u16, envelope("not_found", "not found"))));
+        let reported = result.clone();
+        let (url, requests) = scripted_rustgrid(move |request| match request.line.as_str() {
+            "GET /tickets/ticket-1" => (200, json!({"project_id": "project-1"}).to_string()),
+            "GET /projects/project-1/autonomy" => {
+                (200, json!({"autonomy_level": "l1"}).to_string())
+            }
+            "GET /agent-runs/run-1/l1-cycles" => match listed.lock().unwrap().clone() {
+                (200, _) => (
+                    200,
+                    json!({"items": [l1_cycle("instructed", None)]}).to_string(),
+                ),
+                other => other,
+            },
+            "POST /agent-runs/run-1/l1-cycles/cycle-1/action" => answer.lock().unwrap().clone(),
+            "POST /agent-runs/run-1/l1-cycles/cycle-1/result" => reported.lock().unwrap().clone(),
+            "GET /agent-runs/run-1/l1-cycles/cycle-1" => {
+                (200, l1_cycle("reported", Some("failed")).to_string())
+            }
+            "POST /agent-runs/run-1/l1-cycles/cycle-1/close" => {
+                (200, l1_cycle("returned", Some("failed")).to_string())
+            }
+            _ => (200, "{}".into()),
+        });
+        let client = RustGridClient::for_tests(&url);
+        let session = l1_session(&dir, repo.path());
+        let transcript = session.transcript_path.clone().unwrap();
+
+        // 403 with an L1 code: RustGrid's refusal, told with its code; the
+        // cycle is not taken up and nothing else is written.
+        let Some(HookOutcome::Context(text)) = l1_prompt(&client, &dir) else {
+            panic!("a refusal never holds the prompt");
+        };
+        assert!(text.contains("403 l1_cycle_worker_mismatch"), "{text}");
+        assert!(text.contains("do not carry out its instruction"), "{text}");
+        let received: Vec<Received> = requests.try_iter().collect();
+        assert_eq!(
+            l1_lines(&received),
+            ["GET l1-cycles", "POST l1-cycles/cycle-1/action"]
+        );
+        assert!(Session::load(&dir, "s-1").unwrap().cycles.is_empty());
+
+        // 409 with an L1 code, likewise.
+        *action.lock().unwrap() = (
+            409,
+            envelope(
+                "l1_cycle_second_action",
+                "an L1 cycle carries exactly one action",
+            ),
+        );
+        let Some(HookOutcome::Context(text)) = l1_prompt(&client, &dir) else {
+            panic!("a refusal never holds the prompt");
+        };
+        assert!(text.contains("409 l1_cycle_second_action"), "{text}");
+        requests.try_iter().count();
+
+        // 409 `l1_action_kind_mismatch`: RustGrid says the declared kind is
+        // not the one the person chose. Told as a refusal; the cycle is not
+        // taken up and nothing else is written.
+        *action.lock().unwrap() = (
+            409,
+            envelope(
+                "l1_action_kind_mismatch",
+                "the action kind is not the one the person chose",
+            ),
+        );
+        let Some(HookOutcome::Context(text)) = l1_prompt(&client, &dir) else {
+            panic!("a refusal never holds the prompt");
+        };
+        assert!(text.contains("409 l1_action_kind_mismatch"), "{text}");
+        assert!(text.contains("not the one the person chose"), "{text}");
+        let received: Vec<Received> = requests.try_iter().collect();
+        assert_eq!(
+            l1_lines(&received),
+            ["GET l1-cycles", "POST l1-cycles/cycle-1/action"]
+        );
+        assert_eq!(l1_calls(&received)[1].1.body["action_kind"], CHOSEN);
+        assert!(Session::load(&dir, "s-1").unwrap().cycles.is_empty());
+
+        // 404 listing the cycles: an error, not a refusal. Told, nothing
+        // written, and the next prompt asks again.
+        *list.lock().unwrap() = (404, envelope("not_found", "not found"));
+        let Some(HookOutcome::Context(text)) = l1_prompt(&client, &dir) else {
+            panic!("an error never holds the prompt");
+        };
+        assert!(text.contains("could not settle"), "{text}");
+        assert!(text.contains("404"), "{text}");
+        let received: Vec<Received> = requests.try_iter().collect();
+        assert!(
+            received
+                .iter()
+                .all(|request| request.line.starts_with("GET "))
+        );
+
+        // Accepted, the turn runs; then a 404 on its result is an error the
+        // next flush retries, not a refusal.
+        *list.lock().unwrap() = (200, String::new());
+        *action.lock().unwrap() = (200, l1_cycle("executing", None).to_string());
+        assert!(matches!(
+            l1_prompt(&client, &dir),
+            Some(HookOutcome::Context(_))
+        ));
+        turn(&transcript, "COMPLETED");
+        stop(&dir);
+        requests.try_iter().count();
+        let problem = format!("{:#}", flush_pass(&client, &dir, "s-1").unwrap_err());
+        assert!(
+            problem.contains("could not report L1 cycle cycle-1"),
+            "{problem}"
+        );
+        assert!(problem.contains("404"), "{problem}");
+        assert!(!Session::load(&dir, "s-1").unwrap().cycles[0].closed);
+        requests.try_iter().count();
+
+        // 409 `l1_cycle_not_acting`: RustGrid ended the cycle itself. The
+        // refusal is told once, and the cycle still goes back.
+        *result.lock().unwrap() = (
+            409,
+            envelope(
+                "l1_cycle_not_acting",
+                "the L1 cycle is not executing or recommending",
+            ),
+        );
+        let problem = flush_pass(&client, &dir, "s-1").unwrap_err().to_string();
+        assert!(problem.contains("409 l1_cycle_not_acting"), "{problem}");
+        let received: Vec<Received> = requests.try_iter().collect();
+        assert_eq!(
+            l1_lines(&received),
+            [
+                "POST l1-cycles/cycle-1/result",
+                "GET l1-cycles/cycle-1",
+                "POST l1-cycles/cycle-1/close"
+            ]
+        );
+        assert_worker_calls(&received);
+        // Final: nothing is sent again.
+        flush_pass(&client, &dir, "s-1").unwrap();
+        assert!(l1_calls(&requests.try_iter().collect::<Vec<_>>()).is_empty());
     }
 
     #[test]

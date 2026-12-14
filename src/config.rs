@@ -11,6 +11,10 @@ use crate::gate_memory::{MEMORY_PER_BUILD_JOB, SandboxResources, format_memory};
 
 pub const DEFAULT_INSTANCE_URL: &str = "https://app.rustgrid.com";
 pub const DEFAULT_API_URL: &str = "https://app.rustgrid.com/api/v1";
+/// The Docker Sandboxes `claude-code-docker-0.10.0` template, pinned by digest.
+/// `setup` proposes it together with the Claude Code version it embeds.
+pub const DEFAULT_CLAUDE_TEMPLATE: &str = "docker.io/docker/sandbox-templates@sha256:4a94d9144a70df744fd9247e0c365a14cfb97024afab8db7597c8ba3e0637642";
+pub const DEFAULT_CLAUDE_VERSION: &str = "2.1.306";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -207,13 +211,8 @@ impl ExecutorConfig {
         }
         validate_codex_version(codex_version)?;
         validate_claude_sandbox(claude_template.as_deref(), claude_version.as_deref())?;
-        if claude_template
-            .as_deref()
-            .is_some_and(|template| !is_digest_pinned(template))
-        {
-            bail!(
-                "production Claude sandbox template must be pinned by a 64-character sha256 digest"
-            );
+        if let (Some(template), Some(version)) = (claude_template, claude_version) {
+            validate_claude_pins(template, version)?;
         }
         let required_cpus = usize::from(*cpus).saturating_mul(max_concurrency);
         if required_cpus > usize::from(*capacity_cpus) {
@@ -224,6 +223,30 @@ impl ExecutorConfig {
             bail!("sandbox memory allocation exceeds configured host capacity");
         }
         Ok(())
+    }
+
+    /// The Claude Code template and version, when this worker accepts Claude runs.
+    pub(crate) fn claude_pins(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::DockerSandbox {
+                claude_template: Some(template),
+                claude_version: Some(version),
+                ..
+            } => Some((template.as_str(), version.as_str())),
+            _ => None,
+        }
+    }
+
+    /// Sets or clears both Claude Code pins; a no-op for other executors.
+    pub(crate) fn set_claude_pins(&mut self, pins: Option<(String, String)>) {
+        if let Self::DockerSandbox {
+            claude_template,
+            claude_version,
+            ..
+        } = self
+        {
+            (*claude_template, *claude_version) = pins.unzip();
+        }
     }
 
     /// The CPUs and memory each run sandbox gets, when the executor sets them.
@@ -391,6 +414,14 @@ fn validate_claude_sandbox(template: Option<&str>, version: Option<&str>) -> Res
         }
         _ => bail!("docker sandbox claude_template and claude_version must be configured together"),
     }
+}
+
+/// The production rules for a Claude Code template and version pair.
+pub(crate) fn validate_claude_pins(template: &str, version: &str) -> Result<()> {
+    if !is_digest_pinned(template) {
+        bail!("production Claude sandbox template must be pinned by a 64-character sha256 digest");
+    }
+    validate_claude_sandbox(Some(template), Some(version))
 }
 
 fn validate_codex_version(value: &str) -> Result<()> {
@@ -1153,6 +1184,24 @@ mod tests {
         )
         .unwrap();
         assert!(!serde_json::to_string(&defaults).unwrap().contains("claude"));
+    }
+
+    #[test]
+    fn the_proposed_claude_pins_pass_production_validation() {
+        validate_claude_pins(DEFAULT_CLAUDE_TEMPLATE, DEFAULT_CLAUDE_VERSION).unwrap();
+        let mut executor = ExecutorConfig::production_default();
+        assert_eq!(executor.claude_pins(), None);
+        executor.set_claude_pins(Some((
+            DEFAULT_CLAUDE_TEMPLATE.into(),
+            DEFAULT_CLAUDE_VERSION.into(),
+        )));
+        assert_eq!(
+            executor.claude_pins(),
+            Some((DEFAULT_CLAUDE_TEMPLATE, DEFAULT_CLAUDE_VERSION))
+        );
+        executor.validate_production(1).unwrap();
+        executor.set_claude_pins(None);
+        assert_eq!(executor.claude_pins(), None);
     }
 
     #[test]

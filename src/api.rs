@@ -437,6 +437,85 @@ pub struct RunUpdates {
     pub comments: Vec<RunCommentUpdate>,
 }
 
+/// `L1CycleResponse`: one L1 cycle of a run, as every L1 cycle operation
+/// answers it. Only the fields the trace reads.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct L1Cycle {
+    pub id: String,
+    /// `L1CycleState`: `instructed`, `validating`, `awaiting_confirmation`,
+    /// `executing`, `recommending`, `reported` or `returned`.
+    pub state: String,
+    /// `L1Mode`: `execute` or `recommend`.
+    pub mode: String,
+    pub instruction: String,
+    /// 1-based position among the run's cycles.
+    pub sequence: i64,
+    /// `L1TerminationReason`, set once the cycle is `reported`.
+    #[serde(default)]
+    pub termination_reason: Option<String>,
+    #[serde(default)]
+    pub outcome_summary: Option<String>,
+    /// The action kind the person chose when opening the cycle; the worker
+    /// declares exactly this one. Null when the person left it open, or from
+    /// a RustGrid older than API 3.38.0.
+    #[serde(default)]
+    pub chosen_action_kind: Option<String>,
+    /// `L1ActionClass` of the declared action, once one is declared.
+    #[serde(default)]
+    pub action_class: Option<String>,
+    /// The question the run asked instead of acting (`needs_clarification`).
+    #[serde(default)]
+    pub clarification_question: Option<String>,
+}
+
+/// `L1ConfirmationResponse`: what a person must confirm or decline before a
+/// held action runs. Only the fields the trace reads.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct L1Confirmation {
+    /// The held action's catalogue kind, or its class.
+    pub action_kind: String,
+    /// The permission a person needs in the ticket's project to decide.
+    pub permission: String,
+    pub expires_at: String,
+    /// `confirmed`, `declined`, `expired` or `void`; null while undecided.
+    #[serde(default)]
+    pub decision: Option<String>,
+}
+
+/// `L1ContractResponse`: the rules the run's agent follows in every cycle.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct L1Contract {
+    pub version: String,
+    pub text: String,
+}
+
+/// `ProjectAutonomyResponse`: `off` unless a project admin set `l1`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct ProjectAutonomy {
+    pub autonomy_level: String,
+}
+
+/// RustGrid refused an L1 call for a reason its contract names: a `4xx`
+/// whose `ErrorEnvelope.code` is one of the `l1_…` codes. Sending the same
+/// call again does not change it. Any other failure (a `404`, a `403`
+/// without an L1 code, a `5xx`) is an error, not a refusal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct L1Refusal {
+    pub status: u16,
+    /// For example `l1_worker_required` or `l1_cycle_second_action`.
+    pub code: String,
+    /// RustGrid's message, for a person to read.
+    pub message: String,
+}
+
+/// What RustGrid answered a report on an L1 cycle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum L1Answer {
+    /// The cycle after the call.
+    Cycle(L1Cycle),
+    Refused(L1Refusal),
+}
+
 /// `AgentRunCommentUpdate`: a comment written or edited since the cursor.
 #[derive(Clone, Debug, Deserialize)]
 pub struct RunCommentUpdate {
@@ -1431,6 +1510,159 @@ impl RustGridClient {
         )
     }
 
+    /// The L1 contract the run's agent follows
+    /// (`GET /agent-runs/{run_id}/l1-contract`). A worker credential reads
+    /// its own runs.
+    pub fn l1_contract(&self, run_id: &str) -> Result<L1Contract> {
+        let value = self.send_value_with_policy(
+            Method::GET,
+            &format!("{RUNS}/{run_id}/l1-contract"),
+            None,
+            None,
+            None,
+            QUICK_RETRY_POLICY,
+        )?;
+        deserialize_envelope(value, &[])
+    }
+
+    /// A project's autonomy level (`GET /projects/{project_id}/autonomy`,
+    /// `projects:read`).
+    pub fn project_autonomy(&self, project_id: &str) -> Result<ProjectAutonomy> {
+        let value = self.send_value_with_policy(
+            Method::GET,
+            &format!("projects/{project_id}/autonomy"),
+            None,
+            None,
+            None,
+            QUICK_RETRY_POLICY,
+        )?;
+        deserialize_envelope(value, &[])
+    }
+
+    /// The run's L1 cycles in order (`GET /agent-runs/{run_id}/l1-cycles`).
+    pub fn l1_cycles(&self, run_id: &str) -> Result<Vec<L1Cycle>> {
+        let value = self.send_value_with_policy(
+            Method::GET,
+            &format!("{RUNS}/{run_id}/l1-cycles"),
+            None,
+            None,
+            None,
+            QUICK_RETRY_POLICY,
+        )?;
+        deserialize_envelope(value, &["items"])
+    }
+
+    /// One cycle of the run (`GET /agent-runs/{run_id}/l1-cycles/{cycle_id}`).
+    pub fn l1_cycle(&self, run_id: &str, cycle_id: &str) -> Result<L1Cycle> {
+        let value = self.send_value_with_policy(
+            Method::GET,
+            &format!("{RUNS}/{run_id}/l1-cycles/{cycle_id}"),
+            None,
+            None,
+            None,
+            QUICK_RETRY_POLICY,
+        )?;
+        deserialize_envelope(value, &[])
+    }
+
+    /// The confirmation a cycle's held action waits for
+    /// (`GET /agent-runs/{run_id}/l1-cycles/{cycle_id}/confirmation`). Only
+    /// read: confirming and declining are a person's.
+    pub fn l1_confirmation(&self, run_id: &str, cycle_id: &str) -> Result<L1Confirmation> {
+        let value = self.send_value_with_policy(
+            Method::GET,
+            &format!("{RUNS}/{run_id}/l1-cycles/{cycle_id}/confirmation"),
+            None,
+            None,
+            None,
+            QUICK_RETRY_POLICY,
+        )?;
+        deserialize_envelope(value, &[])
+    }
+
+    /// The project a ticket belongs to (`GET /tickets/{id}`, `tickets:read`).
+    pub fn ticket_project_id(&self, ticket_id: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        struct TicketProject {
+            project_id: String,
+        }
+        let value = self.send_value_with_policy(
+            Method::GET,
+            &format!("tickets/{ticket_id}"),
+            None,
+            None,
+            None,
+            SINGLE_ATTEMPT_POLICY,
+        )?;
+        deserialize_envelope::<TicketProject>(value, &[]).map(|ticket| ticket.project_id)
+    }
+
+    // Opening a cycle (`POST /agent-runs/{run_id}/l1-cycles`) is not here on
+    // purpose. RustGrid takes an instruction only from a person's signed-in
+    // session and answers this client's worker credential, like any API key,
+    // 403 `l1_person_required`, leaving a rejection entry on the ticket.
+
+    /// Declares the one action of an `instructed` cycle
+    /// (`ReportL1ActionRequest`). RustGrid answers the cycle `executing`,
+    /// `recommending`, `awaiting_confirmation`, or already `reported`
+    /// (`escalated`, `rejected_unauthorized`). The run's worker credential.
+    pub fn report_l1_action(&self, run_id: &str, cycle_id: &str, body: Value) -> Result<L1Answer> {
+        self.l1_report(run_id, cycle_id, "action", Some(body))
+    }
+
+    /// Reports how an `executing` or `recommending` cycle ended
+    /// (`ReportL1ResultRequest`). The run's worker credential.
+    pub fn report_l1_result(&self, run_id: &str, cycle_id: &str, body: Value) -> Result<L1Answer> {
+        self.l1_report(run_id, cycle_id, "result", Some(body))
+    }
+
+    /// Ends an `instructed` cycle with one question instead of an action
+    /// (`RequestL1ClarificationRequest`). The run's worker credential.
+    pub fn request_l1_clarification(
+        &self,
+        run_id: &str,
+        cycle_id: &str,
+        question: &str,
+    ) -> Result<L1Answer> {
+        self.l1_report(
+            run_id,
+            cycle_id,
+            "clarification",
+            Some(json!({"question": question})),
+        )
+    }
+
+    /// Hands control back once the cycle is `reported`. No body. The run's
+    /// worker credential.
+    pub fn close_l1_cycle(&self, run_id: &str, cycle_id: &str) -> Result<L1Answer> {
+        self.l1_report(run_id, cycle_id, "close", None)
+    }
+
+    /// One worker-side call on a cycle. RustGrid answers each of them again
+    /// with the stored cycle when it is repeated, so a retry after a network
+    /// failure reports nothing twice.
+    fn l1_report(
+        &self,
+        run_id: &str,
+        cycle_id: &str,
+        operation: &str,
+        body: Option<Value>,
+    ) -> Result<L1Answer> {
+        match self.send_value(
+            Method::POST,
+            &format!("{RUNS}/{run_id}/l1-cycles/{cycle_id}/{operation}"),
+            body,
+            None,
+            None,
+        ) {
+            Ok(value) => deserialize_envelope(value, &[]).map(L1Answer::Cycle),
+            Err(failure) => match l1_refusal(&failure) {
+                Some(refusal) => Ok(L1Answer::Refused(refusal)),
+                None => Err(failure.into()),
+            },
+        }
+    }
+
     /// Appends one already-redacted trace event (`progress`, `message` or `log`).
     pub fn publish_trace_event(
         &self,
@@ -1711,6 +1943,34 @@ impl RustGridClient {
             .map(|_| ())
             .map_err(Into::into)
     }
+}
+
+/// The refusal a failed L1 call carries: a `4xx` with one of RustGrid's
+/// `l1_…` codes. Anything else is not a refusal: a wrong path, a missing
+/// permission or an outage must surface as the error it is.
+fn l1_refusal(failure: &HttpFailure) -> Option<L1Refusal> {
+    if !failure.status.is_client_error() {
+        return None;
+    }
+    let code = failure.error_code.as_deref()?;
+    if !code.starts_with("l1_") {
+        return None;
+    }
+    let message = serde_json::from_str::<Value>(&failure.body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .filter(|message| !message.trim().is_empty())
+        .unwrap_or_else(|| format!("RustGrid answered {}", failure.status));
+    Some(L1Refusal {
+        status: failure.status.as_u16(),
+        code: code.to_owned(),
+        message,
+    })
 }
 
 fn is_idempotency_busy_body(body: &str) -> bool {
@@ -2341,6 +2601,62 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::run_server;
     use super::*;
+
+    /// `ErrorEnvelope` as RustGrid sends it.
+    fn envelope(code: &str, message: &str) -> String {
+        json!({"code": code, "message": message, "error": message, "request_id": null}).to_string()
+    }
+
+    #[test]
+    fn an_l1_refusal_is_told_apart_from_an_unexpected_answer() {
+        // RustGrid names its refusal: not an error, and final.
+        let (client, requests) = run_server(vec![(
+            "409 Conflict",
+            envelope(
+                "l1_cycle_second_action",
+                "an L1 cycle carries exactly one action",
+            ),
+        )]);
+        let answer = client
+            .report_l1_action("run-1", "cycle-1", json!({"action_summary": "x"}))
+            .unwrap();
+        assert_eq!(
+            answer,
+            L1Answer::Refused(L1Refusal {
+                status: 409,
+                code: "l1_cycle_second_action".into(),
+                message: "an L1 cycle carries exactly one action".into(),
+            })
+        );
+        let request = requests.recv().unwrap();
+        assert!(
+            request.starts_with("POST /agent-runs/run-1/l1-cycles/cycle-1/action "),
+            "{request}"
+        );
+
+        // Anything else is an error: a wrong path, a credential without the
+        // permission, an expired credential. None of them is "RustGrid
+        // refused this action".
+        for (status, code) in [
+            ("404 Not Found", "not_found"),
+            ("403 Forbidden", "forbidden"),
+            ("401 Unauthorized", "unauthorized"),
+            ("422 Unprocessable Entity", "validation_failed"),
+        ] {
+            let (client, _requests) = run_server(vec![(status, envelope(code, "no"))]);
+            let error = client.close_l1_cycle("run-1", "cycle-1").unwrap_err();
+            assert!(format!("{error:#}").contains(&status[..3]), "{error:#}");
+        }
+        // A code that only looks like one is not an L1 refusal on a 5xx.
+        let failure = HttpFailure {
+            status: StatusCode::BAD_GATEWAY,
+            path: "agent-runs/run-1/l1-cycles/cycle-1/close".into(),
+            request_id: None,
+            error_code: Some("l1_cycle_state_changed".into()),
+            body: String::new(),
+        };
+        assert!(l1_refusal(&failure).is_none());
+    }
 
     #[test]
     fn failed_run_update_carries_failure_metadata() {

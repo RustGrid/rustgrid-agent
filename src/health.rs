@@ -33,6 +33,13 @@ pub fn status(context: &AppContext, json_output: bool) -> Result<()> {
         .as_ref()
         .err()
         .map(|error| format!("{error:#}"));
+    // Claude Code is optional: a worker without it still runs Codex, so this
+    // is reported with its fix but does not make the worker unhealthy.
+    let claude_readiness = crate::setup::claude_readiness(&context.config.executor);
+    let claude_code_ready = claude_readiness.is_ok();
+    let claude_code_fix = claude_readiness.as_ref().err().map(|_| {
+        crate::setup::claude_setup_command(&context.config_path, context.config.max_concurrency)
+    });
     let production_safe_concurrency = per_run_isolation || context.config.max_concurrency == 1;
     let remote_worker = if api_key_present && worker_id_present {
         RustGridClient::new(context).and_then(|api| api.worker_status(context.require_worker_id()?))
@@ -115,6 +122,9 @@ pub fn status(context: &AppContext, json_output: bool) -> Result<()> {
                 "production_config_ready": production_config_ready,
                 "production_config_error": production_config_error,
                 "production_safe_concurrency": production_safe_concurrency,
+                "claude_code_ready": claude_code_ready,
+                "claude_code_error": claude_readiness.as_ref().err(),
+                "claude_code_fix": claude_code_fix,
                 "rustgrid_reachable": rustgrid_reachable,
                 "remote_error": remote_error,
                 "github_credentials": "brokered_per_run"
@@ -209,6 +219,13 @@ pub fn status(context: &AppContext, json_output: bool) -> Result<()> {
             "unsafe executor/concurrency combination"
         }
     );
+    match &claude_readiness {
+        Ok(state) => println!("  Claude Code:  {state}"),
+        Err(missing) => println!("  Claude Code:  {missing}"),
+    }
+    if let Some(fix) = &claude_code_fix {
+        println!("                fix: {fix}");
+    }
     println!(
         "  Working tree: {}",
         if local_repo.is_none() {
