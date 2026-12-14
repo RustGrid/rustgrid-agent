@@ -457,3 +457,15 @@ Canary promotion additionally requires zero lifecycle invariant failures,
 zero forbidden-tool payloads, zero stale reservations, and zero backend schema
 rejections across the agreed sample. Mission-level model quality failures may
 occur, but they must terminate through a specified safe outcome.
+
+## Replay verification checkpoints
+
+The reducer implementation is divided into domain modules under
+`src/execution_protocol/reducer/`; the parent retains the public decision and
+reduction boundary. Replay validation keeps at most four verified checkpoints,
+admitting snapshots only when their serialized representation is at most 2 MiB.
+A checkpoint is reusable only with an identical trusted bootstrap and an exact
+stored-event prefix. Every appended event still checks all invariants, and the
+complete materialized snapshot must equal the replayed state. Changed history,
+changed policy, poisoned cache locks and oversized snapshots fall back to full
+replay; they never skip validation.

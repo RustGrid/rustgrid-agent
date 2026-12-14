@@ -2437,7 +2437,10 @@ fn watch_impl(
         let mut index = 0;
         while index < tasks.len() {
             if tasks[index].1.is_finished() {
-                let (_, task) = tasks.swap_remove(index);
+                let (task_id, task) = tasks.swap_remove(index);
+                if let Some(id) = task_id.strip_prefix("verification:") {
+                    started_run_ids.remove(id);
+                }
                 if task.join().is_err() {
                     eprintln!("[error] worker execution thread panicked");
                 }
@@ -2491,7 +2494,7 @@ fn watch_impl(
             context.config.max_concurrency.saturating_sub(tasks.len())
         };
         let mut assigned = 0usize;
-        let work = match watcher_step(
+        let mut work = match watcher_step(
             once,
             &mut outages.listing,
             started_at,
@@ -2555,6 +2558,17 @@ fn watch_impl(
                 }),
             ));
             assigned += 1;
+        }
+        let verification_slots = available_slots.saturating_sub(assigned);
+        match verification_work(
+            context,
+            &api,
+            &worker.id,
+            &started_run_ids,
+            verification_slots,
+        ) {
+            Ok(jobs) => work.verifications = jobs,
+            Err(error) => eprintln!("[warning] verification recovery unavailable: {error:#}"),
         }
         for job in select_unstarted_verifications(
             work.verifications,
@@ -2693,6 +2707,35 @@ fn select_unstarted_assignments(
         .collect()
 }
 
+pub(crate) fn verification_work(
+    context: &AppContext,
+    api: &RustGridClient,
+    worker_id: &str,
+    started: &HashSet<String>,
+    slots: usize,
+) -> Result<Vec<VerificationAssignment>> {
+    if !api.advertises(verification::CAPABILITY) || slots == 0 {
+        return Ok(Vec::new());
+    }
+    // Recover successfully before claiming: a lost response may have already
+    // reserved one of this worker's execution slots.
+    let recovered = api.recover_verifications(worker_id)?;
+    verification::sweep_results(context, recovered.server_time_unix);
+    let mut jobs = recovered.jobs;
+    let recovered = select_unstarted_verifications(jobs.clone(), started, true, slots).len();
+    for _ in recovered..slots {
+        match api.claim_verification(worker_id) {
+            Ok(Some(job)) => jobs.push(job),
+            Ok(None) => break,
+            Err(error) => {
+                eprintln!("[warning] verification claim unavailable: {error:#}");
+                break;
+            }
+        }
+    }
+    Ok(jobs)
+}
+
 /// Verification jobs to start now. A worker that does not advertise the
 /// verification capability never starts one, even if one is assigned to it.
 fn select_unstarted_verifications(
@@ -2705,7 +2748,9 @@ fn select_unstarted_verifications(
         return Vec::new();
     }
     jobs.into_iter()
-        .filter(|job| !started_run_ids.contains(&job.id))
+        .filter(|job| {
+            !started_run_ids.contains(&job.id) && job.deadline > std::time::Instant::now()
+        })
         .take(available_slots)
         .collect()
 }
@@ -2943,7 +2988,9 @@ mod tests {
     fn verification_job(id: &str) -> VerificationAssignment {
         VerificationAssignment {
             id: id.into(),
-            row_version: 0,
+            lease_expires_at_unix: i64::MAX,
+            server_time_unix: 1,
+            deadline: std::time::Instant::now() + Duration::from_secs(3600),
             payload: serde_json::json!({}),
         }
     }

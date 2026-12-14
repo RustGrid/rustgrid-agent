@@ -30,12 +30,14 @@ pub(crate) const SANDBOX_PREPARE_TIMEOUT_SECONDS: u64 = 180;
 /// Why a Claude run cannot start on this worker, and the command that fixes it.
 const CLAUDE_NOT_CONFIGURED: &str = "This worker is not configured for Claude Code runs (executor.claude_template and executor.claude_version are unset). On the worker host, run `rustgrid-agent setup --claude`, restart the worker, then retry";
 const NPM_REGISTRY: &str = "https://registry.npmjs.org";
-// Playwright fetches browser revisions separately from its npm package. Include
-// its current/legacy CDNs, redirect targets and the apt repositories used by
-// `playwright install --with-deps`. Keep these rules sandbox-scoped, including
-// on recovery, rather than relying on the host's evolving default allowlist.
+// Runtime and browser downloads may be separate from npm packages. Include
+// official Node.js distributions, Playwright CDNs and redirect targets, and
+// the apt repositories used by `playwright install --with-deps`. Keep these
+// rules sandbox-scoped, including on recovery, rather than relying on the
+// host's evolving default allowlist.
 const BROWSER_INSTALL_HOSTS: &[&str] = &[
     "registry.npmjs.org:443",
+    "nodejs.org:443",
     "cdn.playwright.dev:443",
     "playwright.download.prss.microsoft.com:443",
     "playwright.azureedge.net:443",
@@ -1543,28 +1545,32 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn write_sandbox_fixture(workspace: &Path, script: &str) {
+        // Read fixtures through the installed shell instead of executing freshly
+        // written files, which Linux can refuse with ETXTBSY in concurrent tests.
+        for subcommand in ["rm", "create", "ls", "policy", "exec"] {
+            fs::write(workspace.join(subcommand), script).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn new_and_retained_sandboxes_allow_browser_installation_for_both_providers() {
-        use std::os::unix::fs::PermissionsExt;
-
         for provider in [AgentProvider::Codex, AgentProvider::Claude] {
             for retained in [false, true] {
                 let directory = tempfile::tempdir().unwrap();
                 let workspace = directory.path();
                 let name = sandbox_name("browser-install-test");
                 let agent_version = required_agent_version(provider, "1.2.3");
-                let script = workspace.join("fake-sbx");
                 let listed = if retained {
                     serde_json::json!({"sandboxes": [{"name": name}]}).to_string()
                 } else {
                     "{\"sandboxes\":[]}".into()
                 };
-                fs::write(
-                    &script,
-                    format!(
-                        r#"#!/bin/sh
-printf '%s\n' "$*" >> calls
-case "$1" in
+                let script = format!(
+                    r#"#!/bin/sh
+printf '%s\n' "$0 $*" >> calls
+case "$0" in
     create)
         # sbx 0.55 dropped `--quiet`; refuse it as it does.
         case " $* " in
@@ -1574,12 +1580,10 @@ case "$1" in
     exec) printf '%s\n' '{agent_version}' ;;
 esac
 "#
-                    ),
-                )
-                .unwrap();
-                fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+                );
+                write_sandbox_fixture(workspace, &script);
                 let executor = Executor::DockerSandbox {
-                    command: script.to_str().unwrap().into(),
+                    command: "/bin/sh".into(),
                     template: "pinned-template".into(),
                     codex_version: "1.2.3".into(),
                     claude_template: Some("pinned-claude-template".into()),
@@ -1623,6 +1627,7 @@ esac
                 for host in BROWSER_INSTALL_HOSTS {
                     assert!(hosts.contains(host), "missing browser install host {host}");
                 }
+                assert!(hosts.contains(&"nodejs.org:443"));
                 assert!(!hosts.contains(&"*"));
                 assert!(
                     policy_index
@@ -1643,29 +1648,22 @@ esac
     #[cfg(unix)]
     #[test]
     fn browser_policy_failure_preserves_retained_sandbox_and_prevents_execution() {
-        use std::os::unix::fs::PermissionsExt;
-
         let directory = tempfile::tempdir().unwrap();
         let workspace = directory.path();
         let name = sandbox_name("browser-install-test");
-        let script = workspace.join("fake-sbx");
-        fs::write(
-            &script,
-            format!(
-                r#"#!/bin/sh
-printf '%s\n' "$*" >> calls
-case "$1" in
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$0 $*" >> calls
+case "$0" in
     ls) printf '%s\n' '{{"sandboxes":[{{"name":"{name}"}}]}}' ;;
     policy) echo 'policy unavailable' >&2; exit 1 ;;
     *) exit 99 ;;
 esac
 "#
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        );
+        write_sandbox_fixture(workspace, &script);
         let executor = Executor::DockerSandbox {
-            command: script.to_str().unwrap().into(),
+            command: "/bin/sh".into(),
             template: "pinned-template".into(),
             codex_version: "1.2.3".into(),
             claude_template: None,

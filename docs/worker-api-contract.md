@@ -433,16 +433,28 @@ request commit, with no agent and no changes. RustGrid only assigns one to a
 worker whose heartbeat advertises `verification`; a worker that does not
 advertise it never starts one, even if one appears in its collection.
 
-Verification jobs travel through the same queue, lease and heartbeat
-machinery as runs. They appear in
-`GET /agent-workers/{worker_id}/runs?status=running` with `kind:
-"verification"` and their payload; `ticket_id` may be null. Items without a
-`kind` are coding runs.
+Verification jobs use a separate worker namespace. Before taking new work,
+the worker recovers live claims with
+`GET /agent-workers/{worker_id}/verifications`, whose response contains an
+`items` array and `server_time_unix`, including when the array is empty.
+With free execution slots it then calls
+`POST /agent-workers/{worker_id}/verifications/claim` without a body, which
+returns one assignment or HTTP 204. Claims use one transport attempt; an
+ambiguous response is recovered before another claim. A failed recovery
+suppresses new claims.
+Coding-run collections never carry verification work.
+
+Assignments include fixed `lease_expires_at_unix` and observed
+`server_time_unix` timestamps. The worker anchors their difference to the
+request's monotonic start time, subtracts a conservative margin and reserves
+30 seconds for cleanup/reporting. Recovery polling detects revoked claims and
+never extends their deadlines. Local clock skew does not extend execution.
 
 ```json
 {
-  "id": "job-uuid", "kind": "verification", "worker_id": "worker-uuid",
-  "status": "running", "row_version": 1, "project_id": "project-uuid",
+  "verification_id": "job-uuid", "kind": "verification", "ticket_id": "ticket-uuid",
+  "lease_expires_at": "2026-12-09T12:10:00Z",
+  "lease_expires_at_unix": 1796818200, "server_time_unix": 1796817600,
   "payload": {
     "repository": "owner/name",
     "pull_request": 42,
@@ -454,9 +466,12 @@ machinery as runs. They appear in
 ```
 
 `commands` come from the repository's verification gate; a ticket cannot
-supply them. The worker renews the job's lease with
-`POST /agent-runs/{job_id}/lease` and obtains a repository token with
-`POST /agent-runs/{job_id}/github-token`. It then:
+supply them. Gates are limited to 100 commands of at most 4096 bytes each.
+The worker obtains a repository-scoped `contents:read` token with
+`POST /agent-workers/{worker_id}/verifications/{job_id}/github-token`.
+The token is revoked through GitHub immediately after checkout, including
+checkout failures, with best-effort cleanup on shutdown. Gate commands never
+receive the checkout credential. The worker then:
 
 1. fetches `refs/pull/{pull_request}/head`, refuses when the fetched commit is
    not `head_sha`, and checks out exactly `head_sha`. The checkout only runs
@@ -470,7 +485,7 @@ supply them. The worker renews the job's lease with
 5. reports the result, then destroys the sandbox and workspace. Verification
    workspaces are never kept.
 
-`POST /agent-runs/{job_id}/verification-result`, with idempotency key
+`POST /agent-workers/{worker_id}/verifications/{job_id}/result`, with idempotency key
 `verification-result-{job_id}-{fingerprint}`:
 
 ```json
@@ -489,15 +504,21 @@ supply them. The worker renews the job's lease with
 }
 ```
 
-`exit_code` is null when a command timed out or was killed by a signal. A job
+`exit_code` is -1 when a command timed out or was killed by a signal
+(the local verification JSON uses null). A job
 that could not verify the commit at all reports `passed: false`, no further
 commands and an `error`: an invalid payload, a refused checkout, a sandbox or
 preparation failure, or `"this worker can't provide Postgres"` when
 `environment.postgres` is true. No executor provides Postgres yet. A failed
-command is a failed check and carries no `error`. The result is retried with
-the client's standard retry. A job whose lease is lost, or that a worker
-shutdown interrupts, is not reported, so RustGrid assigns it again; it restarts
-from a fresh checkout.
+command is a failed check and carries no `error`. Before delivery the bounded, redacted result is saved in a private
+`.verification-results` directory under the worker's workspace root. Reports
+use at most 8 KiB per command log tail and 2 MiB per saved result. Retries and
+restarts replay that exact result with the same idempotency key, without
+running the gate again. Accepted reports are removed. A claim lost or
+interrupted during execution keeps its saved outcome for recovery while live;
+expired outcomes are removed using the recovery response server time,
+including on an idle worker. No GitHub
+credential is stored in this directory.
 
 ## GitHub installation token
 

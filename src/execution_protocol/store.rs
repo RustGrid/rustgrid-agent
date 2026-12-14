@@ -1,3 +1,8 @@
+use std::{
+    collections::VecDeque,
+    sync::{Mutex, OnceLock},
+};
+
 use super::{
     AppendOutcome, ExecutionState, NodeId, ProtocolEventEnvelope, ProtocolViolation,
     StoredProtocolEvent,
@@ -147,8 +152,10 @@ fn replay_and_validate(
     trusted_initial: &ExecutionState,
     state: &ExecutionState,
 ) -> Result<ExecutionState, ProtocolViolation> {
-    let mut replayed = trusted_initial.clone();
-    for stored in &state.event_log {
+    let mut replayed =
+        reusable_checkpoint(trusted_initial, state).unwrap_or_else(|| trusted_initial.clone());
+    let first_new_event = replayed.event_log.len();
+    for stored in &state.event_log[first_new_event..] {
         replayed.append_event(stored.envelope.clone())?;
     }
     let mut normalized = state.clone();
@@ -159,5 +166,53 @@ fn replay_and_validate(
             detail: "materialized protocol state diverged from committed events".into(),
         });
     }
+    remember_checkpoint(trusted_initial, &replayed);
     Ok(replayed)
+}
+
+// Reuse only a previously replay-verified prefix with an identical trusted
+// bootstrap and byte-for-byte equal stored events. Each new event still goes
+// through append_event and all invariants; the full materialized snapshot is
+// compared above. A modified history or policy takes the full replay path.
+struct ReplayCheckpoint {
+    bootstrap: ExecutionState,
+    state: ExecutionState,
+}
+const MAX_CHECKPOINTS: usize = 4;
+const MAX_CHECKPOINT_BYTES: usize = 2 * 1024 * 1024;
+static REPLAY_CHECKPOINTS: OnceLock<Mutex<VecDeque<ReplayCheckpoint>>> = OnceLock::new();
+
+fn reusable_checkpoint(
+    initial: &ExecutionState,
+    target: &ExecutionState,
+) -> Option<ExecutionState> {
+    let guard = REPLAY_CHECKPOINTS
+        .get_or_init(Default::default)
+        .lock()
+        .ok()?;
+    guard
+        .iter()
+        .rev()
+        .find(|checkpoint| {
+            checkpoint.bootstrap == *initial
+                && target.event_log.starts_with(&checkpoint.state.event_log)
+        })
+        .map(|checkpoint| checkpoint.state.clone())
+}
+
+fn remember_checkpoint(initial: &ExecutionState, state: &ExecutionState) {
+    if serde_json::to_vec(state).map_or(true, |bytes| bytes.len() > MAX_CHECKPOINT_BYTES) {
+        return;
+    }
+    let Ok(mut guard) = REPLAY_CHECKPOINTS.get_or_init(Default::default).lock() else {
+        return;
+    };
+    guard.retain(|checkpoint| checkpoint.bootstrap != *initial);
+    guard.push_back(ReplayCheckpoint {
+        bootstrap: initial.clone(),
+        state: state.clone(),
+    });
+    while guard.len() > MAX_CHECKPOINTS {
+        guard.pop_front();
+    }
 }
