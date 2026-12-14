@@ -220,7 +220,7 @@ Claude Code runs `rustgrid-agent trace hook <event>` for `SessionStart`,
 
 ## L1 assisted execution
 
-In a project at autonomy level L1 (RustGrid API 3.37.0), a person owns the
+In a project at autonomy level L1 (RustGrid API 3.38.0), a person owns the
 objective and every decision. They give one instruction, the run performs or
 recommends one action, reports the result with its evidence, and hands control
 back. That is one **cycle** on the run.
@@ -229,7 +229,7 @@ RustGrid splits a cycle between two principals:
 
 | Step | Call | Who RustGrid accepts |
 |---|---|---|
-| Instruct | `POST /api/v1/agent-runs/{run_id}/l1-cycles` (`instruction`, `mode`) | A person's signed-in session. An API key or a worker credential gets `403 l1_person_required`. |
+| Instruct | `POST /api/v1/agent-runs/{run_id}/l1-cycles` (`instruction`, `mode`, `action_kind`) | A person's signed-in session. An API key or a worker credential gets `403 l1_person_required`. |
 | Declare the one action | `POST …/l1-cycles/{cycle_id}/action` | The run's worker credential |
 | Ask instead of acting | `POST …/l1-cycles/{cycle_id}/clarification` | The run's worker credential |
 | Report the result | `POST …/l1-cycles/{cycle_id}/result` | The run's worker credential |
@@ -259,22 +259,25 @@ has not returned control:
 | `instructed` | Declares the action before the turn runs (below). |
 | `reported` before any action (a limit, a cancellation) | Hands control back (`close`); Claude tells you why nothing ran. |
 
-The action is declared from the instruction, since the turn has not run yet.
-RustGrid's specification has an explicit instruction name its action as one of
-the catalogue kinds (`inspect`, `recommend`, `command`, `ticket_comment`,
-`ticket_mutation`, `file_change`, `publish_to_git`, `pull_request`,
-`dependency_change`, `ci_deploy_config`, `migration`, `protected_path`,
-`objective_change`), so the hook looks for that word in the instruction
-(`file_change: rename --fast to --quick in src/cli.rs`; `_`, `-` or a space
-between its parts):
+The person chooses the cycle's action kind when opening it (`action_kind`,
+RustGrid API 3.38.0), and every cycle returns it as `chosen_action_kind`. The
+hook declares exactly that kind; it never guesses one from the instruction's
+words:
 
-- **One kind named:** `action` with that kind, its class, and the instruction
-  as `action_summary`. No `action_digest` is sent: before the turn there is no
-  concrete patch or request body to digest. A `recommend` instruction that
-  names no kind declares `recommend`.
-- **None, or more than one:** the instruction is not executed. The hook asks
-  RustGrid one question instead (`clarification`), hands control back, and
-  Claude tells you the question. You answer it with a new cycle.
+- **A kind chosen:** `action` with that kind, its catalogue class, and the
+  instruction as `action_summary`. The catalogue is RustGrid's: `inspect`,
+  `recommend`, `command`, `ticket_comment`, `ticket_mutation`, `file_change`,
+  `publish_to_git`, `pull_request`, `dependency_change`, `ci_deploy_config`,
+  `migration`, `protected_path`, `objective_change`; a kind a later RustGrid
+  adds is declared without a class, which RustGrid knows. No `action_digest`
+  is sent: before the turn there is no concrete patch or request body to
+  digest. Any other kind is refused with `409 l1_action_kind_mismatch`, which
+  is told like any refusal.
+- **No kind chosen** (the person left it open, or RustGrid is older than
+  3.38.0): the instruction is not executed. The hook asks RustGrid one
+  question instead (`clarification`), telling the person to open the cycle
+  again choosing an action kind, hands control back, and Claude tells you the
+  question. A `recommend` cycle without a kind declares `recommend`.
 
 RustGrid's answer decides the prompt:
 
@@ -335,12 +338,8 @@ or `5xx`, is an error: the cycle stays unreported and the next flush tries
 again. These reach `trace status` through the upload problem described under
 [Troubleshooting](#troubleshooting).
 
-Known limits:
-
-- Nothing ties a cycle to the prompt a person meant for it: the first prompt
-  after a person opens a cycle takes it up, whatever it says.
-- The instruction must name its action kind; RustGrid's request to open a
-  cycle has no field for it.
+Known limit: nothing ties a cycle to the prompt a person meant for it. The
+first prompt after a person opens a cycle takes it up, whatever it says.
 
 ## Rolling it out to a team
 

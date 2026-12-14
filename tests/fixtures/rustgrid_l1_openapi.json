@@ -348,6 +348,7 @@
           "adopted_recommendation_of": null,
           "agent_run_id": "0b5c9d3e-1f2a-4c7b-8e6d-5a4b3c2d1e0f",
           "cancel_requested_at": null,
+          "chosen_action_kind": "ticket_comment",
           "clarification_question": null,
           "cost_micros": 12000,
           "created_at": "2026-11-02T09:15:00Z",
@@ -404,6 +405,13 @@
           },
           "cancel_requested_at": {
             "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "chosen_action_kind": {
+            "description": "The action kind the person chose when opening the cycle\n(`OpenL1CycleRequest.action_kind`): the run declares exactly this\nkind. Null when the person left the kind to the run.",
             "type": [
               "string",
               "null"
@@ -633,11 +641,19 @@
         "additionalProperties": false,
         "description": "A person's instruction for one bounded action on the run's ticket. The\nlimits and guard thresholds are read only by the cycle that opens the\nsession.",
         "example": {
+          "action_kind": "ticket_comment",
           "instruction": "Post a comment on the ticket summarising the failing test in the latest CI run.",
           "maximum_cycles": 5,
           "mode": "execute"
         },
         "properties": {
+          "action_kind": {
+            "description": "The kind of the one action, chosen by the person from the\npermitted-action catalogue (see `ReportL1ActionRequest.action_kind`).\nOptional: when given, the run's worker must declare exactly this kind\n(409 `l1_action_kind_mismatch` otherwise), and the cycle returns it as\n`chosen_action_kind`. A kind outside the catalogue is refused with\n400 `l1_action_kind_unknown`, a malformed one with 400\n`l1_action_kind_invalid`; mode `recommend` allows every kind but\n`objective_change` (400 `l1_action_kind_not_allowed_for_mode`).\nWithout it the worker names the action, as before.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "adopted_recommendation_of": {
             "description": "Set when the instruction is taken from the recommendation of the\nrun's previous cycle (its id). Recorded for the audit trail only: a\nrecommendation never starts a cycle, this request does.",
             "format": "uuid",
@@ -793,7 +809,7 @@
             ]
           },
           "action_kind": {
-            "description": "The kind of the one action, from the permitted-action catalogue:\n`inspect`, `recommend`, `command`, `ticket_comment`,\n`ticket_mutation`, `file_change`, `publish_to_git`, `pull_request`,\n`dependency_change`, `ci_deploy_config`, `migration`,\n`protected_path` or `objective_change`. A kind outside the catalogue\nis denied: the cycle escalates. At least one of `action_kind` and\n`action_class` is required.",
+            "description": "The kind of the one action, from the permitted-action catalogue:\n`inspect`, `recommend`, `command`, `ticket_comment`,\n`ticket_mutation`, `file_change`, `publish_to_git`, `pull_request`,\n`dependency_change`, `ci_deploy_config`, `migration`,\n`protected_path` or `objective_change`. A kind outside the catalogue\nis denied: the cycle escalates. At least one of `action_kind` and\n`action_class` is required. When the cycle has a\n`chosen_action_kind`, this must be exactly that kind (409\n`l1_action_kind_mismatch` otherwise).",
             "type": [
               "string",
               "null"
@@ -937,8 +953,8 @@
   },
   "info": {
     "title": "RustGrid API",
-    "version": "3.37.0",
-    "x-source": "RustGrid apps/openapi.current.json at 96504c7c: the L1 and project-autonomy paths and the schemas they reference, copied unchanged"
+    "version": "3.38.0",
+    "x-source": "RustGrid apps/openapi.current.json at b6ed04e1 (RustGrid/rustgrid#323, draft): the L1 and project-autonomy paths and the schemas they reference, copied unchanged"
   },
   "paths": {
     "/api/v1/agent-runs/{run_id}/l1-contract": {
@@ -1059,7 +1075,7 @@
         ]
       },
       "post": {
-        "description": "Opens an L1 assisted-execution cycle (state `instructed`) on a running Claude Code IDE session for one instruction of the signed-in person. Only a person's session can instruct: API keys and worker credentials get 403 `l1_person_required`. The project's autonomy level must be `l1` (otherwise 409 `l1_autonomy_level_off`). A run holds at most one cycle that has not returned control; the database refuses a second one with 409 `l1_cycle_already_open`. The session always has a cycle, wall-time and cost limit: the instruction that opens it may name them, else the project default, else the platform default applies. A cycle past a limit is stored `reported` with `limit_reached` and nothing runs; an instruction that is the previous recommendation, unmodified, for the chain guard's threshold-th time in a row needs `confirm_chain` (409 `l1_chain_confirmation_required`). Emits the run event `l1_cycle.instructed`. A retry with the same Idempotency-Key replays the first response.",
+        "description": "Opens an L1 assisted-execution cycle (state `instructed`) on a running Claude Code IDE session for one instruction of the signed-in person. Only a person's session can instruct: API keys and worker credentials get 403 `l1_person_required`. The project's autonomy level must be `l1` (otherwise 409 `l1_autonomy_level_off`). A run holds at most one cycle that has not returned control; the database refuses a second one with 409 `l1_cycle_already_open`. The session always has a cycle, wall-time and cost limit: the instruction that opens it may name them, else the project default, else the platform default applies. A cycle past a limit is stored `reported` with `limit_reached` and nothing runs; an instruction that is the previous recommendation, unmodified, for the chain guard's threshold-th time in a row needs `confirm_chain` (409 `l1_chain_confirmation_required`). The person may choose the one action's kind (`action_kind`, a kind of the permitted-action catalogue; mode `recommend` allows every kind but `objective_change`): the cycle returns it as `chosen_action_kind` and the run's worker must declare exactly that kind. Emits the run event `l1_cycle.instructed`. A retry with the same Idempotency-Key replays the first response.",
         "operationId": "openL1Cycle",
         "parameters": [
           {
@@ -1102,7 +1118,7 @@
                 }
               }
             },
-            "description": "No instruction (l1_instruction_required)"
+            "description": "No instruction (l1_instruction_required), or an action_kind that is malformed, outside the catalogue or not allowed for the mode (l1_action_kind_invalid, l1_action_kind_unknown, l1_action_kind_not_allowed_for_mode)"
           },
           "403": {
             "content": {
@@ -1225,7 +1241,7 @@
     },
     "/api/v1/agent-runs/{run_id}/l1-cycles/{cycle_id}/action": {
       "post": {
-        "description": "Records the one action an `instructed` cycle declares and checks it before anything runs, against the permitted-action catalogue: the class policy, made stricter (never looser) by the run's architecture guardrails and the ticket's protected boundaries, then the RBAC permission the instructing person would need to do it by hand. The cycle moves through `validating` to `executing` (allow), `awaiting_confirmation` (confirm), `recommending` (mode recommend), or, without acting, `reported` with `escalated` (a denied action, including any kind outside the catalogue) or `rejected_unauthorized` (the person lacks the permission). The decision is recorded as `policy` on the run event of that move. Each state change emits an `l1_cycle.<state>` run event. Requires the run's worker credential. A cycle carries one action: reporting the same action again (class and summary) after the cycle moved on returns it unchanged, and any other action is refused with 409 `l1_cycle_second_action` and recorded as an `l1_cycle.action_rejected` run event; work beyond the instructed action is reported as the result's `next_recommendation`. An action awaiting confirmation is held as a confirmation request bound to the SHA-256 digest of the declared action (its kind, class, summary and optional content `action_digest`), emits `l1_confirmation.requested` and notifies the ticket's activity. While the cycle holds a confirmation and waits or executes, declaring another action is not refused but voids the confirmation without performing either: still waiting, the cycle ends `declined`; confirmed and executing, it ends `escalated`.",
+        "description": "Records the one action an `instructed` cycle declares and checks it before anything runs, against the permitted-action catalogue: the class policy, made stricter (never looser) by the run's architecture guardrails and the ticket's protected boundaries, then the RBAC permission the instructing person would need to do it by hand. The cycle moves through `validating` to `executing` (allow), `awaiting_confirmation` (confirm), `recommending` (mode recommend), or, without acting, `reported` with `escalated` (a denied action, including any kind outside the catalogue) or `rejected_unauthorized` (the person lacks the permission). The decision is recorded as `policy` on the run event of that move. Each state change emits an `l1_cycle.<state>` run event. Requires the run's worker credential. A cycle carries one action: reporting the same action again (class and summary) after the cycle moved on returns it unchanged, and any other action is refused with 409 `l1_cycle_second_action` and recorded as an `l1_cycle.action_rejected` run event; work beyond the instructed action is reported as the result's `next_recommendation`. When the person chose the action kind on opening the cycle (`chosen_action_kind`), the declaration must name exactly that `action_kind`: any other, or a class alone, is refused with 409 `l1_action_kind_mismatch`, recorded as an `l1_cycle.action_rejected` run event, and the cycle stays where it was. An action awaiting confirmation is held as a confirmation request bound to the SHA-256 digest of the declared action (its kind, class, summary and optional content `action_digest`), emits `l1_confirmation.requested` and notifies the ticket's activity. While the cycle holds a confirmation and waits or executes, declaring another action is not refused but voids the confirmation without performing either: still waiting, the cycle ends `declined`; confirmed and executing, it ends `escalated`.",
         "operationId": "reportL1CycleAction",
         "parameters": [
           {
@@ -1308,7 +1324,7 @@
                 }
               }
             },
-            "description": "A second action for a cycle that carries one (l1_cycle_second_action), or a cycle that ended without an action (l1_cycle_illegal_transition)"
+            "description": "An action_kind other than the one the person chose (l1_action_kind_mismatch), a second action for a cycle that carries one (l1_cycle_second_action), or a cycle that ended without an action (l1_cycle_illegal_transition)"
           }
         },
         "security": [

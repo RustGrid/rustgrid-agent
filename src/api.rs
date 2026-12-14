@@ -411,6 +411,11 @@ pub struct L1Cycle {
     pub termination_reason: Option<String>,
     #[serde(default)]
     pub outcome_summary: Option<String>,
+    /// The action kind the person chose when opening the cycle; the worker
+    /// declares exactly this one. Null when the person left it open, or from
+    /// a RustGrid older than API 3.38.0.
+    #[serde(default)]
+    pub chosen_action_kind: Option<String>,
     /// `L1ActionClass` of the declared action, once one is declared.
     #[serde(default)]
     pub action_class: Option<String>,

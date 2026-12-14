@@ -1,6 +1,6 @@
 //! The worker's half of an L1 cycle on a linked IDE session.
 //!
-//! RustGrid's L1 contract (API 3.37.0, `l1-cycles` under an agent run) splits
+//! RustGrid's L1 contract (API 3.38.0, `l1-cycles` under an agent run) splits
 //! a cycle between two principals. A person opens it in RustGrid with their
 //! own signed-in session and one instruction; API keys and worker
 //! credentials are refused with 403 `l1_person_required`, so nothing here
@@ -15,13 +15,14 @@
 //!
 //! - none: no L1 call is written, and Claude is told that a person must open
 //!   a cycle in RustGrid first;
-//! - `instructed`: the action is declared from the instruction before the
-//!   turn runs ([`declaration`]). RustGrid answers `executing` or
+//! - `instructed`: the action kind the person chose when opening the cycle
+//!   is declared before the turn runs ([`declaration`]). RustGrid answers `executing` or
 //!   `recommending` (the turn carries it out), `awaiting_confirmation` (the
 //!   prompt waits for a person to confirm in RustGrid; nothing here confirms
 //!   or declines), or `reported` (denied: nothing runs, control is handed
-//!   back). An instruction that names no single catalogue kind gets one
-//!   question (`clarification`) instead of an action;
+//!   back). A cycle opened without a kind gets one question
+//!   (`clarification`) instead of an action; nothing is guessed from the
+//!   instruction;
 //! - `reported` before any action (a limit, a cancellation): control is
 //!   handed back.
 //!
@@ -39,7 +40,6 @@ use std::{
 };
 
 use anyhow::{Result, bail};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -138,15 +138,16 @@ impl Action {
 /// What the worker declares for an `instructed` cycle before its turn runs.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Declaration {
-    /// `ReportL1ActionRequest`: the catalogue kind the instruction names,
-    /// its class, and the instruction itself as the summary (its target and
-    /// its stated end).
+    /// `ReportL1ActionRequest`: the kind the person chose, its class, and the
+    /// instruction itself as the summary (its target and its stated end).
     Action {
-        kind: &'static str,
-        class: &'static str,
+        kind: String,
+        /// `None` for a kind this version's catalogue lacks: RustGrid knows
+        /// its class.
+        class: Option<&'static str>,
         summary: String,
     },
-    /// `RequestL1ClarificationRequest`: the instruction does not name one
+    /// `RequestL1ClarificationRequest`: the person did not choose the
     /// action, so it is not executed and its one question goes back.
     Question(String),
 }
@@ -158,67 +159,45 @@ impl Declaration {
                 kind,
                 class,
                 summary,
-            } => Some(json!({
-                "action_kind": kind,
-                "action_class": class,
-                "action_summary": summary,
-            })),
+            } => {
+                let mut body = json!({
+                    "action_kind": kind,
+                    "action_summary": summary,
+                });
+                if let Some(class) = class {
+                    body["action_class"] = json!(class);
+                }
+                Some(body)
+            }
             Self::Question(_) => None,
         }
     }
 }
 
-/// The declaration for a cycle's `instruction` in `mode`, taken from the
-/// instruction alone, since the turn has not run. RustGrid's specification
-/// (section 2.2) has an explicit instruction name its action as a catalogue
-/// kind, and its L1 contract has an instruction that does not name one
-/// action, or can be read as more than one, end with a question rather than
-/// a guess. A recommendation that names no kind is the `recommend` kind its
-/// mode asks for.
-pub(super) fn declaration(instruction: &str, mode: &str) -> Declaration {
-    let named = named_kinds(instruction);
-    let kind = match named.as_slice() {
-        [kind] => *kind,
-        [] if mode == MODE_RECOMMEND => "recommend",
-        [] => {
-            let kinds: Vec<&str> = CATALOGUE.iter().map(|(kind, _)| *kind).collect();
-            return Declaration::Question(format!(
-                "Which one action should this cycle take? The instruction names none of RustGrid's action kinds ({}). Instruct again naming exactly one, with its target and its end.",
-                kinds.join(", ")
-            ));
-        }
-        many => {
-            return Declaration::Question(format!(
-                "The instruction names more than one action ({}). Which one should this cycle take? Instruct again naming exactly one, with its target and its end.",
-                many.join(", ")
-            ));
-        }
+/// The question a cycle whose action kind nobody chose gets.
+pub(super) const CHOOSE_A_KIND: &str = "Which one action should this cycle take? The cycle was opened without an action kind. Open it again in RustGrid choosing exactly one action kind, with the instruction naming its target and its end.";
+
+/// The declaration for `cycle` before its turn runs: exactly the action kind
+/// the person chose when opening it (`chosen_action_kind`; RustGrid refuses
+/// any other with 409 `l1_action_kind_mismatch`), with the instruction as
+/// its summary. Nothing is guessed from the instruction: a cycle opened
+/// without a kind gets one question ([`CHOOSE_A_KIND`]), except a
+/// recommendation, whose kind is the `recommend` its mode asks for.
+pub(super) fn declaration(cycle: &L1Cycle) -> Declaration {
+    let kind = match cycle.chosen_action_kind.as_deref().map(str::trim) {
+        Some(kind) if !kind.is_empty() => kind.to_owned(),
+        _ if cycle.mode == MODE_RECOMMEND => "recommend".to_owned(),
+        _ => return Declaration::Question(CHOOSE_A_KIND.to_owned()),
     };
     let class = CATALOGUE
         .iter()
         .find(|(name, _)| *name == kind)
-        .map_or("read", |(_, class)| *class);
+        .map(|(_, class)| *class);
     Declaration::Action {
         kind,
         class,
-        summary: truncate(instruction.trim(), MAX_ACTION_SUMMARY_CHARS),
+        summary: truncate(cycle.instruction.trim(), MAX_ACTION_SUMMARY_CHARS),
     }
-}
-
-/// The catalogue kinds `instruction` names as words, written with `_`, `-`
-/// or spaces between their parts.
-fn named_kinds(instruction: &str) -> Vec<&'static str> {
-    CATALOGUE
-        .iter()
-        .map(|(kind, _)| *kind)
-        .filter(|kind| {
-            let pattern = format!(
-                r"(?i)(?:^|[^a-z0-9_]){}(?:$|[^a-z0-9_])",
-                kind.replace('_', r"[_\- ]")
-            );
-            Regex::new(&pattern).is_ok_and(|pattern| pattern.is_match(instruction))
-        })
-        .collect()
 }
 
 /// How a turn ended, from the status line of Claude's reply.
@@ -668,6 +647,9 @@ pub(super) fn refusal_text(refusal: &L1Refusal) -> String {
         "l1_evidence_required" => "a completed action needs at least one evidence reference",
         "l1_result_summary_required" | "l1_result_invalid" => "RustGrid did not accept the result",
         "l1_reason_set_by_person" => "only a person sets that termination reason",
+        "l1_action_kind_mismatch" => {
+            "the declared action kind is not the one the person chose when opening the cycle"
+        }
         "l1_action_kind_invalid" | "l1_action_class_mismatch" | "l1_action_required" => {
             "RustGrid did not accept the declared action"
         }
@@ -794,7 +776,7 @@ fn declare(
     transcript_len: u64,
     budget: &Budget,
 ) -> Result<HookOutcome> {
-    let declaration = declaration(&cycle.instruction, &cycle.mode);
+    let declaration = declaration(cycle);
     budget.check()?;
     let Some(body) = declaration.body() else {
         let Declaration::Question(question) = declaration else {
@@ -806,7 +788,7 @@ fn declare(
         };
         hand_back(client, run_id, &asked, budget)?;
         return Ok(HookOutcome::Context(format!(
-            "The instruction of L1 cycle {} (\"{}\") does not name exactly one action, so rustgrid-agent asked RustGrid this question instead of acting, and handed control back: \"{question}\" Nothing of the instruction runs: do not carry it out in this turn. Tell the user the question plainly; they answer it by opening a new cycle in RustGrid.",
+            "L1 cycle {} (\"{}\") was opened without choosing its action kind, so rustgrid-agent asked RustGrid this question instead of acting, and handed control back: \"{question}\" Nothing of the instruction runs: do not carry it out in this turn. Tell the user the question plainly; they answer it by opening the cycle again in RustGrid with an action kind chosen.",
             cycle.sequence, cycle.instruction
         )));
     };
@@ -819,7 +801,10 @@ fn declare(
         run_id: run_id.to_owned(),
         sequence: cycle.sequence,
         from_offset: transcript_len,
-        declared_class: body["action_class"].as_str().map(str::to_owned),
+        declared_class: declared
+            .action_class
+            .clone()
+            .or_else(|| body["action_class"].as_str().map(str::to_owned)),
         recommending: declared.state == "recommending" || cycle.mode == MODE_RECOMMEND,
         ..Cycle::default()
     };
@@ -1110,7 +1095,7 @@ pub(super) fn merge(current: &[Cycle], flushed: &[Cycle]) -> Vec<Cycle> {
 }
 
 /// RustGrid's L1 contract for tests: `tests/fixtures/rustgrid_l1_openapi.json`
-/// is the L1 part of RustGrid's OpenAPI document (3.37.0), copied unchanged.
+/// is the L1 part of RustGrid's OpenAPI document (3.38.0), copied unchanged.
 #[cfg(test)]
 pub(super) mod contract {
     use serde_json::Value;
@@ -1268,7 +1253,12 @@ mod tests {
             .as_array()
             .unwrap()
             .clone();
-        let listed: Vec<&str> = description
+        // The list ends where the description turns to what a kind does.
+        let list = description
+            .split("A kind outside the catalogue")
+            .next()
+            .unwrap();
+        let listed: Vec<&str> = list
             .split('`')
             .skip(1)
             .step_by(2)
@@ -1301,58 +1291,55 @@ mod tests {
         }
     }
 
-    /// The action is declared from the instruction, before the turn: the
-    /// one catalogue kind it names, with the instruction as its summary.
+    /// `L1CycleResponse`: the contract's example, `instructed`, with this
+    /// mode and chosen kind.
+    fn instructed(mode: &str, chosen: Option<&str>, instruction: &str) -> L1Cycle {
+        let mut cycle =
+            contract::document()["components"]["schemas"]["L1CycleResponse"]["example"].clone();
+        cycle["state"] = json!("instructed");
+        cycle["mode"] = json!(mode);
+        cycle["chosen_action_kind"] = json!(chosen);
+        cycle["instruction"] = json!(instruction);
+        serde_json::from_value(cycle).unwrap()
+    }
+
+    /// The action is the kind the person chose when opening the cycle, with
+    /// the instruction as its summary; nothing is read from its text.
     #[test]
-    fn an_instruction_that_names_one_kind_declares_it() {
-        for (instruction, mode, kind, class) in [
-            (
-                "file_change: rename --fast to --quick in src/cli.rs, nothing else.",
-                "execute",
-                "file_change",
-                "write_code",
-            ),
-            (
-                "Post a ticket comment summarising the failing test.",
-                "execute",
-                "ticket_comment",
-                "write_ticket",
-            ),
-            (
-                "Run the command `cargo test -p ticket-core` once.",
-                "execute",
-                "command",
-                "analyse",
-            ),
-            (
-                "Open the pull-request for this branch.",
-                "execute",
-                "pull_request",
-                "write_code",
-            ),
-            // A recommendation that names no kind is the kind its mode asks for.
-            (
-                "How should the retry helper be split?",
-                "recommend",
-                "recommend",
-                "draft",
-            ),
-        ] {
-            let declaration = declaration(instruction, mode);
-            assert_eq!(
-                declaration,
-                Declaration::Action {
-                    kind,
-                    class,
-                    summary: instruction.into()
-                },
-                "{instruction}"
-            );
-            assert_conforms("ReportL1ActionRequest", &declaration.body().unwrap());
+    fn the_kind_the_person_chose_is_declared_exactly() {
+        for (kind, class) in CATALOGUE {
+            for mode in ["execute", "recommend"] {
+                // An instruction whose words name another kind changes nothing.
+                let cycle = instructed(mode, Some(kind), "Inspect the logs, then run a command.");
+                let declaration = declaration(&cycle);
+                assert_eq!(
+                    declaration,
+                    Declaration::Action {
+                        kind: (*kind).to_owned(),
+                        class: Some(*class),
+                        summary: "Inspect the logs, then run a command.".into()
+                    }
+                );
+                let body = declaration.body().unwrap();
+                assert_conforms("ReportL1ActionRequest", &body);
+                assert_eq!(body["action_kind"], *kind);
+                assert_eq!(body["action_class"], *class);
+            }
         }
+        // A kind a later RustGrid adds is declared as chosen; RustGrid knows
+        // its class.
+        let body = declaration(&instructed("execute", Some("future_kind"), "Do it."))
+            .body()
+            .unwrap();
+        assert_eq!(
+            body,
+            json!({"action_kind": "future_kind", "action_summary": "Do it."})
+        );
         // The summary is RustGrid's at most 2,000 characters.
-        let long = format!("command: {}", "x".repeat(3_000));
-        let body = declaration(&long, "execute").body().unwrap();
+        let long = "x".repeat(3_000);
+        let body = declaration(&instructed("execute", Some("command"), &long))
+            .body()
+            .unwrap();
         assert_eq!(
             body["action_summary"].as_str().unwrap().chars().count(),
             2_000
@@ -1360,32 +1347,40 @@ mod tests {
         assert_conforms("ReportL1ActionRequest", &body);
     }
 
-    /// RustGrid's contract: an instruction that does not name the action, or
-    /// can be read as more than one, is not executed and gets one question.
+    /// Without a chosen kind nothing is guessed: the person is asked to open
+    /// the cycle again choosing one. A recommendation is the `recommend` its
+    /// mode asks for.
     #[test]
-    fn an_instruction_without_one_kind_gets_a_question() {
-        for (instruction, names) in [
-            ("Fix whatever you find in the CLI.", None),
-            // Words that only contain a kind do not name it.
-            ("Run the commands and the migrations.", None),
-            (
-                "Inspect the logs, then post a ticket_comment.",
-                Some("inspect, ticket_comment"),
-            ),
+    fn a_cycle_without_a_chosen_kind_gets_a_question() {
+        for instruction in [
+            "file_change: rename --fast to --quick in src/cli.rs.",
+            "Fix whatever you find in the CLI.",
         ] {
-            let Declaration::Question(question) = declaration(instruction, "execute") else {
-                panic!("{instruction} declared an action");
-            };
-            assert_conforms(
-                "RequestL1ClarificationRequest",
-                &json!({"question": question}),
-            );
-            assert!(question.chars().count() <= 2_000);
-            match names {
-                Some(names) => assert!(question.contains(names), "{question}"),
-                None => assert!(question.contains("file_change"), "{question}"),
+            for chosen in [None, Some(""), Some("  ")] {
+                let Declaration::Question(question) =
+                    declaration(&instructed("execute", chosen, instruction))
+                else {
+                    panic!("{instruction} declared an action");
+                };
+                assert_eq!(question, CHOOSE_A_KIND);
+                assert_conforms(
+                    "RequestL1ClarificationRequest",
+                    &json!({"question": question}),
+                );
             }
         }
+        assert_eq!(
+            declaration(&instructed(
+                "recommend",
+                None,
+                "How should the retry helper be split?"
+            )),
+            Declaration::Action {
+                kind: "recommend".into(),
+                class: Some("draft"),
+                summary: "How should the retry helper be split?".into()
+            }
+        );
     }
 
     #[test]
