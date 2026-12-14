@@ -909,7 +909,7 @@ fn lists_a_linked_tickets_attachments() {
     assert_eq!(attachments[0].virus_status.as_deref(), Some("clean"));
 }
 
-/// The L1 part of RustGrid's OpenAPI document (3.37.0), copied unchanged
+/// The L1 part of RustGrid's OpenAPI document (3.38.0), copied unchanged
 /// into `tests/fixtures/rustgrid_l1_openapi.json`.
 fn l1_contract() -> serde_json::Value {
     serde_json::from_str(include_str!("fixtures/rustgrid_l1_openapi.json"))
@@ -1044,6 +1044,10 @@ fn l1_reads_match_the_contract() {
         .unwrap();
     assert_eq!(cycles.len(), 1);
     assert_eq!(cycles[0].sequence, 1);
+    assert_eq!(
+        cycles[0].chosen_action_kind.as_deref(),
+        Some("ticket_comment")
+    );
     let request = request.recv_timeout(Duration::from_secs(5)).unwrap();
     let line = request.lines().next().unwrap();
     assert!(line.starts_with("GET "), "{line}");
@@ -1061,6 +1065,8 @@ fn l1_reads_match_the_contract() {
         .unwrap();
     assert_eq!(cycle.id, L1_CYCLE);
     assert_eq!(cycle.action_class.as_deref(), Some("write_ticket"));
+    // RustGrid API 3.38.0: the kind the person chose when opening it.
+    assert_eq!(cycle.chosen_action_kind.as_deref(), Some("ticket_comment"));
     let request = request.recv_timeout(Duration::from_secs(5)).unwrap();
     let line = request.lines().next().unwrap();
     assert!(line.starts_with("GET "), "{line}");
@@ -1104,6 +1110,28 @@ fn l1_reads_match_the_contract() {
     assert_eq!(
         l1_operation(request.lines().next().unwrap()).as_deref(),
         Some("/api/v1/projects/{project_id}/autonomy")
+    );
+}
+
+/// RustGrid API 3.38.0: the person may choose the action's kind when
+/// opening a cycle, every cycle returns it as `chosen_action_kind`, and the
+/// worker must declare exactly that kind (409 `l1_action_kind_mismatch`).
+#[test]
+fn the_contract_has_the_worker_declare_the_kind_the_person_chose() {
+    let contract = l1_contract();
+    let schemas = &contract["components"]["schemas"];
+    assert_eq!(
+        schemas["L1CycleResponse"]["properties"]["chosen_action_kind"]["type"],
+        json!(["string", "null"])
+    );
+    assert!(schemas["OpenL1CycleRequest"]["properties"]["action_kind"].is_object());
+    let action =
+        &contract["paths"]["/api/v1/agent-runs/{run_id}/l1-cycles/{cycle_id}/action"]["post"];
+    assert!(
+        action["responses"]["409"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("l1_action_kind_mismatch")
     );
 }
 

@@ -3077,10 +3077,13 @@ mod tests {
         session.save(dir).unwrap();
     }
 
-    const INSTRUCTION: &str = "file_change: rename --fast to --quick in src/cli.rs, nothing else.";
+    const INSTRUCTION: &str = "Rename --fast to --quick in src/cli.rs, nothing else.";
+    /// The action kind the person chose when opening `cycle-1`.
+    const CHOSEN: &str = "file_change";
 
     /// `L1CycleResponse` for `cycle-1`: the example of RustGrid's contract
-    /// with this `state`, `termination_reason` and the person's instruction.
+    /// with this `state`, `termination_reason`, the person's instruction and
+    /// the action kind they chose.
     fn l1_cycle(state: &str, reason: Option<&str>) -> Value {
         let mut cycle =
             cycle::contract::document()["components"]["schemas"]["L1CycleResponse"]["example"]
@@ -3089,6 +3092,8 @@ mod tests {
         cycle["state"] = json!(state);
         cycle["termination_reason"] = json!(reason);
         cycle["instruction"] = json!(INSTRUCTION);
+        cycle["chosen_action_kind"] = json!(CHOSEN);
+        cycle["action_class"] = json!("write_code");
         cycle
     }
 
@@ -3348,13 +3353,16 @@ mod tests {
     }
 
     #[test]
-    fn an_instruction_without_one_action_gets_a_question_and_is_handed_back() {
+    fn a_cycle_opened_without_a_kind_gets_a_question_and_no_action() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().to_path_buf();
         let repo = repo_on("main");
         let vague = || {
             let mut cycle = l1_cycle("instructed", None);
-            cycle["instruction"] = json!("Fix whatever you find in the CLI.");
+            // The person left the action kind open: nothing is guessed, even
+            // from an instruction whose words name one.
+            cycle["chosen_action_kind"] = Value::Null;
+            cycle["instruction"] = json!("file_change: fix whatever you find in the CLI.");
             cycle
         };
         let (client, requests) = l1_rustgrid(
@@ -3376,10 +3384,8 @@ mod tests {
         let Some(HookOutcome::Context(text)) = l1_prompt(&client, &dir) else {
             panic!("the prompt goes on, told the question");
         };
-        assert!(
-            text.contains("Which one action should this cycle take?"),
-            "{text}"
-        );
+        assert!(text.contains(cycle::CHOOSE_A_KIND), "{text}");
+        assert!(text.contains("choosing exactly one action kind"), "{text}");
         assert!(text.contains("do not carry it out"), "{text}");
         let received: Vec<Received> = requests.try_iter().collect();
         assert_eq!(
@@ -3619,6 +3625,29 @@ mod tests {
         };
         assert!(text.contains("409 l1_cycle_second_action"), "{text}");
         requests.try_iter().count();
+
+        // 409 `l1_action_kind_mismatch`: RustGrid says the declared kind is
+        // not the one the person chose. Told as a refusal; the cycle is not
+        // taken up and nothing else is written.
+        *action.lock().unwrap() = (
+            409,
+            envelope(
+                "l1_action_kind_mismatch",
+                "the action kind is not the one the person chose",
+            ),
+        );
+        let Some(HookOutcome::Context(text)) = l1_prompt(&client, &dir) else {
+            panic!("a refusal never holds the prompt");
+        };
+        assert!(text.contains("409 l1_action_kind_mismatch"), "{text}");
+        assert!(text.contains("not the one the person chose"), "{text}");
+        let received: Vec<Received> = requests.try_iter().collect();
+        assert_eq!(
+            l1_lines(&received),
+            ["GET l1-cycles", "POST l1-cycles/cycle-1/action"]
+        );
+        assert_eq!(l1_calls(&received)[1].1.body["action_kind"], CHOSEN);
+        assert!(Session::load(&dir, "s-1").unwrap().cycles.is_empty());
 
         // 404 listing the cycles: an error, not a refusal. Told, nothing
         // written, and the next prompt asks again.
