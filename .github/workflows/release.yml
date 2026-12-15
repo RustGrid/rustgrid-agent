@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+      - "!v-check-hosted-*" # Reserved for the manual hosted access check.
 
 permissions:
   contents: write
