@@ -2775,7 +2775,7 @@ fn render_compact_handoff(
     diff: &str,
 ) -> Result<String> {
     Ok(format!(
-        "This is a compact continuation in the existing workspace. Preserve the current implementation and do not restart broad discovery.\n\nTicket: {} - {}\nTicket requirements:\n{}\nRun-specific requirements:\n{}\nMission class: {}\n\nRequired next action:\n{}\n\nChanged paths: {}\n\nFocused-validation evidence:\n{}\n\nBudget used so far:\n{}\n\nCurrent bounded diff:\n{}\n\nDo not reinstall dependencies, commit, push, open a pull request, or run full repository gates. Finish only when the implementation is complete. End with `RUSTGRID_IMPLEMENTATION_COMPLETE: YES`, then `RUSTGRID_FOCUSED_VALIDATION: PASSED` after a successful focused command, `NOT_APPLICABLE` for documentation-only changes, or `DEFERRED_TO_WORKER` when a code change has no viable focused command. The latter two require `RUSTGRID_VALIDATION_REASON: <reason>`. Finish with `RUSTGRID_AGENT_STATUS: COMPLETED`.",
+        "This is a compact continuation in the existing workspace. Preserve the current implementation and do not restart broad discovery.\n\nTicket: {} - {}\nTicket requirements:\n{}\nRun-specific requirements:\n{}\nMission class: {}\n\nRequired next action:\n{}\n\nChanged paths: {}\n\nFocused-validation evidence:\n{}\n\nBudget used so far:\n{}\n\nCurrent bounded diff:\n{}\n\n{}\n\nDo not reinstall dependencies, commit, push, open a pull request, or run full repository gates. Finish only when the implementation is complete. End with `RUSTGRID_IMPLEMENTATION_COMPLETE: YES`, then `RUSTGRID_FOCUSED_VALIDATION: PASSED` after a successful focused command, `NOT_APPLICABLE` for documentation-only changes, or `DEFERRED_TO_WORKER` when a code change has no viable focused command. The latter two require `RUSTGRID_VALIDATION_REASON: <reason>`. Finish with `RUSTGRID_AGENT_STATUS: COMPLETED`.",
         ticket.key,
         ticket.title,
         truncate_text(
@@ -2793,6 +2793,7 @@ fn render_compact_handoff(
         validation,
         serde_json::to_string(&usage)?,
         truncate_text(diff, 20_000),
+        crate::prompt::FOCUSED_VALIDATION_GUIDANCE,
     ))
 }
 
@@ -5570,6 +5571,20 @@ mod tests {
     }
 
     #[test]
+    fn documentation_inspection_needs_a_reason_instead_of_an_unrecorded_pass() {
+        let paths = ["L5-OFFICE-CHECK.md".to_string()];
+        assert!(!is_validation_command(
+            "grep -Fx 'Office local runner verification.' L5-OFFICE-CHECK.md"
+        ));
+        let guidance = crate::prompt::FOCUSED_VALIDATION_GUIDANCE;
+        let (_, example) = guidance.split_once('\n').unwrap();
+        assert!(completion_readiness(example, &paths, "tree", "code", &[]).ready);
+        let passed = "RUSTGRID_IMPLEMENTATION_COMPLETE: YES\nRUSTGRID_FOCUSED_VALIDATION: PASSED\nRUSTGRID_AGENT_STATUS: COMPLETED";
+        assert!(!completion_readiness(passed, &paths, "tree", "code", &[]).ready);
+        assert!(!completion_readiness(example, &["src/lib.rs".into()], "tree", "code", &[]).ready);
+    }
+
+    #[test]
     fn missing_evidence_failure_says_what_was_missing() {
         let action = missing_evidence_action(
             "Claude Code",
@@ -5713,6 +5728,8 @@ mod tests {
             "npm test -- Nav.test.tsx",
             "\"inference_turns\":6",
             "Live Agents",
+            "A grep match or git status alone",
+            "RUSTGRID_FOCUSED_VALIDATION: NOT_APPLICABLE",
             "RUSTGRID_IMPLEMENTATION_COMPLETE: YES",
         ] {
             assert!(prompt.contains(expected), "missing {expected}");

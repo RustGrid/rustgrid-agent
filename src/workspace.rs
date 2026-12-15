@@ -578,6 +578,8 @@ mod tests {
         let manifest = ExecutionManifest {
             manifest_version: 2,
             run: ManifestRun {
+                maximum_duration_seconds: None,
+                started_at: None,
                 id: "run-1".into(),
                 ticket_id: "ticket-1".into(),
                 input_prompt: "Implement the ticket.".into(),

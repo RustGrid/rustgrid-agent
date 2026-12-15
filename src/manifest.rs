@@ -97,6 +97,10 @@ pub struct ExecutionManifest {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ManifestRun {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximum_duration_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
     pub id: String,
     pub ticket_id: String,
     #[serde(default)]
@@ -1059,6 +1063,8 @@ mod tests {
         ExecutionManifest {
             manifest_version: 2,
             run: ManifestRun {
+                maximum_duration_seconds: None,
+                started_at: None,
                 id: "run-1".into(),
                 ticket_id: "ticket-1".into(),
                 input_prompt: "Implement the ticket.".into(),

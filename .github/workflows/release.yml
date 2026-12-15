@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+      - "!v-check-hosted-*" # Reserved for the manual hosted access check.
 
 permissions:
   contents: write
@@ -390,27 +391,32 @@ jobs:
             echo "DO_APP_ID and DIGITALOCEAN_ACCESS_TOKEN must be set in production-release" >&2
             exit 1
           fi
-          api() {
-            curl --fail-with-body --silent --show-error --retry 3 \
-              -H "Authorization: Bearer ${DIGITALOCEAN_ACCESS_TOKEN}" \
-              -H "Content-Type: application/json" "$@"
-          }
           work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          api() {
+            local operation="$1"
+            shift
+            # The response may contain app settings. Never log its body on errors.
+            curl --fail --silent --show-error --retry 3 \
+              -H "Authorization: Bearer ${DIGITALOCEAN_ACCESS_TOKEN}" \
+              -H "Content-Type: application/json" "$@" || {
+                echo "App Platform failed to $operation" >&2
+                return 1
+              }
+          }
 
           # Same as `doctl apps spec get`.
-          api "${DO_API}/apps/${DO_APP_ID}" | jq '.app.spec' > "${work}/spec.json"
+          api "read app settings" "${DO_API}/apps/${DO_APP_ID}" | jq '.app.spec' > "${work}/spec.json"
 
           # The backend is the one component that already carries the agent URL.
-          mapfile -t matches < <(jq -r '
-            ["services", "workers", "jobs", "static_sites", "functions"][] as $k
-            | (.[$k] // []) | to_entries[]
-            | select(any(.value.envs[]?; .key == "HOSTED_AGENTS_AGENT_DOWNLOAD_URL"))
-            | "\($k)\t\(.key)\t\(.value.name)"' "${work}/spec.json")
-          if [[ "${#matches[@]}" -ne 1 ]]; then
-            echo "Expected exactly one component with HOSTED_AGENTS_AGENT_DOWNLOAD_URL, found ${#matches[@]}" >&2
-            exit 1
-          fi
-          IFS=$'\t' read -r kind idx component <<< "${matches[0]}"
+          match="$(jq -er '
+            [["services", "workers", "jobs", "static_sites", "functions"][] as $k
+             | (.[$k] // []) | to_entries[]
+             | select(any(.value.envs[]?; .key == "HOSTED_AGENTS_AGENT_DOWNLOAD_URL"))
+             | "\($k)\t\(.key)\t\(.value.name)"]
+            | if length == 1 then .[0] else error("Expected exactly one component with the hosted agent URL") end
+          ' "$work/spec.json")"
+          IFS=$'\t' read -r kind idx component <<< "$match"
 
           old_value() {
             jq -r --arg k "${kind}" --argjson i "${idx}" --arg key "$1" '
@@ -421,16 +427,24 @@ jobs:
           old_url="$(old_value HOSTED_AGENTS_AGENT_DOWNLOAD_URL)"
           old_sha="$(old_value HOSTED_AGENTS_AGENT_SHA256)"
 
-          # Set only the two settings; every other env, including encrypted
+          old_version="$(old_value AGENT_LATEST_VERSION)"
+          new_version=""
+          # The API accepts only exact stable versions, never prerelease tags.
+          if [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]; then
+            new_version="${GITHUB_REF_NAME#v}"
+          fi
+
+          # Preserve every other env, including encrypted
           # EV[...] values, is passed back unchanged.
           jq --arg k "${kind}" --argjson i "${idx}" \
-             --arg url "${NEW_URL}" --arg sha "${NEW_SHA256}" '
+             --arg url "${NEW_URL}" --arg version "$new_version" --arg sha "${NEW_SHA256}" '
             def set_env($key; $value):
               if any(.[]; .key == $key)
               then map(if .key == $key then {key: $key, value: $value, scope: (.scope // "RUN_AND_BUILD_TIME"), type: "GENERAL"} else . end)
               else . + [{key: $key, value: $value, scope: "RUN_AND_BUILD_TIME", type: "GENERAL"}] end;
             .[$k][$i].envs |= (set_env("HOSTED_AGENTS_AGENT_DOWNLOAD_URL"; $url)
-                               | set_env("HOSTED_AGENTS_AGENT_SHA256"; $sha))
+                               | set_env("HOSTED_AGENTS_AGENT_SHA256"; $sha)
+                               | if $version != "" then set_env("AGENT_LATEST_VERSION"; $version) else . end)
           ' "${work}/spec.json" > "${work}/new-spec.json"
 
           summary() {
@@ -441,6 +455,7 @@ jobs:
               echo "| --- | --- | --- |"
               echo "| \`HOSTED_AGENTS_AGENT_DOWNLOAD_URL\` | ${old_url} | ${NEW_URL} |"
               echo "| \`HOSTED_AGENTS_AGENT_SHA256\` | \`${old_sha}\` | \`${NEW_SHA256}\` |"
+              echo "| AGENT_LATEST_VERSION | $old_version | ${new_version:-$old_version} |"
               echo
               echo "Component: \`${component}\` (${kind}). $1"
             } >> "${GITHUB_STEP_SUMMARY}"
@@ -449,25 +464,25 @@ jobs:
           # Put the previous spec back so the old settings stay in place.
           restore() {
             jq '{spec: .}' "${work}/spec.json" > "${work}/restore.json"
-            if api -X PUT "${DO_API}/apps/${DO_APP_ID}" --data @"${work}/restore.json" > /dev/null; then
+            if api "update app settings" -X PUT "${DO_API}/apps/${DO_APP_ID}" --data @"${work}/restore.json" > /dev/null; then
               echo "The previous settings were restored."
             else
               echo "Restoring the previous settings failed; set them back by hand."
             fi
           }
 
-          if [[ "${old_url}" == "${NEW_URL}" && "${old_sha}" == "${NEW_SHA256}" ]]; then
+          if [[ ( -z "$new_version" || "$old_version" == "$new_version" ) && "${old_url}" == "${NEW_URL}" && "${old_sha}" == "${NEW_SHA256}" ]]; then
             summary "Settings were already current; no deployment was started."
             exit 0
           fi
 
           # Same as `doctl apps update --spec`.
           jq '{spec: .}' "${work}/new-spec.json" > "${work}/body.json"
-          api -X PUT "${DO_API}/apps/${DO_APP_ID}" --data @"${work}/body.json" > "${work}/update.json"
+          api "update app settings" -X PUT "${DO_API}/apps/${DO_APP_ID}" --data @"${work}/body.json" > "${work}/update.json"
           deployment="$(jq -r '.app.pending_deployment.id // .app.in_progress_deployment.id // empty' "${work}/update.json")"
           if [[ -z "${deployment}" ]]; then
             # The update queues a deployment; find the newest one.
-            deployment="$(api "${DO_API}/apps/${DO_APP_ID}/deployments?per_page=1" | jq -r '.deployments[0].id // empty')"
+            deployment="$(api "list deployments" "${DO_API}/apps/${DO_APP_ID}/deployments?per_page=1" | jq -r '.deployments[0].id // empty')"
           fi
           if [[ -z "${deployment}" ]]; then
             summary "The spec was updated but no deployment was found. $(restore)"
@@ -477,7 +492,7 @@ jobs:
 
           deadline=$((SECONDS + 1800))
           while true; do
-            phase="$(api "${DO_API}/apps/${DO_APP_ID}/deployments/${deployment}" | jq -r '.deployment.phase')"
+            phase="$(api "read deployment status" "${DO_API}/apps/${DO_APP_ID}/deployments/${deployment}" | jq -r '.deployment.phase')"
             case "${phase}" in
               ACTIVE)
                 summary "Deployment \`${deployment}\` is ACTIVE."
@@ -487,7 +502,7 @@ jobs:
                 # A newer deployment (for example a backend deploy) replaced
                 # this one and carries the current spec. Follow it instead of
                 # restoring, which would undo that change too.
-                next="$(api "${DO_API}/apps/${DO_APP_ID}/deployments?per_page=1" | jq -r '.deployments[0].id // empty')"
+                next="$(api "list deployments" "${DO_API}/apps/${DO_APP_ID}/deployments?per_page=1" | jq -r '.deployments[0].id // empty')"
                 if [[ -z "${next}" || "${next}" == "${deployment}" ]]; then
                   summary "Deployment \`${deployment}\` was superseded and no newer deployment was found; check the app by hand."
                   echo "Deployment ${deployment} was superseded" >&2
