@@ -671,7 +671,14 @@ fn execute_claimed(
         )),
         _ => RunOutcome::resolve(
             result.map_err(|error| {
-                crate::error::ExecutionFailure::from_anyhow_with_config(error, &context.config_path)
+                if context.config.hosted_run_id.is_some() {
+                    crate::error::ExecutionFailure::from_anyhow_on_hosted_vm(error)
+                } else {
+                    crate::error::ExecutionFailure::from_anyhow_with_config(
+                        error,
+                        &context.config_path,
+                    )
+                }
             }),
             lease_lost,
             timed_out,

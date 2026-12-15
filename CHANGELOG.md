@@ -3,6 +3,15 @@
 All notable changes to rustgrid-agent are documented here. The project follows
 Semantic Versioning.
 
+## Unreleased
+
+### Changed
+
+- On a RustGrid-hosted VM, a run stopped at its workspace limit now names the
+  RustGrid settings that size it (`HOSTED_AGENTS_MAX_WORKSPACE_BYTES`,
+  `HOSTED_AGENTS_DO_SIZE`) instead of the VM's `agent.json` and a worker
+  restart (RUSTGRID-130). Local workers are unchanged.
+
 ## 1.20.1 - 2026-12-14
 
 ### Fixed
