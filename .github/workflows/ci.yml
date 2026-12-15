@@ -67,6 +67,9 @@ jobs:
             packaging/homebrew/rustgrid-agent.rb.in > /tmp/rustgrid-agent.rb
           ruby -c /tmp/rustgrid-agent.rb
 
+      - name: Test hosted release settings
+        run: bash scripts/test-hosted-release.sh
+
       - name: Validate deployment manifests
         shell: bash
         run: |
