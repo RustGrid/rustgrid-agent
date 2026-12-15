@@ -2076,7 +2076,7 @@ fn model_gateway_session(
         Err(error) if api::is_missing_provider_connection(&error) => {
             return Err(RunFailure::HumanIntervention {
                 action: format!(
-                    "Connect a valid {} API key in RustGrid (AI provider connections) before running {agent_name}, then retry",
+                    "Connect a valid {} API key in RustGrid (AI provider connections) before running {agent_name} on this model, then retry",
                     provider_key_name(provider)
                 ),
             }
@@ -2084,7 +2084,10 @@ fn model_gateway_session(
         }
         Err(error) => return Err(error.context("could not obtain a RustGrid model gateway token")),
     };
-    if token.provider != provider.model_vendor() {
+    if !provider
+        .gateway_vendors()
+        .contains(&token.provider.as_str())
+    {
         bail!(
             "RustGrid issued a {} model gateway token for a {agent_name} run",
             token.provider
@@ -2096,7 +2099,7 @@ fn model_gateway_session(
             StepStatus::Completed,
             &format!(
                 "{agent_name} reaches {} through the RustGrid model gateway",
-                provider_key_name(provider)
+                crate::agent::vendor_display_name(&token.provider)
             ),
             Some(json!({
                 "provider": token.provider,
@@ -2154,10 +2157,11 @@ struct GatewaySession {
     environment: Vec<(String, String)>,
 }
 
-/// The provider whose key the tenant connects in RustGrid.
+/// The vendors whose key the tenant connects in RustGrid for the agent; the
+/// model catalog decides which one a run needs.
 const fn provider_key_name(provider: AgentProvider) -> &'static str {
     match provider {
-        AgentProvider::Codex => "OpenAI",
+        AgentProvider::Codex => "OpenAI or xAI",
         AgentProvider::Claude => "Anthropic",
     }
 }

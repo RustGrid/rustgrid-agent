@@ -737,6 +737,9 @@ fn validate_codex_command(command: &[String]) -> Result<()> {
 /// Name of the worker-owned Codex model provider that targets the gateway.
 pub(crate) const CODEX_GATEWAY_PROVIDER: &str = "rustgrid_gateway";
 
+/// The Codex config key that carries the gateway provider's base URL.
+pub(crate) const CODEX_GATEWAY_BASE_URL_KEY: &str = "model_providers.rustgrid_gateway.base_url";
+
 /// Variable that carries the run-scoped gateway token to the Codex process
 /// only. `RUSTGRID_*` names are stripped from every other child process.
 pub(crate) const CODEX_GATEWAY_TOKEN_ENV: &str = "RUSTGRID_MODEL_GATEWAY_TOKEN";

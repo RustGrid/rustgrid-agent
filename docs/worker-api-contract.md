@@ -132,13 +132,16 @@ version `2` policy the worker calls
 The token is issued only to the bound worker while it holds an active lease on
 a run whose signed policy is version `2` and whose tenant has a valid
 connection for the policy's provider; a missing connection is `409` with code
-`ai_provider_not_configured`. `provider` is `anthropic` for Claude Code and
-`openai` for Codex, and the worker rejects a token for the other provider.
+`ai_provider_not_configured`. `provider` is `anthropic` for Claude Code. For
+Codex it is the vendor the model catalog names for the run's model: `openai`,
+or `xai` for a Grok model (xAI serves an OpenAI-compatible Responses API). The
+worker rejects a token for a vendor its agent does not run on.
 
 | Agent | `base_path` | Requests | Token delivery |
 | --- | --- | --- | --- |
 | Claude Code | `/agent-gateway/anthropic` | Anthropic Messages at `<API URL><base_path>/v1/messages` | `ANTHROPIC_AUTH_TOKEN` |
 | Codex | `/agent-gateway/openai` | OpenAI Responses at `<API URL><base_path>/v1/responses` | `RUSTGRID_MODEL_GATEWAY_TOKEN` |
+| Codex on a Grok model | `/agent-gateway/xai` | xAI Responses at `<API URL><base_path>/v1/responses` | `RUSTGRID_MODEL_GATEWAY_TOKEN` |
 
 Both send `Authorization: Bearer <token>`. RustGrid rechecks the lease on every
 request, rejects any model other than the run's, attaches the key, and streams
@@ -160,8 +163,11 @@ token variable reaches the Codex process only, and the ChatGPT OAuth provider
 that version `1` uses in Docker Sandboxes is not configured. Because no host
 login is involved, a gateway-backed Codex run needs no Codex credentials on
 the worker, including RustGrid-hosted disposable VMs. If the tenant has no
-valid OpenAI connection, the run stops for human intervention with "Connect a
-valid OpenAI API key in RustGrid".
+valid connection to the model's vendor, the run stops for human intervention
+with "Connect a valid OpenAI or xAI API key in RustGrid". Model calls are
+reported with the vendor of the gateway base URL (`openai` or `xai`), so
+RustGrid prices them from that vendor's rates. RustGrid assigns Grok runs only
+to workers on 1.21.0 or newer.
 
 The worker translates Claude Code's `stream-json` messages into the same agent
 event stream it reads from Codex, so worker-owned command interception,

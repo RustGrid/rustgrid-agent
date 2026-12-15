@@ -1559,11 +1559,17 @@ fn apply_codex_config_identity(value: &str, provider: &mut String, model: &mut O
     let value = value.trim().trim_matches('"');
     match key.trim() {
         "model" if safe_identifier(value, 200).is_some() => *model = Some(value.to_owned()),
-        // The gateway provider is a route to OpenAI, not a model vendor.
+        // The gateway provider is a route to a vendor, not a model vendor: to
+        // OpenAI unless its base URL names another (`/agent-gateway/xai`).
         "model_provider" if value == crate::manifest::CODEX_GATEWAY_PROVIDER => {
             *provider = crate::agent::AgentProvider::Codex.model_vendor().to_owned();
         }
         "model_provider" if safe_identifier(value, 100).is_some() => *provider = value.to_owned(),
+        key if key == crate::manifest::CODEX_GATEWAY_BASE_URL_KEY => {
+            if let Some(vendor) = crate::agent::gateway_vendor_of_base_url(value) {
+                *provider = vendor.to_owned();
+            }
+        }
         _ => {}
     }
 }
@@ -1623,6 +1629,35 @@ mod tests {
             codex_provider_and_model(&args),
             ("openai".into(), "gpt-5.6-sol".into())
         );
+    }
+
+    #[test]
+    fn reports_gateway_codex_sessions_on_grok_as_xai() {
+        let args = crate::manifest::codex_gateway_args(
+            &["codex", "exec", "--json", "-"].map(String::from),
+            "https://rustgrid.example/api/v1/agent-gateway/xai",
+            "grok-4.7",
+        );
+        assert_eq!(
+            codex_provider_and_model(&args),
+            ("xai".into(), "grok-4.7".into())
+        );
+        let openai = crate::manifest::codex_gateway_args(
+            &["codex", "exec", "--json", "-"].map(String::from),
+            "https://rustgrid.example/api/v1/agent-gateway/openai",
+            "gpt-6.1-sol",
+        );
+        assert_eq!(
+            codex_provider_and_model(&openai),
+            ("openai".into(), "gpt-6.1-sol".into())
+        );
+        // An unknown vendor in the URL keeps the gateway's OpenAI default.
+        let other = crate::manifest::codex_gateway_args(
+            &["codex", "exec", "-"].map(String::from),
+            "https://rustgrid.example/api/v1/agent-gateway/evil",
+            "gpt-6.1-sol",
+        );
+        assert_eq!(codex_provider_and_model(&other).0, "openai");
     }
 
     #[test]
