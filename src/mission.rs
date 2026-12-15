@@ -495,6 +495,8 @@ mod tests {
         ExecutionManifest {
             manifest_version: 2,
             run: crate::manifest::ManifestRun {
+                maximum_duration_seconds: None,
+                started_at: None,
                 id: "run-1".into(),
                 ticket_id: "ticket-1".into(),
                 input_prompt: "Execute the assigned ticket.".into(),

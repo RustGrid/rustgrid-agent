@@ -119,6 +119,48 @@ impl CiRerunRecord {
     }
 }
 
+pub(crate) fn has_workflows(root: &std::path::Path) -> bool {
+    let dir = root.join(".github/workflows");
+    if root.join(".github").is_symlink() || dir.is_symlink() {
+        return false;
+    }
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            entry.file_type().is_ok_and(|kind| kind.is_file())
+                && matches!(
+                    entry.path().extension().and_then(|e| e.to_str()),
+                    Some("yml" | "yaml")
+                )
+        })
+}
+
+pub(crate) fn workflow_wait_limit(
+    run: &crate::manifest::ManifestRun,
+    policy: Duration,
+    elapsed: Duration,
+    now: std::time::SystemTime,
+    supervisor_remaining: Option<Duration>,
+) -> Duration {
+    let server_remaining = run.maximum_duration_seconds.map(|seconds| {
+        let age = run
+            .started_at
+            .as_deref()
+            .and_then(|v| crate::token::parse_rfc3339_utc(v).ok())
+            .and_then(|start| now.duration_since(start).ok())
+            .unwrap_or_default();
+        Duration::from_secs(seconds).saturating_sub(elapsed.max(age))
+    });
+    // Leave time to attach the PR and report the terminal result.
+    server_remaining
+        .into_iter()
+        .chain(supervisor_remaining)
+        .map(|left| left.saturating_sub(Duration::from_secs(15)))
+        .fold(policy, Duration::min)
+}
+
 pub(crate) fn wait_for_required_workflows(
     tokens: &GitHubTokenManager<'_>,
     requirements: WorkflowRequirements<'_>,
@@ -130,13 +172,13 @@ pub(crate) fn wait_for_required_workflows(
     if requirements.required.is_empty() {
         return Ok(());
     }
+    let started = Instant::now();
     reporter.step(
         "required_workflows",
         StepStatus::Running,
         "Waiting for required GitHub workflows",
         Some(json!({"required": requirements.required})),
     )?;
-    let started = Instant::now();
     // The check whose rerun was the only thing still open at the last poll.
     let mut awaiting_rerun_only = None::<String>;
     loop {
@@ -160,8 +202,11 @@ pub(crate) fn wait_for_required_workflows(
             return Err(RunFailure::RequiredWorkflowsTimedOut { seconds }.into());
         }
         let token = tokens.token()?;
-        let github = GitHubClient::new(&token, requirements.web_base_url)?;
-        let discovery_closed = started.elapsed() >= WORKFLOW_DISCOVERY_GRACE;
+        let github = GitHubClient::new(&token, requirements.web_base_url)?
+            .with_poll_deadline(started.checked_add(requirements.timeout));
+        let discovery_closed = started.elapsed()
+            >= WORKFLOW_DISCOVERY_GRACE
+                .min(requirements.timeout.saturating_sub(Duration::from_secs(5)));
         let poll = poll_required_workflows(
             &github,
             &requirements,
@@ -172,21 +217,19 @@ pub(crate) fn wait_for_required_workflows(
                 reporter.step(RERUN_STEP, status, message, Some(details))
             },
         );
+        if started.elapsed() >= requirements.timeout {
+            continue;
+        }
         match poll {
-            Ok(Poll::Passed { absent, not_run }) => {
-                let mut message = "Required GitHub workflows passed".to_owned();
-                if !not_run.is_empty() {
-                    message.push_str(&format!(
-                        "; {} skipped by its trigger conditions",
+            Ok(Poll::Passed { not_run }) => {
+                let mut message = if not_run.is_empty() {
+                    "Required GitHub workflows passed".to_owned()
+                } else {
+                    format!(
+                        "Required GitHub checks finished with skipped or neutral results for {}",
                         not_run.join(", ")
-                    ));
-                }
-                if !absent.is_empty() {
-                    message.push_str(&format!(
-                        "; skipped {} that never ran on this commit",
-                        absent.join(", ")
-                    ));
-                }
+                    )
+                };
                 let rerun = reruns.checks_for(requirements.commit);
                 if !rerun.is_empty() {
                     message.push_str(&format!(" after rerunning {}", rerun.join(", ")));
@@ -197,7 +240,6 @@ pub(crate) fn wait_for_required_workflows(
                     &message,
                     Some(json!({
                         "required": requirements.required,
-                        "absent": absent,
                         "not_run": not_run,
                         "rerun": rerun,
                         "duration_ms": started.elapsed().as_millis()
@@ -213,7 +255,10 @@ pub(crate) fn wait_for_required_workflows(
             }
             Err(error) => return Err(error),
         }
-        pause_between_polls(running)?;
+        pause_between_polls(
+            running,
+            requirements.timeout.saturating_sub(started.elapsed()),
+        )?;
     }
 }
 
@@ -221,7 +266,6 @@ pub(crate) fn wait_for_required_workflows(
 #[derive(Debug, Eq, PartialEq)]
 enum Poll {
     Passed {
-        absent: Vec<String>,
         not_run: Vec<String>,
     },
     Pending {
@@ -400,6 +444,12 @@ fn poll_required_workflows(
             }
         }
     }
+    if !absent.is_empty() {
+        return Err(RunFailure::RequiredCheckNeedsAttention {
+            check: absent.join(", "),
+            detail: "No matching workflow or external check appeared on this commit. Verify the configured names, branch triggers and check provider.".into(),
+        }.into());
+    }
     if pending {
         return Ok(Poll::Pending { rerun_only: None });
     }
@@ -408,7 +458,7 @@ fn poll_required_workflows(
             rerun_only: rerun_pending,
         });
     }
-    Ok(Poll::Passed { absent, not_run })
+    Ok(Poll::Passed { not_run })
 }
 
 /// Asks RustGrid to rerun an infrastructure failure, after checking locally that
@@ -530,12 +580,14 @@ fn stale_head_detail(commit: &str, head: Option<&str>) -> String {
     )
 }
 
-fn pause_between_polls(running: &AtomicBool) -> Result<()> {
-    for _ in 0..20 {
+fn pause_between_polls(running: &AtomicBool, remaining: Duration) -> Result<()> {
+    let start = Instant::now();
+    let delay = remaining.min(Duration::from_secs(5));
+    while start.elapsed() < delay {
         if !running.load(Ordering::SeqCst) {
             bail!("required workflow wait cancelled");
         }
-        thread::sleep(Duration::from_millis(250));
+        thread::sleep(Duration::from_millis(250).min(delay.saturating_sub(start.elapsed())));
     }
     Ok(())
 }
@@ -833,6 +885,15 @@ mod tests {
         rustgrid_responses: Vec<String>,
         reruns: &mut CiRerunRecord,
     ) -> Option<Polled> {
+        poll_at(github_responses, rustgrid_responses, reruns, false)
+    }
+
+    fn poll_at(
+        github_responses: Vec<String>,
+        rustgrid_responses: Vec<String>,
+        reruns: &mut CiRerunRecord,
+        closed: bool,
+    ) -> Option<Polled> {
         let (github_url, github_requests) = scripted_github(github_responses)?;
         let (rustgrid_url, rustgrid_requests) = scripted_github(rustgrid_responses)?;
         let github = GitHubClient::new("token", &github_url).unwrap();
@@ -861,7 +922,7 @@ mod tests {
             &requirements,
             &requester,
             reruns,
-            false,
+            closed,
             &mut |status, message, _| {
                 steps.push((status.as_str(), message.to_owned()));
                 Ok(())
@@ -901,6 +962,54 @@ mod tests {
         Some(())
     }
 
+    #[test]
+    fn discovery_without_actions_requires_an_external_result() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!has_workflows(dir.path()));
+        let folder = dir.path().join(".github/workflows");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("ci.yaml"), "").unwrap();
+        assert!(has_workflows(dir.path()));
+        let observe = |checks: &str, closed| {
+            poll_at(
+                vec![ok(r#"{"workflow_runs":[]}"#), ok(checks)],
+                vec![],
+                &mut CiRerunRecord::default(),
+                closed,
+            )
+        };
+        let empty = r#"{"check_runs":[]}"#;
+        let Some(first) = observe(empty, false) else {
+            return;
+        };
+        assert!(matches!(first.result.unwrap(), Poll::Pending { .. }));
+        assert!(needs_attention(observe(empty, true).unwrap().result).contains("No matching"));
+        let external =
+            r#"{"check_runs":[{"id":42,"name":"CI","status":"completed","conclusion":"success"}]}"#;
+        assert_eq!(
+            observe(external, true).unwrap().result.unwrap(),
+            Poll::Passed { not_run: vec![] }
+        );
+    }
+
+    #[test]
+    fn check_wait_respects_server_and_local_deadlines() {
+        let mut run: crate::manifest::ManifestRun =
+            serde_json::from_str(r#"{"id":"r","ticket_id":"t"}"#).unwrap();
+        let now = crate::token::parse_rfc3339_utc("2026-12-15T00:03:00Z").unwrap();
+        let secs = Duration::from_secs;
+        let wait = |r: &crate::manifest::ManifestRun, elapsed, cap| {
+            workflow_wait_limit(r, secs(300), secs(elapsed), now, cap)
+        };
+        assert_eq!(wait(&run, 100, None), secs(300));
+        run.maximum_duration_seconds = Some(300);
+        run.started_at = Some("2026-12-15T00:00:00Z".into());
+        assert_eq!(wait(&run, 100, None), secs(105));
+        assert_eq!(wait(&run, 200, None), secs(85));
+        assert_eq!(wait(&run, 200, Some(secs(28))), secs(13));
+        assert_eq!(wait(&run, 299, None), Duration::ZERO);
+    }
+
     fn needs_attention(result: Result<Poll>) -> String {
         let error = result.unwrap_err();
         match error.downcast_ref::<RunFailure>() {
@@ -933,13 +1042,7 @@ mod tests {
             &mut reruns,
         )
         .unwrap();
-        assert_eq!(
-            polled.result.unwrap(),
-            Poll::Passed {
-                absent: vec![],
-                not_run: vec![]
-            }
-        );
+        assert_eq!(polled.result.unwrap(), Poll::Passed { not_run: vec![] });
         assert!(polled.rustgrid.is_empty());
         assert_eq!(
             polled.steps,

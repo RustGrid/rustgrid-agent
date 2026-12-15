@@ -1,3 +1,9 @@
+pub(crate) const FOCUSED_VALIDATION_GUIDANCE: &str = r#"Use PASSED only after a focused test, lint or type check succeeds on the current changes and the worker records it. A grep match or git status alone is inspection, not a recorded test. If the evidence is missing, do not repeat the same inspection as proof. For documentation-only edits with no applicable test, still perform any requested content checks and report their results. Use the following completion format, replacing the reason with the actual explanation:
+RUSTGRID_IMPLEMENTATION_COMPLETE: YES
+RUSTGRID_FOCUSED_VALIDATION: NOT_APPLICABLE
+RUSTGRID_VALIDATION_REASON: Documentation only, no executable behavior changed.
+RUSTGRID_AGENT_STATUS: COMPLETED"#;
+
 use anyhow::Result;
 use serde_json::to_string_pretty;
 
@@ -113,7 +119,9 @@ Use `BLOCKED` only when the code implementation itself cannot continue without a
 RUSTGRID_AGENT_STATUS: BLOCKED
 HUMAN_ACTION_REQUIRED: <the specific action a human must take>
 
-If the implementation is complete, end your final update with exactly these three lines. Use PASSED only after a focused command actually succeeded. Use NOT_APPLICABLE only for documentation-only changes. If a code change has no viable focused command or focused validation is blocked by transient infrastructure, use DEFERRED_TO_WORKER. NOT_APPLICABLE and DEFERRED_TO_WORKER both require a fourth `RUSTGRID_VALIDATION_REASON:` line:
+{FOCUSED_VALIDATION_GUIDANCE}
+
+For code changes with no viable focused command or transient infrastructure blocking validation, use DEFERRED_TO_WORKER with a RUSTGRID_VALIDATION_REASON: line. For a recorded passing check, end with:
 RUSTGRID_IMPLEMENTATION_COMPLETE: YES
 RUSTGRID_FOCUSED_VALIDATION: PASSED
 RUSTGRID_AGENT_STATUS: COMPLETED
@@ -294,6 +302,8 @@ mod tests {
             "one failed",
             "Use small modules.",
             "transient infrastructure",
+            "A grep match or git status alone",
+            "RUSTGRID_FOCUSED_VALIDATION: NOT_APPLICABLE",
             "RUSTGRID_IMPLEMENTATION_COMPLETE: YES",
             "RUSTGRID_FOCUSED_VALIDATION: PASSED",
             "RUSTGRID_AGENT_STATUS: COMPLETED",

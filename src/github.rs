@@ -13,6 +13,7 @@ use crate::{config::RepoConfig, github_retry::GitHubFailure};
 
 pub struct GitHubClient {
     http: Client,
+    poll_deadline: Option<std::time::Instant>,
     token: Zeroizing<String>,
     api_base_url: String,
 }
@@ -284,6 +285,7 @@ impl GitHubClient {
             format!("{web_base_url}/api/v3")
         };
         Ok(Self {
+            poll_deadline: None,
             http: Client::builder()
                 .timeout(Duration::from_secs(30))
                 .user_agent(concat!("rustgrid-agent/", env!("CARGO_PKG_VERSION")))
@@ -607,18 +609,35 @@ impl GitHubClient {
             .map_err(|error| GitHubFailure::transport(operation, &error).into())
     }
 
+    pub(crate) fn with_poll_deadline(mut self, deadline: Option<std::time::Instant>) -> Self {
+        self.poll_deadline = deadline;
+        self
+    }
+
+    fn bounded_delay(&self, delay: Duration) -> Duration {
+        self.poll_deadline.map_or(delay, |end| {
+            delay.min(end.saturating_duration_since(std::time::Instant::now()))
+        })
+    }
+
     fn send_with_retry<F>(&self, operation: &str, mut build: F) -> Result<Response>
     where
         F: FnMut() -> RequestBuilder,
     {
         for attempt in 0..3u32 {
-            let response = match build().send() {
+            let timeout = self.bounded_delay(Duration::from_secs(30));
+            if timeout.is_zero() {
+                bail!("GitHub polling deadline reached");
+            }
+            let response = match build().timeout(timeout).send() {
                 Ok(response) => response,
                 Err(error) if attempt < 2 => {
                     eprintln!(
                         "[warning] retrying GitHub {operation} after transport error: {error}"
                     );
-                    std::thread::sleep(Duration::from_millis(300 * (1u64 << attempt)));
+                    std::thread::sleep(
+                        self.bounded_delay(Duration::from_millis(300 * (1u64 << attempt))),
+                    );
                     continue;
                 }
                 Err(error) => return Err(GitHubFailure::transport(operation, &error).into()),
@@ -631,7 +650,7 @@ impl GitHubClient {
                     "[warning] GitHub {operation} returned {status}; retrying in {}s",
                     delay.as_secs()
                 );
-                std::thread::sleep(delay);
+                std::thread::sleep(self.bounded_delay(delay));
                 continue;
             }
             return Ok(response);
@@ -925,6 +944,23 @@ mod tests {
             failure
                 .diagnostics
                 .contains("Log retrieval was unavailable")
+        );
+    }
+
+    #[test]
+    fn exhausted_poll_deadline_prevents_requests_and_retries() {
+        let client = GitHubClient::new("token", "https://github.com")
+            .unwrap()
+            .with_poll_deadline(Some(std::time::Instant::now()));
+        assert!(
+            client
+                .bounded_delay(std::time::Duration::from_secs(30))
+                .is_zero()
+        );
+        assert!(
+            client
+                .send_with_retry("check", || panic!("unexpected request"))
+                .is_err()
         );
     }
 
