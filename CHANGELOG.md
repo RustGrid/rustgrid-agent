@@ -3,9 +3,13 @@
 All notable changes to rustgrid-agent are documented here. The project follows
 Semantic Versioning.
 
-## 1.20.1 - 2026-12-14
+## 1.20.1 - 2026-12-15
 
 ### Fixed
+
+- Workers warn before implementation when a checkout lacks Actions workflows.
+  Required checks can come from external providers. Missing results require
+  attention, and polling reserves time for reporting before the run expires.
 
 - Verification jobs use the dedicated worker claim, recovery, checkout-token
   and result endpoints. Workers recover uncertain claims before reserving
