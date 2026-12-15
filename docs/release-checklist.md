@@ -51,9 +51,10 @@ tap" succeed, the "Roll out hosted agent to App Platform" job:
    workflow made for the tag (the digest the build produced).
 2. Reads the live app spec (as `doctl apps spec get "$DO_APP_ID"` would) and
    finds the one component that already has
-   `HOSTED_AGENTS_AGENT_DOWNLOAD_URL`. It sets only
-   `HOSTED_AGENTS_AGENT_DOWNLOAD_URL` and `HOSTED_AGENTS_AGENT_SHA256` there;
-   every other value, including encrypted `EV[...]` values, is sent back
+   `HOSTED_AGENTS_AGENT_DOWNLOAD_URL`. It sets
+   `HOSTED_AGENTS_AGENT_DOWNLOAD_URL` and `HOSTED_AGENTS_AGENT_SHA256` there.
+   Stable releases also set `AGENT_LATEST_VERSION` to the same version.
+   Every other value, including encrypted `EV[...]` values, is sent back
    unchanged. `GITHUB_ACTIONS_AGENT_*` is not touched.
 3. Updates the app (as `doctl apps update --spec` would) and waits up to 30
    minutes for the new deployment to reach `ACTIVE`.
@@ -79,3 +80,21 @@ backend component back to the "Previous" values from the job summary (or from
 the previous release's Linux archive and `.sha256`) in the App Platform console
 and deploy. Do the same if the summary says restoring the previous settings
 failed. Never type the hash by hand; copy it from the published `.sha256`.
+
+
+### Verify hosted update access after a 403
+
+A retry that finds the current settings exercises only read access. To check
+the update path, use the **Verify hosted update access** workflow. It can
+redeploy the current backend. It never requests a source refresh.
+
+1. Point a new `v-check-hosted-<short-commit>` tag at the reviewed merge on
+   main. These tags are excluded from artifact publication and match the
+   existing production environment's tag restriction.
+2. Confirm the app is idle and the configured and active specs agree. Run
+   the workflow manually on that tag with the current active deployment UUID.
+3. Have the independent production reviewer check the tag and UUID before
+   approval. The check submits the unchanged spec once, then verifies the
+   active configuration. A GET failure and a PUT failure are reported separately.
+4. If the check fails, inspect the app before any retry. Keep API credentials
+   and app specs out of logs. Do not retry by changing the release tag.

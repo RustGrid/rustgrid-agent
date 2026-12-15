@@ -68,7 +68,9 @@ jobs:
           ruby -c /tmp/rustgrid-agent.rb
 
       - name: Test hosted release settings
-        run: bash scripts/test-hosted-release.sh
+        run: |
+          bash scripts/test-hosted-release.sh
+          python3 -B scripts/test_hosted_access.py
 
       - name: Validate deployment manifests
         shell: bash
