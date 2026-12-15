@@ -9,9 +9,6 @@
       the reviewed release variables.
 - [ ] `HOMEBREW_TAP_TOKEN` is a fine-grained token limited to
       `RustGrid/homebrew-tap` with Contents read/write access.
-- [ ] `production-release` has the secret `DIGITALOCEAN_ACCESS_TOKEN` (a
-      DigitalOcean token with custom scopes limited to App Platform read and
-      update) and the variable `DO_APP_ID` (the backend's App Platform app id).
 - [ ] Sandbox template is pinned by verified digest and effective network policy is reviewed.
 - [ ] Security and compatibility impacts are documented.
 - [ ] Release notes include known limitations and rollback instructions.
@@ -22,8 +19,8 @@
 - [ ] Checksums, SPDX SBOM, signatures/attestations, and Homebrew formula are attached.
 - [ ] Container image is pinned by digest, scanned, signed/attested, and runs as non-root.
 - [ ] The formula passes audit, source install, and test in the public tap.
-- [ ] The "Roll out hosted agent to App Platform" job summary shows the new
-      agent URL and SHA-256 and an `ACTIVE` deployment.
+- [ ] For stable releases, download `agent-release.json` from the reviewed
+      workflow and submit the backend change described below.
 
 ## Before production deployment
 
@@ -41,46 +38,24 @@ image digest and must be complete before that image is deployed.
 
 ## Hosted agent rollout
 
-Approving a release in `production-release` also approves the hosted agent
-rollout. After "Package and publish", the native binaries, and "Update Homebrew
-tap" succeed, the "Roll out hosted agent to App Platform" job:
+After the approved release products pass, the hosted job verifies the Linux
+archive checksum and signed provenance against the tag, source commit and
+release workflow. Stable releases produce a workflow artifact containing
+`agent-release.json`. Publication alone does not deploy the hosted agent.
 
-1. Downloads the published `rustgrid-agent-<version>-linux-x86_64.tar.gz` and
-   its `.sha256`, and stops if the checksum is missing, is not a SHA-256, does
-   not match the archive, or the archive does not match the attestation this
-   workflow made for the tag (the digest the build produced).
-2. Reads the live app spec (as `doctl apps spec get "$DO_APP_ID"` would) and
-   finds the one component that already has
-   `HOSTED_AGENTS_AGENT_DOWNLOAD_URL`. It sets
-   `HOSTED_AGENTS_AGENT_DOWNLOAD_URL` and `HOSTED_AGENTS_AGENT_SHA256` there.
-   Stable releases also set `AGENT_LATEST_VERSION` to the same version.
-   Every other value, including encrypted `EV[...]` values, is sent back
-   unchanged. `GITHUB_ACTIONS_AGENT_*` is not touched.
-3. Updates the app (as `doctl apps update --spec` would) and waits up to 30
-   minutes for the new deployment to reach `ACTIVE`.
-4. Writes the previous and new URL and SHA-256, the component, and the
-   deployment id to the job summary.
+1. Copy the file to `crates/ticket-app/src/config/agent-release.json` in
+   RustGrid/rustgrid. If unchanged, confirm the active deployment already
+   contains that revision. Do not trigger an empty rollout.
+2. Run `bash scripts/verify-agent-release.sh` there and submit the file for
+   independent review. Confirm the previous and proposed versions and digest.
+3. Merge after backend CI passes. App Platform deploys main automatically.
+   Verify the ACTIVE source commit and the version and checksum in the
+   startup log named `using reviewed hosted agent release`.
+4. To roll back, revert the release file through the same review process.
 
-The job uses the DigitalOcean API with `curl` and `jq`, which are already on the
-runner, instead of installing unpinned `doctl` or `yq` binaries. If the
-settings are already current it does not redeploy.
-
-If the deployment fails, is cancelled or superseded, or times out, the job fails
-with the deployment id. App Platform keeps the previous deployment serving, and
-the job puts the previous spec back; the summary says whether that worked.
-
-The SHA-256 stays pinned in the settings. The backend does not resolve "latest"
-itself, because a hash fetched from the same place as the archive protects far
-less.
-
-### Rollback
-
-Set `HOSTED_AGENTS_AGENT_DOWNLOAD_URL` and `HOSTED_AGENTS_AGENT_SHA256` on the
-backend component back to the "Previous" values from the job summary (or from
-the previous release's Linux archive and `.sha256`) in the App Platform console
-and deploy. Do the same if the summary says restoring the previous settings
-failed. Never type the hash by hand; copy it from the published `.sha256`.
-
+This avoids rewriting the full app spec, including its managed database
+binding. The separate diagnostic uses the existing production environment
+credential and app ID only when explicitly dispatched and approved.
 
 ### Verify hosted update access after a 403
 
