@@ -2093,6 +2093,15 @@ fn model_gateway_session(
             token.provider
         );
     }
+    // The session's settings and reported vendor follow the gateway path, so
+    // it must route to the token's vendor.
+    if crate::agent::gateway_vendor_of_base_url(&token.base_path) != Some(token.provider.as_str()) {
+        bail!(
+            "RustGrid issued a {} model gateway token for the gateway path {}",
+            token.provider,
+            token.base_path
+        );
+    }
     if agent_attempt == 1 {
         context.reporter.step(
             &format!("{step_id}_model_gateway"),

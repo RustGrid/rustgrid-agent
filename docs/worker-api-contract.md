@@ -158,6 +158,13 @@ For Codex the worker adds a worker-owned model provider to each session:
 -c model_providers.rustgrid_gateway.supports_websockets=false
 ```
 
+Through the xAI gateway (`base_path` `/agent-gateway/xai`) it also adds
+`-c features.multi_agent=false -c web_search="disabled"`: xAI's Responses API
+takes only function and web-search tools, Codex sends its sub-agent tools as a
+`namespace` tool, and Codex's cached-only web search would run live (billed per
+source) on xAI. The worker refuses a token whose `base_path` routes to another
+vendor than its `provider`.
+
 It adds `--model <token model>` when the signed command names no model. The
 token variable reaches the Codex process only, and the ChatGPT OAuth provider
 that version `1` uses in Docker Sandboxes is not configured. Because no host

@@ -744,10 +744,17 @@ pub(crate) const CODEX_GATEWAY_BASE_URL_KEY: &str = "model_providers.rustgrid_ga
 /// only. `RUSTGRID_*` names are stripped from every other child process.
 pub(crate) const CODEX_GATEWAY_TOKEN_ENV: &str = "RUSTGRID_MODEL_GATEWAY_TOKEN";
 
+/// Codex settings a session through the xAI gateway turns off. xAI's
+/// Responses API takes only function and web-search tools: Codex sends its
+/// sub-agent tools as a `namespace` tool, which xAI does not take, and its
+/// cached-only web search would run live (billed per source) on xAI.
+const XAI_CODEX_OVERRIDES: [&str; 2] = ["features.multi_agent=false", "web_search=\"disabled\""];
+
 /// Points one Codex session at the RustGrid model gateway. Codex sends OpenAI
 /// Responses requests to `<base_url>/v1/responses` with the run-scoped token
 /// as its bearer key, and runs the token's model when the signed command names
-/// none (the gateway rejects every other model).
+/// none (the gateway rejects every other model). A session through the xAI
+/// gateway (`…/agent-gateway/xai`) also gets [`XAI_CODEX_OVERRIDES`].
 pub(crate) fn codex_gateway_args(args: &[String], base_url: &str, model: &str) -> Vec<String> {
     let mut command = args.to_vec();
     let base_url = format!("{}/v1", base_url.trim_end_matches('/'));
@@ -769,6 +776,11 @@ pub(crate) fn codex_gateway_args(args: &[String], base_url: &str, model: &str) -
         format!("model_providers.{provider}.supports_websockets=false"),
     ] {
         additions.extend(["-c".to_owned(), override_value]);
+    }
+    if crate::agent::gateway_vendor_of_base_url(&base_url) == Some("xai") {
+        for override_value in XAI_CODEX_OVERRIDES {
+            additions.extend(["-c".to_owned(), override_value.to_owned()]);
+        }
     }
     let insertion = command
         .iter()
@@ -1425,6 +1437,35 @@ mod tests {
                 .windows(2)
                 .any(|pair| pair == ["--model", "gpt-5.6-terra"])
         );
+        // OpenAI sessions keep sub-agents and web search.
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.starts_with("features.") || arg.starts_with("web_search"))
+        );
+    }
+
+    #[test]
+    fn codex_sessions_on_xai_drop_the_tools_xai_does_not_take() {
+        let base = ["codex", "exec", "--json", "-"].map(String::from);
+        let args = codex_gateway_args(
+            &base,
+            "https://app.rustgrid.com/api/v1/agent-gateway/xai",
+            "grok-4.7",
+        );
+        assert_eq!(args.last().map(String::as_str), Some("-"));
+        for expected in [
+            "model_providers.rustgrid_gateway.base_url=\"https://app.rustgrid.com/api/v1/agent-gateway/xai/v1\"",
+            "features.multi_agent=false",
+            "web_search=\"disabled\"",
+        ] {
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair[0] == "-c" && pair[1] == expected),
+                "missing {expected} in {args:?}"
+            );
+        }
+        assert!(args.windows(2).any(|pair| pair == ["--model", "grok-4.7"]));
     }
 
     #[test]
