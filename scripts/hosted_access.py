@@ -2,6 +2,7 @@
 import http.client
 import json
 import os
+import re
 import time
 import uuid
 
@@ -10,22 +11,65 @@ class CheckError(Exception):
     pass
 
 
-def request(method, operation, body=None):
+def failure_detail(response):
+    """Emit only fixed categories, documented scope names and a canonical trace UUID."""
+    raw = response.read(16384)
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeError, RecursionError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    details = []
+    for value in (data.get("request_id"), response.getheader("X-Request-Id")):
+        if isinstance(value, str) and re.fullmatch(r"[a-fA-F0-9-]{36}", value):
+            try:
+                trace = uuid.UUID(value)
+            except ValueError:
+                continue
+            details.append(f"request_id={trace}")
+            break
+    message = str(data.get("message", "")).lower()
+    if "insufficient_scope" in str(response.getheader("WWW-Authenticate")):
+        details.append("insufficient_scope")
+    elif "scope" in message:
+        details.append("scope mentioned")
+    elif "not authorized" in message or "permission" in message or "forbidden" in message:
+        details.append("authorization denied")
+    elif raw.lstrip().lower().startswith((b"<!doctype html", b"<html")):
+        details.append("HTML response")
+    elif data:
+        details.append("API response")
+    for scope in ("app:read", "app:update", "database:read", "database:update",
+                  "database:create", "project:read"):
+        if scope in message:
+            details.append(f"mentions {scope}")
+    return " (" + ", ".join(details) + ")" if details else ""
+
+
+def request(method, operation, body=None, *, suffix=""):
     app_id = uuid.UUID(os.environ["DO_APP_ID"])
     token = os.environ["DIGITALOCEAN_ACCESS_TOKEN"]
     if not token:
         raise CheckError("Missing deployment credential")
     connection = http.client.HTTPSConnection("api.digitalocean.com", timeout=45)
     try:
-        connection.request(method, f"/v2/apps/{app_id}",
+        path = f"/v2/apps/{app_id}{suffix}"
+        if method == "POST":
+            path = "/v2/apps/propose"
+            body = {"app_id": str(app_id), "spec": body}
+        connection.request(method, path,
                            None if body is None else json.dumps(body).encode(),
                            {"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
         response = connection.getresponse()
         if response.status != 200:
             # Never include response bodies, headers or configuration in logs.
-            raise CheckError(f"{operation} ({method}) returned HTTP {response.status}")
+            detail = failure_detail(response)
+            raise CheckError(f"{operation} ({method}) returned HTTP {response.status}{detail}")
         print(f"{operation} ({method}) returned HTTP 200", flush=True)
-        return json.load(response)["app"]
+        if method == "POST":
+            return
+        return json.load(response)["deployment" if suffix else "app"]
     finally:
         connection.close()
 
@@ -66,6 +110,10 @@ def baseline(app, expected):
 def check(expected, api=request, pause=time.sleep):
     first = api("GET", "Read app")
     spec = baseline(first, expected)
+    deployment = api("GET", "Read active deployment", suffix=f"/deployments/{expected}")
+    if deployment.get("id") != expected or deployment.get("phase") != "ACTIVE":
+        raise CheckError("Deployment lookup does not match approved app")
+    api("POST", "Validate unchanged spec", spec)
     current = api("GET", "Recheck app")
     if baseline(current, expected) != spec or current.get("updated_at") != first.get("updated_at"):
         raise CheckError("App changed during preflight")
