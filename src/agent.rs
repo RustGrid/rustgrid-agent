@@ -28,6 +28,7 @@ pub enum AgentProvider {
     #[default]
     Codex,
     Claude,
+    Gemini,
 }
 
 impl AgentProvider {
@@ -35,6 +36,7 @@ impl AgentProvider {
         match self {
             Self::Codex => "codex",
             Self::Claude => "claude",
+            Self::Gemini => "gemini",
         }
     }
 
@@ -43,6 +45,7 @@ impl AgentProvider {
         match self {
             Self::Codex => "Codex",
             Self::Claude => "Claude Code",
+            Self::Gemini => "Gemini CLI",
         }
     }
 
@@ -52,6 +55,7 @@ impl AgentProvider {
         match self {
             Self::Codex => "openai",
             Self::Claude => "anthropic",
+            Self::Gemini => "google",
         }
     }
 
@@ -61,6 +65,7 @@ impl AgentProvider {
         match self {
             Self::Codex => &["openai", "xai"],
             Self::Claude => &["anthropic"],
+            Self::Gemini => &["google"],
         }
     }
 
@@ -79,6 +84,7 @@ impl AgentProvider {
         match self {
             Self::Codex => codex_output_is_meaningful_activity,
             Self::Claude => claude_output_is_meaningful_activity,
+            Self::Gemini => crate::agent_gemini::gemini_output_is_meaningful_activity,
         }
     }
 }
@@ -91,11 +97,15 @@ pub(crate) fn gateway_vendor_of_base_url(base_url: &str) -> Option<&'static str>
         .nth(1)?
         .split('/')
         .next()?;
-    [AgentProvider::Codex, AgentProvider::Claude]
-        .iter()
-        .flat_map(|agent| agent.gateway_vendors())
-        .copied()
-        .find(|known| *known == vendor)
+    [
+        AgentProvider::Codex,
+        AgentProvider::Claude,
+        AgentProvider::Gemini,
+    ]
+    .iter()
+    .flat_map(|agent| agent.gateway_vendors())
+    .copied()
+    .find(|known| *known == vendor)
 }
 
 /// The vendor's name, as the tenant knows its API key.
@@ -104,6 +114,7 @@ pub(crate) fn vendor_display_name(vendor: &str) -> &str {
         "openai" => "OpenAI",
         "anthropic" => "Anthropic",
         "xai" => "xAI",
+        "google" => "Google",
         other => other,
     }
 }
@@ -112,6 +123,7 @@ pub(crate) fn vendor_display_name(vendor: &str) -> &str {
 pub(crate) enum AgentStream {
     Codex,
     Claude(ClaudeStreamTranslator),
+    Gemini(crate::agent_gemini::GeminiStreamTranslator),
 }
 
 impl AgentStream {
@@ -119,6 +131,9 @@ impl AgentStream {
         match provider {
             AgentProvider::Codex => Self::Codex,
             AgentProvider::Claude => Self::Claude(ClaudeStreamTranslator::default()),
+            AgentProvider::Gemini => {
+                Self::Gemini(crate::agent_gemini::GeminiStreamTranslator::default())
+            }
         }
     }
 
@@ -126,6 +141,7 @@ impl AgentStream {
         match self {
             Self::Codex => vec![line.to_owned()],
             Self::Claude(translator) => translator.translate(line),
+            Self::Gemini(translator) => translator.translate(line),
         }
     }
 }
@@ -502,25 +518,38 @@ pub(crate) fn call_usage(usage: &Value) -> Option<Value> {
 
 /// Resolves the telemetry vendor and model from a Claude Code command line.
 pub(crate) fn claude_vendor_and_model(args: &[String]) -> (String, String) {
+    (
+        AgentProvider::Claude.model_vendor().to_owned(),
+        model_argument(args, &["--model"]).unwrap_or_else(|| "unknown".into()),
+    )
+}
+
+/// Resolves the telemetry vendor and model from a Gemini CLI command line.
+pub(crate) fn gemini_vendor_and_model(args: &[String]) -> (String, String) {
+    (
+        AgentProvider::Gemini.model_vendor().to_owned(),
+        model_argument(args, &["--model", "-m"]).unwrap_or_else(|| "unknown".into()),
+    )
+}
+
+/// The value of the last of `flags` on a command line, as `--flag value` or
+/// `--flag=value`.
+fn model_argument(args: &[String], flags: &[&str]) -> Option<String> {
     let mut model = None;
     let mut index = 0;
     while index < args.len() {
-        match args[index].as_str() {
-            "--model" if index + 1 < args.len() => {
-                model = Some(args[index + 1].clone());
-                index += 1;
-            }
-            value if value.starts_with("--model=") => {
-                model = value.split_once('=').map(|(_, value)| value.to_owned());
-            }
-            _ => {}
+        let argument = args[index].as_str();
+        if flags.contains(&argument) && index + 1 < args.len() {
+            model = Some(args[index + 1].clone());
+            index += 1;
+        } else if let Some((flag, value)) = argument.split_once('=')
+            && flags.contains(&flag)
+        {
+            model = Some(value.to_owned());
         }
         index += 1;
     }
-    (
-        AgentProvider::Claude.model_vendor().to_owned(),
-        model.unwrap_or_else(|| "unknown".into()),
-    )
+    model
 }
 
 #[cfg(test)]
@@ -539,8 +568,13 @@ mod tests {
             gateway_vendor_of_base_url("https://app.example/api/v1/agent-gateway/openai"),
             Some("openai")
         );
+        assert_eq!(AgentProvider::Gemini.gateway_vendors(), ["google"]);
         assert_eq!(
-            gateway_vendor_of_base_url("https://app.example/api/v1/agent-gateway/google/v1"),
+            gateway_vendor_of_base_url("https://app.example/api/v1/agent-gateway/google"),
+            Some("google")
+        );
+        assert_eq!(
+            gateway_vendor_of_base_url("https://app.example/api/v1/agent-gateway/mistral/v1"),
             None
         );
         assert_eq!(
@@ -549,6 +583,31 @@ mod tests {
         );
         assert_eq!(vendor_display_name("xai"), "xAI");
         assert_eq!(vendor_display_name("openai"), "OpenAI");
+        assert_eq!(vendor_display_name("google"), "Google");
+    }
+
+    #[test]
+    fn gemini_telemetry_names_google_and_the_model_flag() {
+        let args = |parts: &[&str]| {
+            parts
+                .iter()
+                .map(|part| (*part).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            gemini_vendor_and_model(&args(&["gemini", "-m", "gemini-4-carbon"])),
+            ("google".to_owned(), "gemini-4-carbon".to_owned())
+        );
+        assert_eq!(
+            gemini_vendor_and_model(&args(&["gemini", "--model=gemini-4-neon"])).1,
+            "gemini-4-neon"
+        );
+        assert_eq!(gemini_vendor_and_model(&args(&["gemini"])).1, "unknown");
+        assert_eq!(
+            claude_vendor_and_model(&args(&["claude", "-m", "ignored"])).1,
+            "unknown",
+            "Claude Code has no -m flag"
+        );
     }
 
     fn translate_all(lines: &[&str]) -> Vec<Value> {

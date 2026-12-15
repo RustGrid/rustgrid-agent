@@ -29,6 +29,8 @@ const SANDBOX_LIST_EXCERPT_CHARS: usize = 400;
 pub(crate) const SANDBOX_PREPARE_TIMEOUT_SECONDS: u64 = 180;
 /// Why a Claude run cannot start on this worker, and the command that fixes it.
 const CLAUDE_NOT_CONFIGURED: &str = "This worker is not configured for Claude Code runs (executor.claude_template and executor.claude_version are unset). On the worker host, run `rustgrid-agent setup --claude`, restart the worker, then retry";
+/// Why a Gemini run cannot start on this worker, and how to fix it.
+const GEMINI_NOT_CONFIGURED: &str = "This worker is not configured for Gemini CLI runs (executor.gemini_template and executor.gemini_version are unset). On the worker host, set both to a digest-pinned Docker Sandboxes template that embeds Gemini CLI and the version it embeds, restart the worker, then retry";
 const NPM_REGISTRY: &str = "https://registry.npmjs.org";
 // Runtime and browser downloads may be separate from npm packages. Include
 // official Node.js distributions, Playwright CDNs and redirect targets, and
@@ -81,6 +83,8 @@ pub(crate) enum Executor {
         codex_version: String,
         claude_template: Option<String>,
         claude_version: Option<String>,
+        gemini_template: Option<String>,
+        gemini_version: Option<String>,
         cpus: u16,
         memory: String,
     },
@@ -144,6 +148,8 @@ impl Executor {
                 codex_version,
                 claude_template,
                 claude_version,
+                gemini_template,
+                gemini_version,
                 cpus,
                 memory,
                 ..
@@ -153,6 +159,8 @@ impl Executor {
                 codex_version: codex_version.clone(),
                 claude_template: claude_template.clone(),
                 claude_version: claude_version.clone(),
+                gemini_template: gemini_template.clone(),
+                gemini_version: gemini_version.clone(),
                 cpus: *cpus,
                 memory: memory.clone(),
             },
@@ -272,6 +280,8 @@ impl Executor {
                 codex_version,
                 claude_template,
                 claude_version,
+                gemini_template,
+                gemini_version,
                 cpus,
                 memory,
             } => {
@@ -282,6 +292,15 @@ impl Executor {
                         _ => {
                             return Err(RunFailure::HumanIntervention {
                                 action: CLAUDE_NOT_CONFIGURED.into(),
+                            }
+                            .into());
+                        }
+                    },
+                    AgentProvider::Gemini => match (gemini_template, gemini_version) {
+                        (Some(template), Some(version)) => (template.as_str(), version.as_str()),
+                        _ => {
+                            return Err(RunFailure::HumanIntervention {
+                                action: GEMINI_NOT_CONFIGURED.into(),
                             }
                             .into());
                         }
@@ -921,6 +940,7 @@ fn verify_sandbox_agent_version(
         let setting = match provider {
             AgentProvider::Codex => "codex_version",
             AgentProvider::Claude => "claude_version",
+            AgentProvider::Gemini => "gemini_version",
         };
         bail!(
             "Docker Sandbox {name} has {actual}, required {required}; configure {setting} to match the pinned template or select a template digest that already contains {required}"
@@ -1031,6 +1051,7 @@ fn required_agent_version(provider: AgentProvider, version: &str) -> String {
     match provider {
         AgentProvider::Codex => format!("codex-cli {version}"),
         AgentProvider::Claude => format!("{version} (Claude Code)"),
+        AgentProvider::Gemini => version.to_owned(),
     }
 }
 
@@ -1417,6 +1438,8 @@ mod tests {
                 codex_version: "0.144.4".into(),
                 claude_template: None,
                 claude_version: None,
+                gemini_template: None,
+                gemini_version: None,
                 cpus: 1,
                 memory: "1g".into(),
             }
@@ -1434,6 +1457,41 @@ mod tests {
             required_agent_version(AgentProvider::Claude, "2.1.246"),
             "2.1.246 (Claude Code)"
         );
+        assert_eq!(
+            required_agent_version(AgentProvider::Gemini, "0.73.0"),
+            "0.73.0"
+        );
+    }
+
+    #[test]
+    fn refuses_gemini_runs_on_workers_without_a_gemini_sandbox() {
+        let executor = Executor::DockerSandbox {
+            command: "sbx-not-installed".into(),
+            template: "unused".into(),
+            codex_version: "0.144.4".into(),
+            claude_template: Some("pinned-claude-template".into()),
+            claude_version: Some("2.1.306".into()),
+            gemini_template: None,
+            gemini_version: None,
+            cpus: 1,
+            memory: "1g".into(),
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let error = executor
+            .prepare(
+                AgentProvider::Gemini,
+                &[],
+                "run-1",
+                directory.path(),
+                false,
+                None,
+                &AtomicBool::new(true),
+            )
+            .unwrap_err();
+        let failure = error.downcast_ref::<RunFailure>().unwrap();
+        assert!(
+            matches!(failure, RunFailure::HumanIntervention { action } if action.contains("executor.gemini_template") && action.contains("executor.gemini_version"))
+        );
     }
 
     #[test]
@@ -1444,6 +1502,8 @@ mod tests {
             codex_version: "0.144.4".into(),
             claude_template: None,
             claude_version: None,
+            gemini_template: None,
+            gemini_version: None,
             cpus: 1,
             memory: "1g".into(),
         };
@@ -1501,6 +1561,8 @@ mod tests {
             codex_version: "0.144.4".into(),
             claude_template: None,
             claude_version: None,
+            gemini_template: None,
+            gemini_version: None,
             cpus: 1,
             memory: "1g".into(),
         };
@@ -1555,8 +1617,12 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn new_and_retained_sandboxes_allow_browser_installation_for_both_providers() {
-        for provider in [AgentProvider::Codex, AgentProvider::Claude] {
+    fn new_and_retained_sandboxes_allow_browser_installation_for_every_provider() {
+        for provider in [
+            AgentProvider::Codex,
+            AgentProvider::Claude,
+            AgentProvider::Gemini,
+        ] {
             for retained in [false, true] {
                 let directory = tempfile::tempdir().unwrap();
                 let workspace = directory.path();
@@ -1588,12 +1654,16 @@ esac
                     codex_version: "1.2.3".into(),
                     claude_template: Some("pinned-claude-template".into()),
                     claude_version: Some("1.2.3".into()),
+                    gemini_template: Some("pinned-gemini-template".into()),
+                    gemini_version: Some("1.2.3".into()),
                     cpus: 1,
                     memory: "1g".into(),
                 };
                 let extra_hosts = match provider {
                     AgentProvider::Codex => vec![],
-                    AgentProvider::Claude => vec!["gateway.example.com:443".into()],
+                    AgentProvider::Claude | AgentProvider::Gemini => {
+                        vec!["gateway.example.com:443".into()]
+                    }
                 };
                 let handle = executor
                     .prepare(
@@ -1615,7 +1685,7 @@ esac
                     .unwrap();
                 let policy = lines[policy_index];
                 assert!(policy.starts_with(&format!("policy allow network --sandbox {name} ")));
-                if provider == AgentProvider::Claude {
+                if provider != AgentProvider::Codex {
                     assert!(policy.contains("gateway.example.com:443,"));
                 }
                 let hosts = policy
@@ -1668,6 +1738,8 @@ esac
             codex_version: "1.2.3".into(),
             claude_template: None,
             claude_version: None,
+            gemini_template: None,
+            gemini_version: None,
             cpus: 1,
             memory: "1g".into(),
         };

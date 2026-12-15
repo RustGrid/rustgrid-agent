@@ -269,7 +269,9 @@ never installs or upgrades Codex while a ticket is starting. Local `codex_comman
 `quality_gate_command`, and timeout fields are retained only for configuration
 compatibility and cannot override a claimed run. `executor.claude_version` and
 `executor.claude_template` pin Claude Code the same way and are verified with
-`claude --version`.
+`claude --version`. `executor.gemini_version` and `executor.gemini_template`
+pin Gemini CLI and are verified with `gemini --version`; see
+[Gemini CLI runs](docs/gemini-cli.md).
 
 RustGrid also owns the quality gates, timeouts, environment allowlist, required
 GitHub workflows, repository binding, and sandbox policy in each manifest. See
@@ -312,6 +314,7 @@ development-only local executor unless `executor` is set.
 | `executor.template` | Digest-pinned default | Production rejects mutable tags and requires a 64-character `@sha256:` digest. |
 | `executor.codex_version` | `0.142.4` | Exact numeric Codex CLI version, for example `0.142.4`. Must match the pinned template. |
 | `executor.claude_template`, `executor.claude_version` | Unset | Optional pair that enables Claude Code runs: a digest-pinned template that embeds Claude Code and its exact CLI version, for example `2.1.306`. Set both or neither; `setup --claude` writes a checked pair. Without them, Claude runs stop for human intervention. |
+| `executor.gemini_template`, `executor.gemini_version` | Unset | Optional pair that enables Gemini CLI runs: a digest-pinned template that embeds Gemini CLI and its exact CLI version, for example `0.73.0`. Set both or neither. Without them, Gemini runs stop for human intervention. |
 | `executor.cpus`, `executor.memory` | `4`, `8g` | CPU and memory allocated to each run sandbox. |
 | `executor.capacity_cpus`, `executor.capacity_memory` | `4`, `8g` | Host capacity reserved for all concurrent worker sandboxes. Startup rejects overcommit. |
 | `lease_seconds` | `900`; range `30..=86400` | Requested run lease. Must exceed three heartbeat intervals. |

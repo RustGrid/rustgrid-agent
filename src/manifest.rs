@@ -564,6 +564,7 @@ impl ExecutionPolicy {
                 }
             }
             AgentProvider::Claude => validate_claude_command(&agent.command)?,
+            AgentProvider::Gemini => validate_gemini_command(&agent.command)?,
         }
         if agent
             .environment_allowlist
@@ -571,6 +572,14 @@ impl ExecutionPolicy {
             .any(|name| is_sensitive_environment_name(name))
         {
             bail!("execution policy attempts to expose a protected credential variable");
+        }
+        if agent.provider == AgentProvider::Gemini
+            && agent
+                .environment_allowlist
+                .iter()
+                .any(|name| is_gemini_settings_environment_name(name))
+        {
+            bail!("Gemini execution policy may not pass GEMINI_*, GOOGLE_*, or sandbox variables");
         }
         if self.sandbox.mode != "workspace_write"
             || !self.sandbox.network_access
@@ -601,6 +610,7 @@ impl ExecutionPolicy {
         match self.agent.provider {
             AgentProvider::Codex => self.codex_args(externally_isolated, image_paths),
             AgentProvider::Claude => self.claude_args(externally_isolated),
+            AgentProvider::Gemini => self.gemini_args(externally_isolated),
         }
     }
 
@@ -707,6 +717,31 @@ impl ExecutionPolicy {
                 CLAUDE_LOCAL_SANDBOX_SETTINGS.into(),
             ]);
         }
+        command
+    }
+
+    /// Gemini CLI runs headless because the prompt arrives on stdin, and
+    /// streams `stream-json` events. Docker Sandboxes are the isolation
+    /// boundary, so it approves every tool there, mirroring Codex's
+    /// `danger-full-access`. Local development auto-approves file edits only:
+    /// a headless Gemini CLI refuses tools that would need a prompt, so it
+    /// cannot run shell commands outside a sandbox.
+    fn gemini_args(&self, externally_isolated: bool) -> Vec<String> {
+        let mut command = self.agent.command.clone();
+        if !command.iter().any(|part| {
+            matches!(part.as_str(), "--output-format" | "-o")
+                || part.starts_with("--output-format=")
+        }) {
+            command.extend(["--output-format".into(), "stream-json".into()]);
+        }
+        command.extend([
+            "--approval-mode".into(),
+            if externally_isolated {
+                "yolo".into()
+            } else {
+                "auto_edit".into()
+            },
+        ]);
         command
     }
 }
@@ -883,6 +918,102 @@ fn validate_claude_command(command: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Gemini CLI subcommands, which do not run a session.
+const GEMINI_SUBCOMMANDS: [&str; 10] = [
+    "mcp",
+    "extensions",
+    "extension",
+    "skills",
+    "skill",
+    "hooks",
+    "hook",
+    "gemma",
+    "models",
+    "model",
+];
+
+/// Rejects Gemini CLI flags that would widen permissions, load extra policy,
+/// extensions, or directories, resume or switch sessions, run interactively,
+/// or change the stream format the worker parses. The worker owns the
+/// approval mode and the workspace trust.
+fn validate_gemini_command(command: &[String]) -> Result<()> {
+    let executable = std::path::Path::new(&command[0])
+        .file_name()
+        .and_then(|name| name.to_str());
+    if executable != Some(AgentProvider::Gemini.executable()) {
+        bail!("Gemini execution policy must invoke the gemini executable");
+    }
+    if command
+        .get(1)
+        .is_some_and(|first| GEMINI_SUBCOMMANDS.contains(&first.as_str()))
+    {
+        bail!("Gemini execution policy must run a session, not a gemini subcommand");
+    }
+    let mut arguments = command[1..].iter();
+    while let Some(argument) = arguments.next() {
+        let (flag, inline_value) = match argument.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (argument.as_str(), None),
+        };
+        let forbidden = matches!(
+            flag,
+            "-y" | "--yolo"
+                | "--approval-mode"
+                | "-s"
+                | "--sandbox"
+                | "--sandbox-image"
+                | "--proxy"
+                | "-e"
+                | "--extensions"
+                | "-l"
+                | "--list-extensions"
+                | "--list-models"
+                | "--policy"
+                | "--admin-policy"
+                | "--acp"
+                | "--experimental-acp"
+                | "--allowed-mcp-server-names"
+                | "--allowed-tools"
+                | "-r"
+                | "--resume"
+                | "--session-file"
+                | "--session-id"
+                | "--list-sessions"
+                | "--delete-session"
+                | "--include-directories"
+                | "-i"
+                | "--prompt-interactive"
+                | "-w"
+                | "--worktree"
+                | "--skip-trust"
+                | "--raw-output"
+                | "--accept-raw-output-risk"
+                | "-d"
+                | "--debug"
+        );
+        if forbidden {
+            bail!("Gemini execution policy contains a worker-owned or unsafe flag: {flag}");
+        }
+        if matches!(flag, "--output-format" | "-o") {
+            let value = inline_value.or_else(|| arguments.next().map(String::as_str));
+            if value != Some("stream-json") {
+                bail!("Gemini execution policy must use --output-format stream-json");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Variables that route Gemini CLI around the gateway, select another auth
+/// method, or start its own sandbox. The worker sets the ones a run needs.
+fn is_gemini_settings_environment_name(name: &str) -> bool {
+    let normalized = name.trim().to_ascii_uppercase();
+    normalized.starts_with("GEMINI_")
+        || normalized.starts_with("GOOGLE_")
+        || normalized == "SANDBOX"
+        || normalized == "SEATBELT_PROFILE"
 }
 
 fn is_sensitive_environment_name(name: &str) -> bool {
@@ -1272,8 +1403,121 @@ mod tests {
         assert!(serde_json::from_value::<ExecutionPolicy>(future).is_err());
 
         let mut unknown_provider = claude_policy();
-        unknown_provider["agent"]["provider"] = serde_json::json!("gemini");
+        unknown_provider["agent"]["provider"] = serde_json::json!("copilot");
         assert!(serde_json::from_value::<ExecutionPolicy>(unknown_provider).is_err());
+    }
+
+    fn gemini_policy(command: &[&str]) -> ExecutionPolicy {
+        let mut value = claude_policy();
+        value["agent"] = serde_json::json!({
+            "provider": "gemini",
+            "command": command,
+            "environment_allowlist": ["PATH", "HOME"]
+        });
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn hardens_the_gemini_command() {
+        let policy = gemini_policy(&["gemini", "--output-format", "stream-json"]);
+        assert_eq!(policy.agent.provider, AgentProvider::Gemini);
+        policy.validate().unwrap();
+        let isolated = policy.agent_args(true, &[]);
+        assert_eq!(
+            isolated,
+            [
+                "gemini",
+                "--output-format",
+                "stream-json",
+                "--approval-mode",
+                "yolo"
+            ]
+        );
+        let local = policy.agent_args(false, &[]);
+        assert!(
+            local
+                .windows(2)
+                .any(|pair| pair == ["--approval-mode", "auto_edit"])
+        );
+        assert!(!local.iter().any(|arg| arg == "yolo"));
+
+        // A policy without the format flag still streams JSON.
+        let bare = gemini_policy(&["gemini", "-m", "gemini-4-carbon"]);
+        bare.validate().unwrap();
+        assert!(
+            bare.agent_args(true, &[])
+                .windows(2)
+                .any(|pair| pair == ["--output-format", "stream-json"])
+        );
+    }
+
+    #[test]
+    fn rejects_unsafe_or_worker_owned_gemini_flags() {
+        for command in [
+            vec!["gemini", "--yolo"],
+            vec!["gemini", "-y"],
+            vec!["gemini", "--approval-mode", "yolo"],
+            vec!["gemini", "--approval-mode=plan"],
+            vec!["gemini", "--sandbox"],
+            vec!["gemini", "-s"],
+            vec!["gemini", "--extensions", "x"],
+            vec!["gemini", "--policy", "p.toml"],
+            vec!["gemini", "--admin-policy=p.toml"],
+            vec!["gemini", "--allowed-tools", "run_shell_command"],
+            vec!["gemini", "--allowed-mcp-server-names", "x"],
+            vec!["gemini", "--include-directories", "/"],
+            vec!["gemini", "--resume", "latest"],
+            vec!["gemini", "--session-id", "x"],
+            vec!["gemini", "-i", "hello"],
+            vec!["gemini", "--worktree"],
+            vec!["gemini", "--skip-trust"],
+            vec!["gemini", "--acp"],
+            vec!["gemini", "--raw-output"],
+            vec!["gemini", "--output-format", "json"],
+            vec!["gemini", "-o", "text"],
+            vec!["gemini", "--output-format"],
+            vec!["gemini", "mcp", "add", "x", "y"],
+            vec!["gemini", "extensions", "install", "x"],
+            vec!["/usr/bin/codex", "--output-format", "stream-json"],
+        ] {
+            let mut value = claude_policy();
+            value["agent"] = serde_json::json!({
+                "provider": "gemini",
+                "command": command,
+                "environment_allowlist": ["PATH"]
+            });
+            let policy: ExecutionPolicy = serde_json::from_value(value).unwrap();
+            assert!(policy.validate().is_err(), "{command:?}");
+        }
+        for allowed in [
+            vec!["gemini", "-o", "stream-json", "-m", "gemini-4-carbon"],
+            vec![
+                "/usr/local/bin/gemini",
+                "--output-format=stream-json",
+                "--model=gemini-4-neon",
+            ],
+        ] {
+            gemini_policy(&allowed).validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn gemini_policies_may_not_pass_gemini_or_google_settings_variables() {
+        for name in [
+            "GEMINI_SANDBOX",
+            "GOOGLE_GEMINI_BASE_URL",
+            "GOOGLE_CLOUD_PROJECT",
+            "SEATBELT_PROFILE",
+        ] {
+            let mut value = claude_policy();
+            value["agent"] = serde_json::json!({
+                "provider": "gemini",
+                "command": ["gemini"],
+                "environment_allowlist": ["PATH", name]
+            });
+            let policy: ExecutionPolicy = serde_json::from_value(value).unwrap();
+            assert!(policy.validate().is_err(), "{name}");
+        }
     }
 
     #[test]

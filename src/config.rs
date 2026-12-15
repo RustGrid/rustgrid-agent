@@ -125,6 +125,13 @@ pub enum ExecutorConfig {
         /// Exact Claude Code CLI version embedded in `claude_template`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         claude_version: Option<String>,
+        /// Digest-pinned template whose image embeds Gemini CLI. Gemini runs are
+        /// refused until this and `gemini_version` are configured.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gemini_template: Option<String>,
+        /// Exact Gemini CLI version embedded in `gemini_template`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gemini_version: Option<String>,
         #[serde(default = "default_sandbox_cpus")]
         cpus: u16,
         #[serde(default = "default_sandbox_memory")]
@@ -148,6 +155,8 @@ impl ExecutorConfig {
             codex_version: default_codex_version(),
             claude_template: None,
             claude_version: None,
+            gemini_template: None,
+            gemini_version: None,
             cpus: default_sandbox_cpus(),
             memory: default_sandbox_memory(),
             capacity_cpus: default_sandbox_capacity_cpus(),
@@ -167,6 +176,8 @@ impl ExecutorConfig {
             codex_version: default_codex_version(),
             claude_template: None,
             claude_version: None,
+            gemini_template: None,
+            gemini_version: None,
             cpus,
             memory,
             capacity_cpus,
@@ -197,6 +208,8 @@ impl ExecutorConfig {
             codex_version,
             claude_template,
             claude_version,
+            gemini_template,
+            gemini_version,
             cpus,
             memory,
             capacity_cpus,
@@ -213,6 +226,14 @@ impl ExecutorConfig {
         validate_claude_sandbox(claude_template.as_deref(), claude_version.as_deref())?;
         if let (Some(template), Some(version)) = (claude_template, claude_version) {
             validate_claude_pins(template, version)?;
+        }
+        validate_gemini_sandbox(gemini_template.as_deref(), gemini_version.as_deref())?;
+        if let Some(template) = gemini_template
+            && !is_digest_pinned(template)
+        {
+            bail!(
+                "production Gemini sandbox template must be pinned by a 64-character sha256 digest"
+            );
         }
         let required_cpus = usize::from(*cpus).saturating_mul(max_concurrency);
         if required_cpus > usize::from(*capacity_cpus) {
@@ -413,6 +434,22 @@ fn validate_claude_sandbox(template: Option<&str>, version: Option<&str>) -> Res
             Ok(())
         }
         _ => bail!("docker sandbox claude_template and claude_version must be configured together"),
+    }
+}
+
+/// Gemini support is opt-in per worker: both settings or neither.
+fn validate_gemini_sandbox(template: Option<&str>, version: Option<&str>) -> Result<()> {
+    match (template, version) {
+        (None, None) => Ok(()),
+        (Some(template), Some(version)) if !template.trim().is_empty() => {
+            if !is_exact_version(version) {
+                bail!(
+                    "docker sandbox gemini_version must be an exact numeric version such as 0.73.0"
+                );
+            }
+            Ok(())
+        }
+        _ => bail!("docker sandbox gemini_template and gemini_version must be configured together"),
     }
 }
 
@@ -926,6 +963,8 @@ impl Config {
                 codex_version,
                 claude_template,
                 claude_version,
+                gemini_template,
+                gemini_version,
                 cpus,
                 memory,
                 capacity_cpus,
@@ -941,6 +980,7 @@ impl Config {
                 }
                 validate_codex_version(codex_version)?;
                 validate_claude_sandbox(claude_template.as_deref(), claude_version.as_deref())?;
+                validate_gemini_sandbox(gemini_template.as_deref(), gemini_version.as_deref())?;
                 if !(1..=64).contains(cpus) {
                     bail!("docker sandbox cpus must be between 1 and 64");
                 }
@@ -1070,6 +1110,8 @@ mod tests {
             codex_version: "0.144.4".into(),
             claude_template: None,
             claude_version: None,
+            gemini_template: None,
+            gemini_version: None,
             cpus: 1,
             memory: "1g".into(),
             capacity_cpus: 2,
@@ -1086,6 +1128,8 @@ mod tests {
             codex_version: "0.144.4".into(),
             claude_template: None,
             claude_version: None,
+            gemini_template: None,
+            gemini_version: None,
             cpus: 4,
             memory: "8g".into(),
             capacity_cpus: 8,
@@ -1098,6 +1142,8 @@ mod tests {
             codex_version: "0.144.4".into(),
             claude_template: None,
             claude_version: None,
+            gemini_template: None,
+            gemini_version: None,
             cpus: 4,
             memory: "8g".into(),
             capacity_cpus: 8,
@@ -1115,6 +1161,8 @@ mod tests {
             codex_version: "0.144.4".into(),
             claude_template: None,
             claude_version: None,
+            gemini_template: None,
+            gemini_version: None,
             cpus: 4,
             memory: memory.into(),
             capacity_cpus: 16,
@@ -1140,6 +1188,42 @@ mod tests {
     }
 
     #[test]
+    fn gemini_sandbox_support_is_opt_in_and_pinned() {
+        let gemini =
+            |template: Option<String>, version: Option<&str>| ExecutorConfig::DockerSandbox {
+                command: "sbx".into(),
+                template: format!("example@sha256:{}", "a".repeat(64)),
+                codex_version: "0.144.4".into(),
+                claude_template: None,
+                claude_version: None,
+                gemini_template: template,
+                gemini_version: version.map(str::to_owned),
+                cpus: 4,
+                memory: "8g".into(),
+                capacity_cpus: 8,
+                capacity_memory: "16g".into(),
+            };
+        let pinned = format!("gemini@sha256:{}", "c".repeat(64));
+        gemini(None, None).validate_production(1).unwrap();
+        gemini(Some(pinned.clone()), Some("0.73.0"))
+            .validate_production(1)
+            .unwrap();
+        for (template, version) in [
+            (Some("gemini:latest".to_owned()), Some("0.73.0")),
+            (Some(pinned.clone()), None),
+            (None, Some("0.73.0")),
+            (Some(pinned), Some("latest")),
+        ] {
+            assert!(
+                gemini(template.clone(), version)
+                    .validate_production(1)
+                    .is_err(),
+                "{template:?} {version:?}"
+            );
+        }
+    }
+
+    #[test]
     fn claude_sandbox_support_is_opt_in_and_pinned() {
         let claude =
             |template: Option<String>, version: Option<&str>| ExecutorConfig::DockerSandbox {
@@ -1148,6 +1232,8 @@ mod tests {
                 codex_version: "0.144.4".into(),
                 claude_template: template,
                 claude_version: version.map(str::to_owned),
+                gemini_template: None,
+                gemini_version: None,
                 cpus: 4,
                 memory: "8g".into(),
                 capacity_cpus: 8,

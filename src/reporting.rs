@@ -230,6 +230,7 @@ impl<'a> Reporter<'a> {
         let (vendor, model) = match provider {
             AgentProvider::Codex => codex_provider_and_model(args),
             AgentProvider::Claude => claude_vendor_and_model(args),
+            AgentProvider::Gemini => crate::agent::gemini_vendor_and_model(args),
         };
         let context_estimates = serde_json::Map::from_iter([
             (
