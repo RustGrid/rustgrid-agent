@@ -1627,6 +1627,15 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
         executor_handle,
     } = execution;
     let policy = manifest.policy()?;
+    let required_workflows = manifest.normalized_required_workflows()?;
+    if !required_workflows.is_empty() && !crate::publishing::has_workflows(&repo.root) {
+        reporter.step(
+            "workflow_preflight",
+            StepStatus::Completed,
+            &format!("No GitHub Actions workflows found. Confirm an external provider reports these GitHub checks on the pushed commit: {}. Local tests alone cannot satisfy them.", required_workflows.join(", ")),
+            Some(json!({"severity":"warning","required":required_workflows})),
+        )?;
+    }
     let repository_gate =
         repository_gate::repository_gate(&repo.root, &policy.quality_gates, policy.timeout_seconds);
     let gate_summary = policy
@@ -1924,7 +1933,6 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
         }),
     )?;
 
-    let required_workflows = manifest.normalized_required_workflows()?;
     if !required_workflows.is_empty() {
         let repo_config = manifest.repo_config()?;
         let mut repair_attempt = 0u32;
@@ -1943,7 +1951,15 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
                     web_base_url: &manifest.web_base_url,
                     commit: &commit,
                     required: &required_workflows,
-                    timeout: Duration::from_secs(policy.timeout_seconds),
+                    timeout: crate::publishing::workflow_wait_limit(
+                        &manifest.run,
+                        Duration::from_secs(policy.timeout_seconds),
+                        reporter.run_started().elapsed(),
+                        std::time::SystemTime::now(),
+                        reporter
+                            .time_budget()
+                            .map(|b| b.deadline().current().saturating_sub(b.now())),
+                    ),
                     branch: &branch,
                     pull_request: pr.number,
                 },
@@ -1960,7 +1976,10 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
                         repairable: true,
                         class,
                     }) => (check.clone(), diagnostics.clone(), *class),
-                    Some(RunFailure::RequiredCheckNeedsAttention { .. }) => {
+                    Some(
+                        RunFailure::RequiredCheckNeedsAttention { .. }
+                        | RunFailure::RequiredWorkflowsTimedOut { .. },
+                    ) => {
                         return Err(attach_pull_request_for_attention(
                             api, ticket, run, &pr, error,
                         ));

@@ -1,0 +1,33 @@
+name: Verify hosted update access
+
+on:
+  workflow_dispatch:
+    inputs:
+      active_deployment:
+        description: Current ACTIVE deployment UUID. Submits the identical spec and may redeploy.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hosted-access-check
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v-check-hosted-')
+    runs-on: ubuntu-latest
+    environment: production-release
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Confirm unchanged App Platform update and active deployment
+        env:
+          DIGITALOCEAN_ACCESS_TOKEN: ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }}
+          DO_APP_ID: ${{ vars.DO_APP_ID }}
+          EXPECTED_DEPLOYMENT: ${{ inputs.active_deployment }}
+        run: python3 -I scripts/hosted_access.py

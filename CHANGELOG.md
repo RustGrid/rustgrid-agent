@@ -12,9 +12,13 @@ Semantic Versioning.
   `HOSTED_AGENTS_DO_SIZE`) instead of the VM's `agent.json` and a worker
   restart (RUSTGRID-130). Local workers are unchanged.
 
-## 1.20.1 - 2026-12-14
+## 1.20.1 - 2026-12-15
 
 ### Fixed
+
+- Workers warn before implementation when a checkout lacks Actions workflows.
+  Required checks can come from external providers. Missing results require
+  attention, and polling reserves time for reporting before the run expires.
 
 - Verification jobs use the dedicated worker claim, recovery, checkout-token
   and result endpoints. Workers recover uncertain claims before reserving
