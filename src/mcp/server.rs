@@ -64,7 +64,7 @@ impl Session {
             _ if !matches!(self, Self::Ready) => {
                 return Some(error(id, -32002, "Server not initialized"));
             }
-            "tools/list" => registry::list(),
+            "tools/list" => registry::list(client),
             "tools/call" => match registry::call(client, params) {
                 Ok(result) => result,
                 Err(ToolError::InvalidArguments) => return bad(),

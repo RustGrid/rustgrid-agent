@@ -1,6 +1,6 @@
 mod permissions;
 use super::contracts::{Client, ReadResponse, ToolError};
-pub(super) use permissions::allowed;
+pub(super) use permissions::{allowed, validate_arguments};
 
 pub(super) struct Local<'a>(pub &'a std::path::Path);
 
