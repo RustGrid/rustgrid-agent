@@ -155,3 +155,50 @@ fn missing_and_cross_session_ids_cannot_terminate_a_session() {
     );
     assert!(b.id.is_some());
 }
+
+#[test]
+fn credentialed_read_only_session_discovers_and_reads_but_denies_writes() {
+    struct Reader;
+    impl Client for Reader {
+        fn has_credentials(&self) -> bool {
+            true
+        }
+        fn get(&self, path: &str) -> Result<ReadResponse, ToolError> {
+            assert_eq!(path, "/tickets/00000000-0000-4000-8000-000000000001");
+            Ok(ReadResponse {
+                body: serde_json::json!({"project_key":"AGENT-62"}),
+                etag: None,
+            })
+        }
+    }
+    let mut server = adapter();
+    server.client = &Reader;
+    let id = server.handle(init()).unwrap().session.unwrap();
+    let mut send = |body: &[u8]| {
+        server
+            .handle(Request {
+                session: Some(&id),
+                version: Some(VERSION),
+                body,
+                ..init()
+            })
+            .unwrap()
+            .json
+    };
+    assert!(send(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
+    let list = send(br#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "get_ticket"));
+    assert!(
+        tools
+            .iter()
+            .all(|t| t["annotations"]["readOnlyHint"] == true)
+    );
+    let ticket = send(br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_ticket","arguments":{"ticket":"00000000-0000-4000-8000-000000000001"}}}"#).unwrap();
+    assert_eq!(
+        ticket["result"]["content"][0]["text"],
+        r#"{"project_key":"AGENT-62"}"#
+    );
+    let denied = send(br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"update_ticket","arguments":{"ticket_id":"00000000-0000-4000-8000-000000000001","status":"done"}}}"#).unwrap();
+    assert_eq!(denied["error"]["code"], -32602);
+}

@@ -79,3 +79,40 @@ a dispatch. Never put credentials or approval files into tool arguments.
 
 See [client setup and remote deployment](mcp-clients.md) for the read-only
 HTTP boundary, setup examples and troubleshooting.
+
+## Equilibrium 1.0 evidence
+
+The standard read-only STDIO server can combine live RustGrid observations
+with a trusted operator's two latest cycle records. HTTP and one-time approval
+sessions have no local evidence provider. Tool arguments cannot set the path.
+Set `RUSTGRID_MCP_EQUILIBRIUM_EVIDENCE` on the server to an absolute path
+outside the checkout. Use a private operator-controlled directory and a regular
+file (0600 on Unix, up to 16 KiB). Replace it atomically after each cycle.
+Unset the variable and restart the server to disable certification.
+
+The operator or independent monitor must verify the latest two cycles against
+the source systems, retain the supporting records by UUID, and count across
+the entire requested scope. The server trusts these attestations. It does
+not verify signatures, retrieve external records or track intervening cycles.
+Only enable this for a trusted monitor that records every cycle, including
+failures. Never allow the calling agent to write that file.
+
+The JSON object requires these fields.
+
+- `api_url` matches the configured API URL exactly.
+- `project_ids` contains the exact set of resolved project UUIDs once each.
+- `cycles` contains two objects, oldest first. Each requires a distinct
+  nonzero UUID `evidence_id`, consecutive integer `sequence`, increasing
+  Unix seconds `observed_at_unix` within the last 900 seconds, and a boolean
+  `production_alignment` indicating verified deployment of the reviewed revision.
+- Each cycle also requires nonnegative integer counts for `open_tickets`,
+  `queued`, `running`, `open_pull_requests`, `failed_quality_gates` and
+  `pending_human_decisions`. Omit the bundle when any source is unknown.
+
+Both cycles must have zero counts and aligned production. Live tickets,
+queued and running executions must also be zero. All reads must succeed,
+including worker inventory, historical failure counts and usage with cost
+and currency. Historical failures alone do not block a clean result.
+A known blocker yields `work_remaining` even with evidence gaps. Otherwise
+missing evidence or a dirty previous cycle yields `incomplete`. Check
+`evidence_complete`, per-project unknowns and `cycle_evidence` for context.

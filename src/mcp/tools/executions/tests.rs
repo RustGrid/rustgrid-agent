@@ -131,3 +131,42 @@ fn control_respects_capacity_limits_and_exact_wire_contract() {
     assert_eq!(calls[0][1]["maximum_duration_seconds"], 120);
     assert_eq!(calls[1], json!([format!("/agent-runs/{ID}/cancel"), {}]));
 }
+
+#[test]
+fn read_only_registry_denies_controls_even_with_budget_and_capacity() {
+    let client = Control {
+        slots: 1,
+        requests: Default::default(),
+    };
+    let args = json!({"ticket_id":ID,"worker_id":ID,"idempotency_key":ID,"input_prompt":"do one task","maximum_cost_micros":1,"maximum_duration_seconds":60});
+    for (name, arguments) in [
+        ("dispatch_agent_run", args),
+        (
+            "cancel_agent_run",
+            json!({"run_id":ID,"idempotency_key":ID}),
+        ),
+    ] {
+        let params = json!({"name":name,"arguments":arguments});
+        assert!(matches!(
+            crate::mcp::registry::call(&client, &params),
+            Err(ToolError::InvalidArguments)
+        ));
+    }
+    assert!(client.requests.borrow().is_empty());
+}
+
+#[test]
+fn repeated_dispatch_keeps_the_same_key_and_manual_claim_body() {
+    let client = Control {
+        slots: 1,
+        requests: Default::default(),
+    };
+    let args = json!({"ticket_id":ID,"worker_id":ID,"idempotency_key":ID,"input_prompt":"do one task","maximum_cost_micros":1,"maximum_duration_seconds":60});
+    for _ in 0..2 {
+        (control::DISPATCH.call)(&client, &args).unwrap();
+    }
+    let calls = client.requests.borrow();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], calls[1]);
+    assert_eq!(calls[0][1]["metadata"]["dispatch"], "manual");
+}
