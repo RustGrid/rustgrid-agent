@@ -12,6 +12,14 @@ impl Client for Local<'_> {
             .map(|(body, etag)| ReadResponse { body, etag })
             .map_err(|_| ToolError::Unavailable)
     }
+    fn equilibrium_evidence(&self) -> Option<(String, Vec<u8>)> {
+        let path = std::env::var_os("RUSTGRID_MCP_EQUILIBRIUM_EVIDENCE")?;
+        let ctx = crate::config::AppContext::load(self.0).ok()?;
+        Some((
+            ctx.api_url,
+            super::equilibrium::evidence::load(std::path::Path::new(&path))?,
+        ))
+    }
     fn has_credentials(&self) -> bool {
         crate::config::AppContext::load(self.0)
             .is_ok_and(|context| crate::personal_api::has_key(&context))

@@ -9,6 +9,10 @@ pub struct ReadResponse {
 pub trait Client {
     fn get(&self, path: &str) -> Result<ReadResponse, ToolError>;
     fn has_credentials(&self) -> bool;
+    // Only a trusted local operator can configure this source.
+    fn equilibrium_evidence(&self) -> Option<(String, Vec<u8>)> {
+        None
+    }
     fn approved_tool(&self) -> Option<&str> {
         None
     }

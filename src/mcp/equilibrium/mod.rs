@@ -1,4 +1,5 @@
-//! Observations only. The API cannot currently prove deployment or clean-cycle history.
+//! Live observations with optional operator-supplied cycle evidence.
+pub(super) mod evidence;
 use super::contracts::{Access, Client, Tool, ToolError};
 use ToolError::InvalidArguments as Invalid;
 use serde_json::{Value, json};
@@ -140,7 +141,8 @@ fn observe(c: &dyn Client, id: Uuid) -> Value {
         .into_iter()
         .filter(|k| data[*k].is_null())
         .collect();
-    if data["usage"]["estimated_cost_micros"].is_null() {
+    if data["usage"]["estimated_cost_micros"].is_null() || data["usage"]["cost_currency"].is_null()
+    {
         unknown.push("cost")
     }
     data["unknown_indicators"] = json!(unknown);
@@ -194,21 +196,56 @@ fn report(c: &dyn Client, args: &Value, multi: bool) -> Result<Value, ToolError>
             .iter()
             .any(|v| v.as_u64().is_some_and(|n| n > 0))
     });
-    let mut unknown = vec![
-        "open_pull_requests",
-        "failed_quality_gates",
-        "pending_human_decisions",
-        "production_alignment",
-        "two_clean_cycles",
-        "evidence_freshness",
-    ];
     let workers = workers(c);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs());
+    let proof = if multi
+        && ids.len() == projects.len()
+        && projects
+            .iter()
+            .all(|p| !p["tickets"].is_null() && !p["usage"].is_null())
+    {
+        c.equilibrium_evidence()
+            .and_then(|source| evidence::check(source, &ids, now?))
+    } else {
+        None
+    };
+    let mut unknown = if proof.is_none() {
+        vec![
+            "open_pull_requests",
+            "failed_quality_gates",
+            "pending_human_decisions",
+            "production_alignment",
+            "two_clean_cycles",
+            "evidence_freshness",
+        ]
+    } else {
+        vec![]
+    };
     if workers.is_none() {
-        unknown.push("workers")
+        unknown.push("workers");
     }
-    Ok(
-        json!({"observed_at_unix":SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|d|d.as_secs()),"projects":projects,"workspace":workers,"assessment":if blocked{"work_remaining"}else{"incomplete"},"equilibrium":false,"unknown_indicators":unknown,"sources":["/tickets","/agent-runs","/projects/{id}/usage","/agent-workers"]}),
-    )
+    let work = blocked || proof.as_ref().is_some_and(|e| e.current_blocker);
+    let complete = unknown.is_empty()
+        && projects
+            .iter()
+            .all(|p| p["unknown_indicators"] == json!([]));
+    let certified = !work && complete && proof.as_ref().is_some_and(|e| e.clean);
+    let assessment = if certified {
+        "equilibrium"
+    } else if work {
+        "work_remaining"
+    } else {
+        "incomplete"
+    };
+    Ok(json!({
+        "observed_at_unix":now,"projects":projects,"workspace":workers,
+        "assessment":assessment,"equilibrium":certified,"evidence_complete":complete,
+        "cycle_evidence":proof.map(|e|e.summary),"unknown_indicators":unknown,
+        "sources":["/tickets","/agent-runs","/projects/{id}/usage","/agent-workers"]
+    }))
 }
 
 #[cfg(test)]

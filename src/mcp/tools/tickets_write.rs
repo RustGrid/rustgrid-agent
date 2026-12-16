@@ -371,4 +371,31 @@ mod tests {
         assert_eq!(calls[0].body, json!({"body":"example"}));
         assert_eq!(calls[0].path, format!("/tickets/{A}/comments"));
     }
+
+    #[test]
+    fn read_only_registry_denies_every_ticket_writer() {
+        let mock = Mock::default();
+        for tool in TOOLS {
+            let params = json!({"name":tool.name,"arguments":{"ticket_id":A,"idempotency_key":B,"body":"example"}});
+            assert!(matches!(
+                crate::mcp::registry::call(&mock, &params),
+                Err(Invalid)
+            ));
+        }
+        assert!(mock.0.borrow().is_empty());
+    }
+
+    #[test]
+    fn stale_version_failure_does_not_refresh_or_overwrite() {
+        let mock = Mock::default();
+        let stale = format!("\"tickets:{A}:1\"");
+        let args = json!({"ticket_id":A,"if_match":stale,"idempotency_key":B,"title":"edit"});
+        assert!(matches!(
+            Action::Update.execute(&args, &mock),
+            Err(ToolError::Unavailable)
+        ));
+        let calls = mock.0.borrow();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].if_match.as_deref(), Some(stale.as_str()));
+    }
 }
