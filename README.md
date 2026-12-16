@@ -756,3 +756,7 @@ that VM configuration separately. Configure the environment or system/global Git
 and restart the service. Repository-local policy affects only that checkout; it
 does not propagate to isolated run clones. This feature does not rewrite existing
 commits or alter global Git configuration.
+
+## Local MCP server
+
+See [MCP setup, smoke test and supported tools](docs/mcp.md) for `rustgrid-agent mcp serve`.
