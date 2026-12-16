@@ -120,6 +120,17 @@ fn validate_key(raw: &str) -> Result<&str> {
     Ok(key)
 }
 
+/// Preserve HTTP classification without forwarding backend error text to MCP.
+#[derive(Debug)]
+pub(crate) struct ApiRejection(pub reqwest::StatusCode, pub String);
+
+impl std::fmt::Display for ApiRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+impl std::error::Error for ApiRejection {}
+
 pub struct ApiRequest<'a> {
     pub method: &'a str,
     pub path: &'a str,
@@ -301,19 +312,16 @@ fn execute(
     let text = response
         .text()
         .context("could not read RustGrid's response")?;
-    if status == reqwest::StatusCode::PRECONDITION_FAILED {
-        // Writes are strongly consistent, so a retry with the old version
-        // can never succeed; the caller re-reads and decides.
-        bail!(
-            "conflict: the resource changed since it was read, so RustGrid refused {method} {path} ({status}). Re-read it, check the change still applies, and send it again with the new ETag: {}",
-            redact_truncated(text.trim(), MAX_ERROR_BODY)
-        );
-    }
     if !status.is_success() {
-        bail!(
-            "RustGrid answered {status} for {method} {path}: {}",
-            redact_truncated(text.trim(), MAX_ERROR_BODY)
-        );
+        let detail = redact_truncated(text.trim(), MAX_ERROR_BODY);
+        let message = if status == reqwest::StatusCode::PRECONDITION_FAILED {
+            format!(
+                "conflict: the resource changed since it was read, so RustGrid refused {method} {path} ({status}). Re-read it, check the change still applies, and send it again with the new ETag: {detail}"
+            )
+        } else {
+            format!("RustGrid answered {status} for {method} {path}: {detail}")
+        };
+        return Err(ApiRejection(status, message).into());
     }
     Ok(ApiResponse {
         body: redact(&pretty(&text)),
@@ -396,7 +404,7 @@ fn read_line_without_echo() -> Result<Zeroizing<String>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::BufReader;
     use std::sync::mpsc;
@@ -430,13 +438,13 @@ mod tests {
 
     /// Answers one request with `(status, body)` and sends back the raw
     /// request head and body.
-    fn server(status: u16, body: impl Into<String>) -> (String, mpsc::Receiver<String>) {
+    pub(crate) fn server(status: u16, body: impl Into<String>) -> (String, mpsc::Receiver<String>) {
         replies(vec![(status, body.into(), None)])
     }
 
     /// Answers one request per `(status, body, etag)` reply, in order, and
     /// sends back each raw request head and body.
-    fn replies(
+    pub(crate) fn replies(
         replies: Vec<(u16, String, Option<&'static str>)>,
     ) -> (String, mpsc::Receiver<String>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

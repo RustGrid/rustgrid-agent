@@ -67,9 +67,18 @@ impl Session {
             "tools/list" => registry::list(client),
             "tools/call" => match registry::call(client, params) {
                 Ok(result) => result,
-                Err(ToolError::InvalidArguments) => return bad(),
-                Err(ToolError::Unavailable) => {
-                    json!({"isError":true,"content":[{"type":"text","text":"Tool unavailable"}]})
+                Err(e) => {
+                    let text = match e {
+                        ToolError::InvalidArguments => return bad(),
+                        ToolError::Unavailable => "Tool unavailable",
+                        ToolError::Conflict => {
+                            "Conflict (409). Review the current state before requesting fresh approval."
+                        }
+                        ToolError::StaleVersion => {
+                            "Stale version (412). Read the ticket again and review the new ETag before requesting fresh approval."
+                        }
+                    };
+                    json!({"isError":true,"content":[{"type":"text","text":text}]})
                 }
             },
             _ => return Some(error(id, -32601, "Method not found")),

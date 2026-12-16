@@ -49,5 +49,7 @@ pub struct Tool {
 #[derive(Debug)]
 pub enum ToolError {
     InvalidArguments,
+    Conflict,
+    StaleVersion,
     Unavailable,
 }

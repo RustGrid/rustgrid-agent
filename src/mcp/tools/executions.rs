@@ -13,6 +13,9 @@ const RUN: &[&str] = &[
     "ended_at",
     "estimated_cost_micros",
     "maximum_cost_micros",
+    "maximum_cost_usd",
+    "maximum_duration_seconds",
+    "stop_reason",
 ];
 const STATES: [&str; 5] = ["queued", "running", "succeeded", "failed", "cancelled"];
 fn schema(properties: Value, required: &str) -> Value {
@@ -142,7 +145,7 @@ pub(super) const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "get_run_usage",
-        description: "Read token usage by run. For estimated cost use get_agent_run.",
+        description: "Read recorded token counts. Unavailable usage does not imply zero consumption. For estimated cost use get_agent_run.",
         access: Access::Read,
         schema: run_schema,
         call: |c, a| {

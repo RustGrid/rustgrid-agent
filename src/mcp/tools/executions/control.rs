@@ -1,10 +1,10 @@
 //! Registry approval binds a single action to all arguments. Never automatically
-//! repeat a claim or follow up with another run, even on transport errors.
+//! repeat a dispatch or follow up with another run, even on transport errors.
 use super::*;
 
 pub(super) const DISPATCH: Tool = Tool {
     name: "dispatch_agent_run",
-    description: "Claim one ticket on an available worker. Requires explicit approval, a stable UUID retry key and per-run limits in USD millionths and seconds.",
+    description: "Start a run for one ticket on an available worker. Requires explicit approval, a stable UUID retry key and per-run limits in USD millionths and seconds.",
     access: Access::Dispatch,
     schema: || {
         json!({"type":"object","additionalProperties":false,
@@ -50,7 +50,7 @@ fn dispatch(client: &dyn Client, args: &Value) -> Result<Value, ToolError> {
         .as_u64()
         .filter(|v| (60..=86400).contains(v))
         .ok_or(ToolError::InvalidArguments)?;
-    // The server rechecks eligibility and applies project policy atomically at claim time.
+    // The server rechecks eligibility and applies project policy atomically at creation time.
     let workers = client.get("/agent-workers")?.body;
     let available = workers["items"].as_array().is_some_and(|rows| {
         rows.iter().any(|row| {
@@ -66,7 +66,8 @@ fn dispatch(client: &dyn Client, args: &Value) -> Result<Value, ToolError> {
     let body = json!({"worker_id":worker,"input_prompt":prompt,"maximum_cost_usd":cost,"maximum_duration_seconds":duration,"metadata":{"source":"rustgrid-mcp","dispatch":"manual"}});
     let result = client.mutate(
         "POST",
-        &format!("/tickets/{ticket}/agent-runs/claim"),
+        // Personal keys use runs:create. The /claim route is reserved for workers.
+        &format!("/tickets/{ticket}/agent-runs"),
         &body,
         &key.to_string(),
         None,

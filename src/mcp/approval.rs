@@ -95,7 +95,18 @@ impl Client for Approved {
             Some((body, id, etag)),
         )
         .map(|v| v.0)
-        .map_err(|_| ToolError::Unavailable)
+        .map_err(mutation_error)
+    }
+}
+
+fn mutation_error(error: anyhow::Error) -> ToolError {
+    match error
+        .downcast_ref::<personal_api::ApiRejection>()
+        .map(|e| e.0)
+    {
+        Some(reqwest::StatusCode::PRECONDITION_FAILED) => ToolError::StaleVersion,
+        Some(reqwest::StatusCode::CONFLICT) => ToolError::Conflict,
+        _ => ToolError::Unavailable,
     }
 }
 
@@ -124,5 +135,125 @@ mod tests {
         assert!(c.consume_approval("create_ticket", &c.grant.arguments));
         assert!(c.approved_tool().is_none());
         assert!(!c.consume_approval("create_ticket", &c.grant.arguments));
+    }
+
+    #[test]
+    fn only_typed_http_conflicts_are_disclosed() {
+        use reqwest::StatusCode;
+        let failure =
+            |status| mutation_error(personal_api::ApiRejection(status, "private".into()).into());
+        assert!(matches!(failure(StatusCode::CONFLICT), ToolError::Conflict));
+        assert!(matches!(
+            failure(StatusCode::PRECONDITION_FAILED),
+            ToolError::StaleVersion
+        ));
+        assert!(matches!(
+            failure(StatusCode::FORBIDDEN),
+            ToolError::Unavailable
+        ));
+        assert!(matches!(
+            mutation_error(anyhow::anyhow!("conflict: 412")),
+            ToolError::Unavailable
+        ));
+    }
+
+    #[test]
+    fn versioned_writes_report_only_safe_conflict_details_and_consume_approval() {
+        use crate::mcp::server::Session;
+        let id = "11111111-2222-4333-8444-555555555555";
+        let key = "11111111-2222-4333-8444-555555555556";
+        let tag = format!("\"tickets:{id}:7\"");
+        for (code, message) in [
+            (409, "Conflict (409)"),
+            (412, "Stale version (412)"),
+            (403, "Tool unavailable"),
+        ] {
+            let (api_url, calls) = personal_api::tests::server(code, "private backend response");
+            let args = json!({"ticket_id":id,"if_match":tag,"idempotency_key":key,"title":"edit"});
+            let c = Approved {
+                api_url,
+                key: Zeroizing::new("mock".into()),
+                grant: Grant {
+                    name: "update_ticket".into(),
+                    arguments: args.clone(),
+                },
+                consumed: Cell::new(false),
+                sent: Cell::new(false),
+            };
+            let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"update_ticket","arguments":args}}).to_string();
+            let mut session = Session::Ready;
+            let response = session.handle(request.as_bytes(), &c).unwrap();
+            assert_eq!(response["result"]["isError"], true);
+            assert!(
+                response["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(message)
+            );
+            assert!(!response.to_string().contains("private backend response"));
+            let wire = calls
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap()
+                .to_ascii_lowercase();
+            assert!(wire.contains(&format!("if-match: {tag}")));
+            assert!(wire.contains(&format!("idempotency-key: {key}")));
+            assert_eq!(
+                session.handle(request.as_bytes(), &c).unwrap()["error"]["code"],
+                -32602
+            );
+        }
+    }
+
+    #[test]
+    fn one_shot_dispatch_checks_worker_then_creates_exactly_one_budgeted_run() {
+        let ticket = "11111111-2222-4333-8444-555555555555";
+        let worker = "11111111-2222-4333-8444-555555555556";
+        let key = "11111111-2222-4333-8444-555555555557";
+        let (api_url, calls) = personal_api::tests::replies(vec![
+            (
+                200,
+                json!({"items":[{"id":worker,"available_slots":1,"status":"online"}]}).to_string(),
+                None,
+            ),
+            (
+                201,
+                json!({"status":"running","worker_id":worker,"input_prompt":"private"}).to_string(),
+                None,
+            ),
+        ]);
+        let args = json!({"ticket_id":ticket,"worker_id":worker,"idempotency_key":key,"input_prompt":"one task","maximum_cost_micros":1234567,"maximum_duration_seconds":90});
+        let c = Approved {
+            api_url,
+            key: Zeroizing::new("mock".into()),
+            grant: Grant {
+                name: "dispatch_agent_run".into(),
+                arguments: args.clone(),
+            },
+            consumed: Cell::new(false),
+            sent: Cell::new(false),
+        };
+        let params = json!({"name":"dispatch_agent_run","arguments":args});
+        let mut changed = params.clone();
+        changed["arguments"]["maximum_cost_micros"] = json!(9999999);
+        let call = |p| crate::mcp::registry::call(&c, p);
+        assert!(call(&changed).is_err());
+        let reply = call(&params).unwrap();
+        assert!(!reply.to_string().contains("private"));
+        assert!(call(&params).is_err());
+        let next = || {
+            calls
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap()
+        };
+        assert!(next().starts_with("GET /api/v1/agent-workers "));
+        let wire = next();
+        assert!(wire.starts_with(&format!("POST /api/v1/tickets/{ticket}/agent-runs ")));
+        assert!(
+            wire.to_ascii_lowercase()
+                .contains(&format!("idempotency-key: {key}"))
+        );
+        assert!(wire.contains(r#""maximum_cost_usd":"1.234567""#));
+        assert!(wire.contains(r#""maximum_duration_seconds":90"#));
+        assert!(calls.try_recv().is_err());
     }
 }
