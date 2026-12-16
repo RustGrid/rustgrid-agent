@@ -10,7 +10,7 @@ impl Client for Local<'_> {
         crate::config::AppContext::load(self.0)
             .and_then(|ctx| crate::personal_api::read_json(&ctx, path))
             .map(|(body, etag)| ReadResponse { body, etag })
-            .map_err(|_| ToolError::Unavailable)
+            .map_err(crate::mcp::diagnostics::classify)
     }
     fn equilibrium_evidence(&self) -> Option<(String, Vec<u8>)> {
         let path = std::env::var_os("RUSTGRID_MCP_EQUILIBRIUM_EVIDENCE")?;

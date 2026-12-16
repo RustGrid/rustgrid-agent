@@ -3,6 +3,14 @@
 All notable changes to rustgrid-agent are documented here. The project follows
 Semantic Versioning.
 
+## 1.22.3 - 2026-12-16
+
+### Fixed
+
+- MCP reports HTTP status, selected worker rejection codes, transport failures
+  and worker availability without exposing response bodies. Failed writes
+  still consume their approval. Check run history before retrying.
+
 ## 1.22.2 - 2026-12-16
 
 ### Fixed

@@ -52,15 +52,22 @@ fn dispatch(client: &dyn Client, args: &Value) -> Result<Value, ToolError> {
         .ok_or(ToolError::InvalidArguments)?;
     // The server rechecks eligibility and applies project policy atomically at creation time.
     let workers = client.get("/agent-workers")?.body;
-    let available = workers["items"].as_array().is_some_and(|rows| {
-        rows.iter().any(|row| {
-            id(&row["id"]).ok() == Some(worker)
-                && matches!(row["status"].as_str(), Some("online" | "busy"))
-                && row["available_slots"].as_u64().is_some_and(|n| n > 0)
-        })
-    });
-    if !available {
-        return Err(ToolError::Unavailable);
+    let rows = workers["items"]
+        .as_array()
+        .ok_or(ToolError::InvalidResponse)?;
+    let row = rows
+        .iter()
+        .find(|row| id(&row["id"]).ok() == Some(worker))
+        .ok_or(ToolError::WorkerMissing)?;
+    if !matches!(row["status"].as_str(), Some("online" | "busy")) {
+        return Err(ToolError::WorkerOffline);
+    }
+    if row["available_slots"]
+        .as_u64()
+        .ok_or(ToolError::InvalidResponse)?
+        == 0
+    {
+        return Err(ToolError::WorkerFull);
     }
     let cost = format!("{}.{:06}", micros / 1_000_000, micros % 1_000_000);
     let body = json!({"worker_id":worker,"input_prompt":prompt,"maximum_cost_usd":cost,"maximum_duration_seconds":duration,"metadata":{"source":"rustgrid-mcp","dispatch":"manual"}});

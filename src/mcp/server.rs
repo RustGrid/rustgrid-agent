@@ -1,7 +1,4 @@
-use super::{
-    contracts::{Client, ToolError},
-    registry,
-};
+use super::{contracts::Client, registry};
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -68,15 +65,8 @@ impl Session {
             "tools/call" => match registry::call(client, params) {
                 Ok(result) => result,
                 Err(e) => {
-                    let text = match e {
-                        ToolError::InvalidArguments => return bad(),
-                        ToolError::Unavailable => "Tool unavailable",
-                        ToolError::Conflict => {
-                            "Conflict (409). Review the current state before requesting fresh approval."
-                        }
-                        ToolError::StaleVersion => {
-                            "Stale version (412). Read the ticket again and review the new ETag before requesting fresh approval."
-                        }
+                    let Some(text) = super::diagnostics::describe(e) else {
+                        return bad();
                     };
                     json!({"isError":true,"content":[{"type":"text","text":text}]})
                 }

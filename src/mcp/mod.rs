@@ -2,6 +2,7 @@
 mod approval;
 mod auth;
 pub mod contracts;
+mod diagnostics;
 mod equilibrium;
 mod registry;
 mod remote;
