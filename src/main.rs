@@ -17,6 +17,11 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Serve local Model Context Protocol clients.
+    Mcp {
+        #[command(subcommand)]
+        command: McpCommand,
+    },
     /// Create or update a production-ready worker configuration.
     Setup {
         /// Maximum number of isolated jobs to run concurrently.
@@ -170,6 +175,12 @@ enum Commands {
 }
 
 #[derive(Debug, Subcommand)]
+enum McpCommand {
+    /// Serve newline-delimited JSON-RPC on standard input and output.
+    Serve,
+}
+
+#[derive(Debug, Subcommand)]
 enum ApiKeyCommand {
     /// Store your key in the OS keychain; paste it at the prompt or pipe it
     /// on stdin. Run it in your own terminal, never in a Claude Code chat.
@@ -275,13 +286,18 @@ fn run_hook(config_path: &std::path::Path, event: &str) -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    rustgrid_agent::shutdown::install()?;
+    if !matches!(cli.command, Commands::Mcp { .. }) {
+        rustgrid_agent::shutdown::install()?;
+    }
     let config_path = match &cli.command {
         Commands::Setup { .. } => rustgrid_agent::setup::setup_config_path(cli.config.as_deref())?,
         _ => rustgrid_agent::config::resolve_config_path(cli.config.as_deref())?,
     };
 
     match cli.command {
+        Commands::Mcp {
+            command: McpCommand::Serve,
+        } => rustgrid_agent::mcp::serve(&config_path),
         Commands::Setup {
             max_concurrency,
             claude,

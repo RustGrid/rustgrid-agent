@@ -143,6 +143,23 @@ struct ApiResponse {
     etag: Option<String>,
 }
 
+/// A non-printing, read-only path for the local MCP adapter.
+pub(crate) fn read_json(context: &AppContext, path: &str) -> Result<(Value, Option<String>)> {
+    let (key, _) = store(context)?.load()?;
+    let key = Zeroizing::new(key.context(NO_KEY_STORED)?);
+    let request = ApiRequest {
+        method: "GET",
+        path,
+        input: None,
+        idempotency_key: None,
+        if_match: None,
+        if_match_from: None,
+        show_etag: false,
+    };
+    let response = send(&context.api_url, key.trim(), &request, None)?;
+    Ok((serde_json::from_str(&response.body)?, response.etag))
+}
+
 /// Sends one request with the stored key and prints the response body.
 pub fn call(context: &AppContext, request: ApiRequest<'_>) -> Result<()> {
     let key = match store(context)?.load()? {

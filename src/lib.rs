@@ -32,6 +32,7 @@ pub mod hierarchy;
 pub mod journal;
 pub mod lifecycle;
 pub mod manifest;
+pub mod mcp;
 pub mod mission;
 pub mod optimization;
 pub mod outcome;
