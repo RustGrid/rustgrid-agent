@@ -3,6 +3,22 @@
 All notable changes to rustgrid-agent are documented here. The project follows
 Semantic Versioning.
 
+## 1.22.2 - 2026-12-16
+
+### Fixed
+
+- Start approved MCP dispatches on the ticket's create-run endpoint. Worker
+  availability, cost, duration and retry checks still apply. Run reads include
+  the applied duration limit and stop reason.
+- Return stale-ETag (412) and conflict (409) responses as distinct MCP tool
+  errors without the backend response body. A failed request consumes its
+  one-time approval.
+
+### Added
+
+- Validate an authorized HTTPS MCP deployment with a read-only OAuth smoke
+  probe that tears down its own session.
+
 ## 1.22.1 - 2026-12-16
 
 ### Changed
