@@ -46,11 +46,21 @@ impl AgentProvider {
         }
     }
 
-    /// Model vendor reported on telemetry model calls.
+    /// Model vendor reported on telemetry model calls, unless the gateway
+    /// token names another the agent runs on ([`Self::gateway_vendors`]).
     pub const fn model_vendor(self) -> &'static str {
         match self {
             Self::Codex => "openai",
             Self::Claude => "anthropic",
+        }
+    }
+
+    /// The vendors whose gateway tokens the agent runs on: Codex speaks the
+    /// OpenAI Responses API, which xAI also serves for its Grok models.
+    pub const fn gateway_vendors(self) -> &'static [&'static str] {
+        match self {
+            Self::Codex => &["openai", "xai"],
+            Self::Claude => &["anthropic"],
         }
     }
 
@@ -70,6 +80,31 @@ impl AgentProvider {
             Self::Codex => codex_output_is_meaningful_activity,
             Self::Claude => claude_output_is_meaningful_activity,
         }
+    }
+}
+
+/// The vendor a gateway base URL routes to (`…/agent-gateway/<vendor>`), if it
+/// is one an agent runs on.
+pub(crate) fn gateway_vendor_of_base_url(base_url: &str) -> Option<&'static str> {
+    let vendor = base_url
+        .split("/agent-gateway/")
+        .nth(1)?
+        .split('/')
+        .next()?;
+    [AgentProvider::Codex, AgentProvider::Claude]
+        .iter()
+        .flat_map(|agent| agent.gateway_vendors())
+        .copied()
+        .find(|known| *known == vendor)
+}
+
+/// The vendor's name, as the tenant knows its API key.
+pub(crate) fn vendor_display_name(vendor: &str) -> &str {
+    match vendor {
+        "openai" => "OpenAI",
+        "anthropic" => "Anthropic",
+        "xai" => "xAI",
+        other => other,
     }
 }
 
@@ -491,6 +526,30 @@ pub(crate) fn claude_vendor_and_model(args: &[String]) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_runs_on_openai_and_xai_gateway_tokens() {
+        assert_eq!(AgentProvider::Codex.gateway_vendors(), ["openai", "xai"]);
+        assert_eq!(AgentProvider::Claude.gateway_vendors(), ["anthropic"]);
+        assert_eq!(
+            gateway_vendor_of_base_url("https://app.example/api/v1/agent-gateway/xai/v1"),
+            Some("xai")
+        );
+        assert_eq!(
+            gateway_vendor_of_base_url("https://app.example/api/v1/agent-gateway/openai"),
+            Some("openai")
+        );
+        assert_eq!(
+            gateway_vendor_of_base_url("https://app.example/api/v1/agent-gateway/google/v1"),
+            None
+        );
+        assert_eq!(
+            gateway_vendor_of_base_url("https://api.openai.com/v1"),
+            None
+        );
+        assert_eq!(vendor_display_name("xai"), "xAI");
+        assert_eq!(vendor_display_name("openai"), "OpenAI");
+    }
 
     fn translate_all(lines: &[&str]) -> Vec<Value> {
         let mut translator = ClaudeStreamTranslator::default();

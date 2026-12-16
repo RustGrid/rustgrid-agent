@@ -5,6 +5,20 @@ Semantic Versioning.
 
 ## Unreleased
 
+### Added
+
+- Codex runs Grok models through RustGrid's xAI model gateway
+  (RUSTGRID-159). A version 2 Codex policy accepts an `xai` gateway token as
+  well as an `openai` one, the session step names the vendor it reaches, and
+  model calls are reported as `xai` so RustGrid prices them from xAI's rates.
+  Codex sessions on xAI run without sub-agents and web search
+  (`features.multi_agent=false`, `web_search="disabled"`): xAI's Responses API
+  rejects Codex's sub-agent `namespace` tool, and would run Codex's cached-only
+  web search live. A token whose gateway path names another vendor than its
+  provider is refused.
+  RustGrid assigns Grok runs only to workers on 1.21.0 or newer, so release
+  this as 1.21.0.
+
 ### Changed
 
 - On a RustGrid-hosted VM, a run stopped at its workspace limit now names the
