@@ -6,7 +6,7 @@ contains `/api/v1`.
 
 ## Token consumption
 
-At terminal finalization, the worker writes the aggregate consumption from every completed agent turn in the run to `PUT /agent-runs/{run_id}/token-consumption`. The payload contains `provider` (`codex` or `claude`, from the run's execution policy), `input_tokens`, `cached_input_tokens`, `output_tokens`, and `total_tokens`; retries replace the same per-run resource idempotently. This report is sent before the successful terminal status update, and unsuccessful runs attempt the same report before failure, cancellation, or timeout handling.
+At terminal finalization, the worker writes the aggregate consumption from every completed agent turn in the run to `PUT /agent-runs/{run_id}/token-consumption`. The payload contains `provider` (`codex`, `claude` or `gemini`, from the run's execution policy), `input_tokens`, `cached_input_tokens`, `output_tokens`, and `total_tokens`; retries replace the same per-run resource idempotently. This report is sent before the successful terminal status update, and unsuccessful runs attempt the same report before failure, cancellation, or timeout handling.
 
 ## Execution manifest
 
@@ -92,7 +92,8 @@ models it serves with the tenant's OpenAI API key:
 }
 ```
 
-`agent.provider` is `codex` or `claude`, and `agent.idle_timeout_seconds` is
+`agent.provider` is `codex`, `claude` or `gemini` (from 1.21.0; see
+[Gemini CLI runs](gemini-cli.md)), and `agent.idle_timeout_seconds` is
 optional as it is for `codex`. A version `1` policy with an `agent` block, a
 version `2` policy with a `codex` block, an unknown provider, or an unknown
 version is rejected before any work starts. Workers released before version `2`
@@ -132,7 +133,7 @@ version `2` policy the worker calls
 The token is issued only to the bound worker while it holds an active lease on
 a run whose signed policy is version `2` and whose tenant has a valid
 connection for the policy's provider; a missing connection is `409` with code
-`ai_provider_not_configured`. `provider` is `anthropic` for Claude Code. For
+`ai_provider_not_configured`. `provider` is `anthropic` for Claude Code and `google` for Gemini CLI. For
 Codex it is the vendor the model catalog names for the run's model: `openai`,
 or `xai` for a Grok model (xAI serves an OpenAI-compatible Responses API). The
 worker rejects a token for a vendor its agent does not run on.

@@ -2127,6 +2127,10 @@ fn model_gateway_session(
             args: codex_gateway_args(agent_args, &base_url, &token.model),
             environment: codex_gateway_environment(&token),
         },
+        AgentProvider::Gemini => GatewaySession {
+            args: gemini_gateway_args(agent_args, &token.model),
+            environment: gemini_gateway_environment(&base_url, &token),
+        },
     })
 }
 
@@ -2172,7 +2176,38 @@ const fn provider_key_name(provider: AgentProvider) -> &'static str {
     match provider {
         AgentProvider::Codex => "OpenAI or xAI",
         AgentProvider::Claude => "Anthropic",
+        AgentProvider::Gemini => "Google",
     }
+}
+
+/// Gemini CLI runs the token's model when the signed command names none; the
+/// gateway rejects every other model.
+fn gemini_gateway_args(args: &[String], model: &str) -> Vec<String> {
+    let mut command = args.to_vec();
+    if !command
+        .iter()
+        .any(|part| matches!(part.as_str(), "--model" | "-m") || part.starts_with("--model="))
+    {
+        command.extend(["--model".to_owned(), model.to_owned()]);
+    }
+    command
+}
+
+/// Gemini CLI environment for the gateway. Gemini CLI sends Gemini API
+/// requests to `GOOGLE_GEMINI_BASE_URL` with the run-scoped token as its
+/// `x-goog-api-key`. The auth override pins API-key auth, so it never falls
+/// back to a Google account login and writes no key to its settings, and the
+/// workspace is trusted for this session only (the sandbox is the boundary).
+fn gemini_gateway_environment(base_url: &str, token: &ModelGatewayToken) -> Vec<(String, String)> {
+    vec![
+        ("GOOGLE_GEMINI_BASE_URL".to_owned(), base_url.to_owned()),
+        ("GEMINI_API_KEY".to_owned(), token.token.clone()),
+        (
+            "GEMINI_CLI_AUTH_OVERRIDE".to_owned(),
+            "gemini-api-key".to_owned(),
+        ),
+        ("GEMINI_CLI_TRUST_WORKSPACE".to_owned(), "true".to_owned()),
+    ]
 }
 
 /// Codex environment for the gateway: only the run-scoped token, read by the
@@ -2786,7 +2821,11 @@ fn successful_focused_validation_command(
         .and_then(serde_json::Value::as_i64)
         .is_some_and(|code| code != 0)
         || item.get("error").is_some_and(|error| !error.is_null());
+    // Only a reported zero exit is evidence: Gemini CLI does not report the
+    // exit code, so its shell commands never count.
+    let exited_zero = item.get("exit_code").and_then(serde_json::Value::as_i64) == Some(0);
     if failed
+        || !exited_zero
         || attempted_worker_owned_command_for(command, gates).is_some()
         || !is_validation_command(command)
     {
@@ -4828,6 +4867,88 @@ mod tests {
         assert_eq!(
             blocked_action_from_feedback(&feedback).as_deref(),
             Some("Provide the signing key.")
+        );
+    }
+
+    #[test]
+    fn gemini_gateway_session_pins_api_key_auth_and_the_run_model() {
+        let token: ModelGatewayToken = serde_json::from_value(json!({
+            "token": "rgmg_secret",
+            "expires_at": "2026-12-15T12:00:00Z",
+            "provider": "google",
+            "model": "gemini-4-carbon",
+            "base_path": "/agent-gateway/google"
+        }))
+        .unwrap();
+        let environment = gemini_gateway_environment(
+            "https://app.rustgrid.com/api/v1/agent-gateway/google",
+            &token,
+        );
+        let value = |name: &str| {
+            environment
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(
+            value("GOOGLE_GEMINI_BASE_URL"),
+            Some("https://app.rustgrid.com/api/v1/agent-gateway/google")
+        );
+        assert_eq!(value("GEMINI_API_KEY"), Some("rgmg_secret"));
+        assert_eq!(value("GEMINI_CLI_AUTH_OVERRIDE"), Some("gemini-api-key"));
+        assert_eq!(value("GEMINI_CLI_TRUST_WORKSPACE"), Some("true"));
+        assert_eq!(value("GOOGLE_API_KEY"), None);
+
+        let args = |parts: &[&str]| {
+            parts
+                .iter()
+                .map(|part| (*part).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            gemini_gateway_args(
+                &args(&["gemini", "--output-format", "stream-json"]),
+                "gemini-4-carbon"
+            ),
+            args(&[
+                "gemini",
+                "--output-format",
+                "stream-json",
+                "--model",
+                "gemini-4-carbon"
+            ])
+        );
+        for named in [
+            args(&["gemini", "-m", "gemini-4-carbon"]),
+            args(&["gemini", "--model=gemini-4-carbon"]),
+        ] {
+            assert_eq!(gemini_gateway_args(&named, "gemini-4-carbon"), named);
+        }
+    }
+
+    #[test]
+    fn a_gemini_shell_command_without_an_exit_code_is_not_validation_evidence() {
+        let gates = vec![crate::manifest::QualityGatePolicy {
+            id: "tests".into(),
+            command: "cargo test --all-features".into(),
+            timeout_seconds: 60,
+            required: true,
+        }];
+        let mut stream = AgentStream::new(AgentProvider::Gemini);
+        stream.translate(r#"{"type":"init","session_id":"s","model":"gemini-4-carbon"}"#);
+        stream.translate(
+            r#"{"type":"tool_use","tool_name":"run_shell_command","tool_id":"t1","parameters":{"command":"cargo test parser::"}}"#,
+        );
+        let completed = stream.translate(r#"{"type":"tool_result","tool_id":"t1","status":"success","output":"test result: FAILED"}"#);
+        assert_eq!(completed.len(), 1);
+        assert_eq!(
+            successful_focused_validation_command(&completed[0], &gates),
+            None
+        );
+        let reported_zero = r#"{"type":"item.completed","item":{"type":"command_execution","command":"cargo test parser::","status":"completed","exit_code":0}}"#;
+        assert_eq!(
+            successful_focused_validation_command(reported_zero, &gates).as_deref(),
+            Some("cargo test parser::")
         );
     }
 

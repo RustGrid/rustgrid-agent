@@ -18,6 +18,24 @@ Semantic Versioning.
   provider is refused.
   RustGrid assigns Grok runs only to workers on 1.21.0 or newer, so release
   this as 1.21.0.
+- Gemini CLI runs Gemini models through RustGrid's Google model gateway
+  (RUSTGRID-160). A version 2 policy may name `provider: "gemini"`. The worker
+  starts Gemini CLI headless, with the prompt on stdin, its `stream-json`
+  translated into the canonical event stream, and API-key auth pinned to the
+  run-scoped gateway token, so it never falls back to a Google login. Docker
+  Sandboxes runs use `--approval-mode yolo`, and local runs use `auto_edit`.
+  Workers enable Gemini runs with `executor.gemini_template` and
+  `executor.gemini_version`, and Gemini runs on workers without them stop for
+  human intervention. Policies may not set approval, sandbox, policy,
+  extension, session or trust flags, or pass `GEMINI_*` or `GOOGLE_*`
+  variables. See [Gemini CLI runs](docs/gemini-cli.md). RustGrid assigns Gemini
+  runs only to workers on 1.21.0 or newer.
+
+### Changed
+
+- A shell command counts as focused-validation evidence only when the agent
+  reports a zero exit code. Codex and Claude Code always report one; Gemini CLI
+  does not.
 
 ## 1.20.1 - 2026-12-15
 

@@ -30,7 +30,8 @@ template to match `codex_version` exactly. The worker never installs or upgrades
 Codex while starting a ticket. A mismatch fails quickly with an actionable
 configuration error; update the version and template digest together. Claude
 Code runs follow the same rule with `claude_template` and `claude_version`; a
-worker without them stops Claude runs for human intervention.
+worker without them stops Claude runs for human intervention. Gemini CLI runs
+follow it with `gemini_template` and `gemini_version`.
 JavaScript workspaces always receive registry admission, including when signed
 gates invoke npm indirectly.
 Before Codex starts, a detected npm, pnpm, Yarn, or Bun lockfile is hydrated
