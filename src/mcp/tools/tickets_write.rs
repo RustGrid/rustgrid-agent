@@ -1,8 +1,8 @@
-//! Prepared mutations only. Keep both the registry gate and the disabled
-//! writer until scoped approval and audited transport are wired together.
+//! Only validated mutations reach the scoped client. Each call issues one
+//! request. A stale precondition must be resolved by the caller.
 use super::Tool;
 use crate::mcp::contracts::{
-    Access,
+    Access, Client,
     ToolError::{self, InvalidArguments as Invalid},
 };
 use serde_json::{Value, json};
@@ -25,7 +25,7 @@ macro_rules! mutation {
             description: $description,
             access: Access::Write,
             schema: || Action::$action.schema(),
-            call: |_, args| Action::$action.execute(args, &Disabled),
+            call: |client, args| Action::$action.execute(args, client),
         }
     };
 }
@@ -59,24 +59,6 @@ pub(super) const TOOLS: &[Tool] = &[
     ),
 ];
 
-#[derive(Debug, PartialEq)]
-struct Mutation {
-    method: &'static str,
-    path: String,
-    idempotency_key: Uuid,
-    if_match: Option<String>,
-    body: Value,
-}
-trait Writer {
-    fn send(&self, request: Mutation) -> Result<Value, ToolError>;
-}
-struct Disabled;
-impl Writer for Disabled {
-    fn send(&self, _: Mutation) -> Result<Value, ToolError> {
-        Err(ToolError::Unavailable)
-    }
-}
-
 fn uuid(v: &Value) -> Result<Uuid, ToolError> {
     let s = v.as_str().ok_or(Invalid)?;
     let id = Uuid::parse_str(s).map_err(|_| Invalid)?;
@@ -99,7 +81,7 @@ impl Action {
             required.push("ticket_id");
         }
         if self.versioned() {
-            fields["if_match"] = json!({"type":"string","minLength":1,"maxLength":80});
+            fields["if_match"] = json!({"type":"string","minLength":1,"maxLength":80,"description":"Exact quoted strong ticket ETag from get_ticket. Re-read on conflict and review changes before submitting a fresh request."});
             required.push("if_match");
         }
         match self {
@@ -109,6 +91,7 @@ impl Action {
                         json!({"type":"string","pattern":"^[A-Z][A-Z0-9_-]{0,31}$"});
                     required.extend(["project_key", "title"]);
                 }
+                fields["parent_id"] = json!({"type":["string","null"],"format":"uuid","description":"Parent epic UUID, or null to clear."});
                 fields["title"] = json!({"type":"string","minLength":1,"maxLength":200});
                 fields["description"] = json!({"type":"string","maxLength":16384});
                 fields["priority"] =
@@ -138,7 +121,7 @@ impl Action {
         json!({"type":"object","properties":fields,"required":required,"additionalProperties":false,"minProperties":required.len()+usize::from(self==Self::Update)})
     }
 
-    fn execute(self, args: &Value, writer: &dyn Writer) -> Result<Value, ToolError> {
+    fn execute(self, args: &Value, client: &dyn Client) -> Result<Value, ToolError> {
         let fields = args.as_object().ok_or(Invalid)?;
         let schema = self.schema();
         for key in schema["required"].as_array().ok_or(Invalid)? {
@@ -148,7 +131,7 @@ impl Action {
         }
         for (k, v) in fields {
             let spec = schema["properties"].get(k).ok_or(Invalid)?;
-            if k == "assignee_id" && v.is_null() {
+            if matches!(k.as_str(), "parent_id" | "assignee_id") && v.is_null() {
                 continue;
             }
             if spec["format"] == "uuid" {
@@ -193,7 +176,7 @@ impl Action {
         let mut if_match = None;
         if let Some(ticket) = data.remove("ticket_id") {
             let id = uuid(&ticket)?;
-            if args["to_ticket_id"] == ticket {
+            if args["to_ticket_id"] == ticket || args["parent_id"] == ticket {
                 return Err(Invalid);
             }
             if self.versioned() {
@@ -221,17 +204,17 @@ impl Action {
         if data.is_empty() {
             return Err(Invalid);
         }
-        writer.send(Mutation {
-            method: if self == Self::Update {
+        client.mutate(
+            if self == Self::Update {
                 "PATCH"
             } else {
                 "POST"
             },
-            path,
-            idempotency_key,
-            if_match,
-            body,
-        })
+            &path,
+            &body,
+            &idempotency_key.to_string(),
+            if_match.as_deref(),
+        )
     }
 }
 
@@ -241,11 +224,38 @@ mod tests {
     use std::cell::RefCell;
     const A: &str = "11111111-1111-4111-8111-111111111111";
     const B: &str = "22222222-2222-4222-8222-222222222222";
+    #[derive(Debug, PartialEq)]
+    struct Mutation {
+        method: String,
+        path: String,
+        idempotency_key: String,
+        if_match: Option<String>,
+        body: Value,
+    }
     #[derive(Default)]
     struct Mock(RefCell<Vec<Mutation>>);
-    impl Writer for Mock {
-        fn send(&self, r: Mutation) -> Result<Value, ToolError> {
-            self.0.borrow_mut().push(r);
+    impl Client for Mock {
+        fn has_credentials(&self) -> bool {
+            true
+        }
+        fn get(&self, _: &str) -> Result<crate::mcp::contracts::ReadResponse, ToolError> {
+            panic!("must never silently refresh an ETag")
+        }
+        fn mutate(
+            &self,
+            method: &str,
+            path: &str,
+            body: &Value,
+            idempotency_key: &str,
+            if_match: Option<&str>,
+        ) -> Result<Value, ToolError> {
+            self.0.borrow_mut().push(Mutation {
+                method: method.to_owned(),
+                path: path.to_owned(),
+                body: body.clone(),
+                idempotency_key: idempotency_key.to_owned(),
+                if_match: if_match.map(str::to_owned),
+            });
             Err(ToolError::Unavailable)
         }
     }
@@ -254,10 +264,11 @@ mod tests {
         for (action, body, suffix) in [
             (
                 Action::Create,
-                json!({"project_key":"AGENT","title":"Test"}),
+                json!({"project_key":"AGENT","title":"Test","parent_id":A}),
                 "",
             ),
             (Action::Update, json!({"priority":"high"}), ""),
+            (Action::Update, json!({"parent_id":null}), ""),
             (Action::Assign, json!({"assignee_id":null}), "/assign"),
             (Action::Labels, json!({"label_ids":[B]}), "/labels"),
             (
@@ -286,7 +297,7 @@ mod tests {
             let calls = mock.0.borrow();
             assert_eq!(calls.len(), 2);
             assert_eq!(calls[0], calls[1]);
-            assert_eq!(calls[0].idempotency_key.to_string(), B);
+            assert_eq!(calls[0].idempotency_key, B);
             assert_eq!(calls[0].body, body);
             assert_eq!(calls[0].if_match, action.versioned().then_some(tag));
             assert_eq!(
@@ -318,6 +329,10 @@ mod tests {
             (Action::Update, json!({"title":"x"})),
             (
                 Action::Update,
+                json!({"if_match":format!("\"tickets:{A}:3\""),"parent_id":A}),
+            ),
+            (
+                Action::Update,
                 json!({"if_match":format!("\"tickets:{B}:3\""),"title":"x"}),
             ),
             (
@@ -341,12 +356,19 @@ mod tests {
         }
         assert!(mock.0.borrow().is_empty());
         assert!(TOOLS.iter().all(|t| t.access == Access::Write));
+    }
+    #[test]
+    fn registered_tool_passes_only_the_validated_body() {
+        let mock = Mock::default();
+        let tool = TOOLS.iter().find(|t| t.name == "add_comment").unwrap();
+        let args = json!({"ticket_id":A,"idempotency_key":B,"body":"example"});
         assert!(matches!(
-            Action::Comment.execute(
-                &json!({"ticket_id":A,"idempotency_key":B,"body":"example"}),
-                &Disabled
-            ),
+            (tool.call)(&mock, &args),
             Err(ToolError::Unavailable)
         ));
+        let calls = mock.0.borrow();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].body, json!({"body":"example"}));
+        assert_eq!(calls[0].path, format!("/tickets/{A}/comments"));
     }
 }

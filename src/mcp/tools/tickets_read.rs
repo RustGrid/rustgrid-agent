@@ -62,7 +62,17 @@ fn detail(c: &dyn Client, a: &Value, suffix: &str) -> Result<Value, ToolError> {
     };
     let path = format!("/tickets/{id}{suffix}");
     if suffix.is_empty() {
-        read(c, &path)
+        let response = c.get(&path)?;
+        let mut body = response.body;
+        if let Some(etag) = response.etag {
+            body.as_object_mut()
+                .ok_or(Unavailable)?
+                .insert("etag".into(), Value::String(etag));
+        }
+        if body.to_string().len() > 256 * 1024 {
+            return Err(Unavailable);
+        }
+        Ok(body)
     } else {
         read(c, &paged(&path, a))
     }

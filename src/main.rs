@@ -176,8 +176,20 @@ enum Commands {
 
 #[derive(Debug, Subcommand)]
 enum McpCommand {
+    /// Serve read-only OAuth requests on loopback behind an HTTPS proxy.
+    Http {
+        #[arg(long, default_value_t = 8787)]
+        port: u16,
+        /// Canonical HTTPS browser origin.
+        #[arg(long)]
+        origin: String,
+    },
     /// Serve newline-delimited JSON-RPC on standard input and output.
-    Serve,
+    Serve {
+        /// Consume a private one-use JSON file approving one exact mutation.
+        #[arg(long)]
+        approve_once: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -296,8 +308,11 @@ fn run(cli: Cli) -> Result<()> {
 
     match cli.command {
         Commands::Mcp {
-            command: McpCommand::Serve,
-        } => rustgrid_agent::mcp::serve(&config_path),
+            command: McpCommand::Http { port, origin },
+        } => rustgrid_agent::mcp::http(&config_path, port, origin),
+        Commands::Mcp {
+            command: McpCommand::Serve { approve_once },
+        } => rustgrid_agent::mcp::serve(&config_path, approve_once.as_deref()),
         Commands::Setup {
             max_concurrency,
             claude,

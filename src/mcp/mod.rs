@@ -1,13 +1,21 @@
 //! Local MCP adapter. No worker login or billable action at startup.
+mod approval;
 mod auth;
 pub mod contracts;
 mod equilibrium;
 mod registry;
+mod remote;
+pub use remote::http;
 mod server;
 mod tools;
 mod transport;
 
-pub fn serve(path: &std::path::Path) -> anyhow::Result<()> {
+pub fn serve(path: &std::path::Path, approve_once: Option<&std::path::Path>) -> anyhow::Result<()> {
+    if let Some(file) = approve_once {
+        let client = approval::Approved::load(path, file)?;
+        transport::stdio::run(std::io::stdin().lock(), std::io::stdout().lock(), &client)?;
+        return Ok(());
+    }
     transport::stdio::run(
         std::io::stdin().lock(),
         std::io::stdout().lock(),

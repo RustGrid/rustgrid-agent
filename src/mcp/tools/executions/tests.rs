@@ -29,7 +29,9 @@ impl Client for Fake {
 }
 #[test]
 fn read_tools_exclude_private_data() {
-    for tool in super::super::all().filter(|t| t.name.contains("run") || t.name == "list_workers") {
+    for tool in super::super::all().filter(|t| {
+        t.access == Access::Read && (t.name.contains("run") || t.name == "list_workers")
+    }) {
         let args = match tool.name {
             "list_workers" => json!({}),
             "list_agent_runs" => json!({"project_id":ID}),
@@ -68,78 +70,64 @@ fn invalid_filters_fail_before_network() {
     assert!(events(&Fake, &json!({"run_id":ID,"path":"/secret"})).is_err());
 }
 
-// Trusted approvals are action-specific and consumed on use. No network writer exists.
-#[derive(PartialEq, Debug, Clone, Copy)]
-enum Action {
-    Dispatch {
-        ticket: Uuid,
-        worker: Uuid,
-        maximum_micros: u64,
-    },
-    Cancel {
-        run: Uuid,
-    },
+struct Control {
+    slots: u64,
+    requests: std::cell::RefCell<Vec<Value>>,
 }
-#[derive(Default)]
-struct MockControl {
-    approved: Option<Action>,
-    slots: u32,
-    remaining_micros: u64,
-    requests: Vec<Action>,
-}
-impl MockControl {
-    fn execute(&mut self, action: Action) -> bool {
-        if self.approved != Some(action) {
-            return false;
-        }
-        match action {
-            Action::Dispatch {
-                ticket,
-                worker,
-                maximum_micros,
-            } => {
-                if ticket.is_nil()
-                    || worker.is_nil()
-                    || maximum_micros == 0
-                    || maximum_micros > self.remaining_micros
-                    || self.slots == 0
-                {
-                    return false;
-                }
-                self.remaining_micros -= maximum_micros;
-                self.slots -= 1;
-            }
-            Action::Cancel { run } if run.is_nil() => return false,
-            Action::Cancel { .. } => (),
-        }
-        self.approved = None;
-        self.requests.push(action);
+impl Client for Control {
+    fn has_credentials(&self) -> bool {
         true
+    }
+    fn get(&self, path: &str) -> Result<ReadResponse, ToolError> {
+        assert_eq!(path, "/agent-workers");
+        Ok(ReadResponse {
+            body: json!({"items":[{"id":ID,"status":"online","available_slots":self.slots}]}),
+            etag: None,
+        })
+    }
+    fn mutate(
+        &self,
+        method: &str,
+        path: &str,
+        body: &Value,
+        key: &str,
+        version: Option<&str>,
+    ) -> Result<Value, ToolError> {
+        assert_eq!(method, "POST");
+        assert_eq!(key, ID);
+        assert!(version.is_none());
+        self.requests.borrow_mut().push(json!([path, body]));
+        Ok(json!({"id":ID,"status":"running","input_prompt":"private"}))
     }
 }
 #[test]
-fn control_requires_bound_approval_capacity_and_budget() {
-    let dispatch = Action::Dispatch {
-        ticket: Uuid::new_v4(),
-        worker: Uuid::new_v4(),
-        maximum_micros: 500,
+fn control_respects_capacity_limits_and_exact_wire_contract() {
+    let mut client = Control {
+        slots: 0,
+        requests: Default::default(),
     };
-    let cancel = Action::Cancel {
-        run: Uuid::new_v4(),
-    };
-    let mut control = MockControl::default();
-    assert!(!control.execute(dispatch));
-    control.approved = Some(dispatch);
-    assert!(!control.execute(cancel));
-    assert!(!control.execute(dispatch));
-    control.slots = 1;
-    assert!(!control.execute(dispatch));
-    control.remaining_micros = 500;
-    assert!(control.execute(dispatch));
-    assert!(!control.execute(dispatch));
-    assert!(!control.execute(cancel));
-    control.approved = Some(cancel);
-    assert!(control.execute(cancel));
-    assert_eq!(control.requests, [dispatch, cancel]);
-    assert_eq!(control.remaining_micros, 0);
+    let dispatch = control::DISPATCH.call;
+    let args = json!({"ticket_id":ID,"worker_id":ID,"idempotency_key":ID,"input_prompt":"do one task","maximum_cost_micros":1234567,"maximum_duration_seconds":120});
+    assert!(dispatch(&client, &args).is_err());
+    client.slots = 1;
+    for (field, val) in [
+        ("maximum_cost_micros", json!(0)),
+        ("maximum_duration_seconds", json!(59)),
+        ("metadata", json!({})),
+        ("idempotency_key", Value::Null),
+    ] {
+        let mut invalid = args.clone();
+        invalid[field] = val;
+        assert!(dispatch(&client, &invalid).is_err());
+    }
+    assert!(client.requests.borrow().is_empty());
+    let out = dispatch(&client, &args).unwrap();
+    assert!(out.get("input_prompt").is_none());
+    (control::CANCEL.call)(&client, &json!({"run_id":ID,"idempotency_key":ID})).unwrap();
+    let calls = client.requests.borrow();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0][0], format!("/tickets/{ID}/agent-runs/claim"));
+    assert_eq!(calls[0][1]["maximum_cost_usd"], "1.234567");
+    assert_eq!(calls[0][1]["maximum_duration_seconds"], 120);
+    assert_eq!(calls[1], json!([format!("/agent-runs/{ID}/cancel"), {}]));
 }

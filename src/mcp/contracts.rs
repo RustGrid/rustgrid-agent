@@ -9,6 +9,22 @@ pub struct ReadResponse {
 pub trait Client {
     fn get(&self, path: &str) -> Result<ReadResponse, ToolError>;
     fn has_credentials(&self) -> bool;
+    fn approved_tool(&self) -> Option<&str> {
+        None
+    }
+    fn consume_approval(&self, _name: &str, _args: &Value) -> bool {
+        false
+    }
+    fn mutate(
+        &self,
+        _method: &str,
+        _path: &str,
+        _body: &Value,
+        _idempotency_key: &str,
+        _if_match: Option<&str>,
+    ) -> Result<Value, ToolError> {
+        Err(ToolError::Unavailable)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]

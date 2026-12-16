@@ -1,3 +1,4 @@
+pub mod oauth;
 mod permissions;
 use super::contracts::{Client, ReadResponse, ToolError};
 pub(super) use permissions::{allowed, validate_arguments};

@@ -1,5 +1,4 @@
+mod http;
 pub(super) mod stdio;
 
-// No HTTP entry point until remote authentication and session ownership are enforced.
-#[cfg(test)]
-mod http;
+pub use http::listener::serve_http;

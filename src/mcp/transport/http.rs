@@ -1,6 +1,5 @@
-//! JSON response mode of MCP 2025-11-25 Streamable HTTP. A future HTTP layer
-//! must authenticate before routing to an owner-bound instance, enforce the
-//! body cap while reading and reject duplicate singleton headers.
+//! JSON response mode of MCP 2025-11-25 Streamable HTTP.
+pub(super) mod listener;
 use super::super::{contracts::Client, server::Session};
 use reqwest::StatusCode as Status;
 use serde_json::Value;
@@ -110,4 +109,5 @@ impl Adapter<'_> {
     }
 }
 
+#[cfg(test)]
 mod tests;

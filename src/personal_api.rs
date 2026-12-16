@@ -160,6 +160,41 @@ pub(crate) fn read_json(context: &AppContext, path: &str) -> Result<(Value, Opti
     Ok((serde_json::from_str(&response.body)?, response.etag))
 }
 
+/// Internal MCP requests use the same path restrictions, redaction and redirect policy as the CLI.
+pub(crate) fn mcp_request(
+    api_url: &str,
+    key: &str,
+    method: &str,
+    path: &str,
+    mutation: Option<(&Value, &str, Option<&str>)>,
+) -> Result<(Value, Option<String>)> {
+    let (body, idempotency_key, if_match) = match mutation {
+        Some((body, id, etag))
+            if matches!(method, "POST" | "PATCH" | "PUT" | "DELETE") && !id.is_empty() =>
+        {
+            (Some(body.clone()), Some(id), etag)
+        }
+        None if method == "GET" => (None, None, None),
+        _ => bail!("unsupported MCP request"),
+    };
+    let request = ApiRequest {
+        method,
+        path,
+        input: None,
+        idempotency_key,
+        if_match,
+        if_match_from: None,
+        show_etag: false,
+    };
+    let response = send(api_url, validate_key(key)?, &request, body)?;
+    let value = if response.body.trim().is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(&response.body)?
+    };
+    Ok((value, response.etag))
+}
+
 /// Sends one request with the stored key and prints the response body.
 pub fn call(context: &AppContext, request: ApiRequest<'_>) -> Result<()> {
     let key = match store(context)?.load()? {

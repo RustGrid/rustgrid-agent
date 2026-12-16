@@ -105,7 +105,10 @@ fn events(client: &dyn Client, args: &Value) -> Result<Value, ToolError> {
     Ok(out)
 }
 
+mod control;
 pub(super) const TOOLS: &[Tool] = &[
+    control::DISPATCH,
+    control::CANCEL,
     Tool {
         name: "list_agent_runs",
         description: "List project runs by page, worker or status.",
