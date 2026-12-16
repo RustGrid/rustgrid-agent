@@ -3,6 +3,17 @@
 All notable changes to rustgrid-agent are documented here. The project follows
 Semantic Versioning.
 
+## 1.22.1 - 2026-12-16
+
+### Changed
+
+- Allow read-only local MCP reports to certify equilibrium when live observations
+  and two fresh, consecutive operator attestations agree for the exact project set.
+- Report evidence completeness and cycle references. Missing, stale or mismatched
+  evidence prevents certification.
+- Expand regression coverage for exact ticket resolution, mutation approvals,
+  worker controls and read-only HTTP sessions.
+
 ## 1.22.0 - 2026-12-16
 
 ### Added
