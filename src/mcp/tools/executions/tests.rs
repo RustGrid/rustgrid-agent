@@ -13,8 +13,14 @@ impl Client for Fake {
             "/agent-runs?project_id=01234567-89ab-cdef-8123-456789abcdef&page=1&size=20" => {
                 json!({"items":[row],"total":1})
             }
-            "/agent-runs/01234567-89ab-cdef-8123-456789abcdef/events?after_sequence=0&limit=20" => {
+            "/agent-runs/01234567-89ab-cdef-8123-456789abcdef/events?after_sequence=0&limit=21" => {
                 json!({"items":[row],"next_sequence":5})
+            }
+            "/agent-runs/01234567-89ab-cdef-8123-456789abcdef/events?after_sequence=0&limit=2" => {
+                json!({"items":[row,{"sequence":9,"event_type":"run.updated","data":"secret"}],"next_sequence":9})
+            }
+            "/agent-runs/01234567-89ab-cdef-8123-456789abcdef/events?after_sequence=5&limit=2" => {
+                json!({"items":[{"sequence":9,"event_type":"run.updated","data":"secret"}],"next_sequence":9})
             }
             _ if ["", "/manifest", "/token-consumption"]
                 .iter()
@@ -206,4 +212,21 @@ fn offline_capacity_and_rejected_budget_never_trigger_fallback_dispatch() {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0][0], format!("/tickets/{ID}/agent-runs"));
     assert_eq!(calls[0][1]["maximum_cost_usd"], "0.000001");
+}
+
+#[test]
+fn event_page_peeks_without_skipping_or_exposing_the_extra_row() {
+    let first = events(&Fake, &json!({"run_id":ID,"limit":1})).unwrap();
+    assert_eq!(first["truncated"], true);
+    assert_eq!(first["items"].as_array().unwrap().len(), 1);
+    assert_eq!(first["next_sequence"], 5);
+    let last = events(
+        &Fake,
+        &json!({"run_id":ID,"limit":1,"after_sequence":first["next_sequence"]}),
+    )
+    .unwrap();
+    assert_eq!(last["truncated"], false);
+    assert_eq!(last["items"][0]["sequence"], 9);
+    assert_eq!(last["next_sequence"], 9);
+    assert!(!last.to_string().contains("secret"));
 }
