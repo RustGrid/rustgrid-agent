@@ -19,7 +19,7 @@ impl Client for ReadOnly {
     fn get(&self, path: &str) -> Result<ReadResponse, ToolError> {
         personal_api::mcp_request(&self.api_url, &self.key, "GET", path, None)
             .map(|(body, etag)| ReadResponse { body, etag })
-            .map_err(|_| ToolError::Unavailable)
+            .map_err(crate::mcp::diagnostics::classify)
     }
 }
 

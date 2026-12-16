@@ -122,7 +122,44 @@ fn validate_key(raw: &str) -> Result<&str> {
 
 /// Preserve HTTP classification without forwarding backend error text to MCP.
 #[derive(Debug)]
-pub(crate) struct ApiRejection(pub reqwest::StatusCode, pub String);
+pub(crate) struct ApiRejection(
+    pub reqwest::StatusCode,
+    pub String,
+    pub Option<&'static str>,
+);
+
+fn safe_error_code(text: &str) -> Option<&'static str> {
+    if text.len() > 65536 {
+        return None;
+    }
+    let body: Value = serde_json::from_str(text).ok()?;
+    let code = body["error"]["code"]
+        .as_str()
+        .or_else(|| body["code"].as_str())?;
+    [
+        "worker_not_yours",
+        "hosted_worker_not_claimable",
+        "agent_worker_not_found",
+        "agent_worker_upgrade_required",
+        "starting_point_not_supported",
+    ]
+    .into_iter()
+    .find(|known| *known == code)
+}
+
+#[test]
+fn response_codes_are_allowlisted() {
+    assert_eq!(
+        safe_error_code(r#"{"error":{"code":"worker_not_yours","message":"secret"}}"#),
+        Some("worker_not_yours")
+    );
+    assert_eq!(
+        safe_error_code(r#"{"code":"agent_worker_upgrade_required"}"#),
+        Some("agent_worker_upgrade_required")
+    );
+    assert_eq!(safe_error_code(r#"{"code":"private"}"#), None);
+    assert_eq!(safe_error_code("worker_not_yours"), None);
+}
 
 impl std::fmt::Display for ApiRejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -321,7 +358,7 @@ fn execute(
         } else {
             format!("RustGrid answered {status} for {method} {path}: {detail}")
         };
-        return Err(ApiRejection(status, message).into());
+        return Err(ApiRejection(status, message, safe_error_code(&text)).into());
     }
     Ok(ApiResponse {
         body: redact(&pretty(&text)),

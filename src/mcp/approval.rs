@@ -74,7 +74,7 @@ impl Client for Approved {
     fn get(&self, path: &str) -> Result<ReadResponse, ToolError> {
         personal_api::mcp_request(&self.api_url, &self.key, "GET", path, None)
             .map(|(body, etag)| ReadResponse { body, etag })
-            .map_err(|_| ToolError::Unavailable)
+            .map_err(crate::mcp::diagnostics::classify)
     }
     fn mutate(
         &self,
@@ -95,18 +95,7 @@ impl Client for Approved {
             Some((body, id, etag)),
         )
         .map(|v| v.0)
-        .map_err(mutation_error)
-    }
-}
-
-fn mutation_error(error: anyhow::Error) -> ToolError {
-    match error
-        .downcast_ref::<personal_api::ApiRejection>()
-        .map(|e| e.0)
-    {
-        Some(reqwest::StatusCode::PRECONDITION_FAILED) => ToolError::StaleVersion,
-        Some(reqwest::StatusCode::CONFLICT) => ToolError::Conflict,
-        _ => ToolError::Unavailable,
+        .map_err(super::diagnostics::classify)
     }
 }
 
@@ -138,26 +127,6 @@ mod tests {
     }
 
     #[test]
-    fn only_typed_http_conflicts_are_disclosed() {
-        use reqwest::StatusCode;
-        let failure =
-            |status| mutation_error(personal_api::ApiRejection(status, "private".into()).into());
-        assert!(matches!(failure(StatusCode::CONFLICT), ToolError::Conflict));
-        assert!(matches!(
-            failure(StatusCode::PRECONDITION_FAILED),
-            ToolError::StaleVersion
-        ));
-        assert!(matches!(
-            failure(StatusCode::FORBIDDEN),
-            ToolError::Unavailable
-        ));
-        assert!(matches!(
-            mutation_error(anyhow::anyhow!("conflict: 412")),
-            ToolError::Unavailable
-        ));
-    }
-
-    #[test]
     fn versioned_writes_report_only_safe_conflict_details_and_consume_approval() {
         use crate::mcp::server::Session;
         let id = "11111111-2222-4333-8444-555555555555";
@@ -166,7 +135,7 @@ mod tests {
         for (code, message) in [
             (409, "Conflict (409)"),
             (412, "Stale version (412)"),
-            (403, "Tool unavailable"),
+            (403, "Forbidden"),
         ] {
             let (api_url, calls) = personal_api::tests::server(code, "private backend response");
             let args = json!({"ticket_id":id,"if_match":tag,"idempotency_key":key,"title":"edit"});
@@ -255,5 +224,51 @@ mod tests {
         assert!(wire.contains(r#""maximum_cost_usd":"1.234567""#));
         assert!(wire.contains(r#""maximum_duration_seconds":90"#));
         assert!(calls.try_recv().is_err());
+    }
+
+    #[test]
+    fn rejected_dispatch_returns_safe_worker_code_and_consumes_grant() {
+        use crate::mcp::server::Session;
+        let worker = "11111111-2222-4333-8444-555555555556";
+        let (api_url, calls) = personal_api::tests::replies(vec![
+            (
+                200,
+                json!({"items":[{"id":worker,"available_slots":1,"status":"online"}]}).to_string(),
+                None,
+            ),
+            (
+                403,
+                json!({"error":{"code":"worker_not_yours","message":"private response"}})
+                    .to_string(),
+                None,
+            ),
+        ]);
+        let args = json!({"worker_id":worker,"ticket_id":"11111111-2222-4333-8444-555555555555",
+            "idempotency_key":"11111111-2222-5333-8444-555555555557","maximum_cost_micros":100000,
+            "maximum_duration_seconds":60,"input_prompt":"private prompt"});
+        let c = Approved {
+            api_url,
+            key: Zeroizing::new("mock".into()),
+            grant: Grant {
+                name: "dispatch_agent_run".into(),
+                arguments: args.clone(),
+            },
+            consumed: Cell::new(false),
+            sent: Cell::new(false),
+        };
+        let req=json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dispatch_agent_run","arguments":args}}).to_string();
+        let mut session = Session::Ready;
+        let resp = session.handle(req.as_bytes(), &c).unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        assert!(resp.to_string().contains("HTTP 403 (worker_not_yours)"));
+        assert!(!resp.to_string().contains("private"));
+        assert_eq!(
+            session.handle(req.as_bytes(), &c).unwrap()["error"]["code"],
+            -32602
+        );
+        let wire: Vec<_> = calls.try_iter().collect();
+        assert_eq!(wire.len(), 2);
+        assert!(wire[1].contains(r#""maximum_cost_usd":"0.100000""#));
+        assert!(wire[1].contains(r#""maximum_duration_seconds":60"#));
     }
 }

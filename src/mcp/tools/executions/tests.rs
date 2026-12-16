@@ -130,7 +130,10 @@ fn control_respects_capacity_limits_and_exact_wire_contract() {
     };
     let dispatch = control::DISPATCH.call;
     let args = json!({"ticket_id":ID,"worker_id":ID,"idempotency_key":ID,"input_prompt":"do one task","maximum_cost_micros":1234567,"maximum_duration_seconds":120});
-    assert!(dispatch(&client, &args).is_err());
+    assert!(matches!(
+        dispatch(&client, &args),
+        Err(ToolError::WorkerFull)
+    ));
     client.slots = 1;
     for (field, val) in [
         ("maximum_cost_micros", json!(0)),
@@ -203,7 +206,10 @@ fn offline_capacity_and_rejected_budget_never_trigger_fallback_dispatch() {
         slots: 18,
         ..Control::default()
     };
-    assert!((control::DISPATCH.call)(&client, &args).is_err());
+    assert!(matches!(
+        (control::DISPATCH.call)(&client, &args),
+        Err(ToolError::WorkerOffline)
+    ));
     assert!(client.requests.borrow().is_empty());
     client.offline = false;
     client.budget_exhausted = true;

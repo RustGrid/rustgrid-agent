@@ -49,7 +49,12 @@ pub struct Tool {
 #[derive(Debug)]
 pub enum ToolError {
     InvalidArguments,
-    Conflict,
-    StaleVersion,
+    Http(u16, Option<&'static str>),
+    Timeout,
+    Transport,
+    InvalidResponse,
+    WorkerMissing,
+    WorkerOffline,
+    WorkerFull,
     Unavailable,
 }
