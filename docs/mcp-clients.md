@@ -6,9 +6,14 @@ process only. No live client sign-in or hosted deployment is implied.
 
 | Client | Connection to test | Prerequisite | Verification status |
 | --- | --- | --- | --- |
-| Codex | STDIO | Local executable and key store accessible from the client | Manual check pending |
-| Claude Code | STDIO | Local executable and key store accessible from the client | Manual check pending |
+| Codex | STDIO | Local executable and key store accessible from the client | 0.178.0 app-server discovered tools |
+| Claude Code | STDIO | Local executable and key store accessible from the client | 2.1.347 CLI reported connected |
 | ChatGPT | Streamable HTTP | Allowed custom plugins, HTTPS ingress and OAuth provider | Hosted check pending |
+
+Local checks used isolated macOS configurations and the debug build of
+`5426f22`. Authenticated ticket retrieval and denied writes remain unverified
+in each client. The HTTP transport fixture covers these operations in process.
+It does not exercise hosted OAuth or ChatGPT.
 
 ## Codex
 
