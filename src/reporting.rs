@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     agent::{AgentProvider, claude_vendor_and_model},
-    api::{RustGridClient, is_lease_lost},
+    api::{RustGridClient, http_status, is_lease_lost},
     error::{ExecutionFailure, FailureKind},
     journal::{RecoveryPlan, RunJournal},
     lifecycle::{AgentRunStatus, LifecycleEvent, RunPhase, StepStatus, TicketStatus},
@@ -63,6 +63,7 @@ pub(crate) struct Reporter<'a> {
     row_version: Arc<AtomicI64>,
     ticket_id: &'a str,
     ticket_row_version: Cell<i64>,
+    preserve_ticket_status: Cell<bool>,
     phase: Cell<RunPhase>,
     sequence: Cell<u64>,
     journal: RefCell<RunJournal>,
@@ -112,6 +113,7 @@ impl<'a> Reporter<'a> {
             row_version,
             ticket_id,
             ticket_row_version: Cell::new(ticket_row_version),
+            preserve_ticket_status: Cell::new(false),
             phase: Cell::new(phase),
             sequence: Cell::new(sequence),
             journal: RefCell::new(journal),
@@ -512,35 +514,79 @@ impl<'a> Reporter<'a> {
     }
 
     pub(crate) fn set_ticket_status(&self, status: TicketStatus) -> Result<()> {
-        let fresh = self
-            .api
-            .fetch_ticket(self.ticket_id)
-            .context("could not refresh ticket ETag before status update")?;
-        self.ticket_row_version.set(fresh.row_version);
-        let row_version = self.ticket_row_version.get();
-        let version = self.api.update_ticket_status(
-            self.ticket_id,
-            row_version,
-            status,
-            &format!(
+        // A PR webhook can advance the ticket while we report completion.
+        // Fetch only status + ETag, not comments and every quality gate.
+        let review = status == TicketStatus::AwaitingReview;
+        let mut last_conflict = None;
+        let mut conflicts = 0;
+        loop {
+            let (current, row_version) = self
+                .api
+                .fetch_ticket_status(self.ticket_id)
+                .context("could not refresh ticket ETag before status update")?;
+            self.ticket_row_version.set(row_version);
+            if current.as_deref() == Some(status.as_str())
+                || (review && matches!(current.as_deref(), Some("ready_for_review" | "done")))
+            {
+                return Ok(());
+            }
+            if review
+                && !matches!(
+                    current.as_deref(),
+                    Some("in_progress" | "pr_opened" | "quality_gate_running")
+                )
+            {
+                self.preserve_ticket_status.set(true);
+                anyhow::bail!(
+                    "ticket moved outside the active run before review; leaving its status unchanged"
+                );
+            }
+            // After a second conflict only confirm convergence. Never resend
+            // an unchanged conditional request or retry indefinitely.
+            if let Some((previous_version, error)) = last_conflict.take()
+                && (previous_version == row_version || conflicts >= 2)
+            {
+                return Err(error);
+            }
+            let key = format!(
                 "ticket-status-{}-{}-{row_version}",
                 self.run_id,
                 status.as_str()
-            ),
-        )?;
-        self.ticket_row_version.set(version);
-        console_event(
-            "status",
-            &format!("Ticket is now {}", status.as_str()),
-            "34",
-        );
-        Ok(())
+            );
+            match self
+                .api
+                .update_ticket_status(self.ticket_id, row_version, status, &key)
+            {
+                Ok(version) => {
+                    self.ticket_row_version.set(version);
+                    console_event(
+                        "status",
+                        &format!("Ticket is now {}", status.as_str()),
+                        "34",
+                    );
+                    return Ok(());
+                }
+                Err(error) if http_status(&error) == Some(412) => {
+                    // Failure cleanup must not reclaim a ticket after a lost conditional write.
+                    self.preserve_ticket_status.set(true);
+                    if !review {
+                        return Err(error);
+                    }
+                    conflicts += 1;
+                    last_conflict = Some((row_version, error));
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// The terminal ticket update of a run that did not succeed. A ticket left in a
     /// stage status such as `quality_gate_running` goes back to the status it had
     /// when the run started, or `in_progress`; any other ticket moves to `otherwise`.
     pub(crate) fn settle_unsuccessful_ticket(&self, otherwise: TicketStatus) -> Result<()> {
+        if self.preserve_ticket_status.get() {
+            return Ok(());
+        }
         let (current, row_version) = self
             .api
             .fetch_ticket_status(self.ticket_id)
@@ -960,12 +1006,22 @@ mod tests {
     /// Serves the ticket in `status` with ETag version 4, accepts one update, and
     /// sends each request's line, headers and body.
     fn ticket_server(status: &str) -> (RustGridClient, mpsc::Receiver<String>) {
+        ticket_responses(&[(200, 4, status), (200, 5, status)])
+    }
+
+    fn ticket_responses(
+        responses: &[(u16, i64, &str)],
+    ) -> (RustGridClient, mpsc::Receiver<String>) {
+        let responses: Vec<_> = responses
+            .iter()
+            .map(|(code, version, status)| (*code, *version, status.to_string()))
+            .collect();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (sender, receiver) = mpsc::channel();
-        let ticket = json!({"id": "t-1", "title": "Ticket", "status": status}).to_string();
         std::thread::spawn(move || {
-            for version in [4, 5] {
+            for (code, version, status) in responses {
+                let ticket = json!({"id": "t-1", "title": "Ticket", "status": status}).to_string();
                 let Ok((mut stream, _)) = listener.accept() else {
                     return;
                 };
@@ -990,13 +1046,101 @@ mod tests {
                 request.push_str(&String::from_utf8(body).unwrap());
                 let _ = sender.send(request);
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"tickets:t-1:{version}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ticket}",
+                    "HTTP/1.1 {code} Test\r\nContent-Type: application/json\r\nETag: \"tickets:t-1:{version}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ticket}",
                     ticket.len()
                 );
                 let _ = stream.write_all(response.as_bytes());
             }
         });
         (RustGridClient::for_tests(&url), receiver)
+    }
+
+    fn review_transition(responses: &[(u16, i64, &str)]) -> (Result<()>, Vec<String>) {
+        let (api, requests) = ticket_responses(responses);
+        let dir = tempfile::tempdir().unwrap();
+        let journal = RunJournal::create(&dir.path().join("journal.json"), "run-1", "t-1").unwrap();
+        let reporter = Reporter::new(
+            &api,
+            "run-1",
+            Arc::new(AtomicI64::new(1)),
+            "t-1",
+            1,
+            journal,
+            dir.path(),
+        );
+        let result = reporter.set_ticket_status(TicketStatus::AwaitingReview);
+        if let Err(error) = &result
+            && http_status(error) != Some(403)
+        {
+            reporter
+                .settle_unsuccessful_ticket(TicketStatus::Blocked)
+                .unwrap();
+        }
+        (result, requests.try_iter().collect())
+    }
+
+    #[test]
+    fn webhook_reached_review_before_worker_retry() {
+        for status in ["awaiting_review", "ready_for_review", "done"] {
+            let (result, requests) =
+                review_transition(&[(200, 4, "in_progress"), (412, 5, status), (200, 5, status)]);
+            result.unwrap();
+            assert_eq!(requests.len(), 3);
+            assert!(requests[2].starts_with("GET /tickets/t-1 "));
+        }
+    }
+
+    #[test]
+    fn final_read_accepts_review_after_two_races() {
+        let (result, requests) = review_transition(&[
+            (200, 4, "pr_opened"),
+            (412, 5, ""),
+            (200, 5, "in_progress"),
+            (412, 6, ""),
+            (200, 6, "awaiting_review"),
+        ]);
+        result.unwrap();
+        assert_eq!(requests.len(), 5);
+        let (result, requests) = review_transition(&[(200, 7, "awaiting_review")]);
+        result.unwrap();
+        assert_eq!(requests.len(), 1);
+    }
+
+    #[test]
+    fn review_retries_once_with_new_etag_and_key() {
+        let (result, requests) = review_transition(&[
+            (200, 4, "pr_opened"),
+            (412, 5, ""),
+            (200, 5, "quality_gate_running"),
+            (200, 6, "awaiting_review"),
+        ]);
+        result.unwrap();
+        for (request, version) in [(&requests[1], 4), (&requests[3], 5)] {
+            assert!(request.contains(&format!("if-match: \"tickets:t-1:{version}\"")));
+            assert!(request.contains(&format!("ticket-status-run-1-awaiting_review-{version}")));
+        }
+    }
+
+    #[test]
+    fn review_preserves_operator_changes_and_bounds_conflict_retries() {
+        for status in ["cancelled", "blocked", "todo", "needs_refinement"] {
+            let (result, requests) =
+                review_transition(&[(200, 4, "in_progress"), (412, 5, ""), (200, 5, status)]);
+            assert!(result.is_err());
+            assert_eq!(requests.len(), 3);
+        }
+        let (result, requests) = review_transition(&[
+            (200, 4, "in_progress"),
+            (412, 5, ""),
+            (200, 5, "in_progress"),
+            (412, 6, ""),
+            (200, 6, "in_progress"),
+        ]);
+        assert_eq!(http_status(&result.unwrap_err()), Some(412));
+        assert_eq!(requests.len(), 5);
+        let (result, requests) = review_transition(&[(200, 4, "in_progress"), (403, 4, "")]);
+        assert_eq!(http_status(&result.unwrap_err()), Some(403));
+        assert_eq!(requests.len(), 2);
     }
 
     #[test]
