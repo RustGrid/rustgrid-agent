@@ -10,7 +10,9 @@ const STATUS: Tool = Tool {
         if !args.as_object().is_some_and(|a| a.is_empty()) {
             return Err(ToolError::InvalidArguments);
         }
-        Ok(json!({"credentialsAvailable": client.has_credentials(), "readOnly":true}))
+        Ok(
+            json!({"credentialsAvailable": client.has_credentials(), "readOnly":client.approved_tool().is_none()}),
+        )
     },
 };
 
@@ -23,7 +25,7 @@ fn enabled<'a>(
     let credentials = std::cell::OnceCell::new();
     std::iter::once(&STATUS).chain(tools.filter(move |tool| {
         tool.name != STATUS.name
-            && auth::allowed(tool.access)
+            && (auth::allowed(tool.access) || client.approved_tool() == Some(tool.name))
             && *credentials.get_or_init(|| client.has_credentials())
     }))
 }
@@ -52,6 +54,9 @@ pub(super) fn call(client: &dyn Client, params: &Value) -> Result<Value, ToolErr
         .cloned()
         .unwrap_or_else(|| json!({}));
     auth::validate_arguments(&args)?;
+    if tool.access != Access::Read && !client.consume_approval(name, &args) {
+        return Err(ToolError::InvalidArguments);
+    }
     let result = (tool.call)(client, &args)?;
     let text = serde_json::to_string(&result).map_err(|_| ToolError::Unavailable)?;
     Ok(json!({"content":[{"type":"text","text":text}],"isError":false}))

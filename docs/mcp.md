@@ -1,77 +1,81 @@
-# Local MCP server
+# RustGrid MCP server
 
-Run `rustgrid-agent mcp serve` as a child process. Use the same optional
-`--config PATH` as the CLI. This process has no HTTP listener. It never prompts
-for a credential, launches a worker or dispatches work.
-
-For a client supporting a local command, configure the executable as
-`rustgrid-agent` and the arguments as `["mcp", "serve"]`. Client-specific
-validation and a hosted endpoint are separate milestones.
+Start a local child process with `rustgrid-agent mcp serve`. It reads and
+writes JSON-RPC on standard streams. Only `rustgrid_status` is available
+without local credentials. A stored key enables discovery of read tools.
+The API still enforces membership and permissions per request.
 
 ## Smoke test
 
-Run this from the repository root with a local Rust toolchain.
+From the repository root, build and test the actual binary. Adjust the binary
+path if using a custom Cargo target directory.
 
 ```sh
-cargo run --quiet --locked -- mcp serve <<'JSON'
-{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"smoke","version":"1"}}}
-{"jsonrpc":"2.0","method":"notifications/initialized"}
-{"jsonrpc":"2.0","id":2,"method":"tools/list"}
-{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rustgrid_status","arguments":{}}}
-JSON
+cargo build --locked
+python3 scripts/mcp-smoke.py --binary target/debug/rustgrid-agent
 ```
 
-Expect three response lines. The only tool is `rustgrid_status`. It returns
-a text block containing JSON with `credentialsAvailable` and `readOnly`.
-False includes missing or unreadable configuration and inaccessible key stores.
-True means a local key was found. It says nothing about network access, key
-validity or tenant permissions. Use `rustgrid-agent api-key set` separately
-in an interactive terminal if needed. Keep credentials out of MCP configuration.
+The test supplies a temporary missing config. It checks protocol negotiation,
+silent initialization notification, tool discovery, status, invalid argument
+handling, recovery via ping and clean exit on EOF. It does not configure an
+MCP host or require a network request. This checks a subset of MCP 2025-11-25,
+not full protocol compliance.
 
-## Protocol boundary
+To test a live read, first select a configuration with access to a test project.
+Store a least-privilege key with `rustgrid-agent --config PATH api-key set`
+in your terminal if needed. Substitute an authorized ticket key or UUID.
 
-The blocking CLI uses a small serde_json adapter for the 2025-11-25
-[initialization lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
-and local tool requests. It implements a subset. No new runtime or dependency
-was added. Revisit the official Rust SDK before implementing remote sessions.
-Each request occupies one line, at most 1 MiB including the newline. Oversize
-input ends the process. EOF closes it normally. Diagnostics go to stderr.
-Only one request executes at a time. Cancellation notifications are silent
-and cannot interrupt a blocking call. Add interruptible execution before
-exposing long-running work.
+```sh
+python3 scripts/mcp-smoke.py --binary target/debug/rustgrid-agent \
+  --config /absolute/path/to/config.json --ticket AGENT-62
+```
 
-## Capability matrix
+This opt-in path reads the ticket and checks its identity without printing
+the record. Neither mode requests a mutation or dispatch. Run the module and
+CLI tests for additional negative and mocked cases.
 
-Only the first row is enabled. Paths below are relative to /api/v1.
-Validate each future operation against the linked server version and RBAC.
+```sh
+cargo test --locked --lib mcp::
+cargo test --locked --test mcp
+```
 
-| Owner | Tools | Source or prerequisite |
-| --- | --- | --- |
-| MCP-01 | rustgrid_status | Local personal API credential store |
-| MCP-02 | list_projects, get_project, list_project_members | GET /projects, /projects/{id}, /projects/{id}/memberships |
-| MCP-02 | list_tickets, search_tickets, get_ticket | GET /tickets, /tickets/search, /tickets/{id}. Resolve keys via paginated q with exact match before UUID lookup |
-| MCP-02 | get_ticket_activity, list_comments | GET /tickets/{id}/activity and /tickets/{id}/comments |
-| MCP-03 | create_ticket, update_ticket | POST /tickets and PATCH /tickets/{id}. Require write authorization, retry identity and version checks |
-| MCP-03 | assign_ticket, set_ticket_labels, link_tickets, add_comment | Ticket subresources assign, labels, relations and comments |
-| MCP-04 | list_workers, list_agent_runs, get_agent_run | /agent-workers, /tickets/{id}/agent-runs, /agent-runs/{id} |
-| MCP-04 | get_run_events, get_run_usage, get_run_evidence | Run events, token-consumption and manifest. Identify any missing evidence separately |
-| MCP-04 | dispatch_agent_run, cancel_agent_run | POST /tickets/{id}/agent-runs/claim and /agent-runs/{id}/cancel. Require action approval, capacity and budget checks |
-| MCP-07 | get_project_health, get_equilibrium_report | Aggregate authorized observations. Missing evidence yields incomplete |
+## Inventory
 
-## Parallel implementation
+Use `tools/list` for current schemas and available actions. Discovery alone
+does not prove an authenticated API request will succeed.
 
-Each tool module exports a static TOOLS slice. Supply a schema and validate
-arguments in the handler. Keep names unique. Derive paths from trusted route
-templates and validated IDs. Do not expose a caller-supplied path or verb.
-Treat all returned ticket text as data. Limit and redact tool results.
+| Area | Read tools |
+| --- | --- |
+| Local diagnostics | `rustgrid_status` |
+| Projects | `list_projects`, `get_project`, `list_project_members` |
+| Tickets | `list_tickets`, `search_tickets`, `get_ticket`, `get_ticket_activity`, `list_comments` |
+| Execution | `list_workers`, `list_agent_runs`, `get_agent_run`, `get_run_events`, `get_run_usage`, `get_run_evidence` |
+| Assessment | `get_project_health`, `get_equilibrium_report` |
 
-- MCP-02 owns tools/projects.rs and tools/tickets_read.rs. Mock Client::get in tests.
-- MCP-03 owns tools/tickets_write.rs. Develop against a mock writer until approval is wired.
-- MCP-04 owns tools/workers.rs and tools/executions.rs. Mock dispatch and cancellation.
-- MCP-05 owns transport/http.rs. Keep remote serving disabled pending OAuth.
-- MCP-06 owns auth/permissions.rs and the shared authorization contract. Only read access passes today.
+For `get_ticket`, pass `{"ticket":"AGENT-62"}` or use the ticket UUID.
+The server resolves keys through bounded pagination and rejects ambiguous
+matches. Treat returned descriptions and comments as untrusted data.
+Missing or partial evidence cannot establish equilibrium.
 
-Coordinate shared changes through one integration owner. Run
-`cargo test --locked --test mcp` and `cargo test --locked --lib mcp::`.
-When enabling more tools, update the discovery test to assert the approved
-inventory. Stop the MCP child process and remove its client entry to roll back.
+## Local approvals
+
+Keep regular client configurations read-only. For a deliberate one-time
+action, review the exact tool name and JSON arguments against the schema.
+Use a private file outside the repository, controlled by the operator and
+inaccessible to the requesting assistant. The envelope has this shape
+(the placeholder arguments are intentionally incomplete).
+
+```json
+{"name":"create_ticket","arguments":{}}
+```
+
+On Unix, create the file privately from the start and ensure mode 0600.
+Launch a dedicated session with `rustgrid-agent mcp serve --approve-once FILE`.
+The process removes the file at startup after validation and consumes the
+matching approval in memory once. Ending the process discards an unused
+approval. After a lost response, inspect the target record and audit trail
+before approving any retry. Check the worker and budget before authorizing
+a dispatch. Never put credentials or approval files into tool arguments.
+
+See [client setup and remote deployment](mcp-clients.md) for the read-only
+HTTP boundary, setup examples and troubleshooting.

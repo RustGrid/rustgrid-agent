@@ -757,6 +757,8 @@ and restart the service. Repository-local policy affects only that checkout; it
 does not propagate to isolated run clones. This feature does not rewrite existing
 commits or alter global Git configuration.
 
-## Local MCP server
+## MCP server
 
-See [MCP setup, smoke test and supported tools](docs/mcp.md) for `rustgrid-agent mcp serve`.
+Start with the [local smoke test and tool inventory](docs/mcp.md).
+The [client guide](docs/mcp-clients.md) covers Codex, Claude Code,
+ChatGPT, remote OAuth prerequisites and rollback.
