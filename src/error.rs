@@ -518,6 +518,23 @@ impl ExecutionFailure {
         }
     }
 
+    /// Like [`Self::from_anyhow`], on a RustGrid-hosted VM: a workspace limit
+    /// names the RustGrid setting that sizes it, since neither the VM's
+    /// `agent.json` nor a worker restart is in anyone's reach there.
+    pub fn from_anyhow_on_hosted_vm(error: anyhow::Error) -> Self {
+        if let Some(limit) = error.downcast_ref::<WorkspaceLimitExceeded>() {
+            return Self::new(
+                ExecutionFailureKind::ResourceLimit(ResourceLimitError::Workspace {
+                    limit_bytes: limit.limit_bytes,
+                    used_bytes: limit.used_bytes,
+                }),
+                hosted_workspace_limit_message(limit.limit_bytes),
+            )
+            .with_failure_kind(FailureKind::ResourceLimit);
+        }
+        Self::from_anyhow(error)
+    }
+
     /// Like [`Self::from_anyhow`], but names the configuration file the worker
     /// loaded when the failure points at a worker setting.
     pub fn from_anyhow_with_config(error: anyhow::Error, config_path: &Path) -> Self {
@@ -815,6 +832,13 @@ fn workspace_limit_message(limit_bytes: u64, config_path: Option<&Path>) -> Stri
     );
     format!(
         "The run's workspace reached the worker's {} limit (max_workspace_bytes in {location}). Raise it and restart the worker, then run the ticket again.",
+        human_bytes(limit_bytes)
+    )
+}
+
+fn hosted_workspace_limit_message(limit_bytes: u64) -> String {
+    format!(
+        "The cloud run's workspace reached its {} limit. RustGrid sizes it from the cloud server's disk: raise HOSTED_AGENTS_MAX_WORKSPACE_BYTES or choose a larger HOSTED_AGENTS_DO_SIZE on the RustGrid server, then run the ticket again.",
         human_bytes(limit_bytes)
     )
 }
@@ -1229,6 +1253,24 @@ mod tests {
             ),
             "The run's workspace reached the worker's 20.0 GiB limit (max_workspace_bytes in /etc/rustgrid-agent/agent.json). Raise it and restart the worker, then run the ticket again."
         );
+    }
+
+    #[test]
+    fn a_hosted_vm_workspace_limit_names_the_cloud_setting() {
+        let failure = ExecutionFailure::from_anyhow_on_hosted_vm(anyhow::Error::new(
+            WorkspaceLimitExceeded {
+                limit_bytes: 128_849_018_880,
+                used_bytes: Some(128_849_018_881),
+            },
+        ));
+        assert_eq!(failure.failure_kind(), FailureKind::ResourceLimit);
+        assert!(!failure.retryable());
+        let message = format!("{:#}", anyhow::Error::new(failure));
+        assert_eq!(
+            message,
+            "The cloud run's workspace reached its 120.0 GiB limit. RustGrid sizes it from the cloud server's disk: raise HOSTED_AGENTS_MAX_WORKSPACE_BYTES or choose a larger HOSTED_AGENTS_DO_SIZE on the RustGrid server, then run the ticket again."
+        );
+        assert!(!message.contains("agent.json"));
     }
 
     #[test]
