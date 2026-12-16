@@ -37,8 +37,6 @@ Semantic Versioning.
   reports a zero exit code. Codex and Claude Code always report one; Gemini CLI
   does not.
 
-### Changed
-
 - On a RustGrid-hosted VM, a run stopped at its workspace limit now names the
   RustGrid settings that size it (`HOSTED_AGENTS_MAX_WORKSPACE_BYTES`,
   `HOSTED_AGENTS_DO_SIZE`) instead of the VM's `agent.json` and a worker
