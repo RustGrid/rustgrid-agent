@@ -3,6 +3,23 @@
 All notable changes to rustgrid-agent are documented here. The project follows
 Semantic Versioning.
 
+## 1.22.0 - 2026-12-16
+
+### Added
+
+- Serve MCP clients over STDIO with project, ticket, worker and run reads.
+  Resolve tickets by UUID or exact key and retrieve their ETags.
+- Inspect project health and equilibrium indicators with explicit evidence gaps.
+- Authorize one exact local ticket mutation, dispatch or cancellation with a
+  private approval file. Default sessions remain read-only.
+- Serve a single mapped identity over loopback HTTP behind an HTTPS proxy
+  with OAuth introspection and a separate read-only RustGrid credential.
+- Validate local discovery with the MCP smoke test and client setup guides.
+
+### Fixed
+
+- Reconcile ticket version conflicts after attaching a pull request.
+
 ## 1.21.0 - 2026-12-16
 
 ### Added
