@@ -1,1 +1,177 @@
-pub(super) const TOOLS: &[super::Tool] = &[];
+use super::projects::{paged, read, schema, uuid, validate};
+use crate::mcp::contracts::{Access, Client, Tool, ToolError};
+use ToolError::{InvalidArguments as Invalid, Unavailable};
+use serde_json::Value;
+use uuid::Uuid;
+
+const LIST: &[&str] = &["page", "size", "q", "project_id", "assignee_id", "status"];
+const DETAIL: &[&str] = &["ticket"];
+const RELATED: &[&str] = &["ticket", "page", "size"];
+
+pub(super) const TOOLS: &[Tool] = &[
+    Tool {
+        name: "list_tickets",
+        description: "List visible tickets with optional filters.",
+        access: Access::Read,
+        schema: || schema(LIST, &[]),
+        call: |c, a| {
+            validate(a, LIST)?;
+            read(c, &paged("/tickets", a))
+        },
+    },
+    Tool {
+        name: "search_tickets",
+        description: "Search visible tickets by text.",
+        access: Access::Read,
+        schema: || schema(LIST, &["q"]),
+        call: |c, a| {
+            validate(a, LIST)?;
+            a.get("q").ok_or(Invalid)?;
+            read(c, &paged("/tickets/search", a))
+        },
+    },
+    Tool {
+        name: "get_ticket",
+        description: "Read a ticket by UUID or exact key.",
+        access: Access::Read,
+        schema: || schema(DETAIL, DETAIL),
+        call: |c, a| detail(c, a, ""),
+    },
+    Tool {
+        name: "get_ticket_activity",
+        description: "List activity for a ticket by UUID or exact key.",
+        access: Access::Read,
+        schema: || schema(RELATED, DETAIL),
+        call: |c, a| detail(c, a, "/activity"),
+    },
+    Tool {
+        name: "list_comments",
+        description: "List comments for a ticket by UUID or exact key.",
+        access: Access::Read,
+        schema: || schema(RELATED, DETAIL),
+        call: |c, a| detail(c, a, "/comments"),
+    },
+];
+
+fn detail(c: &dyn Client, a: &Value, suffix: &str) -> Result<Value, ToolError> {
+    validate(a, if suffix.is_empty() { DETAIL } else { RELATED })?;
+    let id = if let Ok(id) = uuid(&a["ticket"]) {
+        id
+    } else {
+        resolve(c, a["ticket"].as_str().ok_or(Invalid)?)?
+    };
+    let path = format!("/tickets/{id}{suffix}");
+    if suffix.is_empty() {
+        read(c, &path)
+    } else {
+        read(c, &paged(&path, a))
+    }
+}
+
+// Never use a partial match or assume the first page proves uniqueness.
+fn resolve(c: &dyn Client, key: &str) -> Result<Uuid, ToolError> {
+    let (prefix, n) = key.rsplit_once('-').ok_or(Invalid)?;
+    if key.len() > 64
+        || !prefix.starts_with(|x: char| x.is_ascii_uppercase())
+        || !prefix
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+        || n.is_empty()
+        || !n.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(Invalid);
+    }
+    let mut found = None;
+    for page in 1..=10 {
+        let body = read(
+            c,
+            &format!("/tickets?q={key}&page={page}&size=100&include_total=true"),
+        )?;
+        let rows = body["items"].as_array().ok_or(Unavailable)?;
+        for row in rows {
+            if row["key"] == key {
+                let id = uuid(&row["id"]).map_err(|_| Unavailable)?;
+                if found.replace(id).is_some() {
+                    return Err(Unavailable);
+                }
+            }
+        }
+        if body["total"]
+            .as_u64()
+            .map_or(rows.len() < 100, |total| page * 100 >= total)
+        {
+            return found.ok_or(Unavailable);
+        }
+    }
+    Err(Unavailable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::contracts::ReadResponse;
+    use serde_json::json;
+    use std::cell::RefCell;
+    const ID: &str = "00000000-0000-4000-8000-000000000001";
+    struct Mock(RefCell<Vec<(&'static str, Value)>>);
+    impl Client for Mock {
+        fn has_credentials(&self) -> bool {
+            true
+        }
+        fn get(&self, path: &str) -> Result<ReadResponse, ToolError> {
+            let (expected, body) = self.0.borrow_mut().remove(0);
+            assert_eq!(path, expected);
+            Ok(ReadResponse { body, etag: None })
+        }
+    }
+    #[test]
+    fn exact_key_paginates_and_ignores_prefixes() {
+        let c = Mock(RefCell::new(vec![
+            (
+                "/tickets?q=AGENT-6&page=1&size=100&include_total=true",
+                json!({"items":vec![json!({"key":"AGENT-62","id":ID});100],"total":101}),
+            ),
+            (
+                "/tickets?q=AGENT-6&page=2&size=100&include_total=true",
+                json!({"items":[{"key":"AGENT-6","id":ID}],"total":101}),
+            ),
+            (
+                "/tickets/00000000-0000-4000-8000-000000000001",
+                json!({"id":ID}),
+            ),
+        ]));
+        assert_eq!(
+            detail(&c, &json!({"ticket":"AGENT-6"}), "").unwrap()["id"],
+            ID
+        );
+    }
+    #[test]
+    fn rejects_ambiguous_keys() {
+        let c = Mock(RefCell::new(vec![(
+            "/tickets?q=A-1&page=1&size=100&include_total=true",
+            json!({"items":vec![json!({"id":ID,"key":"A-1"});2]}),
+        )]));
+        assert!(resolve(&c, "A-1").is_err());
+    }
+    #[test]
+    fn bounds_and_escapes_requests() {
+        let c = Mock(RefCell::new(vec![(
+            "/tickets/search?page=1&size=20&q=a%26b%3Dc",
+            json!("x".repeat(262145)),
+        )]));
+        for args in [
+            json!({"size":101}),
+            json!({"q":""}),
+            json!({"tenant_id":ID}),
+            json!({"project_id":"../bad"}),
+        ] {
+            assert!(validate(&args, LIST).is_err())
+        }
+        assert!(resolve(&c, "A-1&other=1").is_err());
+        assert!(matches!(
+            (TOOLS[1].call)(&c, &json!({"q":"a&b=c"})),
+            Err(Unavailable)
+        ));
+        assert!(c.0.borrow().is_empty());
+    }
+}

@@ -50,7 +50,11 @@ fn discovery_and_missing_credentials() {
     assert_eq!(replies[0]["id"], "start");
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-11-25");
     let tools = replies[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 1);
+    assert!(
+        tools
+            .iter()
+            .all(|tool| tool["annotations"]["readOnlyHint"] == true)
+    );
     assert_eq!(tools[0]["name"], "rustgrid_status");
     assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
     let status: Value =
