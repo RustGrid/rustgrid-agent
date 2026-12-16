@@ -3,7 +3,7 @@
 All notable changes to rustgrid-agent are documented here. The project follows
 Semantic Versioning.
 
-## Unreleased
+## 1.21.0 - 2026-12-16
 
 ### Added
 
@@ -16,8 +16,7 @@ Semantic Versioning.
   rejects Codex's sub-agent `namespace` tool, and would run Codex's cached-only
   web search live. A token whose gateway path names another vendor than its
   provider is refused.
-  RustGrid assigns Grok runs only to workers on 1.21.0 or newer, so release
-  this as 1.21.0.
+  RustGrid assigns Grok runs only to workers on 1.21.0 or newer.
 - Gemini CLI runs Gemini models through RustGrid's Google model gateway
   (RUSTGRID-160). A version 2 policy may name `provider: "gemini"`. The worker
   starts Gemini CLI headless, with the prompt on stdin, its `stream-json`
@@ -41,6 +40,17 @@ Semantic Versioning.
   RustGrid settings that size it (`HOSTED_AGENTS_MAX_WORKSPACE_BYTES`,
   `HOSTED_AGENTS_DO_SIZE`) instead of the VM's `agent.json` and a worker
   restart (RUSTGRID-130). Local workers are unchanged.
+- Release publication no longer updates the hosted agent on App Platform. A
+  stable release's approved job verifies the Linux archive against its
+  checksum and the workflow, tag and commit that built it, and produces an
+  `agent-release.json` file. RustGrid's backend takes that file through its
+  own review, and merging it deploys the hosted agent (#186). The release
+  workflow also updates the advertised worker version with the URL and digest
+  and names the failing API operation without logging response bodies (#183),
+  and a protected manual workflow checks hosted update access (#184, #185).
+- The repository rejects React and allows only Vue for front-end code; a CI
+  check enforces this (#174).
+- ctrlc moves from 3.5.3 to 3.5.4 (lockfile only).
 
 ## 1.20.1 - 2026-12-15
 
