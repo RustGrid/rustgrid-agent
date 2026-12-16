@@ -81,6 +81,29 @@ denied. Check that a second identity cannot use a session established by
 the first. Stop the listener and remove the ingress routes to roll back.
 Revoke the dedicated credentials when retiring the service.
 
+### Verify an authorized HTTPS deployment
+
+Use Python 3.9+ from the repository root. Replace the examples with the
+approved resource, exact issuer, allowed browser origin and a readable test
+ticket. Enter a short-lived OAuth access token at the hidden prompt. Keep
+the RustGrid API key and introspection secret on the server.
+
+```sh
+python3 scripts/mcp_http_smoke.py --resource https://mcp.example.com/mcp \
+  --issuer https://issuer.example.com --origin https://client.example.com \
+  --ticket TEST-1
+```
+
+The probe checks public metadata, the bearer challenge and rejection of an
+untrusted origin before prompting. It verifies authenticated discovery,
+read-only tool annotations and identical ticket reads by key and UUID.
+It deletes its own temporary MCP session and checks that reuse fails.
+No ticket fields or credentials are printed. Run against a stable ticket
+because concurrent edits may change the result. A passing probe covers
+the server, leaving client sign-in and negative token tests separate.
+
+Run `python3 -B scripts/test_mcp_http_smoke.py` for offline probe tests.
+
 ## ChatGPT
 
 Follow the [ChatGPT connection guide](https://developers.openai.com/apps-sdk/deploy/connect-chatgpt/).

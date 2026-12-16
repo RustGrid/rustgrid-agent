@@ -32,12 +32,28 @@ jobs:
           RUST_BUILDER_IMAGE: rust:1.94-bookworm@sha256:6ae102bdbf528294bc79ad6e1fae682f6f7c2a6e6621506ba959f9685b308a55
           NODE_RUNTIME_IMAGE: node:24.22.3-trixie-slim@sha256:af02d57b57719b9657a45199a79264a9437940cd55b3c7b3fc99615654f124a0
         run: |
-          docker build \
+          set -euo pipefail
+          # Each registry must supply the same pinned manifest. Local tags keep
+          # the default Docker builder from resolving Docker Hub a second time.
+          pull_base() {
+            local image="$1" tag="$2" registry
+            for registry in mirror.gcr.io/library public.ecr.aws/docker/library docker.io/library; do
+              if docker pull "$registry/$image"; then
+                docker tag "$registry/$image" "$tag"
+                return 0
+              fi
+            done
+            echo "::error::Could not pull pinned $image from any registry" >&2
+            return 1
+          }
+          pull_base "$RUST_BUILDER_IMAGE" rustgrid-ci-rust:base
+          pull_base "$NODE_RUNTIME_IMAGE" rustgrid-ci-node:base
+          docker build --pull=false \
             --build-arg "CODEX_VERSION=${CODEX_VERSION}" \
             --build-arg "CLAUDE_CODE_VERSION=${CLAUDE_CODE_VERSION}" \
             --build-arg "NPM_VERSION=${NPM_VERSION}" \
-            --build-arg "RUST_BUILDER_IMAGE=${RUST_BUILDER_IMAGE}" \
-            --build-arg "NODE_RUNTIME_IMAGE=${NODE_RUNTIME_IMAGE}" \
+            --build-arg "RUST_BUILDER_IMAGE=rustgrid-ci-rust:base" \
+            --build-arg "NODE_RUNTIME_IMAGE=rustgrid-ci-node:base" \
             --tag "rustgrid-agent-ci:${GITHUB_SHA}" .
           docker run --rm --entrypoint rustgrid-agent \
             "rustgrid-agent-ci:${GITHUB_SHA}" --version |
@@ -117,7 +133,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Check advisories, licenses, bans, and sources
-        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        run: |
+          cargo +stable install cargo-deny --version '=0.19.9' --locked
+          cargo deny --locked check
 
       - name: Verify required RustGrid worker contracts
         shell: bash

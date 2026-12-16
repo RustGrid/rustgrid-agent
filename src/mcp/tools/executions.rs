@@ -13,6 +13,9 @@ const RUN: &[&str] = &[
     "ended_at",
     "estimated_cost_micros",
     "maximum_cost_micros",
+    "maximum_cost_usd",
+    "maximum_duration_seconds",
+    "stop_reason",
 ];
 const STATES: [&str; 5] = ["queued", "running", "succeeded", "failed", "cancelled"];
 fn schema(properties: Value, required: &str) -> Value {
@@ -87,9 +90,12 @@ fn events(client: &dyn Client, args: &Value) -> Result<Value, ToolError> {
     let run = id(&args["run_id"])?;
     let after = number(args, "after_sequence", 0, 0, i64::MAX as u64)?;
     let limit = number(args, "limit", 20, 1, 50)?;
+    // The backend has no has_more flag. Peek one row ahead without advancing
+    // the client cursor past any event that was not returned.
+    let fetch = limit + 1;
     let body = client
         .get(&format!(
-            "/agent-runs/{run}/events?after_sequence={after}&limit={limit}"
+            "/agent-runs/{run}/events?after_sequence={after}&limit={fetch}"
         ))?
         .body;
     let mut out = page(
@@ -130,7 +136,7 @@ pub(super) const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "get_run_events",
-        description: "Read event sequence, type and time without raw logs.",
+        description: "Read event sequence, type and time without raw logs. Continue with next_sequence while truncated is true.",
         access: Access::Read,
         schema: || {
             schema(
@@ -142,7 +148,7 @@ pub(super) const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "get_run_usage",
-        description: "Read token usage by run. For estimated cost use get_agent_run.",
+        description: "Read recorded token counts. Unavailable usage does not imply zero consumption. For estimated cost use get_agent_run.",
         access: Access::Read,
         schema: run_schema,
         call: |c, a| {

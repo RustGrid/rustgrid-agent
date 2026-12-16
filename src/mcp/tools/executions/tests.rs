@@ -7,14 +7,20 @@ impl Client for Fake {
         true
     }
     fn get(&self, path: &str) -> Result<ReadResponse, ToolError> {
-        let row = json!({"id":ID,"status":"running","data":"secret","hostname":"secret","clone_url":"secret","input_prompt":"secret","total_tokens":12,"ticket_id":ID,"sequence":5,"event_type":"start","available_slots":2});
+        let row = json!({"id":ID,"status":"running","maximum_cost_usd":"1.20","maximum_duration_seconds":120,"stop_reason":null,"data":"secret","hostname":"secret","clone_url":"secret","input_prompt":"secret","total_tokens":12,"ticket_id":ID,"sequence":5,"event_type":"start","available_slots":2});
         let body = match path {
             "/agent-workers" => json!({"items":vec![row;51]}),
             "/agent-runs?project_id=01234567-89ab-cdef-8123-456789abcdef&page=1&size=20" => {
                 json!({"items":[row],"total":1})
             }
-            "/agent-runs/01234567-89ab-cdef-8123-456789abcdef/events?after_sequence=0&limit=20" => {
+            "/agent-runs/01234567-89ab-cdef-8123-456789abcdef/events?after_sequence=0&limit=21" => {
                 json!({"items":[row],"next_sequence":5})
+            }
+            "/agent-runs/01234567-89ab-cdef-8123-456789abcdef/events?after_sequence=0&limit=2" => {
+                json!({"items":[row,{"sequence":9,"event_type":"run.updated","data":"secret"}],"next_sequence":9})
+            }
+            "/agent-runs/01234567-89ab-cdef-8123-456789abcdef/events?after_sequence=5&limit=2" => {
+                json!({"items":[{"sequence":9,"event_type":"run.updated","data":"secret"}],"next_sequence":9})
             }
             _ if ["", "/manifest", "/token-consumption"]
                 .iter()
@@ -44,7 +50,12 @@ fn read_tools_exclude_private_data() {
                 assert_eq!(result["items"].as_array().unwrap().len(), 50);
                 assert_eq!(result["truncated"], true)
             }
-            "get_agent_run" => assert_eq!(result["status"], "running"),
+            "get_agent_run" => {
+                assert_eq!(result["status"], "running");
+                assert_eq!(result["maximum_cost_usd"], "1.20");
+                assert_eq!(result["maximum_duration_seconds"], 120);
+                assert_eq!(result.get("stop_reason"), Some(&Value::Null));
+            }
             "list_agent_runs" => assert_eq!(result["total"], 1),
             "get_run_events" => assert_eq!(result["next_sequence"], 5),
             "get_run_usage" => assert_eq!(result["total_tokens"], 12),
@@ -70,7 +81,10 @@ fn invalid_filters_fail_before_network() {
     assert!(events(&Fake, &json!({"run_id":ID,"path":"/secret"})).is_err());
 }
 
+#[derive(Default)]
 struct Control {
+    offline: bool,
+    budget_exhausted: bool,
     slots: u64,
     requests: std::cell::RefCell<Vec<Value>>,
 }
@@ -81,7 +95,7 @@ impl Client for Control {
     fn get(&self, path: &str) -> Result<ReadResponse, ToolError> {
         assert_eq!(path, "/agent-workers");
         Ok(ReadResponse {
-            body: json!({"items":[{"id":ID,"status":"online","available_slots":self.slots}]}),
+            body: json!({"items":[{"id":ID,"status":if self.offline {"offline"} else {"online"},"available_slots":self.slots}]}),
             etag: None,
         })
     }
@@ -97,14 +111,22 @@ impl Client for Control {
         assert_eq!(key, ID);
         assert!(version.is_none());
         self.requests.borrow_mut().push(json!([path, body]));
-        Ok(json!({"id":ID,"status":"running","input_prompt":"private"}))
+        if self.budget_exhausted {
+            return Err(ToolError::Unavailable);
+        }
+        let status = if path.ends_with("/cancel") {
+            "cancelled"
+        } else {
+            "running"
+        };
+        Ok(json!({"id":ID,"status":status,"input_prompt":"private"}))
     }
 }
 #[test]
 fn control_respects_capacity_limits_and_exact_wire_contract() {
     let mut client = Control {
         slots: 0,
-        requests: Default::default(),
+        ..Control::default()
     };
     let dispatch = control::DISPATCH.call;
     let args = json!({"ticket_id":ID,"worker_id":ID,"idempotency_key":ID,"input_prompt":"do one task","maximum_cost_micros":1234567,"maximum_duration_seconds":120});
@@ -123,10 +145,12 @@ fn control_respects_capacity_limits_and_exact_wire_contract() {
     assert!(client.requests.borrow().is_empty());
     let out = dispatch(&client, &args).unwrap();
     assert!(out.get("input_prompt").is_none());
-    (control::CANCEL.call)(&client, &json!({"run_id":ID,"idempotency_key":ID})).unwrap();
+    let cancelled =
+        (control::CANCEL.call)(&client, &json!({"run_id":ID,"idempotency_key":ID})).unwrap();
+    assert_eq!(cancelled, json!({"id":ID,"status":"cancelled"}));
     let calls = client.requests.borrow();
     assert_eq!(calls.len(), 2);
-    assert_eq!(calls[0][0], format!("/tickets/{ID}/agent-runs/claim"));
+    assert_eq!(calls[0][0], format!("/tickets/{ID}/agent-runs"));
     assert_eq!(calls[0][1]["maximum_cost_usd"], "1.234567");
     assert_eq!(calls[0][1]["maximum_duration_seconds"], 120);
     assert_eq!(calls[1], json!([format!("/agent-runs/{ID}/cancel"), {}]));
@@ -136,7 +160,7 @@ fn control_respects_capacity_limits_and_exact_wire_contract() {
 fn read_only_registry_denies_controls_even_with_budget_and_capacity() {
     let client = Control {
         slots: 1,
-        requests: Default::default(),
+        ..Control::default()
     };
     let args = json!({"ticket_id":ID,"worker_id":ID,"idempotency_key":ID,"input_prompt":"do one task","maximum_cost_micros":1,"maximum_duration_seconds":60});
     for (name, arguments) in [
@@ -156,10 +180,10 @@ fn read_only_registry_denies_controls_even_with_budget_and_capacity() {
 }
 
 #[test]
-fn repeated_dispatch_keeps_the_same_key_and_manual_claim_body() {
+fn repeated_dispatch_keeps_the_same_key_and_manual_create_body() {
     let client = Control {
         slots: 1,
-        requests: Default::default(),
+        ..Control::default()
     };
     let args = json!({"ticket_id":ID,"worker_id":ID,"idempotency_key":ID,"input_prompt":"do one task","maximum_cost_micros":1,"maximum_duration_seconds":60});
     for _ in 0..2 {
@@ -169,4 +193,40 @@ fn repeated_dispatch_keeps_the_same_key_and_manual_claim_body() {
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0], calls[1]);
     assert_eq!(calls[0][1]["metadata"]["dispatch"], "manual");
+}
+
+#[test]
+fn offline_capacity_and_rejected_budget_never_trigger_fallback_dispatch() {
+    let args = json!({"ticket_id":ID,"worker_id":ID,"idempotency_key":ID,"input_prompt":"one task","maximum_cost_micros":1,"maximum_duration_seconds":60});
+    let mut client = Control {
+        offline: true,
+        slots: 18,
+        ..Control::default()
+    };
+    assert!((control::DISPATCH.call)(&client, &args).is_err());
+    assert!(client.requests.borrow().is_empty());
+    client.offline = false;
+    client.budget_exhausted = true;
+    assert!((control::DISPATCH.call)(&client, &args).is_err());
+    let calls = client.requests.borrow();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0][0], format!("/tickets/{ID}/agent-runs"));
+    assert_eq!(calls[0][1]["maximum_cost_usd"], "0.000001");
+}
+
+#[test]
+fn event_page_peeks_without_skipping_or_exposing_the_extra_row() {
+    let first = events(&Fake, &json!({"run_id":ID,"limit":1})).unwrap();
+    assert_eq!(first["truncated"], true);
+    assert_eq!(first["items"].as_array().unwrap().len(), 1);
+    assert_eq!(first["next_sequence"], 5);
+    let last = events(
+        &Fake,
+        &json!({"run_id":ID,"limit":1,"after_sequence":first["next_sequence"]}),
+    )
+    .unwrap();
+    assert_eq!(last["truncated"], false);
+    assert_eq!(last["items"][0]["sequence"], 9);
+    assert_eq!(last["next_sequence"], 9);
+    assert!(!last.to_string().contains("secret"));
 }

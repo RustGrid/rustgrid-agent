@@ -77,6 +77,22 @@ approval. After a lost response, inspect the target record and audit trail
 before approving any retry. Check the worker and budget before authorizing
 a dispatch. Never put credentials or approval files into tool arguments.
 
+A ticket update that encounters a stale ETag returns a 412 tool error.
+Read the ticket again and review the new state before authorizing a revised
+request. A 409 indicates a conflict and also consumes the approval. Neither
+response includes the backend error body. Retain the same idempotency key
+only for a retry of the identical request.
+
+For a manual dispatch, specify a ticket, worker, prompt, UUID retry key and
+both limits (`maximum_cost_micros` in millionths of a US dollar and
+`maximum_duration_seconds`). A personal key needs permission to start runs.
+The server checks worker availability and uses the ticket's create-run
+endpoint. An offline worker cannot accept a dispatch even if its last
+heartbeat showed free slots. The backend enforces limits periodically, so
+actual usage may exceed them before a stop takes effect. Use `get_agent_run`
+to inspect the applied limits and stop reason. Missing token consumption
+does not establish zero spend. Cancellation requires a separate approval.
+
 See [client setup and remote deployment](mcp-clients.md) for the read-only
 HTTP boundary, setup examples and troubleshooting.
 
