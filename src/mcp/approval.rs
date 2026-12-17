@@ -227,6 +227,49 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_recursive_budget_is_reported_once_without_retry() {
+        use crate::mcp::server::Session;
+        let worker = "11111111-2222-4333-8444-555555555556";
+        let (api_url, calls) = personal_api::tests::replies(vec![
+            (
+                200,
+                json!({"items":[{"id":worker,"available_slots":1,"status":"online"}]}).to_string(),
+                None,
+            ),
+            (
+                409,
+                json!({"error":{"code":"recursive_budget_exhausted","message":"private response"}})
+                    .to_string(),
+                None,
+            ),
+        ]);
+        let args = json!({"worker_id":worker,"ticket_id":"11111111-2222-4333-8444-555555555555",
+            "idempotency_key":"11111111-2222-5333-8444-555555555557","maximum_cost_micros":100000,
+            "maximum_duration_seconds":60,"input_prompt":"private prompt"});
+        let c = Approved {
+            api_url,
+            key: Zeroizing::new("mock".into()),
+            grant: Grant {
+                name: "dispatch_agent_run".into(),
+                arguments: args.clone(),
+            },
+            consumed: Cell::new(false),
+            sent: Cell::new(false),
+        };
+        let req=json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dispatch_agent_run","arguments":args}}).to_string();
+        let mut session = Session::Ready;
+        let resp = session.handle(req.as_bytes(), &c).unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        assert!(resp.to_string().contains("recursive_budget_exhausted"));
+        assert!(!resp.to_string().contains("private"));
+        assert_eq!(
+            session.handle(req.as_bytes(), &c).unwrap()["error"]["code"],
+            -32602
+        );
+        assert_eq!(calls.try_iter().count(), 2);
+    }
+
+    #[test]
     fn rejected_dispatch_returns_safe_worker_code_and_consumes_grant() {
         use crate::mcp::server::Session;
         let worker = "11111111-2222-4333-8444-555555555556";

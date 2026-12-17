@@ -142,6 +142,8 @@ fn safe_error_code(text: &str) -> Option<&'static str> {
         "agent_worker_not_found",
         "agent_worker_upgrade_required",
         "starting_point_not_supported",
+        "run_budget_exhausted",
+        "recursive_budget_exhausted",
     ]
     .into_iter()
     .find(|known| *known == code)
@@ -156,6 +158,10 @@ fn response_codes_are_allowlisted() {
     assert_eq!(
         safe_error_code(r#"{"code":"agent_worker_upgrade_required"}"#),
         Some("agent_worker_upgrade_required")
+    );
+    assert_eq!(
+        safe_error_code(r#"{"code":"recursive_budget_exhausted","detail":"secret"}"#),
+        Some("recursive_budget_exhausted")
     );
     assert_eq!(safe_error_code(r#"{"code":"private"}"#), None);
     assert_eq!(safe_error_code("worker_not_yours"), None);
