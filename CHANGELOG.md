@@ -7,6 +7,20 @@ Semantic Versioning.
 
 ### Security
 
+- L1 tracer hardening. A session takes up an L1 cycle only when the person
+  signed in on the computer instructed it. Subagent, `Task` and `Agent` calls
+  count when checking whether a turn went beyond its declared action. A
+  `PreToolUse` hook holds a write outside the declared action class before it
+  runs, and fails closed. Commands are read through `sh -c`, wrappers,
+  substitutions, here-documents and `git`'s options. Scripts, inline code,
+  unknown programs and tools, and writes outside the working tree count as
+  `privileged`, so a `write_code` cycle holds them. An unreadable session file
+  holds every call during a cycle's turn. A session with a run whose autonomy
+  level cannot be read holds its prompt unless its project was last read below
+  L1, including on its first prompt and when the project lookup or the
+  RustGrid client fails. Reinstall tracing to widen the hook's matcher;
+  `trace status` reports older installs as outdated.
+
 - The container image moves to Node 24.24.0, which fixes the High-severity
   Node CVEs the image scan reported in 24.22.3 (CVE-2026-143941,
   CVE-2026-143942, CVE-2026-143943 and CVE-2026-143948).

@@ -105,7 +105,7 @@ RustGrid's.
 ## How it works
 
 Claude Code runs `rustgrid-agent trace hook <event>` for `SessionStart`,
-`UserPromptSubmit`, `PreToolUse` (file edits only), `PostToolUse`, `Stop` and
+`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop` and
 `SessionEnd`.
 
 - **The hook stays fast.** It records the session in `~/.rustgrid/trace`
@@ -289,8 +289,57 @@ RustGrid's answer decides the prompt:
 | A `4xx` with an `l1_…` code | RustGrid's refusal, told with its code; the turn is not part of the cycle. |
 | Anything else (`404`, `5xx`, no answer within 8 seconds) | Told once; nothing more is written, and the next prompt tries again. Declaring the same action again is a retry RustGrid answers with the cycle unchanged. |
 
-None of this holds up a session in a project below L1, and only a held action
-holds a prompt.
+A cycle is taken up only when its `instructed_by` is the person signed in on
+this computer (`GET /users/me`); RustGrid enforces this too. Any other cycle,
+or one that names nobody, is told and left alone.
+
+While a turn carries a declared action out, the `PreToolUse` hook holds a call
+that is a write of another class before it runs. It fails closed: only what it
+recognises is let through.
+
+- Reading tools, and commands recognised as reading (`ls`, `cat`, `grep`,
+  `git status`, `git diff`, `gh pr view`, a `curl` GET, …) or as a local build
+  or test (`cargo test`, `npm test`, `go test`, `pytest`), are never held.
+- File edits and recognised local changes (`git commit`, `cargo fmt`, `mkdir`,
+  a redirection into a file, `sed -i`) count as `write_code`, but only inside
+  the working tree. A path outside it, one only the shell can tell (`~`, a
+  variable, a dot-folder glob), or one in `.git`, `.claude` or `.rustgrid`
+  counts as opaque.
+- `git push`, `gh pr create`, `curl` or `gh api` requests that send data, MCP
+  tools and subagent (`Task`, `Agent`) calls take their own classes.
+- Anything the hook cannot tell is opaque and counts as `privileged`, so a
+  `write_code` cycle holds it too. That covers scripts (`./x.sh`,
+  `bash x.sh`, `source`), inline code (`python -c`, `node -e`, `awk`), shells
+  without `-c`, `make`, `cargo run`, `npm run`, installs that run lifecycle
+  scripts, `xargs`, `sudo`, Git aliases and `git -c`, an environment
+  assignment that may point at another program (`GIT_SSH_COMMAND`, `PATH`,
+  `PAGER`), any program or tool the hook does not recognise, and any call
+  without a declared class.
+
+Commands are read through `sh -c`, `eval`, `env` and other wrappers, command
+substitutions, here-documents and `git`'s global options. The hook reads only
+local session state. During such a turn, if it cannot read that state it
+holds every call.
+
+Known gaps: build and test commands run the project's own code, including a
+test or build script written earlier in the turn, and Git runs the
+repository's hooks and configured drivers on `git commit`, `git push` and
+`git diff`. Functions, aliases and variables an earlier command defined in a
+persistent shell are not seen either. The result report and RustGrid's own
+checks remain the line of defence there.
+
+None of this holds up a session in a project below L1. Only a held action
+holds a prompt, and so does a session with a run whose project's autonomy level
+cannot be read (including when its project cannot be looked up or the
+RustGrid client cannot be built), unless that project was last read below L1.
+That covers a session's first prompt, before its level was ever read: it fails
+closed until RustGrid answers. A definitive refusal is not a failure to read:
+when RustGrid answers 403 or 404 for the project or its level, a session never
+read at L1 is left alone and the next prompt asks again, while a session last
+read at L1 stays held.
+
+Installs from before this gate match only file edits. `trace status` reports
+the guard hook as outdated until `rustgrid-agent trace install` is run again.
 
 ### After the turn
 

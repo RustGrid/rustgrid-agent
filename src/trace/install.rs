@@ -26,12 +26,13 @@ use crate::{api::RustGridClient, config::AppContext};
 const HOOKS: [(&str, Option<&str>, u64); 6] = [
     ("SessionStart", None, 10),
     ("UserPromptSubmit", None, 15),
-    (GUARD_EVENT, Some("Edit|Write|MultiEdit|NotebookEdit"), 5),
+    (GUARD_EVENT, Some("*"), 5),
     ("PostToolUse", Some("*"), 5),
     ("Stop", None, 5),
     ("SessionEnd", None, 10),
 ];
-/// Blocks file edits to the architecture contract's protected paths. Tracing
+/// Blocks file edits to the architecture contract's protected paths and,
+/// in an L1 cycle, writes outside the declared action class. Tracing
 /// works without it, so installs from before it count as installed and
 /// `trace status` asks for a reinstall to add it.
 const GUARD_EVENT: &str = "PreToolUse";
@@ -203,14 +204,21 @@ pub fn merge_hooks(settings: &mut Value, binary: &Path) {
     }
 }
 
-/// Whether the protected-path guard hook is installed.
+/// Whether the guard hook is installed with the matcher this version
+/// writes. One from before the L1 command gate matches only file edits, so
+/// it counts as missing: shell commands and other tools would run ungated.
 pub fn has_guard_hook(settings: &Value) -> bool {
+    let matcher = HOOKS
+        .iter()
+        .find(|(event, _, _)| *event == GUARD_EVENT)
+        .and_then(|(_, matcher, _)| *matcher);
     settings
         .get("hooks")
         .and_then(|hooks| hooks.get(GUARD_EVENT))
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
+        .filter(|group| group.get("matcher").and_then(Value::as_str) == matcher)
         .filter_map(|group| group.get("hooks").and_then(Value::as_array))
         .flatten()
         .any(is_our_hook)
@@ -475,7 +483,7 @@ pub fn status(config_path: &Path) -> Result<()> {
     };
     if active.is_some_and(|settings| !has_guard_hook(settings)) {
         println!(
-            "  ! The hook that keeps Claude out of the architecture contract's protected paths is missing; run `rustgrid-agent trace install{}` to add it.",
+            "  ! The hook that keeps Claude out of the architecture contract's protected paths and holds writes an L1 cycle did not declare is missing or outdated; run `rustgrid-agent trace install{}` to update it.",
             if managed.is_some() { "" } else { " --user" }
         );
     }
@@ -694,6 +702,18 @@ mod tests {
         );
         assert!(installed_hook_command(&settings).is_none());
         assert!(!remove_hooks(&mut settings));
+    }
+
+    #[test]
+    fn a_guard_hook_that_matches_only_file_edits_is_outdated() {
+        let mut settings = json!({});
+        merge_hooks(&mut settings, Path::new("/usr/local/bin/rustgrid-agent"));
+        assert!(has_guard_hook(&settings));
+        // As installed before the L1 command gate.
+        settings["hooks"][GUARD_EVENT][0]["matcher"] = json!("Edit|Write|MultiEdit|NotebookEdit");
+        assert!(!has_guard_hook(&settings));
+        merge_hooks(&mut settings, Path::new("/usr/local/bin/rustgrid-agent"));
+        assert!(has_guard_hook(&settings));
     }
 
     #[test]

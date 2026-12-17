@@ -466,6 +466,10 @@ pub struct L1Cycle {
     /// The question the run asked instead of acting (`needs_clarification`).
     #[serde(default)]
     pub clarification_question: Option<String>,
+    /// The person who gave the instruction. Null from a RustGrid that does
+    /// not say, which is never taken to be the session's own person.
+    #[serde(default)]
+    pub instructed_by: Option<String>,
 }
 
 /// `L1ConfirmationResponse`: what a person must confirm or decline before a
@@ -1578,6 +1582,23 @@ impl RustGridClient {
             QUICK_RETRY_POLICY,
         )?;
         deserialize_envelope(value, &[])
+    }
+
+    /// The signed-in principal's user id (`GET /users/me`).
+    pub fn current_user_id(&self) -> Result<String> {
+        #[derive(Deserialize)]
+        struct CurrentUser {
+            id: String,
+        }
+        let value = self.send_value_with_policy(
+            Method::GET,
+            "users/me",
+            None,
+            None,
+            None,
+            SINGLE_ATTEMPT_POLICY,
+        )?;
+        deserialize_envelope::<CurrentUser>(value, &[]).map(|user| user.id)
     }
 
     /// The project a ticket belongs to (`GET /tickets/{id}`, `tickets:read`).

@@ -14,6 +14,9 @@
 //! RustGrid being unreachable never blocks: data waits on disk and is retried.
 //! In a project at autonomy level L1, a prompt takes up the cycle a person
 //! opened on the run, and the flush reports its turn on it; see [`cycle`].
+//! There it fails closed instead: a level that cannot be read holds the
+//! prompt of a session not known to be below L1, and while a cycle's turn
+//! runs, `PreToolUse` holds writes outside the declared action.
 
 pub mod architecture;
 pub mod cycle;
@@ -96,6 +99,9 @@ pub struct HookInput {
     /// Why `SessionStart` fired: `startup`, `resume`, `clear` or `compact`.
     #[serde(default)]
     pub source: Option<String>,
+    /// `PreToolUse`: the tool Claude is about to run.
+    #[serde(default)]
+    pub tool_name: Option<String>,
     /// `PreToolUse`: the arguments of the tool Claude is about to run.
     #[serde(default)]
     pub tool_input: Option<Value>,
@@ -228,6 +234,15 @@ struct Session {
     /// level on each prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     project_id: Option<String>,
+    /// The signed-in person's user id, read once; an L1 cycle is taken up
+    /// only when this person instructed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    person_id: Option<String>,
+    /// Whether the project's autonomy level was last read as L1; `None`
+    /// until it was read. A level that cannot be read holds the prompt of a
+    /// session not known to be below L1, instead of letting it through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    l1: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -285,7 +300,20 @@ impl Session {
         }
     }
 
+    /// Marks that an L1 cycle's turn is being carried out, for the
+    /// `PreToolUse` gate to hold calls when the session file cannot be read.
+    fn gate_marker(dir: &Path, session_id: &str) -> PathBuf {
+        dir.join(format!("{session_id}.l1-turn"))
+    }
+
     fn save(&self, dir: &Path) -> Result<()> {
+        // The marker is written before a gating session and removed after
+        // one that no longer gates, so it is never missing while one is.
+        let marker = Self::gate_marker(dir, &self.session_id);
+        let gating = cycle::gating(&self.cycles);
+        if gating {
+            fs::write(&marker, b"")?;
+        }
         let path = Self::path(dir, &self.session_id);
         let temporary = path.with_extension("json.tmp");
         let mut file = OpenOptions::new()
@@ -297,6 +325,14 @@ impl Session {
         file.write_all(&serde_json::to_vec(self)?)?;
         file.sync_all()?;
         fs::rename(temporary, path)?;
+        if !gating {
+            match fs::remove_file(&marker) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error.into());
+                }
+                _ => {}
+            }
+        }
         Ok(())
     }
 }
@@ -344,13 +380,25 @@ fn git(cwd: &Path, args: &[&str]) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-/// `PreToolUse` for file edits: blocks an edit to a protected path of the
-/// linked session's architecture contract. It reads only local files, takes
-/// no session lock and records nothing, and any problem lets the edit through,
-/// because tracing never holds up work.
+/// `PreToolUse`: blocks an edit to a protected path of the linked session's
+/// architecture contract, and, while an L1 cycle's turn is carried out, a
+/// write outside the class the cycle declared. It reads only local files,
+/// takes no session lock and records nothing. Outside an L1 cycle's turn any
+/// problem lets the call through, because tracing never holds up work;
+/// during one, a session file that cannot be read holds every call.
 fn guard_tool_use(dir: &Path, input: &HookInput) -> HookOutcome {
-    let guard = || -> Option<String> {
-        let session = Session::load(dir, &input.session_id).ok()?;
+    let in_l1_turn = Session::gate_marker(dir, &input.session_id).exists();
+    let session = Session::load(dir, &input.session_id)
+        .ok()
+        .filter(|_| !in_l1_turn || Session::path(dir, &input.session_id).exists());
+    let Some(session) = session else {
+        return if in_l1_turn {
+            HookOutcome::Block(UNREADABLE_L1_SESSION.to_owned())
+        } else {
+            HookOutcome::Continue
+        };
+    };
+    let protected_path = || -> Option<String> {
         let key = &session.ticket.as_ref()?.key;
         let cwd = input.cwd.as_deref().or(session.cwd.as_deref())?;
         let tool_input = input.tool_input.as_ref()?;
@@ -362,8 +410,24 @@ fn guard_tool_use(dir: &Path, input: &HookInput) -> HookOutcome {
         let ticket_dir = ticket::context_dir(Some(cwd), key).ok()?;
         architecture::guard_edit(&ticket_dir, &path)
     };
-    guard().map_or(HookOutcome::Continue, HookOutcome::Block)
+    let held = || -> Option<String> {
+        let cwd = input.cwd.as_deref().or(session.cwd.as_deref());
+        let tree = |path: &str| repository_path(cwd?, Path::new(path));
+        cycle::gate(
+            &session.cycles,
+            input.tool_name.as_deref().unwrap_or_default(),
+            input.tool_input.as_ref(),
+            &tree,
+        )
+    };
+    protected_path()
+        .or_else(held)
+        .map_or(HookOutcome::Continue, HookOutcome::Block)
 }
+
+/// Why a tool call is held when an L1 cycle's turn is carried out and the
+/// session file cannot be read.
+const UNREADABLE_L1_SESSION: &str = "An L1 cycle's turn is being carried out in this session, and rustgrid-agent could not read the session's tracing state, so it cannot tell whether this call is within the declared action. It was held before it ran: do not retry it or work around it. Tell the user so plainly.";
 
 /// `file` relative to the root of the repository `cwd` is in, with `/`
 /// separators and `.` and `..` resolved; `None` outside the repository.
@@ -485,8 +549,9 @@ fn start_body(session: &Session, key: &str) -> Value {
 }
 
 /// Handles one Claude Code hook. Never fails the hook for a tracing problem:
-/// only a missing ticket link or login, or an L1 action RustGrid holds for a
-/// person's confirmation, blocks a prompt.
+/// only a missing ticket link or login, an L1 action RustGrid holds for a
+/// person's confirmation, or an autonomy level that cannot be read for a
+/// session that may be at L1, blocks a prompt.
 pub fn hook(config_path: &Path, event: &str, input: HookInput) -> Result<HookOutcome> {
     hook_in(&trace_dir()?, config_path, event, input, true)
 }
@@ -642,14 +707,17 @@ fn prompt_updates(config_path: &Path, session: &mut Session) -> Option<String> {
 }
 
 /// Takes up the L1 cycle a person opened on the run before the prompt
-/// reaches Claude; see [`cycle::on_prompt`]. `None` outside L1, or when this
-/// computer cannot reach RustGrid with its worker credential.
+/// reaches Claude; see [`cycle::on_prompt`]. `None` outside L1. When this
+/// computer cannot build its RustGrid client, the prompt of a session with a
+/// run not known to be below L1 is held, as for a level that cannot be read.
 fn prompt_cycle(config_path: &Path, session: &mut Session) -> Option<HookOutcome> {
     session.ticket.as_ref()?;
-    let client = AppContext::load(config_path)
+    let client = match AppContext::load(config_path)
         .and_then(|context| RustGridClient::with_timeout(&context, updates::POLL_TIMEOUT))
-        .ok()?
-        .with_single_attempts();
+    {
+        Ok(client) => client.with_single_attempts(),
+        Err(error) => return cycle::level_unread(session, &error),
+    };
     let transcript_len = session
         .transcript_path
         .as_deref()
@@ -699,6 +767,8 @@ impl Session {
         self.known_comments = None;
         self.comments_since = None;
         self.project_id = None;
+        self.person_id = None;
+        self.l1 = None;
     }
 
     /// Hands the session's run over to the flush to end once the transcript
@@ -2105,6 +2175,7 @@ mod tests {
                 cwd: Some(cwd.to_path_buf()),
                 prompt: Some(text.into()),
                 source: None,
+                tool_name: None,
                 tool_input: None,
             },
             false,
@@ -3094,8 +3165,12 @@ mod tests {
         cycle["instruction"] = json!(INSTRUCTION);
         cycle["chosen_action_kind"] = json!(CHOSEN);
         cycle["action_class"] = json!("write_code");
+        cycle["instructed_by"] = json!(PERSON);
         cycle
     }
+
+    /// The person signed in on this computer, who instructed `cycle-1`.
+    const PERSON: &str = "9e8d7c6b-5a4f-4e3d-2c1b-0a9f8e7d6c5b";
 
     /// `ErrorEnvelope` as RustGrid sends it.
     fn envelope(code: &str, message: &str) -> String {
@@ -3120,6 +3195,7 @@ mod tests {
                     json!({"id": "ticket-1", "project_id": "project-1", "title": "Rename the flag"})
                         .to_string(),
                 ),
+                "GET /users/me" => (200, json!({"id": PERSON}).to_string()),
                 "GET /projects/project-1/autonomy" => (
                     200,
                     json!({"autonomy_level": level, "l1_default_maximum_cycles": null, "l1_default_maximum_duration_seconds": null}).to_string(),
@@ -3340,7 +3416,9 @@ mod tests {
         assert_eq!(l1_prompt(&client, &dir), None);
         let received: Vec<Received> = requests.try_iter().collect();
         assert!(l1_calls(&received).is_empty());
-        // Nor is one whose project RustGrid cannot be asked about now.
+        // One whose project RustGrid cannot be asked about now, and was never
+        // read below L1, is held rather than let through; its cycles are not
+        // read.
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().to_path_buf();
         let (client, requests) = l1_rustgrid("l1", Vec::new, |line| {
@@ -3348,7 +3426,10 @@ mod tests {
                 .then(|| (503, envelope("unavailable", "try later")))
         });
         l1_session(&dir, repo.path());
-        assert_eq!(l1_prompt(&client, &dir), None);
+        assert!(matches!(
+            l1_prompt(&client, &dir),
+            Some(HookOutcome::Block(_))
+        ));
         assert!(l1_calls(&requests.try_iter().collect::<Vec<_>>()).is_empty());
     }
 
@@ -3555,6 +3636,386 @@ mod tests {
     }
 
     #[test]
+    fn a_cycle_another_person_instructed_is_not_taken_up() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_path_buf();
+        let repo = repo_on("main");
+        let (client, requests) = l1_rustgrid(
+            "l1",
+            || {
+                let mut cycle = l1_cycle("instructed", None);
+                cycle["instructed_by"] = json!("00000000-0000-4000-8000-000000000000");
+                vec![cycle]
+            },
+            |_| None,
+        );
+        l1_session(&dir, repo.path());
+        let Some(HookOutcome::Context(text)) = l1_prompt(&client, &dir) else {
+            panic!("the prompt goes on, told the cycle is not taken up");
+        };
+        assert!(
+            text.contains("not instructed by the person signed in"),
+            "{text}"
+        );
+        let received: Vec<Received> = requests.try_iter().collect();
+        assert_eq!(l1_lines(&received), ["GET l1-cycles"]);
+        assert!(Session::load(&dir, "s-1").unwrap().cycles.is_empty());
+    }
+
+    #[test]
+    fn a_cycle_without_an_instructing_person_is_not_taken_up() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_path_buf();
+        let repo = repo_on("main");
+        let (client, requests) = l1_rustgrid(
+            "l1",
+            || {
+                let mut cycle = l1_cycle("instructed", None);
+                cycle.as_object_mut().unwrap().remove("instructed_by");
+                vec![cycle]
+            },
+            |_| None,
+        );
+        l1_session(&dir, repo.path());
+        assert!(matches!(
+            l1_prompt(&client, &dir),
+            Some(HookOutcome::Context(_))
+        ));
+        assert_eq!(
+            l1_lines(&requests.try_iter().collect::<Vec<_>>()),
+            ["GET l1-cycles"]
+        );
+    }
+
+    #[test]
+    fn an_unreadable_autonomy_level_holds_the_prompt_unless_the_session_is_below_l1() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_path_buf();
+        let repo = repo_on("main");
+        let (client, _requests) = l1_rustgrid(
+            "l1",
+            || vec![l1_cycle("returned", Some("completed"))],
+            |line| {
+                (line == "GET /projects/project-1/autonomy")
+                    .then(|| (500, envelope("internal", "unavailable")))
+            },
+        );
+        // Never read, as on the session's first prompt: it may be at L1.
+        l1_session(&dir, repo.path());
+        let Some(HookOutcome::Block(text)) = l1_prompt(&client, &dir) else {
+            panic!("a level never read and unreadable now holds the prompt");
+        };
+        assert!(text.contains("may be at autonomy level L1"), "{text}");
+        assert!(text.contains("could not read its level"), "{text}");
+
+        // Last read at L1: held.
+        let mut session = Session::load(&dir, "s-1").unwrap();
+        session.l1 = Some(true);
+        session.save(&dir).unwrap();
+        let Some(HookOutcome::Block(text)) = l1_prompt(&client, &dir) else {
+            panic!("a level that cannot be read holds an L1 session");
+        };
+        assert!(text.contains("was at autonomy level L1"), "{text}");
+
+        // Last read below L1: left alone, as before.
+        let mut session = Session::load(&dir, "s-1").unwrap();
+        session.l1 = Some(false);
+        session.save(&dir).unwrap();
+        assert_eq!(l1_prompt(&client, &dir), None);
+    }
+
+    #[test]
+    fn a_refused_level_or_project_does_not_hold_a_session_never_read_at_l1() {
+        for (refused, status) in [
+            ("GET /projects/project-1/autonomy", 403),
+            ("GET /projects/project-1/autonomy", 404),
+            ("GET /tickets/ticket-1", 403),
+            ("GET /tickets/ticket-1", 404),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().to_path_buf();
+            let repo = repo_on("main");
+            let (client, _requests) = l1_rustgrid("l1", Vec::new, move |line| {
+                (line == refused).then(|| (status, envelope("forbidden", "no access")))
+            });
+            // Never read: a definitive refusal leaves the session as it was.
+            l1_session(&dir, repo.path());
+            assert_eq!(l1_prompt(&client, &dir), None, "{refused} {status}");
+            assert_eq!(
+                Session::load(&dir, "s-1").unwrap().l1,
+                None,
+                "asks again next time"
+            );
+
+            // Last read at L1: still held.
+            let mut session = Session::load(&dir, "s-1").unwrap();
+            session.l1 = Some(true);
+            session.save(&dir).unwrap();
+            assert!(
+                matches!(l1_prompt(&client, &dir), Some(HookOutcome::Block(_))),
+                "{refused} {status}"
+            );
+        }
+    }
+
+    #[test]
+    fn reading_the_level_remembers_whether_the_session_is_at_l1() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_path_buf();
+        let repo = repo_on("main");
+        let (below, _requests) = l1_rustgrid("l2", Vec::new, |_| None);
+        l1_session(&dir, repo.path());
+        assert_eq!(l1_prompt(&below, &dir), None);
+        assert_eq!(Session::load(&dir, "s-1").unwrap().l1, Some(false));
+
+        let (at_l1, _requests) = l1_rustgrid("l1", Vec::new, |_| None);
+        assert!(matches!(
+            l1_prompt(&at_l1, &dir),
+            Some(HookOutcome::Context(_))
+        ));
+        assert_eq!(Session::load(&dir, "s-1").unwrap().l1, Some(true));
+    }
+
+    #[test]
+    fn a_project_that_cannot_be_looked_up_holds_the_prompt() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_path_buf();
+        let repo = repo_on("main");
+        let (client, _requests) = l1_rustgrid("l1", Vec::new, |line| {
+            (line == "GET /tickets/ticket-1").then(|| (503, envelope("unavailable", "down")))
+        });
+        l1_session(&dir, repo.path());
+        assert!(matches!(
+            l1_prompt(&client, &dir),
+            Some(HookOutcome::Block(_))
+        ));
+        assert_eq!(Session::load(&dir, "s-1").unwrap().project_id, None);
+    }
+
+    #[test]
+    fn a_client_that_cannot_be_built_holds_the_prompt_of_a_session_not_below_l1() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_path_buf();
+        let repo = repo_on("main");
+        let mut session = l1_session(&dir, repo.path());
+        let config = Path::new("/nonexistent/rustgrid-agent/config.json");
+        let Some(HookOutcome::Block(text)) = prompt_cycle(config, &mut session) else {
+            panic!("a client that cannot be built holds the prompt");
+        };
+        assert!(text.contains("could not read its level"), "{text}");
+
+        session.l1 = Some(true);
+        assert!(matches!(
+            prompt_cycle(config, &mut session),
+            Some(HookOutcome::Block(_))
+        ));
+
+        // Below L1, or with no run to take a cycle on: as before.
+        session.l1 = Some(false);
+        assert_eq!(prompt_cycle(config, &mut session), None);
+        session.l1 = None;
+        session.run_id = None;
+        assert_eq!(prompt_cycle(config, &mut session), None);
+    }
+
+    #[test]
+    fn relinking_forgets_the_person_and_the_level() {
+        let mut session = Session {
+            person_id: Some(PERSON.into()),
+            l1: Some(true),
+            project_id: Some("project-1".into()),
+            ..Session::default()
+        };
+        session.forget_updates();
+        assert_eq!(session.person_id, None);
+        assert_eq!(session.l1, None);
+        assert_eq!(session.project_id, None);
+    }
+
+    fn pre_tool(dir: &Path, tool: &str, input: Value) -> HookOutcome {
+        hook_in(
+            dir,
+            Path::new("/nonexistent/config.json"),
+            "PreToolUse",
+            HookInput {
+                session_id: "s-1".into(),
+                tool_name: Some(tool.into()),
+                tool_input: Some(input),
+                ..HookInput::default()
+            },
+            false,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn writes_outside_the_declared_class_are_held_before_they_run() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_path_buf();
+        let repo = repo_on("main");
+        let mut session = l1_session(&dir, repo.path());
+        let bash = |command: &str| json!({"command": command});
+
+        // No cycle is carried out: nothing is held.
+        assert_eq!(
+            pre_tool(&dir, "Bash", bash("git push")),
+            HookOutcome::Continue
+        );
+
+        session.cycles.push(cycle::Cycle {
+            id: "cycle-1".into(),
+            run_id: "run-1".into(),
+            sequence: 1,
+            declared_class: Some("write_code".into()),
+            ..cycle::Cycle::default()
+        });
+        session.save(&dir).unwrap();
+        let inside = repo.path().join("src/b.rs");
+        // Inside the declared class, and reading, are let through.
+        for (tool, input) in [
+            ("Bash", bash("cargo test")),
+            ("Bash", bash("git push origin x")),
+            ("Bash", bash("mkdir -p src/x && cargo fmt")),
+            ("Bash", bash("cargo test 2>&1 | tail -5 > /dev/null")),
+            ("Bash", bash("sed -n '1,20p' src/a.rs")),
+            (
+                "Bash",
+                bash("git commit -m \"$(cat <<'EOF'\nFix the flag\n\nIt was wrong.\nEOF\n)\""),
+            ),
+            ("Edit", json!({"file_path": "src/a.rs"})),
+            ("Write", json!({"file_path": inside.to_str().unwrap()})),
+            ("Read", json!({"file_path": "src/a.rs"})),
+            ("TodoWrite", json!({"todos": []})),
+        ] {
+            assert_eq!(
+                pre_tool(&dir, tool, input.clone()),
+                HookOutcome::Continue,
+                "{tool} {input}"
+            );
+        }
+        // Another class is held, however the command is written.
+        for (tool, input) in [
+            ("Bash", bash("sh -c 'gh pr merge 3'")),
+            ("Bash", bash("curl -X POST https://example.com/hook")),
+            ("Bash", bash("gh api repos/o/r/issues -f title=x")),
+            ("Task", json!({"description": "do it"})),
+            ("Agent", json!({"description": "do it"})),
+            ("mcp__linear__save_issue", json!({})),
+        ] {
+            let HookOutcome::Block(reason) = pre_tool(&dir, tool, input) else {
+                panic!("{tool} is held");
+            };
+            assert!(reason.contains("held before it ran"), "{reason}");
+        }
+        // A script, inline code, an unknown program or tool, or a write that
+        // can change what runs next is held even under `write_code`.
+        for (tool, input) in [
+            ("Bash", bash("./release.sh")),
+            ("Bash", bash("bash scripts/deploy.sh")),
+            (
+                "Bash",
+                bash("python3 -c 'import os; os.system(\"gh pr merge 3\")'"),
+            ),
+            ("Bash", bash("node -e 'require(\"child_process\")'")),
+            ("Bash", bash("make deploy")),
+            ("Bash", bash("npm install")),
+            ("Bash", bash("echo 3 | xargs gh pr merge")),
+            ("Bash", bash("git -c alias.p='!gh pr merge 3' p")),
+            ("Bash", bash("GIT_SSH_COMMAND='sh -c x' git push")),
+            ("Bash", bash("echo '{}' > ~/.rustgrid/trace/s-1.json")),
+            ("Bash", bash("cp hook .git/hooks/pre-commit")),
+            ("Bash", bash("bash <<EOF\ngh pr merge 3\nEOF")),
+            ("Edit", json!({"file_path": "/etc/hosts"})),
+            ("Write", json!({"file_path": ".claude/settings.json"})),
+            ("FancyNewTool", json!({})),
+        ] {
+            let HookOutcome::Block(reason) = pre_tool(&dir, tool, input.clone()) else {
+                panic!("{tool} {input} is held");
+            };
+            assert!(reason.contains("held before it ran"), "{reason}");
+        }
+        let HookOutcome::Block(reason) = pre_tool(&dir, "Bash", bash("perl x.pl")) else {
+            panic!("a script is held");
+        };
+        assert!(reason.contains("cannot be told from the call"), "{reason}");
+
+        // A cycle declared to read holds a push, which the words alone miss.
+        let mut session = Session::load(&dir, "s-1").unwrap();
+        session.cycles[0].declared_class = Some("analyse".into());
+        session.save(&dir).unwrap();
+        for command in [
+            "git -C ../other push",
+            "bash -c \"git push\"",
+            "echo $(git push)",
+            "cd x && git push",
+            "./release.sh",
+        ] {
+            assert!(
+                matches!(pre_tool(&dir, "Bash", bash(command)), HookOutcome::Block(_)),
+                "{command}"
+            );
+        }
+        assert!(matches!(
+            pre_tool(&dir, "Edit", json!({"file_path": "src/a.rs"})),
+            HookOutcome::Block(_)
+        ));
+        assert_eq!(
+            pre_tool(&dir, "Bash", bash("cargo test && git status")),
+            HookOutcome::Continue
+        );
+
+        // Once the turn ended, or the cycle is held, nothing is gated.
+        let mut session = Session::load(&dir, "s-1").unwrap();
+        session.cycles[0].turn_ended = true;
+        session.save(&dir).unwrap();
+        assert_eq!(
+            pre_tool(&dir, "Bash", bash("git push")),
+            HookOutcome::Continue
+        );
+    }
+
+    #[test]
+    fn a_session_file_that_cannot_be_read_holds_calls_only_in_an_l1_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_path_buf();
+        let repo = repo_on("main");
+        let mut session = l1_session(&dir, repo.path());
+        let marker = Session::gate_marker(&dir, "s-1");
+        let edit = || pre_tool(&dir, "Edit", json!({"file_path": "src/a.rs"}));
+
+        // Outside an L1 turn a broken session file lets work go on.
+        assert!(!marker.exists());
+        fs::write(Session::path(&dir, "s-1"), "{not json").unwrap();
+        assert_eq!(edit(), HookOutcome::Continue);
+
+        session.cycles.push(cycle::Cycle {
+            id: "cycle-1".into(),
+            run_id: "run-1".into(),
+            sequence: 1,
+            declared_class: Some("write_code".into()),
+            ..cycle::Cycle::default()
+        });
+        session.save(&dir).unwrap();
+        assert!(marker.exists());
+        assert_eq!(edit(), HookOutcome::Continue);
+
+        // During one, it holds every call: unreadable, or gone.
+        fs::write(Session::path(&dir, "s-1"), "{not json").unwrap();
+        let HookOutcome::Block(reason) = edit() else {
+            panic!("an unreadable session holds calls in an L1 turn");
+        };
+        assert!(reason.contains("could not read the session"), "{reason}");
+        fs::remove_file(Session::path(&dir, "s-1")).unwrap();
+        assert!(matches!(edit(), HookOutcome::Block(_)));
+
+        // Once the turn ended the marker goes.
+        session.end_cycle_turns(false);
+        session.save(&dir).unwrap();
+        assert!(!marker.exists());
+        assert_eq!(edit(), HookOutcome::Continue);
+    }
+
+    #[test]
     fn refusals_and_errors_from_rustgrid_are_told_and_never_invent_a_report() {
         use std::sync::{Arc, Mutex};
         let root = tempfile::tempdir().unwrap();
@@ -3574,6 +4035,7 @@ mod tests {
         let reported = result.clone();
         let (url, requests) = scripted_rustgrid(move |request| match request.line.as_str() {
             "GET /tickets/ticket-1" => (200, json!({"project_id": "project-1"}).to_string()),
+            "GET /users/me" => (200, json!({"id": PERSON}).to_string()),
             "GET /projects/project-1/autonomy" => {
                 (200, json!({"autonomy_level": "l1"}).to_string())
             }
