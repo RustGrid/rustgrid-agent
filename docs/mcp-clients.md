@@ -17,6 +17,7 @@ It does not exercise hosted OAuth or ChatGPT.
 
 Record every validation against the [compatibility matrix](mcp-compatibility-matrix.md),
 using its status definitions, verified bar, evidence rules and redaction checklist.
+See also [validation fixtures and credential register](mcp-validation-fixtures.md).
 
 ## Codex
 
