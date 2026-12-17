@@ -102,6 +102,14 @@ impl ToolchainPin {
     }
 }
 
+pub(crate) const BOOTSTRAP: &str = "sh -lc 'set -eu; sudo apt-get update; sudo apt-get install -y rustup build-essential pkg-config'";
+
+pub(crate) fn allows_bootstrap(command: &str) -> bool {
+    command
+        .strip_prefix(BOOTSTRAP.trim_end_matches('\''))
+        .is_some_and(|tail| tail.starts_with("; rustup toolchain install "))
+}
+
 fn strip_comment(line: &str) -> &str {
     line.split('#').next().unwrap_or_default().trim()
 }
@@ -136,7 +144,7 @@ pub(crate) fn build_environment(root: &Path) -> Vec<(String, String)> {
 /// Whether the pinned toolchain is ready for the agent.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum RustReadiness {
-    /// No toolchain file or no `rustup`: nothing to prepare.
+    /// No toolchain pin, or a working standalone Cargo installation.
     NotApplicable,
     Ready,
     Unavailable {
@@ -254,5 +262,21 @@ mod tests {
         );
         assert!(RustReadiness::Ready.note().is_none());
         assert!(RustReadiness::NotApplicable.prompt_section().is_none());
+    }
+}
+
+#[cfg(test)]
+mod bootstrap_policy_tests {
+    use super::*;
+    #[test]
+    fn only_the_approved_rust_setup_prefix_enables_sandbox_bootstrap() {
+        let gate = "sh -lc 'set -eu; sudo apt-get update; sudo apt-get install -y rustup build-essential pkg-config; rustup toolchain install 1.94 --profile minimal --component rustfmt --component clippy; cargo fmt --check'";
+        assert!(allows_bootstrap(gate));
+        assert!(!allows_bootstrap("cargo test --locked"));
+        assert!(!allows_bootstrap(
+            &gate.replace("pkg-config", "pkg-config extra")
+        ));
+        assert!(!allows_bootstrap(&format!("echo {gate}")));
+        assert!(!BOOTSTRAP.contains("cargo fmt"));
     }
 }
