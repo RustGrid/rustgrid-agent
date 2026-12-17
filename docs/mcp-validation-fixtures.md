@@ -27,7 +27,6 @@ the test project only.
 | Name | Auth path | Minimum scopes | Can write | Used by | Created | Revoke |
 | --- | --- | --- | --- | --- | --- | --- |
 | `mcp-val-readonly-key` | API key, STDIO | `projects:read`, `tickets:read`, `comments:read` | No | Codex and Claude Code STDIO checks | TBD | API key revoke, below |
-| `mcp-val-write-key` | API key, STDIO | read scopes plus `tickets:update`, `comments:create` | Yes, test project only | Approved-write checks only | TBD | API key revoke, below |
 | `mcp-val-oauth-readonly` | Scoped OAuth client (after AGENT-73) | read scopes only | No | ChatGPT and HTTP checks | TBD | OAuth revoke, below |
 
 Where a value is stored: each credential is stored with
@@ -35,19 +34,25 @@ Where a value is stored: each credential is stored with
 credential, or in the operator's secret store. The register records the config
 path alias, never the value.
 
-Never broaden a credential beyond the scopes listed. If a check needs more,
-create a separate credential and add a row.
+Never broaden a credential beyond the scopes listed. The AGENT-74 checks need
+no credential that can write: refused writes use the read-only credentials
+above. If a later check needs more, create a separate credential, add a row,
+and name the ticket that requires it.
 
 ## Refused-write evidence
 
 For each read-only credential, against the known ticket only, attempt a
 write and record the result (HTTP status or MCP error, timestamp, credential
-name, ticket key). Do not paste response bodies that echo secrets.
+name, ticket key and UUID). Do not paste response bodies that echo secrets.
 
 ```sh
 rustgrid-agent --config /path/to/readonly-config.json api POST \
-  /tickets/<KNOWN-TICKET-KEY>/comments --input comment.json
+  /tickets/<KNOWN-TICKET-UUID>/comments --input comment.json
 ```
+
+Use the ticket's UUID. The `/tickets/{id}` routes accept only a UUID: a ticket
+key such as `ABC-1` is refused with `400 Bad Request` before any permission
+check runs, so a 400 is not evidence of a refused write.
 
 Expected: refused with a permission error (403), and the ticket's comments and
 version are unchanged on re-read with an authorized credential.
