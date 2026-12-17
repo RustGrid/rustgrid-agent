@@ -3,6 +3,14 @@
 All notable changes to rustgrid-agent are documented here. The project follows
 Semantic Versioning.
 
+## Unreleased
+
+### Security
+
+- The container image moves to Node 24.24.0, which fixes the High-severity
+  Node CVEs the image scan reported in 24.22.3 (CVE-2026-143941,
+  CVE-2026-143942, CVE-2026-143943 and CVE-2026-143948).
+
 ## 1.22.3 - 2026-12-16
 
 ### Fixed

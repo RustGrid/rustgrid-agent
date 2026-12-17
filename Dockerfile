@@ -1,5 +1,5 @@
 ARG RUST_BUILDER_IMAGE=rust:1.94-bookworm
-ARG NODE_RUNTIME_IMAGE=node:24.22.3-trixie-slim
+ARG NODE_RUNTIME_IMAGE=node:24.24.0-trixie-slim
 FROM ${RUST_BUILDER_IMAGE} AS builder
 WORKDIR /source
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
