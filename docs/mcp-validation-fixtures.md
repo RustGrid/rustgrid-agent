@@ -19,15 +19,23 @@ entry may rely on it.
 | Out-of-scope tenant | Negative tenant-isolation check | TBD | TBD |
 
 Rules: the test project holds only disposable data; the known ticket's title
-and description carry no sensitive content; credentials below are members of
-the test project only.
+and description carry no sensitive content; every API key below is created
+with `project_id` set to the test project (RustGrid API keys carry a project,
+not a membership), so the isolation checks test a key that is limited to it.
 
 ## Credential register
 
 | Name | Auth path | Minimum scopes | Can write | Used by | Created | Revoke |
 | --- | --- | --- | --- | --- | --- | --- |
-| `mcp-val-readonly-key` | API key, STDIO | `projects:read`, `tickets:read`, `comments:read` | No | Codex and Claude Code STDIO checks | TBD | API key revoke, below |
-| `mcp-val-oauth-readonly` | Scoped OAuth client (after AGENT-73) | read scopes only | No | ChatGPT and HTTP checks | TBD | OAuth revoke, below |
+| `mcp-val-readonly-key` | API key, STDIO; `project_id` = test project | `projects:read`, `projects:list`, `tickets:read`, `tickets:list`, `tickets:search`, `comments:read` | No | Codex and Claude Code STDIO checks (AGENT-78, AGENT-79) | TBD | API key revoke, below |
+| `mcp-val-oauth-readonly` | Scoped OAuth client (after AGENT-73) | the same read scopes only | No | Claude Code, Codex and ChatGPT remote checks (AGENT-80, AGENT-81, AGENT-82) | TBD | OAuth revoke, below |
+
+Why these scopes: the MCP read tools resolve a ticket key through
+`GET /tickets?q=` (`tickets:list`), search through `GET /tickets/search`
+(`tickets:search`), and a project key through `GET /projects?q=`
+(`projects:list`). Without them, retrieval by key and search fail with 403,
+and the matrix would record a credential mistake as a client failure. None of
+these scopes can write.
 
 Where a value is stored: each credential is stored with
 `rustgrid-agent --config PATH api-key set` against a dedicated config file per
@@ -64,12 +72,13 @@ version are unchanged on re-read with an authorized credential.
 
 ## Revocation
 
-1. API key: in AgentOps, open the key's settings and revoke it, or run
-   `rustgrid-agent --config PATH api-key remove` to delete the local copy. Local
-   removal alone does not invalidate the key; always revoke it server-side first.
+1. API key: revoke it server-side first, in the API keys settings or with
+   `DELETE /api-keys/{id}`. Then run
+   `rustgrid-agent --config PATH api-key remove` to delete the local copy.
+   Local removal alone does not invalidate the key.
 2. OAuth client: revoke the client and its grants in the authorization
    provider, then delete any stored token from the client's store.
-3. Remove the credential's project membership if it was granted.
+3. Remove any project membership or OAuth grant created for the credential.
 4. Confirm: a read with the revoked credential returns 401 or 403.
 5. Mark the register row `Revoked` with the date.
 
