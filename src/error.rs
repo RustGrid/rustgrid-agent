@@ -29,6 +29,7 @@ pub enum TelemetryErrorCode {
     InvalidSignedManifest,
     InvalidExecutionPolicy,
     ControlPlaneUnavailable,
+    ControlPlaneRateLimited,
     ControlPlaneRejected,
     ProviderProtocolFailure,
     ProviderBudgetExhausted,
@@ -56,6 +57,7 @@ impl TelemetryErrorCode {
             Self::InvalidSignedManifest => "invalid_signed_manifest",
             Self::InvalidExecutionPolicy => "invalid_execution_policy",
             Self::ControlPlaneUnavailable => "control_plane_unavailable",
+            Self::ControlPlaneRateLimited => "control_plane_rate_limited",
             Self::ControlPlaneRejected => "control_plane_rejected",
             Self::ProviderProtocolFailure => "provider_protocol_failure",
             Self::ProviderBudgetExhausted => "provider_budget_exhausted",
@@ -442,6 +444,10 @@ impl ExecutionFailure {
             ExecutionFailureKind::Manifest(ManifestError::InvalidPolicy) => {
                 TelemetryErrorCode::InvalidExecutionPolicy
             }
+            ExecutionFailureKind::ControlPlane(ControlPlaneError::Retryable {
+                status: Some(429),
+                ..
+            }) => TelemetryErrorCode::ControlPlaneRateLimited,
             ExecutionFailureKind::ControlPlane(ControlPlaneError::Retryable { .. }) => {
                 TelemetryErrorCode::ControlPlaneUnavailable
             }
@@ -783,10 +789,15 @@ impl ExecutionFailure {
             );
         }
         if let Some(control_plane) = crate::api::typed_control_plane_error(&error) {
+            let source = if crate::api::is_rate_limited(&error) {
+                "RustGrid kept rate limiting the run past its retry budget; re-run the group"
+            } else {
+                "the RustGrid control-plane request failed"
+            };
             return Self::with_safe_source(
                 ExecutionFailureKind::ControlPlane(control_plane),
                 error.to_string(),
-                "the RustGrid control-plane request failed",
+                source,
             );
         }
         let message = error.to_string();

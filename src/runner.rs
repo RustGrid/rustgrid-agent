@@ -1051,6 +1051,18 @@ fn report_preparation_failure(
     }
 }
 
+/// How long the `index`th run started in one pass waits before its first
+/// RustGrid call, so a group start does not hit RustGrid in one burst.
+fn run_start_stagger(index: usize) -> Duration {
+    if index == 0 {
+        return Duration::ZERO;
+    }
+    let jitter_ms = (uuid::Uuid::new_v4().as_u128() % 1_000) as u64;
+    Duration::from_millis(RUN_START_STAGGER_MS.saturating_mul(index as u64) + jitter_ms)
+}
+
+const RUN_START_STAGGER_MS: u64 = 2_000;
+
 struct ExecutionContext<'a> {
     app: &'a AppContext,
     api: &'a RustGridClient,
@@ -2590,9 +2602,11 @@ fn watch_impl(
             let task_api = api.clone();
             let task_worker = worker.clone();
             let task_running = Arc::new(AtomicBool::new(true));
+            let start_delay = run_start_stagger(assigned);
             tasks.push((
                 task_ticket_id,
                 thread::spawn(move || {
+                    thread::sleep(start_delay);
                     if let Err(error) = execute_claimed(
                         &task_context,
                         &task_api,
@@ -3063,6 +3077,16 @@ mod tests {
             select_unstarted_verifications(jobs, &HashSet::new(), true, 1).len(),
             1
         );
+    }
+
+    #[test]
+    fn runs_started_together_are_spread_out() {
+        assert_eq!(run_start_stagger(0), Duration::ZERO);
+        for index in 1..4 {
+            let delay = run_start_stagger(index);
+            let floor = Duration::from_millis(RUN_START_STAGGER_MS * index as u64);
+            assert!(delay >= floor && delay < floor + Duration::from_secs(1));
+        }
     }
 
     #[test]
