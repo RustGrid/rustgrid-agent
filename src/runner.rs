@@ -2376,11 +2376,7 @@ fn ci_repair_prompt(
     )
 }
 
-/// Attaches the open pull request to the ticket before a run stops for a person
-/// over a required check its code is not known to have broken, so the ticket
-/// still leads to the pull request. Returns `error` for the run to fail with.
-/// Whether a CI repair's local gate failure stops the run for a person while
-/// its pull request stays open, so the pull request is linked to the ticket.
+/// Whether a CI repair's local gate failure stops the run with its pull request open.
 fn gate_failure_needs_pull_request(error: &anyhow::Error) -> bool {
     matches!(
         error.downcast_ref::<RunFailure>(),
@@ -2392,6 +2388,9 @@ fn gate_failure_needs_pull_request(error: &anyhow::Error) -> bool {
     )
 }
 
+/// Attaches the open pull request to the ticket before a run stops for a person
+/// over a required check its code is not known to have broken, so the ticket
+/// still leads to the pull request. Returns `error` for the run to fail with.
 fn attach_pull_request_for_attention(
     api: &RustGridClient,
     ticket: &Ticket,

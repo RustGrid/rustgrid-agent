@@ -29,15 +29,12 @@ const PLAYWRIGHT_BROWSERS: [(&str, &str); 3] = [
     ("webkit", "WebKit"),
 ];
 
-/// What the failed gate's output says the machine lacks, if a line of it is
-/// one of the reports Playwright or the dynamic loader writes when it cannot
-/// find what it needs, and nothing in it is a real test failure. Only whole,
-/// tool-specific lines count, so test names and assertion messages that
-/// mention the same words are not taken for a missing environment.
+/// What the failed gate's output says the machine lacks, if every failure
+/// in it is one of the reports Playwright or the dynamic loader writes when
+/// it cannot find what it needs. Only whole, tool-specific lines count, so
+/// test names and assertion messages that mention the same words are not
+/// taken for a missing environment.
 pub(crate) fn classify(output: &str) -> Option<MissingEnvironment> {
-    if has_test_failure(output) {
-        return None;
-    }
     missing_playwright_browsers(output).or_else(|| missing_shared_library(output))
 }
 
@@ -52,41 +49,88 @@ pub(crate) fn repair_hint(output: &str) -> Option<String> {
     ))
 }
 
-/// Whether the output also reports a real test failure, such as a
-/// Playwright `expect` failure or an assertion failure: then the code needs
-/// a repair whatever else is missing.
-fn has_test_failure(output: &str) -> bool {
-    output.lines().any(|line| {
-        let line = line.trim();
-        line.contains("Error: expect(")
-            || line.contains("AssertionError")
-            || line.contains("assertion failed")
-            || line.contains("assertion `")
-            || line.contains("panicked at")
-    })
+/// Whether a line reports a failure of any kind: an error, a failed
+/// expectation or assertion, a timeout, or a test runner's failed mark.
+/// Summary counts such as `96 failed` are not failures in themselves.
+fn reports_failure(line: &str) -> bool {
+    let line = line.trim();
+    let lower = line.to_ascii_lowercase();
+    lower.contains("error")
+        || lower.contains("expect(")
+        || lower.contains("assert")
+        || lower.contains("timeout")
+        || lower.contains("panicked at")
+        || line.starts_with("E ")
+        || line.starts_with("FAIL ")
+        || line.ends_with(" FAILED")
+}
+
+/// Whether any line other than the missing-environment reports themselves
+/// reports a failure: then the code may be at fault, and goes to repair.
+fn other_failure(output: &str, is_signature: impl Fn(&str) -> bool) -> bool {
+    output
+        .lines()
+        .any(|line| !is_signature(line) && reports_failure(line))
+}
+
+/// Playwright's `browserType.launch: Executable doesn't exist at
+/// .../ms-playwright/<browser>-<revision>/...` line, as the browser id.
+fn launch_failure(line: &str) -> Option<&'static str> {
+    let (_, path) = line.split_once("Executable doesn't exist at ")?;
+    if !line.contains("browserType.launch") {
+        return None;
+    }
+    let (_, rest) = path.split_once("ms-playwright/")?;
+    let directory = rest.split('/').next()?;
+    PLAYWRIGHT_BROWSERS
+        .iter()
+        .find(|(prefix, _)| directory.starts_with(prefix))
+        .map(|(id, _)| *id)
+}
+
+/// The project of a Playwright failed-test header, such as
+/// `1) [firefox] › tests/board.spec.ts:12:3 › board › shows columns`.
+fn failed_test_project(line: &str) -> Option<&str> {
+    let line = line.trim();
+    let (number, rest) = line.split_once(") [")?;
+    if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let (project, rest) = rest.split_once("] › ")?;
+    (!project.is_empty() && !rest.is_empty()).then_some(project)
 }
 
 /// Playwright, when a browser it launches is not installed:
 /// `browserType.launch: Executable doesn't exist at
 /// /root/.cache/ms-playwright/firefox-1532/firefox/firefox`.
+///
+/// Only a Playwright report whose every failed test belongs to a project
+/// named for a browser that could not launch, and that shows no other
+/// failure, counts.
 fn missing_playwright_browsers(output: &str) -> Option<MissingEnvironment> {
-    let browsers = output
+    let missing = output
         .lines()
-        .filter_map(|line| {
-            let (_, path) = line.split_once("Executable doesn't exist at ")?;
-            if !line.contains("browserType.launch") {
-                return None;
-            }
-            let (_, rest) = path.split_once("ms-playwright/")?;
-            let directory = rest.split('/').next()?;
-            PLAYWRIGHT_BROWSERS
-                .iter()
-                .find(|(prefix, _)| directory.starts_with(prefix))
-        })
+        .filter_map(launch_failure)
         .collect::<BTreeSet<_>>();
-    if browsers.is_empty() {
+    if missing.is_empty() {
         return None;
     }
+    let projects = output
+        .lines()
+        .filter_map(failed_test_project)
+        .collect::<Vec<_>>();
+    let all_missing = !projects.is_empty()
+        && projects.iter().all(|project| {
+            let project = project.to_ascii_lowercase();
+            missing.iter().any(|id| project.contains(id))
+        });
+    if !all_missing || other_failure(output, |line| launch_failure(line).is_some()) {
+        return None;
+    }
+    let browsers = PLAYWRIGHT_BROWSERS
+        .iter()
+        .filter(|(id, _)| missing.contains(id))
+        .collect::<BTreeSet<_>>();
     let names = browsers.iter().map(|(_, name)| *name).collect::<Vec<_>>();
     let ids = browsers.iter().map(|(id, _)| *id).collect::<Vec<_>>();
     let installed = PLAYWRIGHT_BROWSERS
@@ -111,21 +155,40 @@ fn missing_playwright_browsers(output: &str) -> Option<MissingEnvironment> {
 
 /// The dynamic loader: `node: error while loading shared libraries:
 /// libnss3.so: cannot open shared object file: No such file or directory`.
+/// A binary or library built in the workspace, such as
+/// `./target/debug/app`, is the change's own and goes to repair.
 fn missing_shared_library(output: &str) -> Option<MissingEnvironment> {
-    output.lines().find_map(|line| {
-        let (_, rest) = line.split_once(": error while loading shared libraries: ")?;
-        let (library, _) = rest.split_once(": cannot open shared object file")?;
-        let library = library.trim();
-        (!library.is_empty() && !library.contains(char::is_whitespace)).then(|| {
-            MissingEnvironment {
-                signature: "error while loading shared libraries".to_owned(),
-                missing: format!("the shared library `{library}` isn't installed"),
-                remedy: format!(
-                    "install the system package that provides `{library}` on the machine that runs the gate"
-                ),
-            }
-        })
+    let library = output.lines().find_map(loader_failure)?;
+    if other_failure(output, |line| loader_failure(line).is_some()) {
+        return None;
+    }
+    Some(MissingEnvironment {
+        signature: "error while loading shared libraries".to_owned(),
+        missing: format!("the shared library `{library}` isn't installed"),
+        remedy: format!(
+            "install the system package that provides `{library}` on the machine that runs the gate"
+        ),
     })
+}
+
+/// The library a loader failure line names, unless the binary or the
+/// library is in the workspace.
+fn loader_failure(line: &str) -> Option<&str> {
+    let (binary, rest) = line.split_once(": error while loading shared libraries: ")?;
+    let (library, _) = rest.split_once(": cannot open shared object file")?;
+    let library = library.trim();
+    let binary = binary.trim();
+    (!library.is_empty()
+        && !library.contains(char::is_whitespace)
+        && !in_workspace(binary)
+        && !in_workspace(library))
+    .then_some(library)
+}
+
+/// Whether a path the loader names is the workspace's own: relative, or in
+/// a build output directory.
+fn in_workspace(path: &str) -> bool {
+    (path.contains('/') && !path.starts_with('/')) || path.contains("/target/")
 }
 
 /// rustup, when the pinned toolchain is absent:
@@ -253,6 +316,60 @@ Running 144 tests using 4 workers
         assert_eq!(classify(&playwright), None);
         let assertion = format!("{WEB_11_OUTPUT}\nAssertionError: expected 2 to equal 3\n");
         assert_eq!(classify(&assertion), None);
+    }
+
+    /// A missing Firefox next to `failure`, in a failed test of `project`.
+    fn missing_firefox_next_to(project: &str, failure: &str) -> String {
+        format!(
+            "Running 2 tests using 1 worker\n\n  1) [firefox] › tests/board.spec.ts:12:3 › shows columns\n\n    Error: browserType.launch: Executable doesn't exist at /home/agent/.cache/ms-playwright/firefox-1532/firefox/firefox\n\n  2) [{project}] › tests/board.spec.ts:20:3 › adds a card\n\n    {failure}\n\n  2 failed\n"
+        )
+    }
+
+    #[test]
+    fn a_missing_browser_next_to_any_other_failure_goes_to_repair() {
+        let outputs = [
+            missing_firefox_next_to("chromium", "Test timeout of 30000ms exceeded."),
+            missing_firefox_next_to(
+                "firefox",
+                "Error: Process from config.webServer was not able to start. Exit code: 1",
+            ),
+            missing_firefox_next_to(
+                "firefox",
+                "src/board.ts(4,7): error TS2322: Type 'string' is not assignable to type 'number'.",
+            ),
+            missing_firefox_next_to("firefox", "expect(received).toBe(expected)"),
+            missing_firefox_next_to("firefox", "E       assert 1 == 2"),
+        ];
+        for output in outputs {
+            assert_eq!(classify(&output), None, "{output}");
+        }
+    }
+
+    #[test]
+    fn a_missing_browser_stops_only_when_every_failed_test_is_in_its_project() {
+        let firefox_only = "  1) [firefox] › tests/board.spec.ts:12:3 › shows columns\n    Error: browserType.launch: Executable doesn't exist at /home/agent/.cache/ms-playwright/firefox-1532/firefox/firefox\n  1 failed\n";
+        assert_eq!(
+            classify(firefox_only).unwrap().missing,
+            "Firefox isn't installed"
+        );
+        // A chromium test failed too, with nothing but the launch failure shown.
+        let chromium =
+            format!("{firefox_only}  2) [chromium] › tests/board.spec.ts:20:3 › adds a card\n");
+        assert_eq!(classify(&chromium), None);
+        // No failed-test header: not a Playwright report the rule can check.
+        let headerless = "    Error: browserType.launch: Executable doesn't exist at /home/agent/.cache/ms-playwright/firefox-1532/firefox/firefox\n";
+        assert_eq!(classify(headerless), None);
+    }
+
+    #[test]
+    fn a_shared_library_in_the_workspace_goes_to_repair() {
+        for output in [
+            "./target/debug/app: error while loading shared libraries: libnss3.so: cannot open shared object file: No such file or directory\n",
+            "/home/agent/repo/target/release/app: error while loading shared libraries: libnss3.so: cannot open shared object file: No such file or directory\n",
+            "node: error while loading shared libraries: ./build/libaddon.so: cannot open shared object file: No such file or directory\n",
+        ] {
+            assert_eq!(classify(output), None, "{output}");
+        }
     }
 
     #[test]
