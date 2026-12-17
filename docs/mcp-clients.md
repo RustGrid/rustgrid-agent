@@ -80,8 +80,30 @@ resource audience, future expiry, valid optional nbf, subject, tenant_id,
 client_id and the rustgrid:read scope. Do not forward the client bearer token
 to RustGrid. Verify invalid, expired, wrong-audience and revoked tokens are
 denied. Check that a second identity cannot use a session established by
-the first. Stop the listener and remove the ingress routes to roll back.
-Revoke the dedicated credentials when retiring the service.
+the first.
+
+### Roll back the remote transport
+
+The remote listener is separate from STDIO. Rolling it back does not
+affect Codex or Claude Code sessions started with `rustgrid-agent mcp serve`.
+
+1. Stop the `rustgrid-agent mcp http` process and disable its service unit,
+   so it does not restart.
+2. Remove the reverse-proxy routes for the resource path and its
+   `/.well-known/oauth-protected-resource` metadata, then reload the proxy.
+   Check that the public endpoint no longer reaches the listener.
+3. In the authorization server, disable or delete the MCP OAuth client and
+   revoke its grants, access tokens and refresh tokens. The listener checks
+   every request with introspection and caches no verdicts, so a revoked
+   token stops working on the next request of any session that is still open.
+4. Revoke `RUSTGRID_MCP_READ_API_KEY` in RustGrid and the introspection
+   client credential, then delete both from the secret manager.
+5. Run `rustgrid-agent mcp serve` from a local client, or use the
+   [acceptance checks](#acceptance-checks-for-each-client), to confirm that
+   STDIO still works with the local key store.
+
+To restore the service, provision new credentials and repeat the setup above.
+Do not reuse revoked values.
 
 ### Verify an authorized HTTPS deployment
 

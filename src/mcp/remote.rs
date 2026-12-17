@@ -52,13 +52,35 @@ pub fn http(config: &Path, port: u16, origin: String) -> Result<()> {
         identity_matches(&me.body, &subject, &tenant),
         "Dedicated key identity mismatch"
     );
-    transport::serve_http(port, origin, move |user, workspace| {
-        if user == subject && workspace == tenant {
-            Some(Box::new(client.clone()))
-        } else {
-            None
-        }
-    })
+    transport::serve_http(port, origin, factory(subject, tenant, client))
+}
+
+// The dedicated key serves only the OAuth subject and tenant it was verified for.
+fn factory(
+    subject: String,
+    tenant: String,
+    client: ReadOnly,
+) -> impl Fn(&str, &str) -> Option<Box<dyn Client>> + Send + Sync + 'static {
+    move |user, workspace| {
+        bound(&subject, &tenant, user, workspace)
+            .then(|| Box::new(client.clone()) as Box<dyn Client>)
+    }
+}
+
+fn bound(subject: &str, tenant: &str, user: &str, workspace: &str) -> bool {
+    user == subject && workspace == tenant
+}
+
+/// The production factory over a dedicated key, for listener tests.
+#[cfg(test)]
+pub(super) fn test_factory(
+    subject: &str,
+    tenant: &str,
+    api_url: String,
+    key: String,
+) -> impl Fn(&str, &str) -> Option<Box<dyn Client>> + Send + Sync + 'static {
+    let key = Arc::new(Zeroizing::new(key));
+    factory(subject.into(), tenant.into(), ReadOnly { api_url, key })
 }
 
 #[cfg(test)]
@@ -71,5 +93,12 @@ mod tests {
         assert!(!identity_matches(&me, "other", "t"));
         assert!(!identity_matches(&me, "u", "other"));
         assert!(!identity_matches(&serde_json::Value::Null, "u", "t"));
+    }
+    #[test]
+    fn other_subjects_and_tenants_get_no_client() {
+        assert!(bound("u", "t", "u", "t"));
+        assert!(!bound("u", "t", "u", "other"));
+        assert!(!bound("u", "t", "other", "t"));
+        assert!(!bound("u", "t", "t", "u"));
     }
 }
