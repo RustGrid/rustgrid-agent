@@ -96,6 +96,9 @@ pub struct HookInput {
     /// Why `SessionStart` fired: `startup`, `resume`, `clear` or `compact`.
     #[serde(default)]
     pub source: Option<String>,
+    /// `PreToolUse`: the tool Claude is about to run.
+    #[serde(default)]
+    pub tool_name: Option<String>,
     /// `PreToolUse`: the arguments of the tool Claude is about to run.
     #[serde(default)]
     pub tool_input: Option<Value>,
@@ -228,6 +231,15 @@ struct Session {
     /// level on each prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     project_id: Option<String>,
+    /// The signed-in person's user id, read once; an L1 cycle is taken up
+    /// only when this person instructed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    person_id: Option<String>,
+    /// The project's autonomy level was last read as L1. A level that cannot
+    /// be read later in such a session holds the prompt instead of letting
+    /// it through.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    l1_seen: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -344,13 +356,16 @@ fn git(cwd: &Path, args: &[&str]) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-/// `PreToolUse` for file edits: blocks an edit to a protected path of the
-/// linked session's architecture contract. It reads only local files, takes
-/// no session lock and records nothing, and any problem lets the edit through,
-/// because tracing never holds up work.
+/// `PreToolUse`: blocks an edit to a protected path of the linked session's
+/// architecture contract, and, while an L1 cycle's turn is carried out, a
+/// write outside the class the cycle declared. It reads only local files,
+/// takes no session lock and records nothing, and any problem lets the call
+/// through, because tracing never holds up work.
 fn guard_tool_use(dir: &Path, input: &HookInput) -> HookOutcome {
-    let guard = || -> Option<String> {
-        let session = Session::load(dir, &input.session_id).ok()?;
+    let Ok(session) = Session::load(dir, &input.session_id) else {
+        return HookOutcome::Continue;
+    };
+    let protected_path = || -> Option<String> {
         let key = &session.ticket.as_ref()?.key;
         let cwd = input.cwd.as_deref().or(session.cwd.as_deref())?;
         let tool_input = input.tool_input.as_ref()?;
@@ -362,7 +377,17 @@ fn guard_tool_use(dir: &Path, input: &HookInput) -> HookOutcome {
         let ticket_dir = ticket::context_dir(Some(cwd), key).ok()?;
         architecture::guard_edit(&ticket_dir, &path)
     };
-    guard().map_or(HookOutcome::Continue, HookOutcome::Block)
+    let held = || -> Option<String> {
+        session.run_id.as_ref()?;
+        cycle::gate(
+            &session.cycles,
+            input.tool_name.as_deref()?,
+            input.tool_input.as_ref(),
+        )
+    };
+    protected_path()
+        .or_else(held)
+        .map_or(HookOutcome::Continue, HookOutcome::Block)
 }
 
 /// `file` relative to the root of the repository `cwd` is in, with `/`
@@ -2105,6 +2130,7 @@ mod tests {
                 cwd: Some(cwd.to_path_buf()),
                 prompt: Some(text.into()),
                 source: None,
+                tool_name: None,
                 tool_input: None,
             },
             false,
@@ -3094,8 +3120,12 @@ mod tests {
         cycle["instruction"] = json!(INSTRUCTION);
         cycle["chosen_action_kind"] = json!(CHOSEN);
         cycle["action_class"] = json!("write_code");
+        cycle["instructed_by"] = json!(PERSON);
         cycle
     }
+
+    /// The person signed in on this computer, who instructed `cycle-1`.
+    const PERSON: &str = "9e8d7c6b-5a4f-4e3d-2c1b-0a9f8e7d6c5b";
 
     /// `ErrorEnvelope` as RustGrid sends it.
     fn envelope(code: &str, message: &str) -> String {
@@ -3120,6 +3150,7 @@ mod tests {
                     json!({"id": "ticket-1", "project_id": "project-1", "title": "Rename the flag"})
                         .to_string(),
                 ),
+                "GET /users/me" => (200, json!({"id": PERSON}).to_string()),
                 "GET /projects/project-1/autonomy" => (
                     200,
                     json!({"autonomy_level": level, "l1_default_maximum_cycles": null, "l1_default_maximum_duration_seconds": null}).to_string(),
@@ -3555,6 +3586,181 @@ mod tests {
     }
 
     #[test]
+    fn a_cycle_another_person_instructed_is_not_taken_up() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_path_buf();
+        let repo = repo_on("main");
+        let (client, requests) = l1_rustgrid(
+            "l1",
+            || {
+                let mut cycle = l1_cycle("instructed", None);
+                cycle["instructed_by"] = json!("00000000-0000-4000-8000-000000000000");
+                vec![cycle]
+            },
+            |_| None,
+        );
+        l1_session(&dir, repo.path());
+        let Some(HookOutcome::Context(text)) = l1_prompt(&client, &dir) else {
+            panic!("the prompt goes on, told the cycle is not taken up");
+        };
+        assert!(
+            text.contains("not instructed by the person signed in"),
+            "{text}"
+        );
+        let received: Vec<Received> = requests.try_iter().collect();
+        assert_eq!(l1_lines(&received), ["GET l1-cycles"]);
+        assert!(Session::load(&dir, "s-1").unwrap().cycles.is_empty());
+    }
+
+    #[test]
+    fn a_cycle_without_an_instructing_person_is_not_taken_up() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_path_buf();
+        let repo = repo_on("main");
+        let (client, requests) = l1_rustgrid(
+            "l1",
+            || {
+                let mut cycle = l1_cycle("instructed", None);
+                cycle.as_object_mut().unwrap().remove("instructed_by");
+                vec![cycle]
+            },
+            |_| None,
+        );
+        l1_session(&dir, repo.path());
+        assert!(matches!(
+            l1_prompt(&client, &dir),
+            Some(HookOutcome::Context(_))
+        ));
+        assert_eq!(
+            l1_lines(&requests.try_iter().collect::<Vec<_>>()),
+            ["GET l1-cycles"]
+        );
+    }
+
+    #[test]
+    fn an_unreadable_autonomy_level_holds_a_session_seen_at_l1_and_only_that_one() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_path_buf();
+        let repo = repo_on("main");
+        let (client, _requests) = l1_rustgrid(
+            "l1",
+            || vec![l1_cycle("returned", Some("completed"))],
+            |line| {
+                (line == "GET /projects/project-1/autonomy")
+                    .then(|| (500, envelope("internal", "unavailable")))
+            },
+        );
+        // Never seen at L1: left alone, as below L1.
+        l1_session(&dir, repo.path());
+        assert_eq!(l1_prompt(&client, &dir), None);
+
+        // Seen at L1: held, not let through.
+        let mut session = Session::load(&dir, "s-1").unwrap();
+        session.l1_seen = true;
+        session.save(&dir).unwrap();
+        let Some(HookOutcome::Block(text)) = l1_prompt(&client, &dir) else {
+            panic!("a level that cannot be read holds an L1 session");
+        };
+        assert!(text.contains("could not read its level"), "{text}");
+    }
+
+    fn pre_tool(dir: &Path, tool: &str, input: Value) -> HookOutcome {
+        hook_in(
+            dir,
+            Path::new("/nonexistent/config.json"),
+            "PreToolUse",
+            HookInput {
+                session_id: "s-1".into(),
+                tool_name: Some(tool.into()),
+                tool_input: Some(input),
+                ..HookInput::default()
+            },
+            false,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn writes_outside_the_declared_class_are_held_before_they_run() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_path_buf();
+        let repo = repo_on("main");
+        let mut session = l1_session(&dir, repo.path());
+        let bash = |command: &str| json!({"command": command});
+
+        // No cycle is carried out: nothing is held.
+        assert_eq!(
+            pre_tool(&dir, "Bash", bash("git push")),
+            HookOutcome::Continue
+        );
+
+        session.cycles.push(cycle::Cycle {
+            id: "cycle-1".into(),
+            run_id: "run-1".into(),
+            sequence: 1,
+            declared_class: Some("write_code".into()),
+            ..cycle::Cycle::default()
+        });
+        session.save(&dir).unwrap();
+        // Inside the declared class, and reading, are let through.
+        for (tool, input) in [
+            ("Bash", bash("cargo test")),
+            ("Bash", bash("git push origin x")),
+            ("Edit", json!({"file_path": "src/a.rs"})),
+            ("Read", json!({"file_path": "src/a.rs"})),
+        ] {
+            assert_eq!(pre_tool(&dir, tool, input), HookOutcome::Continue, "{tool}");
+        }
+        // Another class is held, however the command is written.
+        for (tool, input) in [
+            ("Bash", bash("sh -c 'gh pr merge 3'")),
+            ("Bash", bash("curl -X POST https://example.com/hook")),
+            ("Bash", bash("gh api repos/o/r/issues -f title=x")),
+            ("Task", json!({"description": "do it"})),
+            ("mcp__linear__save_issue", json!({})),
+        ] {
+            let HookOutcome::Block(reason) = pre_tool(&dir, tool, input) else {
+                panic!("{tool} is held");
+            };
+            assert!(reason.contains("held before it ran"), "{reason}");
+        }
+
+        // A cycle declared to read holds a push, which the words alone miss.
+        let mut session = Session::load(&dir, "s-1").unwrap();
+        session.cycles[0].declared_class = Some("analyse".into());
+        session.save(&dir).unwrap();
+        for command in [
+            "git -C ../other push",
+            "bash -c \"git push\"",
+            "echo $(git push)",
+            "cd x && git push",
+            "./release.sh",
+        ] {
+            assert!(
+                matches!(pre_tool(&dir, "Bash", bash(command)), HookOutcome::Block(_)),
+                "{command}"
+            );
+        }
+        assert!(matches!(
+            pre_tool(&dir, "Edit", json!({"file_path": "src/a.rs"})),
+            HookOutcome::Block(_)
+        ));
+        assert_eq!(
+            pre_tool(&dir, "Bash", bash("cargo test && git status")),
+            HookOutcome::Continue
+        );
+
+        // Once the turn ended, or the cycle is held, nothing is gated.
+        let mut session = Session::load(&dir, "s-1").unwrap();
+        session.cycles[0].turn_ended = true;
+        session.save(&dir).unwrap();
+        assert_eq!(
+            pre_tool(&dir, "Bash", bash("git push")),
+            HookOutcome::Continue
+        );
+    }
+
+    #[test]
     fn refusals_and_errors_from_rustgrid_are_told_and_never_invent_a_report() {
         use std::sync::{Arc, Mutex};
         let root = tempfile::tempdir().unwrap();
@@ -3574,6 +3780,7 @@ mod tests {
         let reported = result.clone();
         let (url, requests) = scripted_rustgrid(move |request| match request.line.as_str() {
             "GET /tickets/ticket-1" => (200, json!({"project_id": "project-1"}).to_string()),
+            "GET /users/me" => (200, json!({"id": PERSON}).to_string()),
             "GET /projects/project-1/autonomy" => {
                 (200, json!({"autonomy_level": "l1"}).to_string())
             }

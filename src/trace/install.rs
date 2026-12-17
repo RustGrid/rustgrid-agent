@@ -26,12 +26,13 @@ use crate::{api::RustGridClient, config::AppContext};
 const HOOKS: [(&str, Option<&str>, u64); 6] = [
     ("SessionStart", None, 10),
     ("UserPromptSubmit", None, 15),
-    (GUARD_EVENT, Some("Edit|Write|MultiEdit|NotebookEdit"), 5),
+    (GUARD_EVENT, Some("*"), 5),
     ("PostToolUse", Some("*"), 5),
     ("Stop", None, 5),
     ("SessionEnd", None, 10),
 ];
-/// Blocks file edits to the architecture contract's protected paths. Tracing
+/// Blocks file edits to the architecture contract's protected paths and,
+/// in an L1 cycle, writes outside the declared action class. Tracing
 /// works without it, so installs from before it count as installed and
 /// `trace status` asks for a reinstall to add it.
 const GUARD_EVENT: &str = "PreToolUse";

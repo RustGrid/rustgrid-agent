@@ -87,7 +87,7 @@ pub(super) const CATALOGUE: &[(&str, &str)] = &[
 pub(super) enum Action {
     /// Reading or searching files, the web or RustGrid.
     Inspect,
-    /// Running a shell command or another local tool, or a subagent.
+    /// Running a shell command or another local tool.
     Command,
     /// Changing files in the working tree.
     FileChange,
@@ -97,7 +97,8 @@ pub(super) enum Action {
     PublishToGit,
     /// Opening a pull request.
     PullRequest,
-    /// Calling another system, such as an MCP tool.
+    /// Calling another system, such as an MCP tool, or a subagent, whose own
+    /// tool calls are not seen.
     External,
     /// Merging a pull request, or publishing a release or a package.
     Privileged,
@@ -281,14 +282,7 @@ pub(super) fn classify(item: &TraceItem) -> Option<Action> {
         TraceItem::Command { command, .. } => Some(classify_command(command)),
         TraceItem::FileChange { .. } => Some(Action::FileChange),
         TraceItem::PullRequest { .. } => Some(Action::PullRequest),
-        TraceItem::Tool { tool, .. } => Some(match tool.as_str() {
-            "Web" | "WebFetch" | "WebSearch" => Action::Inspect,
-            tool if tool.ends_with("create_pull_request") => Action::PullRequest,
-            tool if tool.ends_with("merge_pull_request") => Action::Privileged,
-            tool if tool.starts_with("mcp__") => Action::External,
-            // A subagent's own tool calls are not in this transcript.
-            _ => Action::Command,
-        }),
+        TraceItem::Tool { tool, .. } => Some(classify_tool(tool)),
         TraceItem::Prompt { .. }
         | TraceItem::AgentMessage { .. }
         | TraceItem::Phase { .. }
@@ -296,10 +290,163 @@ pub(super) fn classify(item: &TraceItem) -> Option<Action> {
     }
 }
 
-/// A shell command's action: the most consequential thing it names.
+/// The action a tool other than the shell or a file edit shows.
+fn classify_tool(tool: &str) -> Action {
+    match tool {
+        "Web" | "WebFetch" | "WebSearch" => Action::Inspect,
+        // A subagent's own tool calls are not in this transcript, so it may
+        // do anything: it counts as a call to another system.
+        "Subagent" | "Task" | "Agent" => Action::External,
+        tool if tool.ends_with("create_pull_request") => Action::PullRequest,
+        tool if tool.ends_with("merge_pull_request") => Action::Privileged,
+        tool if tool.starts_with("mcp__") => Action::External,
+        _ => Action::Command,
+    }
+}
+
+/// The action Claude Code's tool `tool` is about to take with `input`
+/// (`PreToolUse`), classified as the transcript's items are.
+fn classify_tool_use(tool: &str, input: Option<&Value>) -> Action {
+    match tool {
+        "Bash" => classify_command(
+            input
+                .and_then(|input| input.get("command"))
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        ),
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => Action::FileChange,
+        "Read" | "Grep" | "Glob" | "LS" | "TodoWrite" | "NotebookRead" => Action::Inspect,
+        other => classify_tool(other),
+    }
+}
+
+/// Whether `action` is a write of another class than `declared_class`.
+/// Reading and running commands belong to any action.
+fn outside(action: Action, declared_class: &str) -> bool {
+    !matches!(action.class(), "read" | "analyse") && action.class() != declared_class
+}
+
+/// `PreToolUse` gate: why the tool call is held, when a cycle's turn is
+/// being carried out and the call is a write outside the declared class. The
+/// transcript only shows a call after it ran, so this is the one place a
+/// write can be stopped before it happens.
+pub(super) fn gate(cycles: &[Cycle], tool: &str, input: Option<&Value>) -> Option<String> {
+    let cycle = cycles
+        .iter()
+        .find(|cycle| !cycle.closed && !cycle.held && !cycle.turn_ended)?;
+    let declared = cycle.declared_class.as_deref()?;
+    let action = classify_tool_use(tool, input);
+    outside(action, declared).then(|| {
+        format!(
+            "L1 cycle {} declared a `{declared}` action, and this call is a `{}` write, which it did not declare. It was held before it ran: do not retry it or work around it. Tell the user what you wanted to do, and that a person must open a cycle that declares it in RustGrid.",
+            cycle.sequence,
+            action.class()
+        )
+    })
+}
+
+/// A shell command's action: the most consequential thing it names, looking
+/// into nested shells, wrappers and command substitutions.
 fn classify_command(command: &str) -> Action {
-    let words = shlex::split(command)
-        .unwrap_or_else(|| command.split_whitespace().map(str::to_owned).collect());
+    simple_commands(command)
+        .iter()
+        .map(|words| classify_words(words))
+        .max()
+        .unwrap_or(Action::Command)
+}
+
+/// The simple commands of a shell command line, each as its words: split at
+/// `;`, `&`, `|`, newlines, parentheses and backticks outside quotes.
+fn simple_commands(command: &str) -> Vec<Vec<String>> {
+    let mut commands = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut started = false;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                started = true;
+                for quoted in chars.by_ref() {
+                    if quoted == '\'' {
+                        break;
+                    }
+                    word.push(quoted);
+                }
+            }
+            '"' => {
+                started = true;
+                while let Some(quoted) = chars.next() {
+                    match quoted {
+                        '"' => break,
+                        '\\' => {
+                            if let Some(escaped) = chars.next() {
+                                if !matches!(escaped, '"' | '\\' | '$' | '`') {
+                                    word.push('\\');
+                                }
+                                word.push(escaped);
+                            }
+                        }
+                        _ => word.push(quoted),
+                    }
+                }
+            }
+            '\\' => {
+                started = true;
+                if let Some(escaped) = chars.next()
+                    && escaped != '\n'
+                {
+                    word.push(escaped);
+                }
+            }
+            ';' | '&' | '|' | '\n' | '(' | ')' | '`' => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+                if !words.is_empty() {
+                    commands.push(std::mem::take(&mut words));
+                }
+            }
+            c if c.is_whitespace() => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            c => {
+                started = true;
+                word.push(c);
+            }
+        }
+    }
+    if started {
+        words.push(word);
+    }
+    if !words.is_empty() {
+        commands.push(words);
+    }
+    commands
+}
+
+const SHELLS: [&str; 5] = ["sh", "bash", "zsh", "dash", "ksh"];
+const INTERPRETERS: [&str; 7] = ["python", "python3", "node", "deno", "bun", "ruby", "perl"];
+/// Programs that run the command after their own options.
+const WRAPPERS: [&str; 9] = [
+    "env", "sudo", "command", "exec", "nohup", "time", "nice", "xargs", "builtin",
+];
+
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        name.chars()
+            .next()
+            .is_some_and(|c| c.is_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+    })
+}
+
+/// The action of one simple command.
+fn classify_words(words: &[String]) -> Action {
     let has = |pattern: &[&str]| {
         words
             .windows(pattern.len())
@@ -335,7 +482,165 @@ fn classify_command(command: &str) -> Action {
     {
         action = action.max(Action::Privileged);
     }
+    // A command substitution inside a word is a command of its own.
+    for word in words {
+        if word.contains("$(") || word.contains('`') {
+            action = action.max(classify_command(word));
+        }
+    }
+    // The program, after environment assignments and wrappers such as `env`.
+    let mut rest = words;
+    while let Some(first) = rest.first() {
+        let wrapped = is_assignment(first) || WRAPPERS.contains(&program(first));
+        if !wrapped {
+            break;
+        }
+        rest = &rest[1..];
+        while rest
+            .first()
+            .is_some_and(|word| word.starts_with('-') || is_assignment(word))
+        {
+            rest = &rest[1..];
+        }
+    }
+    let Some(first) = rest.first() else {
+        return action;
+    };
+    let args = &rest[1..];
+    let first_argument = args.iter().find(|word| !word.starts_with('-'));
+    let program = program(first);
+    let opaque = match program {
+        shell if SHELLS.contains(&shell) => {
+            match args.iter().position(|word| {
+                word.starts_with('-') && !word.starts_with("--") && word.contains('c')
+            }) {
+                Some(flag) => {
+                    if let Some(script) = args.get(flag + 1) {
+                        action = action.max(classify_command(script));
+                    }
+                    false
+                }
+                None => first_argument.is_some(),
+            }
+        }
+        "eval" => {
+            action = action.max(classify_command(&args.join(" ")));
+            false
+        }
+        "git" => {
+            if git_subcommand(args) == Some("push") {
+                action = action.max(Action::PublishToGit);
+            }
+            false
+        }
+        "gh" => {
+            if args.iter().any(|word| word == "api")
+                && sends_request(
+                    args,
+                    &["-f", "-F", "--field", "--raw-field", "--input"],
+                    "-X",
+                    "--method",
+                )
+            {
+                action = action.max(Action::External);
+            }
+            false
+        }
+        "curl" => {
+            if sends_request(
+                args,
+                &[
+                    "-d",
+                    "--data",
+                    "--data-raw",
+                    "--data-binary",
+                    "--data-urlencode",
+                    "--json",
+                    "-F",
+                    "--form",
+                    "-T",
+                    "--upload-file",
+                ],
+                "-X",
+                "--request",
+            ) {
+                action = action.max(Action::External);
+            }
+            false
+        }
+        "wget" => {
+            if args.iter().any(|word| {
+                word.starts_with("--post-")
+                    || word.starts_with("--method=") && !word.ends_with("=GET")
+            }) {
+                action = action.max(Action::External);
+            }
+            false
+        }
+        interpreter if INTERPRETERS.contains(&interpreter) => {
+            args.iter().any(|word| word == "-c" || word == "-e")
+                || first_argument.is_some_and(|word| word.contains('.') && !word.starts_with('-'))
+        }
+        _ => first.contains('/') && !first.starts_with('-'),
+    };
+    // A script's content is not in the command: it may change anything in
+    // the working tree.
+    if opaque {
+        action = action.max(Action::FileChange);
+    }
     action
+}
+
+/// A program's name without its folder.
+fn program(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
+}
+
+/// `git`'s subcommand: the first word after its global options.
+fn git_subcommand(args: &[String]) -> Option<&str> {
+    let mut args = args.iter();
+    while let Some(word) = args.next() {
+        match word.as_str() {
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" => {
+                args.next();
+            }
+            option if option.starts_with('-') => {}
+            subcommand => return Some(subcommand),
+        }
+    }
+    None
+}
+
+/// Whether an HTTP client's arguments send a request that is not a plain
+/// read: a body flag, or a method other than GET or HEAD.
+fn sends_request(args: &[String], body_flags: &[&str], short: &str, long: &str) -> bool {
+    let mut args = args.iter();
+    while let Some(word) = args.next() {
+        let method = if word == short || word == long {
+            args.next().map(String::as_str)
+        } else if let Some(method) = word.strip_prefix(&format!("{long}=")) {
+            Some(method)
+        } else {
+            word.strip_prefix(short).filter(|method| !method.is_empty())
+        };
+        if let Some(method) = method {
+            if !matches!(method.to_ascii_uppercase().as_str(), "GET" | "HEAD") {
+                return true;
+            }
+        } else if body_flags
+            .iter()
+            .any(|flag| word == flag || word.starts_with(&format!("{flag}=")))
+            || (body_flags.iter().any(|flag| {
+                flag.len() == 2
+                    && word.starts_with(flag)
+                    && word.len() > 2
+                    && !word.starts_with("--")
+            }))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// One piece of evidence: a changed file, a pull request, or an event on the
@@ -440,9 +745,11 @@ impl Report {
     /// as `declared_class`: a write of another class. Reading and running
     /// commands belong to any action, so they are never beyond it.
     pub(super) fn beyond(&self, declared_class: &str) -> Option<Action> {
-        self.actions.keys().rev().copied().find(|action| {
-            !matches!(action.class(), "read" | "analyse") && action.class() != declared_class
-        })
+        self.actions
+            .keys()
+            .rev()
+            .copied()
+            .find(|action| outside(*action, declared_class))
     }
 
     /// `ReportL1ResultRequest` for a cycle RustGrid answered `executing`, or
@@ -723,10 +1030,21 @@ fn prompt_cycle(
             running.sequence
         ))));
     }
-    // Only a project at L1 has cycles; any other session is left alone, and
-    // so is one whose level cannot be read now.
-    if !matches!(l1_enabled(client, session), Ok(true)) {
-        return Ok(None);
+    // Only a project at L1 has cycles; any other session is left alone. A
+    // level that cannot be read leaves alone a session never seen at L1, but
+    // holds the prompt of one that was: it must not slip out of L1.
+    match l1_enabled(client, session) {
+        Ok(true) => session.l1_seen = true,
+        Ok(false) => {
+            session.l1_seen = false;
+            return Ok(None);
+        }
+        Err(error) if session.l1_seen => {
+            return Ok(Some(HookOutcome::Block(format!(
+                "This session's project was at autonomy level L1, and rustgrid-agent could not read its level now ({error:#}), so the prompt is held rather than run without L1. Send it again once RustGrid can be reached."
+            ))));
+        }
+        Err(_) => return Ok(None),
     }
     budget.check()?;
     // A run holds at most one cycle that has not returned control.
@@ -739,12 +1057,31 @@ fn prompt_cycle(
             "This session's ticket is in a project at autonomy level L1, but no L1 cycle waits for it. A person must open a cycle for this run ({run_id}) in RustGrid first, with their own signed-in session; rustgrid-agent cannot open one. Until then this turn is traced as usual and is not reported as an L1 cycle. Tell the user so plainly in one or two sentences, then work on their prompt."
         ))));
     };
+    // Second line of defence (RustGrid enforces it too): only a cycle this
+    // session's own person instructed is taken up.
+    let own = person_id(client, session)?;
+    if open.instructed_by.as_deref() != Some(own.as_str()) {
+        return Ok(Some(HookOutcome::Context(format!(
+            "L1 cycle {} of this run was not instructed by the person signed in on this computer, so rustgrid-agent did not take it up: nothing is declared and this turn is not part of an L1 cycle. Do not carry out its instruction. Tell the user so plainly in one or two sentences, then work on their prompt.",
+            open.sequence
+        ))));
+    }
     if open.state == "reported" {
         // Ended before any action (a limit, a cancellation): hand it back.
         hand_back(client, run_id, &open, budget)?;
         return Ok(Some(HookOutcome::Context(ended_text(&open))));
     }
     declare(client, session, run_id, &open, transcript_len, budget).map(Some)
+}
+
+/// The signed-in person's user id, read once per session.
+fn person_id(client: &RustGridClient, session: &mut Session) -> Result<String> {
+    if let Some(person_id) = &session.person_id {
+        return Ok(person_id.clone());
+    }
+    let person_id = client.current_user_id()?;
+    session.person_id = Some(person_id.clone());
+    Ok(person_id)
 }
 
 /// Whether the project of the session's ticket works at autonomy level L1.
@@ -1215,7 +1552,8 @@ mod tests {
             }),
             Some(Action::FileChange)
         );
-        assert_eq!(classify(&tool("Subagent")), Some(Action::Command));
+        assert_eq!(classify(&tool("Subagent")), Some(Action::External));
+        assert_eq!(classify(&tool("Task")), Some(Action::External));
         assert_eq!(classify(&tool("Web")), Some(Action::Inspect));
         assert_eq!(
             classify(&tool("mcp__linear__save_issue")),
@@ -1236,6 +1574,40 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn commands_are_classified_through_shells_options_and_requests() {
+        for (line, action) in [
+            ("sh -c 'git push'", Action::PublishToGit),
+            ("bash -lc \"git push origin x\"", Action::PublishToGit),
+            ("git -C dir push", Action::PublishToGit),
+            ("git -c core.x=1 --no-pager push", Action::PublishToGit),
+            ("env GIT_X=1 git push", Action::PublishToGit),
+            ("eval 'git push'", Action::PublishToGit),
+            ("echo $(git push)", Action::PublishToGit),
+            ("true; git push", Action::PublishToGit),
+            ("/usr/bin/git push", Action::PublishToGit),
+            ("sh -c 'gh pr merge 1'", Action::Privileged),
+            ("curl -X POST https://x.test", Action::External),
+            ("curl -d a=b https://x.test", Action::External),
+            ("curl -XDELETE https://x.test", Action::External),
+            ("curl https://x.test", Action::Command),
+            ("curl -X GET https://x.test", Action::Command),
+            ("gh api repos/o/r/pulls -f title=x", Action::External),
+            ("gh api -X PATCH repos/o/r/issues/1", Action::External),
+            ("gh api repos/o/r/pulls", Action::Command),
+            ("./deploy.sh", Action::FileChange),
+            ("bash scripts/run.sh", Action::FileChange),
+            ("python3 tool.py", Action::FileChange),
+            ("python3 -c 'print(1)'", Action::FileChange),
+            ("git status", Action::Command),
+            ("git -C dir log", Action::Command),
+            ("cargo test && git diff | head", Action::Command),
+            ("echo 'git push'", Action::Command),
+        ] {
+            assert_eq!(classify_command(line), action, "{line}");
+        }
     }
 
     /// The catalogue is RustGrid's: every kind is one its contract lists for

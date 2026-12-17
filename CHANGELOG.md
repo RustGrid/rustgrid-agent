@@ -7,6 +7,17 @@ Semantic Versioning.
 
 ### Security
 
+- L1 tracer hardening. A session takes up an L1 cycle only when the person
+  signed in on the computer instructed it. Subagent and `Task` calls count
+  when checking whether a turn went beyond its declared action. Commands are
+  classified through `sh -c`, `git -C … push`, `curl`, `gh api` and scripts,
+  and a `PreToolUse` hook holds a write outside the declared action class
+  before it runs (reinstall tracing to widen the hook's matcher). A session
+  seen at L1 whose autonomy level cannot be read holds its prompt instead of
+  running without L1.
+
+### Security
+
 - The container image moves to Node 24.24.0, which fixes the High-severity
   Node CVEs the image scan reported in 24.22.3 (CVE-2026-143941,
   CVE-2026-143942, CVE-2026-143943 and CVE-2026-143948).

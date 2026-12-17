@@ -105,7 +105,7 @@ RustGrid's.
 ## How it works
 
 Claude Code runs `rustgrid-agent trace hook <event>` for `SessionStart`,
-`UserPromptSubmit`, `PreToolUse` (file edits only), `PostToolUse`, `Stop` and
+`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop` and
 `SessionEnd`.
 
 - **The hook stays fast.** It records the session in `~/.rustgrid/trace`
@@ -289,8 +289,20 @@ RustGrid's answer decides the prompt:
 | A `4xx` with an `l1_…` code | RustGrid's refusal, told with its code; the turn is not part of the cycle. |
 | Anything else (`404`, `5xx`, no answer within 8 seconds) | Told once; nothing more is written, and the next prompt tries again. Declaring the same action again is a retry RustGrid answers with the cycle unchanged. |
 
-None of this holds up a session in a project below L1, and only a held action
-holds a prompt.
+A cycle is taken up only when its `instructed_by` is the person signed in on
+this computer (`GET /users/me`); RustGrid enforces this too. Any other cycle,
+or one that names nobody, is told and left alone.
+
+While a turn carries a declared action out, the `PreToolUse` hook holds a call
+that is a write of another class before it runs: file edits, `git push`,
+`gh pr`, `curl` or `gh api` requests that send data, scripts, MCP tools and
+subagent (`Task`) calls. Commands are read through `sh -c`, `eval`, `env`,
+command substitutions and `git`'s global options. Reading and running ordinary
+commands are never held. The hook reads only local session state.
+
+None of this holds up a session in a project below L1. Only a held action
+holds a prompt, and so does a session seen at L1 whose project's autonomy level
+cannot be read: it fails closed until RustGrid answers.
 
 ### After the turn
 
