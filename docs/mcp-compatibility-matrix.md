@@ -14,9 +14,9 @@ still listed so that nobody has to infer their status.
 
 | Client | Transport | Auth mode | Result | Client version | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| Codex | Local STDIO | Local key store | Unverified | 0.178.0 (app-server discovery only) | Not recorded |
+| Codex | Local STDIO | Local key store | Unverified | 0.178.0 (guide steps validated; by-key check pending on a release with #213) | AGENT-79 ticket comments |
 | Codex | Remote Streamable HTTP | Scoped OAuth | Unverified | Not recorded | Not recorded |
-| Claude Code | Local STDIO | Local key store | Unverified | 2.1.347 (CLI reported connected only) | Not recorded |
+| Claude Code | Local STDIO | Local key store | Unverified | 2.1.347 (guide steps validated; by-key check pending on a release with #213) | AGENT-78 ticket comments |
 | Claude Code | Remote Streamable HTTP | Scoped OAuth | Unverified | Not recorded | Not recorded |
 | ChatGPT | Local STDIO | Not applicable | Unavailable | Not applicable | See [known-unavailable rows](#known-unavailable-rows) |
 | ChatGPT | Remote Streamable HTTP | Scoped OAuth | Blocked | Not recorded | Hosted check pending; see [client guide](mcp-clients.md#chatgpt) |

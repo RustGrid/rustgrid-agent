@@ -6,45 +6,243 @@ process only. No live client sign-in or hosted deployment is implied.
 
 | Client | Connection to test | Prerequisite | Verification status |
 | --- | --- | --- | --- |
-| Codex | STDIO | Local executable and key store accessible from the client | 0.178.0 app-server discovered tools |
-| Claude Code | STDIO | Local executable and key store accessible from the client | 2.1.347 CLI reported connected |
+| Codex | STDIO | Local executable and a dedicated read-only key config | 0.178.0 guide steps validated in AGENT-79; matrix row Unverified until the by-key check is repeated on a release that includes #213 |
+| Claude Code | STDIO | Local executable and a dedicated read-only key config | 2.1.347 guide steps validated in AGENT-78; matrix row Unverified until the by-key check is repeated on a release that includes #213 |
 | ChatGPT | Streamable HTTP | Allowed custom plugins, HTTPS ingress and OAuth provider | Hosted check pending |
 
-Local checks used isolated macOS configurations and the debug build of
-`5426f22`. Authenticated ticket retrieval and denied writes remain unverified
-in each client. The HTTP transport fixture covers these operations in process.
-It does not exercise hosted OAuth or ChatGPT.
+The Codex and Claude Code STDIO guides below use only the steps validated on
+2026-12-17 (macOS arm64, rustgrid-agent 1.22.3, MCP protocol 2025-11-25). The
+full results are in the comments on AGENT-78 (Claude Code) and AGENT-79
+(Codex). Those runs checked discovery, authenticated reads, out-of-scope
+denials, the absence of write tools and that the test ticket was unchanged.
+The remote OAuth and ChatGPT sections have not been validated in a client.
 
 Record every validation against the [compatibility matrix](mcp-compatibility-matrix.md),
 using its status definitions, verified bar, evidence rules and redaction checklist.
 See also [validation fixtures and credential register](mcp-validation-fixtures.md).
 
-## Codex
+## Before either STDIO client
 
-In [Codex MCP settings](https://developers.openai.com/codex/mcp/), set a
-local server with this entry in `~/.codex/config.toml`. Replace the path.
+These steps are shared by the [Codex](#codex) and [Claude Code](#claude-code)
+guides.
 
-```toml
-[mcp_servers.rustgrid]
-command = "/absolute/path/to/rustgrid-agent"
-args = ["mcp", "serve"]
+### Tested versions
+
+| Component | Version |
+| --- | --- |
+| rustgrid-agent | 1.22.3 (`mcp serve`, MCP 2025-11-25) |
+| Claude Code | 2.1.347 |
+| Codex CLI | 0.178.0 |
+| Host | macOS (Darwin 27.2.0) arm64 |
+
+Get-ticket-by-key with a project-scoped key needs a rustgrid-agent release
+that includes #213 (AGENT-93), which was merged after 1.22.3. See
+[project-scoped keys](#project-scoped-keys).
+
+### Prerequisites
+
+- An absolute path to the `rustgrid-agent` executable.
+- A RustGrid API key that can only read. Create it in the RustGrid API keys
+  settings.
+- A dedicated configuration file, separate from the worker configuration.
+
+### Minimum permissions
+
+Grant the key only these scopes:
+
+```text
+projects:read projects:list tickets:read tickets:list tickets:search comments:read
 ```
 
-Restart the client and inspect the server in MCP settings. For a nondefault
-configuration, put `"--config", "/absolute/path/to/config.json"` before
-`"mcp"` in the argument list. To remove the server, remove its table and restart.
+Scope the key to one project when the client only needs one project. With a
+read-only key the server offers 17 read tools: `rustgrid_status`,
+`list_projects`, `get_project`, `list_project_members`, `list_tickets`,
+`search_tickets`, `get_ticket`, `get_ticket_activity`, `list_comments`,
+`list_workers`, `list_agent_runs`, `get_agent_run`, `get_run_events`,
+`get_run_usage`, `get_run_evidence`, `get_project_health` and
+`get_equilibrium_report`. It offers no write or dispatch tools, so a client
+has no tool to call for a write.
+
+### Store the key in a dedicated configuration
+
+Create an owner-only configuration file for the MCP server. It gets its own
+installation ID. Keychain entries are keyed by instance URL plus installation
+ID, so this key is kept apart from any other key on the computer.
+
+```sh
+rustgrid-agent --config /absolute/path/to/dedicated-config.json api-key set
+rustgrid-agent --config /absolute/path/to/dedicated-config.json api-key status
+```
+
+`api-key set` asks for the key. Never put the key on a command line, in an
+environment variable or in a client configuration file. The server command
+used by both clients is:
+
+```sh
+/absolute/path/to/rustgrid-agent --config /absolute/path/to/dedicated-config.json mcp serve
+```
+
+### Project-scoped keys
+
+A key scoped to one project needs `RUSTGRID_MCP_PROJECT_ID=<uuid>` in the
+server environment, set to that project's UUID. Leave it unset for a key that
+covers the whole tenant. Each client guide shows where to set it.
+
+This needs a rustgrid-agent release that includes #213 (AGENT-93). Without
+the variable, or on an older build such as 1.22.3, `get_ticket` by key returns
+`Forbidden … HTTP 403` while the same ticket by UUID works.
+
+### Common failures
+
+| Symptom | Cause and fix |
+| --- | --- |
+| `get_ticket` by key returns `Forbidden … HTTP 403`, by UUID works | Project-scoped key without `RUSTGRID_MCP_PROJECT_ID`, or a build without #213. Set the variable and use a release that includes #213. |
+| "Tool unavailable" and no data | `RUSTGRID_MCP_PROJECT_ID` names a project the key does not belong to. Set it to the key's project UUID. |
+| `get_project` or `list_tickets` returns `Forbidden … HTTP 403` | The project is outside the key's scope. This is the expected denial. |
+| `Resource unavailable … HTTP 404` | The ticket belongs to another tenant. This is the expected denial; no data is returned. |
+| Codex: "MCP server is not available in this session" | A newly built binary can be slow on its first launch. Set `startup_timeout_sec = 30` for the server. |
+| Results show more than the read-only key allows | Another server named `rustgrid` uses a broader key. Disable it or register this one under a different name. |
+| Claude Code prompts are blocked | RustGrid session tracing (`rustgrid-agent trace install`) blocks unlinked prompts. Link the session with `/rustgrid-link KEY` first. |
+
+### Check that a refused write changed nothing
+
+With a separate authorized credential, read the test ticket before and after
+the write attempt. Compare `row_version` and `updated_at`, and compare the
+comment count. All three must be unchanged. Record only the outcome.
+
+### Remove the credential
+
+Follow the revocation order in
+[validation fixtures](mcp-validation-fixtures.md#revocation):
+
+1. Revoke the key server-side first, in the RustGrid API keys settings.
+2. Then delete the local copy:
+
+   ```sh
+   rustgrid-agent --config /absolute/path/to/dedicated-config.json api-key remove
+   ```
+
+Local removal alone does not invalidate the key.
+
+## Codex
+
+Use the [Codex MCP CLI](https://developers.openai.com/codex/mcp/). Complete
+[the shared steps](#before-either-stdio-client) first. Tested with Codex CLI
+0.178.0.
+
+### Record the prior state
+
+```sh
+shasum -a 256 ~/.codex/config.toml
+codex mcp list
+```
+
+Keep the hash and list output to verify the rollback.
+
+### Add and check
+
+```sh
+codex mcp add rustgrid -- /absolute/path/to/rustgrid-agent --config /absolute/path/to/dedicated-config.json mcp serve
+codex mcp get rustgrid
+```
+
+`codex mcp get rustgrid` shows `transport: stdio` and the arguments after
+`--`. For a [project-scoped key](#project-scoped-keys), pass
+`--env RUSTGRID_MCP_PROJECT_ID=<uuid>` to `codex mcp add`, or add this table
+to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.rustgrid.env]
+RUSTGRID_MCP_PROJECT_ID = "<uuid>"
+```
+
+If the first launch times out, add `startup_timeout_sec = 30` to the
+`[mcp_servers.rustgrid]` table.
+
+To try the server once without changing the configuration, pass it with
+`-c` overrides:
+
+```sh
+codex exec \
+  -c 'mcp_servers.<name>.command="/absolute/path/to/rustgrid-agent"' \
+  -c 'mcp_servers.<name>.args=["--config", "/absolute/path/to/dedicated-config.json", "mcp", "serve"]' \
+  "<prompt>"
+```
+
+If another server named `rustgrid` uses a broader key, use a different
+`<name>`, or add `-c mcp_servers.rustgrid.enabled=false`, so the check runs
+with the read-only key.
+
+### Roll back
+
+```sh
+codex mcp remove rustgrid
+shasum -a 256 ~/.codex/config.toml
+codex mcp list
+```
+
+The hash matches the one recorded before adding, and `rustgrid` is no longer
+listed. Then [remove the credential](#remove-the-credential).
 
 ## Claude Code
 
 From the target project, use the [Claude Code MCP CLI](https://code.claude.com/docs/en/mcp).
+Complete [the shared steps](#before-either-stdio-client) first. Tested with
+Claude Code 2.1.347.
+
+### Record the prior state
 
 ```sh
-claude mcp add --transport stdio rustgrid -- /absolute/path/to/rustgrid-agent mcp serve
 claude mcp list
 ```
 
-Inspect the connection using `/mcp`. Remove it from the same project with
-`claude mcp remove rustgrid`. Do not add a credential to the command line.
+Keep the output to verify the rollback.
+
+### Add and check
+
+```sh
+claude mcp add --scope local rustgrid -- /absolute/path/to/rustgrid-agent --config /absolute/path/to/dedicated-config.json mcp serve
+claude mcp get rustgrid
+```
+
+`claude mcp get rustgrid` shows `Status: ✔ Connected`. For a
+[project-scoped key](#project-scoped-keys), add
+`-e RUSTGRID_MCP_PROJECT_ID=<uuid>` before `rustgrid` in `claude mcp add`.
+
+To try the server once without changing the configuration, write a file
+such as `rustgrid-mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "rustgrid": {
+      "command": "/absolute/path/to/rustgrid-agent",
+      "args": ["--config", "/absolute/path/to/dedicated-config.json", "mcp", "serve"],
+      "env": {"RUSTGRID_MCP_PROJECT_ID": "<uuid>"}
+    }
+  }
+}
+```
+
+Omit `env` for a tenant-wide key. Then run:
+
+```sh
+claude -p "<prompt>" --mcp-config rustgrid-mcp.json --strict-mcp-config
+```
+
+`--strict-mcp-config` ignores every other configured server, including
+another one named `rustgrid`. If session tracing is installed, link the
+session with `/rustgrid-link KEY` before prompting.
+
+### Roll back
+
+```sh
+claude mcp remove --scope local rustgrid
+claude mcp list
+```
+
+The list matches the output recorded before adding. Then
+[remove the credential](#remove-the-credential).
 
 ## Remote operator setup
 
