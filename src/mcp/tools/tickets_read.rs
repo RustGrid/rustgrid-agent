@@ -1,4 +1,4 @@
-use super::projects::{paged, read, schema, uuid, validate};
+use super::projects::{paged, read, resolve_project, schema, uuid, validate};
 use crate::mcp::contracts::{Access, Client, Tool, ToolError};
 use ToolError::{InvalidArguments as Invalid, Unavailable};
 use serde_json::Value;
@@ -16,7 +16,7 @@ pub(super) const TOOLS: &[Tool] = &[
         schema: || schema(LIST, &[]),
         call: |c, a| {
             validate(a, LIST)?;
-            read(c, &paged("/tickets", a))
+            list(c, a, "/tickets")
         },
     },
     Tool {
@@ -27,7 +27,7 @@ pub(super) const TOOLS: &[Tool] = &[
         call: |c, a| {
             validate(a, LIST)?;
             a.get("q").ok_or(Invalid)?;
-            read(c, &paged("/tickets/search", a))
+            list(c, a, "/tickets/search")
         },
     },
     Tool {
@@ -52,6 +52,14 @@ pub(super) const TOOLS: &[Tool] = &[
         call: |c, a| detail(c, a, "/comments"),
     },
 ];
+
+fn list(c: &dyn Client, a: &Value, path: &str) -> Result<Value, ToolError> {
+    let mut args = a.clone();
+    if let Some(project) = a["project_id"].as_str() {
+        args["project_id"] = Value::String(resolve_project(c, project)?.to_string());
+    }
+    read(c, &paged(path, &args))
+}
 
 fn detail(c: &dyn Client, a: &Value, suffix: &str) -> Result<Value, ToolError> {
     validate(a, if suffix.is_empty() { DETAIL } else { RELATED })?;
@@ -196,6 +204,40 @@ mod tests {
     }
 
     #[test]
+    fn key_and_uuid_resolve_identically() {
+        let body = json!({"id":ID,"key":"AGENT-62"});
+        let c = Mock(RefCell::new(vec![
+            (
+                "/tickets?q=AGENT-62&page=1&size=100&include_total=true",
+                json!({"items":[{"key":"AGENT-62","id":ID}],"total":1}),
+            ),
+            (
+                "/tickets/00000000-0000-4000-8000-000000000001",
+                body.clone(),
+            ),
+            (
+                "/tickets/00000000-0000-4000-8000-000000000001",
+                body.clone(),
+            ),
+        ]));
+        let by_key = detail(&c, &json!({"ticket":"AGENT-62"}), "").unwrap();
+        let by_id = detail(&c, &json!({"ticket":ID}), "").unwrap();
+        assert_eq!(by_key, by_id);
+    }
+
+    #[test]
+    fn cross_tenant_key_is_not_found() {
+        let c = Mock(RefCell::new(vec![(
+            "/tickets?q=OTHER-1&page=1&size=100&include_total=true",
+            json!({"items":[],"total":0}),
+        )]));
+        assert!(matches!(
+            detail(&c, &json!({"ticket":"OTHER-1"}), ""),
+            Err(Unavailable)
+        ));
+    }
+
+    #[test]
     fn rejects_ambiguous_keys() {
         let c = Mock(RefCell::new(vec![(
             "/tickets?q=A-1&page=1&size=100&include_total=true",
@@ -223,5 +265,55 @@ mod tests {
             Err(Unavailable)
         ));
         assert!(c.0.borrow().is_empty());
+    }
+
+    #[test]
+    fn filters_and_related_reads_use_resolved_ids() {
+        for (index, path) in [
+            (
+                0,
+                "/tickets?page=1&size=20&q=test&project_id=00000000-0000-4000-8000-000000000001",
+            ),
+            (
+                1,
+                "/tickets/search?page=1&size=20&q=test&project_id=00000000-0000-4000-8000-000000000001",
+            ),
+        ] {
+            let c = Mock(RefCell::new(vec![
+                (
+                    "/projects?q=AGENT&page=1&size=100",
+                    json!({"items":[{"key":"AGENT","id":ID}],"total":1}),
+                ),
+                (path, json!([])),
+                (path, json!([])),
+            ]));
+            for project in ["AGENT", ID] {
+                (TOOLS[index].call)(&c, &json!({"q":"test","project_id":project})).unwrap();
+            }
+            assert!(c.0.borrow().is_empty());
+        }
+        for (index, path) in [
+            (
+                3,
+                "/tickets/00000000-0000-4000-8000-000000000001/activity?page=2&size=3",
+            ),
+            (
+                4,
+                "/tickets/00000000-0000-4000-8000-000000000001/comments?page=2&size=3",
+            ),
+        ] {
+            let c = Mock(RefCell::new(vec![
+                (
+                    "/tickets?q=AGENT-62&page=1&size=100&include_total=true",
+                    json!({"items":[{"key":"AGENT-62","id":ID}],"total":1}),
+                ),
+                (path, json!([])),
+                (path, json!([])),
+            ]));
+            for ticket in ["AGENT-62", ID] {
+                (TOOLS[index].call)(&c, &json!({"ticket":ticket,"page":2,"size":3})).unwrap();
+            }
+            assert!(c.0.borrow().is_empty());
+        }
     }
 }

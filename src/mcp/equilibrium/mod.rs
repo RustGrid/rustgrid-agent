@@ -12,9 +12,9 @@ use uuid::Uuid;
 pub(super) const TOOLS: &[Tool] = &[
     Tool {
         name: "get_project_health",
-        description: "Read one project's observed ticket, execution and usage totals by UUID. Null means incomplete.",
+        description: "Read one project's observed ticket, execution and usage totals by UUID or exact key. Null means incomplete.",
         access: Access::Read,
-        schema: || json!({"type":"object","properties":{"project_id":{"type":"string","format":"uuid"}},"required":["project_id"],"additionalProperties":false}),
+        schema: || json!({"type":"object","properties":{"project_id":{"type":"string","minLength":1,"maxLength":64,"description":"Project UUID or exact key"}},"required":["project_id"],"additionalProperties":false}),
         call: |c, a| report(c, a, false),
     },
     Tool {
@@ -65,7 +65,7 @@ fn pages(c: &dyn Client, path: &str) -> Option<Vec<Value>> {
     None
 }
 
-fn resolve(c: &dyn Client, key: &str) -> Option<Uuid> {
+pub(super) fn resolve(c: &dyn Client, key: &str) -> Option<Uuid> {
     let mut matches = pages(c, &format!("/projects?q={key}"))?
         .into_iter()
         .filter(|p| p["key"] == key);
@@ -155,9 +155,6 @@ fn report(c: &dyn Client, args: &Value, multi: bool) -> Result<Value, ToolError>
     let requested = if multi {
         args["projects"].as_array().ok_or(Invalid)?.as_slice()
     } else {
-        if uuid(&args["project_id"]).is_none() {
-            return Err(Invalid);
-        }
         std::slice::from_ref(&args["project_id"])
     };
     let mut keys = HashSet::new();
@@ -181,6 +178,9 @@ fn report(c: &dyn Client, args: &Value, multi: bool) -> Result<Value, ToolError>
     let mut projects = vec![];
     for p in requested {
         let Some(id) = uuid(p).or_else(|| resolve(c, p.as_str()?)) else {
+            if !multi {
+                return Err(ToolError::Unavailable);
+            }
             projects.push(json!({"requested":p,"unknown_indicators":["project"]}));
             continue;
         };

@@ -16,14 +16,14 @@ pub(super) const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "get_project",
-        description: "Get a project by UUID.",
+        description: "Get a project by UUID or exact key.",
         access: Access::Read,
         schema: || schema(&["project_id"], &["project_id"]),
         call: |c, a| project(c, a, ""),
     },
     Tool {
         name: "list_project_members",
-        description: "List project memberships by project UUID.",
+        description: "List project memberships by project UUID or exact key.",
         access: Access::Read,
         schema: || schema(&["project_id"], &["project_id"]),
         call: |c, a| project(c, a, "/memberships"),
@@ -32,8 +32,27 @@ pub(super) const TOOLS: &[Tool] = &[
 
 fn project(c: &dyn Client, a: &Value, suffix: &str) -> Result<Value, ToolError> {
     validate(a, &["project_id"])?;
-    let id = uuid(&a["project_id"])?;
+    let id = resolve_project(c, a["project_id"].as_str().ok_or(Invalid)?)?;
     read(c, &format!("/projects/{id}{suffix}"))
+}
+
+/// Resolves a project UUID or exact key. Never uses a partial or ambiguous match.
+pub(super) fn resolve_project(c: &dyn Client, project: &str) -> Result<Uuid, ToolError> {
+    if let Ok(id) = Uuid::parse_str(project) {
+        return Ok(id);
+    }
+    if !valid_key(project) {
+        return Err(Invalid);
+    }
+    crate::mcp::equilibrium::resolve(c, project).ok_or(Unavailable)
+}
+
+fn valid_key(project: &str) -> bool {
+    project.len() <= 64
+        && project.starts_with(|x: char| x.is_ascii_uppercase())
+        && project
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
 }
 
 pub(super) fn uuid(v: &Value) -> Result<Uuid, ToolError> {
@@ -49,6 +68,9 @@ pub(super) fn schema(fields: &[&str], required: &[&str]) -> Value {
             "q" => json!({"type":"string","minLength":1,"maxLength":256}),
             "ticket" => {
                 json!({"type":"string","description":"Ticket UUID or exact key, e.g. AGENT-62"})
+            }
+            "project_id" => {
+                json!({"type":"string","description":"Project UUID or exact key, e.g. AGENT"})
             }
             "status" => json!({"type":"string","enum":STATUS}),
             _ => json!({"type":"string","format":"uuid"}),
@@ -80,8 +102,9 @@ pub(super) fn validate(a: &Value, fields: &[&str]) -> Result<(), ToolError> {
                 "q" => v
                     .as_str()
                     .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 256),
-                "project_id" | "assignee_id" => uuid(v).is_ok(),
-                "ticket" => v.is_string(),
+                "assignee_id" => uuid(v).is_ok(),
+                "project_id" => uuid(v).is_ok() || v.as_str().is_some_and(valid_key),
+                "ticket" => v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 64),
                 "status" => v.as_str().is_some_and(|s| STATUS.contains(&s)),
                 _ => false,
             }
@@ -137,10 +160,10 @@ mod tests {
     }
 
     #[test]
-    fn membership_route_requires_project_uuid() {
+    fn membership_route_requires_project() {
         let call = TOOLS[2].call;
         assert!(call(&Memberships, &json!({})).is_err());
-        assert!(call(&Memberships, &json!({"project_id":"AGENT"})).is_err());
+        assert!(call(&Memberships, &json!({"project_id":"../x"})).is_err());
         assert_eq!(
             call(
                 &Memberships,
@@ -149,5 +172,41 @@ mod tests {
             .unwrap(),
             json!([])
         );
+    }
+
+    struct Keys(Vec<Value>);
+    impl Client for Keys {
+        fn has_credentials(&self) -> bool {
+            true
+        }
+        fn get(&self, _: &str) -> Result<ReadResponse, ToolError> {
+            Ok(ReadResponse {
+                body: json!({"items":self.0,"total":self.0.len()}),
+                etag: None,
+            })
+        }
+    }
+    const ID: &str = "00000000-0000-4000-8000-000000000001";
+
+    #[test]
+    fn project_key_resolves_exactly() {
+        let one = Keys(vec![
+            json!({"key":"AGENT2","id":"00000000-0000-4000-8000-000000000002"}),
+            json!({"key":"AGENT","id":ID}),
+        ]);
+        assert_eq!(resolve_project(&one, "AGENT").unwrap().to_string(), ID);
+        assert_eq!(resolve_project(&one, ID).unwrap().to_string(), ID);
+    }
+
+    #[test]
+    fn project_key_rejects_missing_and_ambiguous() {
+        let missing = Keys(vec![json!({"key":"AGENT2","id":ID})]);
+        assert!(matches!(
+            resolve_project(&missing, "AGENT"),
+            Err(Unavailable)
+        ));
+        let twice = Keys(vec![json!({"key":"AGENT","id":ID}); 2]);
+        assert!(matches!(resolve_project(&twice, "AGENT"), Err(Unavailable)));
+        assert!(matches!(resolve_project(&twice, "a&b"), Err(Invalid)));
     }
 }
