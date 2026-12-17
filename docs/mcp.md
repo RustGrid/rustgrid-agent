@@ -110,11 +110,10 @@ code, for example `HTTP 409 (ticket_blocked)`. The passed codes are
 `agent_worker_upgrade_required`, `starting_point_not_supported`,
 `starting_branch_is_default`, `starting_branch_is_fork`,
 `starting_branch_not_owned`, `invalid_starting_patch`,
-`repository_not_linked`, `default_branch_unknown`,
-`ai_provider_not_configured`, `ai_provider_model_unavailable`,
-`agent_run_settings_person_only`, `dependency_settings_person_only` and
-`security_rate_limit_exceeded`. Other codes are dropped, and the backend
-message and details never reach the caller. RustGrid has no budget-exhaustion
+`repository_not_linked`, `default_branch_unknown` and
+`ai_provider_not_configured`. Other codes are dropped, and the backend
+message and details never reach the caller. Errors from every other MCP tool
+pass through the same list. RustGrid has no budget-exhaustion
 code for this route.
 
 See [client setup and remote deployment](mcp-clients.md) for the read-only

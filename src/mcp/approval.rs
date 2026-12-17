@@ -309,11 +309,7 @@ mod tests {
     #[test]
     fn dispatch_route_refusal_codes_reach_caller_and_consume_grant() {
         for code in personal_api::SAFE_ERROR_CODES {
-            let status = if code == "security_rate_limit_exceeded" {
-                429
-            } else {
-                409
-            };
+            let status = 409;
             let (resp, replay, sent) =
                 refused_dispatch(status, json!({"error":{"code":code,"message":"m"}}));
             assert_eq!(resp["result"]["isError"], true, "{code}");
