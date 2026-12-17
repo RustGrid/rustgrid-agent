@@ -19,10 +19,13 @@ use tokio::{sync::Semaphore, time::timeout};
 
 type Reply = hyper::Response<Full<Bytes>>;
 type Factory = dyn Fn(&str, &str) -> Option<Box<dyn Client>> + Send + Sync;
+type Verifier = dyn Fn(&str) -> Result<Identity, AuthError> + Send + Sync;
 type Sessions = Mutex<HashMap<(Identity, String), Arc<Mutex<(Instant, Option<Session>)>>>>;
 
 struct Server {
     oauth: OAuth,
+    // Runs on every request, so a revoked token stops working mid-session.
+    verify: Box<Verifier>,
     origin: String,
     path: String,
     sessions: Sessions,
@@ -41,9 +44,11 @@ pub fn serve_http(
     );
     let oauth = OAuth::from_env()?;
     let path = reqwest::Url::parse(oauth.resource())?.path().to_owned();
+    let verifier = oauth.clone();
     let server = Arc::new(Server {
         origin,
         oauth,
+        verify: Box::new(move |authorization: &str| verifier.verify(authorization)),
         path,
         sessions: Mutex::default(),
         client: Box::new(factory),
@@ -146,7 +151,7 @@ impl Server {
 
     fn route(&self, method: &Method, headers: &HeaderMap, body: &[u8]) -> Result<Reply, Status> {
         let auth = one(headers, "authorization")?.unwrap_or_default();
-        let owner = match self.oauth.verify(auth) {
+        let owner = match (self.verify)(auth) {
             Ok(owner) => owner,
             Err(AuthError::Unavailable) => return Err(Status::SERVICE_UNAVAILABLE),
             Err(AuthError::Forbidden) => return Err(Status::FORBIDDEN),
@@ -259,5 +264,190 @@ mod tests {
             "application/json, text/event-stream;q=0".parse().unwrap(),
         );
         assert_eq!(accepted(&headers).unwrap(), ["application/json"]);
+    }
+
+    use crate::mcp::{
+        auth::oauth::validate,
+        contracts::{ReadResponse, ToolError},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const INIT: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}}"#;
+    const READY: &str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    const READ: &str = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_ticket","arguments":{"ticket":"00000000-0000-4000-8000-000000000001"}}}"#;
+
+    struct Open;
+    impl Client for Open {
+        fn has_credentials(&self) -> bool {
+            false
+        }
+        fn get(&self, _: &str) -> Result<ReadResponse, ToolError> {
+            Err(ToolError::Unavailable)
+        }
+    }
+    fn open(_: &str, _: &str) -> Option<Box<dyn Client>> {
+        Some(Box::new(Open))
+    }
+    fn identity(subject: &str, tenant: &str) -> Identity {
+        Identity {
+            issuer: "https://issuer.example".into(),
+            subject: subject.into(),
+            tenant: tenant.into(),
+            client_id: "client".into(),
+        }
+    }
+    // Bearer tokens name the subject: "alice" or "bob", in tenant "t".
+    fn by_name(authorization: &str) -> Result<Identity, AuthError> {
+        match authorization.strip_prefix("Bearer ") {
+            Some(name @ ("alice" | "bob")) => Ok(identity(name, "t")),
+            Some("alice-elsewhere") => Ok(identity("alice", "other")),
+            _ => Err(AuthError::Invalid),
+        }
+    }
+    fn server(
+        verify: impl Fn(&str) -> Result<Identity, AuthError> + Send + Sync + 'static,
+        factory: impl Fn(&str, &str) -> Option<Box<dyn Client>> + Send + Sync + 'static,
+    ) -> Server {
+        Server {
+            oauth: OAuth::fixture(),
+            verify: Box::new(verify),
+            origin: "https://client.example".into(),
+            path: "/mcp".into(),
+            sessions: Mutex::default(),
+            client: Box::new(factory),
+        }
+    }
+    fn post(server: &Server, token: &str, session: Option<&str>, body: &str) -> Reply {
+        let mut headers = HeaderMap::new();
+        let mut set = |name: &'static str, value: &str| {
+            headers.insert(name, value.parse().unwrap());
+        };
+        set("authorization", &format!("Bearer {token}"));
+        set("accept", "application/json, text/event-stream");
+        set("content-type", "application/json");
+        if let Some(id) = session {
+            set("mcp-session-id", id);
+            set("mcp-protocol-version", "2025-11-25");
+        }
+        server
+            .route(&Method::POST, &headers, body.as_bytes())
+            .unwrap_or_else(empty)
+    }
+    fn start(server: &Server, token: &str) -> String {
+        let reply = post(server, token, None, INIT);
+        assert_eq!(reply.status(), Status::OK);
+        reply.headers()["mcp-session-id"]
+            .to_str()
+            .unwrap()
+            .to_owned()
+    }
+    fn text(reply: Reply) -> String {
+        let headers = format!("{:?}", reply.headers());
+        let body = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(reply.into_body().collect())
+            .unwrap()
+            .to_bytes();
+        format!("{headers}{}", String::from_utf8_lossy(&body))
+    }
+
+    #[test]
+    fn a_token_revoked_mid_session_is_rejected_on_the_next_request() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        // The introspection endpoint reports the token active once, then revoked.
+        let server = server(
+            move |_| {
+                let active = seen.fetch_add(1, Ordering::SeqCst) == 0;
+                let verdict = serde_json::json!({"active":active,"iss":"https://issuer.example","aud":"https://resource.example/mcp","exp":101,"sub":"alice","client_id":"client","tenant_id":"t","token_type":"Bearer","scope":"rustgrid:read"});
+                validate(
+                    verdict.to_string().as_bytes(),
+                    "https://issuer.example",
+                    "https://resource.example/mcp",
+                    100,
+                )
+            },
+            open,
+        );
+        let id = start(&server, "alice");
+        let revoked = post(&server, "alice", Some(&id), READY);
+        assert_eq!(revoked.status(), Status::UNAUTHORIZED);
+        assert!(revoked.headers().contains_key("www-authenticate"));
+        assert!(revoked.headers().get("mcp-session-id").is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn another_identity_cannot_replay_a_session_id() {
+        let server = server(by_name, open);
+        let id = start(&server, "alice");
+        assert_eq!(
+            post(&server, "bob", Some(&id), READY).status(),
+            Status::NOT_FOUND
+        );
+        assert_eq!(
+            post(&server, "alice", Some(&id), READY).status(),
+            Status::ACCEPTED
+        );
+    }
+
+    #[test]
+    fn the_dedicated_key_serves_only_its_verified_user_and_tenant() {
+        let factory = crate::mcp::remote::test_factory(
+            "alice",
+            "t",
+            "https://unused.example".into(),
+            "k".into(),
+        );
+        let server = server(by_name, factory);
+        start(&server, "alice");
+        for other in ["bob", "alice-elsewhere"] {
+            assert_eq!(
+                post(&server, other, None, INIT).status(),
+                Status::FORBIDDEN,
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_local_api_key_never_reaches_the_client() {
+        // Built at run time so the repository's secret scan never sees it.
+        let key = format!("rgk_{}", "k".repeat(32));
+        let echo = format!(r#"{{"note":"key {key}"}}"#);
+        let (api_url, calls) = crate::personal_api::tests::replies(vec![
+            (200, echo.clone(), None),
+            (401, echo.clone(), None),
+            (200, format!("not json {key}"), None),
+        ]);
+        let factory = crate::mcp::remote::test_factory("alice", "t", api_url, key.clone());
+        let server = server(by_name, factory);
+        let id = start(&server, "alice");
+        let mut replies = vec![
+            post(&server, "alice", Some(&id), READY),
+            post(
+                &server,
+                "alice",
+                Some(&id),
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            ),
+            post(&server, "intruder", Some(&id), READ),
+        ];
+        for _ in 0..3 {
+            replies.push(post(&server, "alice", Some(&id), READ));
+        }
+        let mut sent = 0;
+        while let Ok(request) = calls.try_recv() {
+            // The fake RustGrid did receive the key, so the replies could have leaked it.
+            assert!(request.contains(&key));
+            sent += 1;
+        }
+        assert_eq!(sent, 3);
+        for reply in replies {
+            let text = text(reply);
+            assert!(!text.contains(&key), "{text}");
+            assert!(!text.contains(&key[4..]), "{text}");
+        }
     }
 }
