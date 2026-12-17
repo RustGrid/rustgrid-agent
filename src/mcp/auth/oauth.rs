@@ -264,6 +264,14 @@ mod tests {
         assert_eq!(check(json!({})), Err(AuthError::Unavailable));
     }
     #[test]
+    fn revoked_token_is_denied_even_with_valid_claims() {
+        // RFC 7662 reports a revoked token as inactive; nothing is cached.
+        let mut v = claims();
+        v["active"] = json!(false);
+        v["exp"] = json!(u64::MAX);
+        assert_eq!(check(v), Err(AuthError::Invalid));
+    }
+    #[test]
     fn scope_is_an_exact_grant() {
         for scope in [
             Value::Null,

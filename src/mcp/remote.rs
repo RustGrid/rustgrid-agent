@@ -53,12 +53,14 @@ pub fn http(config: &Path, port: u16, origin: String) -> Result<()> {
         "Dedicated key identity mismatch"
     );
     transport::serve_http(port, origin, move |user, workspace| {
-        if user == subject && workspace == tenant {
-            Some(Box::new(client.clone()))
-        } else {
-            None
-        }
+        bound(&subject, &tenant, user, workspace)
+            .then(|| Box::new(client.clone()) as Box<dyn Client>)
     })
+}
+
+// The dedicated key serves only the OAuth subject and tenant it was verified for.
+fn bound(subject: &str, tenant: &str, user: &str, workspace: &str) -> bool {
+    user == subject && workspace == tenant
 }
 
 #[cfg(test)]
@@ -71,5 +73,12 @@ mod tests {
         assert!(!identity_matches(&me, "other", "t"));
         assert!(!identity_matches(&me, "u", "other"));
         assert!(!identity_matches(&serde_json::Value::Null, "u", "t"));
+    }
+    #[test]
+    fn other_subjects_and_tenants_get_no_client() {
+        assert!(bound("u", "t", "u", "t"));
+        assert!(!bound("u", "t", "u", "other"));
+        assert!(!bound("u", "t", "other", "t"));
+        assert!(!bound("u", "t", "t", "u"));
     }
 }
