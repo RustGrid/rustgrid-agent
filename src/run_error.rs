@@ -152,7 +152,7 @@ impl std::fmt::Display for RunFailure {
             }
             Self::GateEnvironmentMissing { gate_id, missing } => write!(
                 formatter,
-                "quality gate `{gate_id}` failed because the machine that runs it lacks something: {} ({}). This is an infrastructure failure, not a code failure, so no repair attempt was spent on it. To fix it, {}; then run the ticket again. The workspace and committed work are kept.",
+                "quality gate `{gate_id}` failed because the machine that runs it lacks something: {} ({}). This is an infrastructure failure, not a code failure, so no repair attempt was spent on it. To fix it, {}; then run the ticket again. The workspace is kept where the worker retains it.",
                 missing.missing, missing.signature, missing.remedy
             ),
             Self::ValidationRepairDeclinedChange {
@@ -251,6 +251,24 @@ pub fn classify(error: &anyhow::Error) -> RunErrorKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_gate_environment_blocks_for_a_person_and_keeps_the_workspace() {
+        let failure = RunFailure::GateEnvironmentMissing {
+            gate_id: "npm_test".into(),
+            missing: crate::gate_environment::MissingEnvironment {
+                signature: "Playwright browserType.launch: Executable doesn't exist".into(),
+                missing: "Firefox and WebKit aren't installed".into(),
+                remedy: "run `playwright install firefox webkit`".into(),
+            },
+        };
+        let message = failure.to_string();
+        assert!(message.contains("`npm_test`"), "{message}");
+        assert!(message.contains("Firefox and WebKit"), "{message}");
+        assert!(message.contains("where the worker retains it"), "{message}");
+        assert!(!message.contains("committed work"), "{message}");
+        assert_eq!(classify(&failure.into()), RunErrorKind::HumanBlocked);
+    }
 
     #[test]
     fn classifies_typed_failures_without_message_matching() {

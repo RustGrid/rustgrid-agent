@@ -229,9 +229,6 @@ pub enum FailureKind {
     /// The pull request is open but a required check is red for a reason no
     /// code change addresses; a person looks at the check.
     CiNeedsAttention,
-    /// A required quality gate failed because the machine lacks a browser,
-    /// command, shared library or toolchain; no code change fixes it.
-    MissingEnvironment,
     /// A ticket status update kept losing its `If-Match` race to concurrent
     /// edits. Recoverable: the run's work is intact and the update can be retried.
     TicketVersionConflict,
@@ -246,7 +243,6 @@ impl FailureKind {
             Self::ResourceLimit => "resource_limit",
             Self::MergeConflict => "merge_conflict",
             Self::CiNeedsAttention => "ci_needs_attention",
-            Self::MissingEnvironment => "missing_environment",
             Self::TicketVersionConflict => "ticket_version_conflict",
             Self::Other => "other",
         }
@@ -803,15 +799,15 @@ impl ExecutionFailure {
                 }),
             };
             let failure_kind = match failure {
+                // RustGrid has no missing-environment kind: a person installs
+                // what is missing. The details keep the infrastructure cause.
                 RunFailure::HumanIntervention { .. }
                 | RunFailure::CiRepairDeclinedCodeFailure { .. }
-                | RunFailure::ValidationRepairDeclinedChange { .. } => {
-                    FailureKind::HumanIntervention
-                }
+                | RunFailure::ValidationRepairDeclinedChange { .. }
+                | RunFailure::GateEnvironmentMissing { .. } => FailureKind::HumanIntervention,
                 RunFailure::MergeConflict { .. } => FailureKind::MergeConflict,
                 RunFailure::RequiredCheckNeedsAttention { .. } => FailureKind::CiNeedsAttention,
                 RunFailure::GateOutOfMemory { .. } => FailureKind::ResourceLimit,
-                RunFailure::GateEnvironmentMissing { .. } => FailureKind::MissingEnvironment,
                 _ => FailureKind::Other,
             };
             let failure_details =
@@ -1561,6 +1557,45 @@ mod tests {
         assert!(message.contains("not a code failure"), "{message}");
         assert!(message.contains("`executor.memory`"), "{message}");
         assert!(message.contains("8 GiB"), "{message}");
+    }
+
+    #[test]
+    fn a_missing_gate_environment_is_sent_as_human_intervention_with_its_details() {
+        let failure = ExecutionFailure::from_anyhow(
+            RunFailure::GateEnvironmentMissing {
+                gate_id: "npm_test".into(),
+                missing: crate::gate_environment::MissingEnvironment {
+                    signature: "Playwright browserType.launch: Executable doesn't exist".into(),
+                    missing: "Firefox and WebKit aren't installed".into(),
+                    remedy: "run `playwright install firefox webkit`".into(),
+                },
+            }
+            .into(),
+        );
+        assert_eq!(failure.terminal_outcome(), TerminalOutcome::Blocked);
+        assert!(!failure.retryable());
+        // RustGrid's AgentRunFailureKind has no missing-environment value.
+        assert_eq!(failure.failure_kind(), FailureKind::HumanIntervention);
+        assert_eq!(failure.failure_kind().as_str(), "human_intervention");
+        let details = failure.diagnostic_details().unwrap();
+        assert_eq!(details["classification"], "infrastructure");
+        assert_eq!(details["gate_id"], "npm_test");
+        assert_eq!(
+            details["signature"],
+            "Playwright browserType.launch: Executable doesn't exist"
+        );
+        assert_eq!(details["missing"], "Firefox and WebKit aren't installed");
+        assert_eq!(details["remedy"], "run `playwright install firefox webkit`");
+
+        let declined = ExecutionFailure::from_anyhow(
+            RunFailure::ValidationRepairDeclinedChange {
+                summary: "Only Chromium is installed.".into(),
+                diagnostics: "npm test failed".into(),
+            }
+            .into(),
+        );
+        assert_eq!(declined.failure_kind(), FailureKind::HumanIntervention);
+        assert_eq!(declined.terminal_outcome(), TerminalOutcome::Blocked);
     }
 
     #[test]

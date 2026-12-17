@@ -1,9 +1,13 @@
 //! Quality gates that fail because the machine lacks something.
 //!
-//! A gate that cannot start a browser, a command, a shared library or a
-//! toolchain is an infrastructure failure: no code change installs it, so
-//! the agent is never sent back to repair it. A required gate that fails
-//! this way stops the run, naming what is missing and how to install it.
+//! A gate that cannot start a Playwright browser or load a shared library is
+//! an infrastructure failure: no code change installs it, so the agent is
+//! never sent back to repair it. A required gate that fails this way stops
+//! the run, naming what is missing and how to install it.
+//!
+//! A missing command or toolchain is different: the agent may have caused it
+//! (a typo, an undeclared dependency, a bad toolchain pin), so it goes to a
+//! repair session with a hint naming what the gate could not find.
 
 use std::collections::BTreeSet;
 
@@ -26,14 +30,40 @@ const PLAYWRIGHT_BROWSERS: [(&str, &str); 3] = [
 ];
 
 /// What the failed gate's output says the machine lacks, if a line of it is
-/// one of the reports a tool writes when it cannot find what it needs. Only
-/// whole, tool-specific lines count, so test names and assertion messages
-/// that mention the same words are not taken for a missing environment.
+/// one of the reports Playwright or the dynamic loader writes when it cannot
+/// find what it needs, and nothing in it is a real test failure. Only whole,
+/// tool-specific lines count, so test names and assertion messages that
+/// mention the same words are not taken for a missing environment.
 pub(crate) fn classify(output: &str) -> Option<MissingEnvironment> {
-    missing_playwright_browsers(output)
-        .or_else(|| missing_shared_library(output))
-        .or_else(|| missing_toolchain(output))
-        .or_else(|| missing_command(output))
+    if has_test_failure(output) {
+        return None;
+    }
+    missing_playwright_browsers(output).or_else(|| missing_shared_library(output))
+}
+
+/// A hint for the repair session when the failed gate's output says a
+/// command or toolchain could not be found. The agent may have caused it,
+/// so it is repaired rather than stopped, but the agent should know.
+pub(crate) fn repair_hint(output: &str) -> Option<String> {
+    let missing = missing_command(output).or_else(|| missing_toolchain(output))?;
+    Some(format!(
+        "The gate output reports that {} ({}). If the change needs it, add it as a declared dependency or fix the name; if the machine should provide it, change nothing and end with `RUSTGRID_VALIDATION_REPAIR: NO_CHANGE_NEEDED` naming what to install.",
+        missing.missing, missing.signature
+    ))
+}
+
+/// Whether the output also reports a real test failure, such as a
+/// Playwright `expect` failure or an assertion failure: then the code needs
+/// a repair whatever else is missing.
+fn has_test_failure(output: &str) -> bool {
+    output.lines().any(|line| {
+        let line = line.trim();
+        line.contains("Error: expect(")
+            || line.contains("AssertionError")
+            || line.contains("assertion failed")
+            || line.contains("assertion `")
+            || line.contains("panicked at")
+    })
 }
 
 /// Playwright, when a browser it launches is not installed:
@@ -198,11 +228,7 @@ Running 144 tests using 4 workers
     }
 
     #[test]
-    fn missing_commands_libraries_and_toolchains_are_environment_failures() {
-        let bash = classify("bash: line 1: pnpm: command not found\n").unwrap();
-        assert_eq!(bash.missing, "the command `pnpm` isn't installed");
-        let dash = classify("sh: 1: cargo-nextest: not found\n").unwrap();
-        assert_eq!(dash.missing, "the command `cargo-nextest` isn't installed");
+    fn a_missing_shared_library_is_an_environment_failure() {
         let library = classify(
             "chrome: error while loading shared libraries: libnss3.so: cannot open shared object file: No such file or directory\n",
         )
@@ -211,13 +237,62 @@ Running 144 tests using 4 workers
             library.missing,
             "the shared library `libnss3.so` isn't installed"
         );
-        let toolchain =
-            classify("error: toolchain '1.94-x86_64-unknown-linux-gnu' is not installed\n")
-                .unwrap();
-        assert_eq!(
-            toolchain.remedy,
-            "run `rustup toolchain install 1.94-x86_64-unknown-linux-gnu`"
+    }
+
+    #[test]
+    fn executable_doesnt_exist_needs_browser_type_launch() {
+        let output = "Error: Executable doesn't exist at /home/agent/.cache/ms-playwright/firefox-1532/firefox/firefox\n";
+        assert_eq!(classify(output), None);
+    }
+
+    #[test]
+    fn a_real_test_failure_next_to_a_missing_browser_goes_to_repair() {
+        let playwright = format!(
+            "{WEB_11_OUTPUT}\n  3) [chromium] › tests/board.spec.ts:20:3 › board › adds a card\n    Error: expect(received).toBe(expected)\n"
         );
+        assert_eq!(classify(&playwright), None);
+        let assertion = format!("{WEB_11_OUTPUT}\nAssertionError: expected 2 to equal 3\n");
+        assert_eq!(classify(&assertion), None);
+    }
+
+    #[test]
+    fn missing_commands_and_toolchains_go_to_repair_with_a_hint() {
+        let outputs = [
+            ("sh: 1: vitest: not found\n", "`vitest`"),
+            ("bash: line 1: pnpm: command not found\n", "`pnpm`"),
+            (
+                "scripts/check.sh: line 4: jqq: command not found\n",
+                "`jqq`",
+            ),
+            (
+                "error: toolchain '1.94-x86_64-unknown-linux-gnu' is not installed\n",
+                "`1.94-x86_64-unknown-linux-gnu`",
+            ),
+            (
+                "error: toolchain 'nightly-2099-01-01' is not installed\n",
+                "`nightly-2099-01-01`",
+            ),
+        ];
+        for (output, name) in outputs {
+            assert_eq!(classify(output), None, "{output}");
+            let hint = repair_hint(output).expect("hint");
+            assert!(hint.contains(name), "{hint}");
+            assert!(hint.contains("RUSTGRID_VALIDATION_REPAIR: NO_CHANGE_NEEDED"));
+        }
+    }
+
+    #[test]
+    fn command_not_found_noise_next_to_an_assertion_failure_goes_to_repair() {
+        let output = "npm warn: git: command not found\ntest parser::rejects_empty ... FAILED\nthread 'parser::rejects_empty' panicked at src/parser.rs:12:5:\nassertion `left == right` failed\n";
+        assert_eq!(classify(output), None);
+    }
+
+    #[test]
+    fn dash_not_found_needs_a_shell_name() {
+        assert!(repair_hint("sh: 1: vitest: not found\n").is_some());
+        assert!(repair_hint("dash: 3: tsc: not found\n").is_some());
+        assert_eq!(repair_hint("node: 1: module: not found\n"), None);
+        assert_eq!(repair_hint("sh: x: vitest: not found\n"), None);
     }
 
     #[test]
@@ -230,6 +305,7 @@ Running 144 tests using 4 workers
         ];
         for output in failures {
             assert_eq!(classify(output), None, "{output}");
+            assert_eq!(repair_hint(output), None, "{output}");
         }
     }
 }
