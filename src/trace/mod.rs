@@ -3725,6 +3725,40 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_level_or_project_does_not_hold_a_session_never_read_at_l1() {
+        for (refused, status) in [
+            ("GET /projects/project-1/autonomy", 403),
+            ("GET /projects/project-1/autonomy", 404),
+            ("GET /tickets/ticket-1", 403),
+            ("GET /tickets/ticket-1", 404),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().to_path_buf();
+            let repo = repo_on("main");
+            let (client, _requests) = l1_rustgrid("l1", Vec::new, move |line| {
+                (line == refused).then(|| (status, envelope("forbidden", "no access")))
+            });
+            // Never read: a definitive refusal leaves the session as it was.
+            l1_session(&dir, repo.path());
+            assert_eq!(l1_prompt(&client, &dir), None, "{refused} {status}");
+            assert_eq!(
+                Session::load(&dir, "s-1").unwrap().l1,
+                None,
+                "asks again next time"
+            );
+
+            // Last read at L1: still held.
+            let mut session = Session::load(&dir, "s-1").unwrap();
+            session.l1 = Some(true);
+            session.save(&dir).unwrap();
+            assert!(
+                matches!(l1_prompt(&client, &dir), Some(HookOutcome::Block(_))),
+                "{refused} {status}"
+            );
+        }
+    }
+
+    #[test]
     fn reading_the_level_remembers_whether_the_session_is_at_l1() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().to_path_buf();

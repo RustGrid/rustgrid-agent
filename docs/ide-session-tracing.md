@@ -333,7 +333,10 @@ holds a prompt, and so does a session with a run whose project's autonomy level
 cannot be read (including when its project cannot be looked up or the
 RustGrid client cannot be built), unless that project was last read below L1.
 That covers a session's first prompt, before its level was ever read: it fails
-closed until RustGrid answers.
+closed until RustGrid answers. A definitive refusal is not a failure to read:
+when RustGrid answers 403 or 404 for the project or its level, a session never
+read at L1 is left alone and the next prompt asks again, while a session last
+read at L1 stays held.
 
 Installs from before this gate match only file edits. `trace status` reports
 the guard hook as outdated until `rustgrid-agent trace install` is run again.

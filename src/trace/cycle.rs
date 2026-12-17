@@ -44,7 +44,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{HookOutcome, Session, event_key, transcript::TraceItem};
-use crate::api::{L1Answer, L1Contract, L1Cycle, L1Refusal, RustGridClient};
+use crate::api::{L1Answer, L1Contract, L1Cycle, L1Refusal, RustGridClient, http_status};
 
 const MAX_EVIDENCE: usize = 50;
 /// RustGrid's limits: 2,000 characters for an action summary and for a
@@ -2102,6 +2102,15 @@ fn prompt_cycle(
         Ok(true) => session.l1 = Some(true),
         Ok(false) => {
             session.l1 = Some(false);
+            return Ok(None);
+        }
+        // A definitive refusal (no access to the project or its level, or a
+        // server without them) is not a reason to hold a session never read at
+        // L1: it is left as it was, and the next prompt asks again. A session
+        // last read at L1 stays held.
+        Err(error)
+            if session.l1 != Some(true) && matches!(http_status(&error), Some(403 | 404)) =>
+        {
             return Ok(None);
         }
         Err(error) => return Ok(level_unread(session, &error)),
