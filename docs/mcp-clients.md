@@ -97,7 +97,8 @@ the variable, or on an older build such as 1.22.3, `get_ticket` by key returns
 | Symptom | Cause and fix |
 | --- | --- |
 | `get_ticket` by key returns `Forbidden … HTTP 403`, by UUID works | Project-scoped key without `RUSTGRID_MCP_PROJECT_ID`, or a build without #213. Set the variable and use a release that includes #213. |
-| "Tool unavailable" and no data | `RUSTGRID_MCP_PROJECT_ID` names a project the key does not belong to. Set it to the key's project UUID. |
+| "Tool unavailable" and no data | The ticket key belongs to a project outside the key's scope. This is the expected denial. |
+| Every lookup by key returns `Forbidden … HTTP 403`, even for the key's own project | `RUSTGRID_MCP_PROJECT_ID` names a project the key does not belong to. Set it to the key's project UUID. |
 | `get_project` or `list_tickets` returns `Forbidden … HTTP 403` | The project is outside the key's scope. This is the expected denial. |
 | `Resource unavailable … HTTP 404` | The ticket belongs to another tenant. This is the expected denial; no data is returned. |
 | Codex: "MCP server is not available in this session" | A newly built binary can be slow on its first launch. Set `startup_timeout_sec = 30` for the server. |
@@ -206,8 +207,15 @@ claude mcp get rustgrid
 ```
 
 `claude mcp get rustgrid` shows `Status: ✔ Connected`. For a
-[project-scoped key](#project-scoped-keys), add
-`-e RUSTGRID_MCP_PROJECT_ID=<uuid>` before `rustgrid` in `claude mcp add`.
+[project-scoped key](#project-scoped-keys), put
+`-e RUSTGRID_MCP_PROJECT_ID=<uuid>` after the server name and before `--`.
+`-e` takes several values, so placed before the name it swallows the name:
+
+```sh
+claude mcp add --scope local rustgrid -e RUSTGRID_MCP_PROJECT_ID=<uuid> -- /absolute/path/to/rustgrid-agent --config /absolute/path/to/dedicated-config.json mcp serve
+```
+
+`claude mcp get rustgrid` then lists the variable under `Environment`.
 
 To try the server once without changing the configuration, write a file
 such as `rustgrid-mcp.json`:
