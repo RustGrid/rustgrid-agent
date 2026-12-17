@@ -71,6 +71,9 @@ impl Client for Approved {
     fn consume_approval(&self, name: &str, args: &Value) -> bool {
         name == self.grant.name && *args == self.grant.arguments && !self.consumed.replace(true)
     }
+    fn project_scope(&self) -> Result<Option<uuid::Uuid>, ToolError> {
+        crate::mcp::contracts::configured_project_scope()
+    }
     fn get(&self, path: &str) -> Result<ReadResponse, ToolError> {
         personal_api::mcp_request(&self.api_url, &self.key, "GET", path, None)
             .map(|(body, etag)| ReadResponse { body, etag })

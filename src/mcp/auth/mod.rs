@@ -20,6 +20,9 @@ impl Client for Local<'_> {
             super::equilibrium::evidence::load(std::path::Path::new(&path))?,
         ))
     }
+    fn project_scope(&self) -> Result<Option<uuid::Uuid>, ToolError> {
+        crate::mcp::contracts::configured_project_scope()
+    }
     fn has_credentials(&self) -> bool {
         crate::config::AppContext::load(self.0)
             .is_ok_and(|context| crate::personal_api::has_key(&context))

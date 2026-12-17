@@ -30,6 +30,15 @@ python3 scripts/mcp-smoke.py --binary target/debug/rustgrid-agent \
   --config /absolute/path/to/config.json --ticket AGENT-62
 ```
 
+Ticket tools accept a UUID or an exact key. A key is looked up with an exact,
+bounded `GET /tickets?q=` search. For a project-scoped API key, set
+`RUSTGRID_MCP_PROJECT_ID` to the UUID of the key's project: every key lookup then
+sends that `project_id`, and a key from another project is refused with no data.
+The server never falls back to an unscoped query, and a malformed value fails
+closed. Leave it unset for tenant-wide keys. Project keys such as `MCPVAL` in
+`project_id` filters still need `GET /projects?q=`, which project-scoped keys
+cannot call; pass the project UUID instead.
+
 This opt-in path reads the ticket and checks its identity without printing
 the record. Neither mode requests a mutation or dispatch. Run the module and
 CLI tests for additional negative and mocked cases.
