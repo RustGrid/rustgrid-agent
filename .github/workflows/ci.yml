@@ -97,13 +97,26 @@ jobs:
           grep -q 'watch", "--once' Dockerfile
 
   quality:
-    name: Format, lint, test, and package
-    runs-on: ${{ matrix.os }}
+    # The check names are required by the repository ruleset. Keep them stable
+    # when changing the runner label so macOS cannot disappear from the gate.
+    name: Format, lint, test, and package (${{ matrix.check }})
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - { check: ubuntu-latest, runner: ubuntu-latest }
+          # macos-latest currently resolves to macOS 26. Use the supported
+          # Sequoia arm64 image to avoid relying on that runner image's queue.
+          - { check: macos-latest, runner: macos-15 }
     steps:
+      - name: Verify the macOS runner
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          test "$RUNNER_ARCH" = ARM64
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
