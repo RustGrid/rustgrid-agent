@@ -109,6 +109,17 @@ impl OAuth {
             self.metadata_path()
         )
     }
+    #[cfg(test)]
+    pub(crate) fn fixture() -> Self {
+        Self {
+            resource: https("https://resource.example/mcp").unwrap(),
+            issuer: "https://issuer.example".to_owned(),
+            endpoint: https("https://issuer.example/check").unwrap(),
+            client_id: "fixture".to_owned(),
+            secret: Arc::new(Zeroizing::new(String::new())),
+            http: Client::new(),
+        }
+    }
     pub fn verify(&self, authorization: &str) -> Result<Identity, AuthError> {
         let token = bearer(authorization)?;
         let response = self
@@ -188,7 +199,12 @@ fn required(s: Option<String>) -> Result<String, AuthError> {
     })
     .ok_or(AuthError::Invalid)
 }
-fn validate(bytes: &[u8], issuer: &str, resource: &str, now: u64) -> Result<Identity, AuthError> {
+pub(crate) fn validate(
+    bytes: &[u8],
+    issuer: &str,
+    resource: &str,
+    now: u64,
+) -> Result<Identity, AuthError> {
     let v: Verdict = serde_json::from_slice(bytes).map_err(|_| AuthError::Unavailable)?;
     let audience = match v.aud {
         Some(Value::String(s)) => s == resource,
@@ -308,14 +324,7 @@ mod tests {
     }
     #[test]
     fn discovery_uses_resource_origin_and_path() {
-        let oauth = OAuth {
-            resource: https(AUD).unwrap(),
-            issuer: ISS.to_owned(),
-            endpoint: https("https://issuer.example/check").unwrap(),
-            client_id: "fixture".to_owned(),
-            secret: Arc::new(Zeroizing::new(String::new())),
-            http: Client::new(),
-        };
+        let oauth = OAuth::fixture();
         assert_eq!(oauth.metadata()["resource"], AUD);
         assert_eq!(oauth.metadata()["authorization_servers"], json!([ISS]));
         assert_eq!(
