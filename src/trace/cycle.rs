@@ -87,7 +87,7 @@ pub(super) const CATALOGUE: &[(&str, &str)] = &[
 pub(super) enum Action {
     /// Reading or searching files, the web or RustGrid.
     Inspect,
-    /// Running a shell command or another local tool, or a subagent.
+    /// Running a shell command or another local tool.
     Command,
     /// Changing files in the working tree.
     FileChange,
@@ -97,10 +97,15 @@ pub(super) enum Action {
     PublishToGit,
     /// Opening a pull request.
     PullRequest,
-    /// Calling another system, such as an MCP tool.
+    /// Calling another system, such as an MCP tool, or a subagent, whose own
+    /// tool calls are not seen.
     External,
     /// Merging a pull request, or publishing a release or a package.
     Privileged,
+    /// Running code whose effect the call does not show: a script, inline
+    /// code, a program or tool this version does not recognise. It may do
+    /// anything, so it counts as privileged, above any change to code.
+    Opaque,
     /// Any other write to RustGrid: it may change a ticket's status,
     /// priority, assignee, sprint or parent.
     ObjectiveChange,
@@ -117,7 +122,7 @@ impl Action {
             Self::PublishToGit => Some("publish_to_git"),
             Self::PullRequest => Some("pull_request"),
             Self::ObjectiveChange => Some("objective_change"),
-            Self::External | Self::Privileged => None,
+            Self::External | Self::Privileged | Self::Opaque => None,
         }
     }
 
@@ -129,7 +134,7 @@ impl Action {
             Self::TicketComment => "write_ticket",
             Self::FileChange | Self::PublishToGit | Self::PullRequest => "write_code",
             Self::External => "write_external",
-            Self::Privileged => "privileged",
+            Self::Privileged | Self::Opaque => "privileged",
             Self::ObjectiveChange => "objective_changing",
         }
     }
@@ -278,17 +283,10 @@ fn truncate(text: &str, max: usize) -> String {
 /// The action a trace item shows, if it shows one.
 pub(super) fn classify(item: &TraceItem) -> Option<Action> {
     match item {
-        TraceItem::Command { command, .. } => Some(classify_command(command)),
+        TraceItem::Command { command, .. } => Some(classify_command(command, &Scope::transcript())),
         TraceItem::FileChange { .. } => Some(Action::FileChange),
         TraceItem::PullRequest { .. } => Some(Action::PullRequest),
-        TraceItem::Tool { tool, .. } => Some(match tool.as_str() {
-            "Web" | "WebFetch" | "WebSearch" => Action::Inspect,
-            tool if tool.ends_with("create_pull_request") => Action::PullRequest,
-            tool if tool.ends_with("merge_pull_request") => Action::Privileged,
-            tool if tool.starts_with("mcp__") => Action::External,
-            // A subagent's own tool calls are not in this transcript.
-            _ => Action::Command,
-        }),
+        TraceItem::Tool { tool, .. } => Some(classify_tool(tool)),
         TraceItem::Prompt { .. }
         | TraceItem::AgentMessage { .. }
         | TraceItem::Phase { .. }
@@ -296,32 +294,692 @@ pub(super) fn classify(item: &TraceItem) -> Option<Action> {
     }
 }
 
-/// A shell command's action: the most consequential thing it names.
-fn classify_command(command: &str) -> Action {
-    let words = shlex::split(command)
-        .unwrap_or_else(|| command.split_whitespace().map(str::to_owned).collect());
+/// The action a tool other than the shell or a file edit shows.
+fn classify_tool(tool: &str) -> Action {
+    match tool {
+        "Web" | "WebFetch" | "WebSearch" => Action::Inspect,
+        // A subagent's own tool calls are not in this transcript, so it may
+        // do anything: it counts as a call to another system.
+        "Subagent" | "Task" | "Agent" => Action::External,
+        tool if tool.ends_with("create_pull_request") => Action::PullRequest,
+        tool if tool.ends_with("merge_pull_request") => Action::Privileged,
+        tool if tool.starts_with("mcp__") => Action::External,
+        _ => Action::Command,
+    }
+}
+
+/// Claude Code tools that only read, or change nothing but Claude Code's
+/// own state.
+const QUIET_TOOL_USES: &[&str] = &[
+    "Read",
+    "Grep",
+    "Glob",
+    "LS",
+    "NotebookRead",
+    "WebFetch",
+    "WebSearch",
+    "TodoWrite",
+    "TodoRead",
+    "BashOutput",
+    "KillShell",
+    "KillBash",
+    "ExitPlanMode",
+    "AskUserQuestion",
+    "ListMcpResourcesTool",
+    "ReadMcpResourceTool",
+];
+
+/// What classifying a command needs besides its words.
+pub(super) struct Scope<'a> {
+    /// Where a path is: relative to the root of the session's repository,
+    /// or `None` outside it.
+    tree: &'a dyn Fn(&str) -> Option<String>,
+    /// How deep in nested shells and substitutions this command is.
+    depth: u8,
+}
+
+/// Nested shells and substitutions deeper than this are not looked into:
+/// they count as opaque.
+const MAX_NESTING: u8 = 8;
+
+impl Scope<'_> {
+    /// For the transcript, which has no working tree to look in: a relative
+    /// path that does not climb out is in the tree.
+    fn transcript() -> Scope<'static> {
+        Scope {
+            tree: &|word: &str| {
+                (!word.starts_with('/') && !word.split('/').any(|part| part == ".."))
+                    .then(|| word.to_owned())
+            },
+            depth: 0,
+        }
+    }
+
+    fn nested(&self) -> Scope<'_> {
+        Scope {
+            tree: self.tree,
+            depth: self.depth + 1,
+        }
+    }
+}
+
+/// The action Claude Code's tool `tool` is about to take with `input`
+/// (`PreToolUse`). Unlike the transcript, which shows what a call did, this
+/// fails closed: a tool it does not know may do anything.
+fn classify_tool_use(tool: &str, input: Option<&Value>, scope: &Scope) -> Action {
+    let field = |name: &str| {
+        input
+            .and_then(|input| input.get(name))
+            .and_then(Value::as_str)
+    };
+    match tool {
+        "Bash" => classify_command(field("command").unwrap_or_default(), scope),
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => {
+            match field("file_path").or_else(|| field("notebook_path")) {
+                Some(path) if !outside_tree(path, scope) => Action::FileChange,
+                // Outside the working tree, or in Git's, Claude Code's or
+                // tracing's own files: it may change what runs next.
+                _ => Action::Opaque,
+            }
+        }
+        tool if QUIET_TOOL_USES.contains(&tool) => Action::Inspect,
+        "Subagent" | "Task" | "Agent" => Action::External,
+        tool if tool.starts_with("mcp__") => classify_tool(tool),
+        _ => Action::Opaque,
+    }
+}
+
+/// Whether `action` is a write of another class than `declared_class`.
+/// Reading and running commands belong to any action.
+fn outside(action: Action, declared_class: &str) -> bool {
+    !matches!(action.class(), "read" | "analyse") && action.class() != declared_class
+}
+
+/// Whether the cycles hold a turn being carried out, which [`gate`] gates.
+pub(super) fn gating(cycles: &[Cycle]) -> bool {
+    running(cycles).is_some()
+}
+
+fn running(cycles: &[Cycle]) -> Option<&Cycle> {
+    cycles
+        .iter()
+        .find(|cycle| !cycle.closed && !cycle.held && !cycle.turn_ended)
+}
+
+/// `PreToolUse` gate: why the tool call is held, when a cycle's turn is
+/// being carried out and the call is a write outside the declared class. The
+/// transcript only shows a call after it ran, so this is the one place a
+/// write can be stopped before it happens. `tree` places a path in the
+/// session's repository.
+pub(super) fn gate(
+    cycles: &[Cycle],
+    tool: &str,
+    input: Option<&Value>,
+    tree: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let cycle = running(cycles)?;
+    // A class this version does not know is held to reading.
+    let declared = cycle.declared_class.as_deref();
+    let action = classify_tool_use(tool, input, &Scope { tree, depth: 0 });
+    outside(action, declared.unwrap_or("read")).then(|| {
+        let what = if action == Action::Opaque {
+            "its effect cannot be told from the call (a script, inline code, or a program or tool rustgrid-agent does not recognise), so it counts as a `privileged` write".to_owned()
+        } else {
+            format!("this call is a `{}` write", action.class())
+        };
+        format!(
+            "L1 cycle {} declared a `{}` action, and {what}, which it did not declare. It was held before it ran: do not retry it or work around it. Tell the user what you wanted to do, and that a person must open a cycle that declares it in RustGrid.",
+            cycle.sequence,
+            declared.unwrap_or("unknown"),
+        )
+    })
+}
+
+/// A shell command's action: the most consequential thing it may do,
+/// looking into nested shells, wrappers and command substitutions. Only a
+/// command recognised as reading or as a local build or test counts as a
+/// command; one it cannot tell is opaque.
+fn classify_command(command: &str, scope: &Scope) -> Action {
+    if scope.depth > MAX_NESTING {
+        return Action::Opaque;
+    }
+    let scope = scope.nested();
+    simple_commands(command)
+        .iter()
+        .map(|simple| classify_simple(simple, &scope))
+        .max()
+        .unwrap_or(Action::Command)
+}
+
+/// One simple command of a shell command line.
+#[derive(Debug, Default, PartialEq)]
+struct Simple {
+    words: Vec<String>,
+    /// Files its output is redirected to.
+    redirects: Vec<String>,
+    /// Text the shell expands for it besides its words: here-strings,
+    /// unquoted here-documents and input files.
+    expansions: Vec<String>,
+}
+
+/// The simple commands of a shell command line: split at `;`, `&`, `|`,
+/// newlines, parentheses and backticks outside quotes, with redirections
+/// and here-documents taken apart from the words. It errs towards finding
+/// more commands, never fewer.
+fn simple_commands(command: &str) -> Vec<Simple> {
+    let mut splitter = Splitter {
+        chars: command.chars().peekable(),
+        commands: Vec::new(),
+        current: Simple::default(),
+        word: String::new(),
+        started: false,
+        heredocs: Vec::new(),
+    };
+    splitter.run();
+    splitter.commands
+}
+
+struct Heredoc {
+    delimiter: String,
+    quoted: bool,
+    strip_tabs: bool,
+}
+
+struct Splitter<'a> {
+    chars: std::iter::Peekable<std::str::Chars<'a>>,
+    commands: Vec<Simple>,
+    current: Simple,
+    word: String,
+    started: bool,
+    /// Here-documents whose bodies start after the current line.
+    heredocs: Vec<Heredoc>,
+}
+
+impl Splitter<'_> {
+    fn run(&mut self) {
+        while let Some(c) = self.chars.next() {
+            match c {
+                '\'' | '"' => {
+                    self.started = true;
+                    let text = self.quoted(c);
+                    self.word.push_str(&text);
+                }
+                '\\' => {
+                    self.started = true;
+                    if let Some(escaped) = self.chars.next()
+                        && escaped != '\n'
+                    {
+                        self.word.push(escaped);
+                    }
+                }
+                '#' if !self.started => while self.chars.next_if(|c| *c != '\n').is_some() {},
+                '>' => self.redirect_out(),
+                '<' => self.redirect_in(),
+                '&' if self.chars.peek() == Some(&'>') => {
+                    self.end_word();
+                    self.chars.next();
+                    self.redirect_out();
+                }
+                // `$(` starts a command substitution.
+                '(' if self.started && self.word.ends_with('$') => {
+                    self.word.pop();
+                    self.started = !self.word.is_empty();
+                    self.end_command();
+                }
+                ';' | '&' | '|' | '(' | ')' | '`' => self.end_command(),
+                '\n' => {
+                    self.end_command();
+                    self.heredoc_bodies();
+                }
+                c if c.is_whitespace() => self.end_word(),
+                c => {
+                    self.started = true;
+                    self.word.push(c);
+                }
+            }
+        }
+        self.end_command();
+    }
+
+    /// The rest of a quoted string opened by `quote`, without its quotes.
+    fn quoted(&mut self, quote: char) -> String {
+        let mut text = String::new();
+        while let Some(c) = self.chars.next() {
+            match c {
+                c if c == quote => break,
+                '\\' if quote == '"' => {
+                    if let Some(escaped) = self.chars.next() {
+                        if !matches!(escaped, '"' | '\\' | '$' | '`' | '\n') {
+                            text.push('\\');
+                        }
+                        if escaped != '\n' {
+                            text.push(escaped);
+                        }
+                    }
+                }
+                c => text.push(c),
+            }
+        }
+        text
+    }
+
+    fn end_word(&mut self) {
+        if self.started {
+            self.current.words.push(std::mem::take(&mut self.word));
+            self.started = false;
+        }
+    }
+
+    fn end_command(&mut self) {
+        self.end_word();
+        let simple = std::mem::take(&mut self.current);
+        if simple != Simple::default() {
+            self.commands.push(simple);
+        }
+    }
+
+    /// Ends the word before a redirection; a file descriptor number written
+    /// right before it belongs to the redirection.
+    fn end_word_before_redirect(&mut self) {
+        if self.started && self.word.chars().all(|c| c.is_ascii_digit()) {
+            self.word.clear();
+            self.started = false;
+        } else {
+            self.end_word();
+        }
+    }
+
+    /// The next word, for a redirection's target or a here-document's
+    /// delimiter, and whether any of it was quoted.
+    fn next_word(&mut self) -> (String, bool) {
+        while self.chars.next_if(|c| *c == ' ' || *c == '\t').is_some() {}
+        let mut word = String::new();
+        let mut quoted = false;
+        while let Some(&c) = self.chars.peek() {
+            match c {
+                '\'' | '"' => {
+                    self.chars.next();
+                    quoted = true;
+                    let text = self.quoted(c);
+                    word.push_str(&text);
+                }
+                '\\' => {
+                    self.chars.next();
+                    quoted = true;
+                    if let Some(escaped) = self.chars.next() {
+                        word.push(escaped);
+                    }
+                }
+                c if c.is_whitespace() || ";&|()<>`".contains(c) => break,
+                c => {
+                    self.chars.next();
+                    word.push(c);
+                }
+            }
+        }
+        (word, quoted)
+    }
+
+    fn redirect_out(&mut self) {
+        self.end_word_before_redirect();
+        while self.chars.next_if(|c| matches!(c, '>' | '|')).is_some() {}
+        if self.chars.next_if_eq(&'&').is_some() {
+            // `>&2` duplicates a descriptor; `>&file` writes a file.
+            let (target, _) = self.next_word();
+            if target == "-" || !target.is_empty() && target.chars().all(|c| c.is_ascii_digit()) {
+                return;
+            }
+            self.redirect(target);
+            return;
+        }
+        let (target, _) = self.next_word();
+        self.redirect(target);
+    }
+
+    fn redirect(&mut self, target: String) {
+        if !matches!(target.as_str(), "/dev/null" | "/dev/stdout" | "/dev/stderr") {
+            self.current.redirects.push(target);
+        }
+    }
+
+    fn redirect_in(&mut self) {
+        self.end_word_before_redirect();
+        match self.chars.peek() {
+            Some('<') => {
+                self.chars.next();
+                if self.chars.next_if_eq(&'<').is_some() {
+                    let (text, _) = self.next_word();
+                    self.current.expansions.push(text);
+                    return;
+                }
+                let strip_tabs = self.chars.next_if_eq(&'-').is_some();
+                let (delimiter, quoted) = self.next_word();
+                self.heredocs.push(Heredoc {
+                    delimiter,
+                    quoted,
+                    strip_tabs,
+                });
+            }
+            // A process substitution: its command is split out.
+            Some('(') => {}
+            // `<>` opens a file for writing too.
+            Some('>') => {
+                self.chars.next();
+                let (target, _) = self.next_word();
+                self.redirect(target);
+            }
+            Some('&') => {
+                self.chars.next();
+                self.next_word();
+            }
+            _ => {
+                let (input, _) = self.next_word();
+                self.current.expansions.push(input);
+            }
+        }
+    }
+
+    /// Reads past the bodies of the here-documents the line just ended
+    /// started. An unquoted body is expanded, so it is kept for its command
+    /// substitutions.
+    fn heredoc_bodies(&mut self) {
+        for heredoc in std::mem::take(&mut self.heredocs) {
+            let mut body = String::new();
+            while self.chars.peek().is_some() {
+                let line: String = self.chars.by_ref().take_while(|c| *c != '\n').collect();
+                let bare = if heredoc.strip_tabs {
+                    line.trim_start_matches('\t')
+                } else {
+                    &line
+                };
+                if bare == heredoc.delimiter {
+                    break;
+                }
+                body.push_str(&line);
+                body.push('\n');
+            }
+            if !heredoc.quoted {
+                match self.commands.last_mut() {
+                    Some(owner) => owner.expansions.push(body),
+                    None => self.commands.push(Simple {
+                        expansions: vec![body],
+                        ..Simple::default()
+                    }),
+                }
+            }
+        }
+    }
+}
+
+/// The action of one simple command, with its redirections and the
+/// commands its substitutions run.
+fn classify_simple(simple: &Simple, scope: &Scope) -> Action {
+    let mut action = classify_words(&simple.words, scope);
+    for text in simple.words.iter().chain(&simple.expansions) {
+        if text.contains("$(") || text.contains('`') {
+            action = action.max(classify_command(text, scope));
+        }
+    }
+    action.max(file_writes(
+        simple.redirects.iter().map(String::as_str),
+        scope,
+    ))
+}
+
+/// `FileChange` for writes to `paths` in the working tree; `Opaque` when
+/// one may be outside it, in Git's own files or in Claude Code's or
+/// tracing's settings; `Inspect` for no paths.
+fn file_writes<'a>(paths: impl IntoIterator<Item = &'a str>, scope: &Scope) -> Action {
+    paths
+        .into_iter()
+        .map(|path| {
+            if outside_tree(path, scope) {
+                Action::Opaque
+            } else {
+                Action::FileChange
+            }
+        })
+        .max()
+        .unwrap_or(Action::Inspect)
+}
+
+/// Whether a path written to may be outside the working tree or in the
+/// files that decide what runs next: `.git`, `.claude` and `.rustgrid`.
+/// A path only the shell can tell (`~`, a variable, a substitution, a glob
+/// that may match a dot folder) may be anywhere.
+fn outside_tree(path: &str, scope: &Scope) -> bool {
+    if path.starts_with("/tmp/") {
+        return false;
+    }
+    if path.starts_with(['~', '$'])
+        || path.contains("$(")
+        || path.contains('`')
+        || path
+            .split('/')
+            .any(|part| part.starts_with('.') && part.contains(['*', '?', '[', '{']))
+    {
+        return true;
+    }
+    (scope.tree)(path).is_none_or(|relative| {
+        relative
+            .split('/')
+            .any(|part| matches!(part, ".git" | ".claude" | ".rustgrid"))
+    })
+}
+
+const SHELLS: [&str; 6] = ["sh", "bash", "zsh", "dash", "ksh", "fish"];
+/// Folders whose programs are the system's, not the working tree's.
+const SYSTEM_FOLDERS: [&str; 6] = [
+    "/bin",
+    "/usr/bin",
+    "/usr/local/bin",
+    "/opt/homebrew/bin",
+    "/sbin",
+    "/usr/sbin",
+];
+/// Programs and shell words that only read or print, whatever their
+/// arguments.
+const READ_ONLY: &[&str] = &[
+    "ls",
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "grep",
+    "egrep",
+    "fgrep",
+    "pwd",
+    "echo",
+    "printf",
+    "true",
+    "false",
+    "test",
+    "[",
+    "[[",
+    "which",
+    "type",
+    "whoami",
+    "id",
+    "uname",
+    "date",
+    "printenv",
+    "file",
+    "stat",
+    "du",
+    "df",
+    "basename",
+    "dirname",
+    "realpath",
+    "readlink",
+    "cut",
+    "tr",
+    "comm",
+    "diff",
+    "cmp",
+    "column",
+    "nl",
+    "jq",
+    "od",
+    "hexdump",
+    "sha256sum",
+    "sha1sum",
+    "md5sum",
+    "shasum",
+    "cksum",
+    "popd",
+    "ps",
+    "sleep",
+    "seq",
+    "expr",
+    "tac",
+    "rev",
+    "fold",
+    "paste",
+    "join",
+    "strings",
+    "wait",
+    "hostname",
+    "nproc",
+    "locale",
+    "uptime",
+    "set",
+    "unset",
+    "read",
+    "exit",
+    "return",
+    "local",
+    "shift",
+    "break",
+    "continue",
+    ":",
+    "for",
+    "case",
+    "fi",
+    "done",
+    "esac",
+];
+/// Programs that change files at the paths they are given.
+const LOCAL_WRITES: &[&str] = &[
+    "mkdir", "rmdir", "rm", "cp", "mv", "touch", "ln", "chmod", "tee", "patch", "truncate",
+    "rustfmt", "gofmt", "tar", "unzip", "zip", "gzip", "gunzip", "install",
+];
+/// Environment variables that change no program a command runs.
+const HARMLESS_VARIABLES: &[&str] = &[
+    "RUST_LOG",
+    "RUST_BACKTRACE",
+    "RUST_TEST_THREADS",
+    "RUST_MIN_STACK",
+    "CARGO_TERM_COLOR",
+    "CARGO_BUILD_JOBS",
+    "CARGO_INCREMENTAL",
+    "CARGO_PROFILE_DEV_DEBUG",
+    "CARGO_PROFILE_TEST_DEBUG",
+    "NO_COLOR",
+    "CLICOLOR",
+    "FORCE_COLOR",
+    "CI",
+    "TERM",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "COLUMNS",
+];
+
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        name.chars()
+            .next()
+            .is_some_and(|c| c.is_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+    })
+}
+
+/// Whether an assignment before a command leaves what it runs alone. Any
+/// other may point it at another program (`GIT_SSH_COMMAND`, `PAGER`,
+/// `LD_PRELOAD`, `PATH`, …).
+fn harmless_assignment(word: &str) -> bool {
+    let (name, value) = word.split_once('=').unwrap_or((word, ""));
+    HARMLESS_VARIABLES.contains(&name)
+        || matches!(name, "PAGER" | "GIT_PAGER") && matches!(value, "" | "cat")
+}
+
+/// The words after a wrapper's own options, where an option in `with_value`
+/// takes the next word.
+fn after_options<'w>(words: &'w [String], with_value: &[&str]) -> &'w [String] {
+    let mut rest = words;
+    while let Some(word) = rest.first() {
+        if word == "--" {
+            return &rest[1..];
+        }
+        if !word.starts_with('-') || word == "-" {
+            break;
+        }
+        let taken = if with_value.contains(&word.as_str()) {
+            2
+        } else {
+            1
+        };
+        rest = &rest[taken.min(rest.len())..];
+    }
+    rest
+}
+
+/// A command's options as `(name, value)`: `--name=value`, `--name value`
+/// for a name in `long_values`, and `-abc` clusters, where a letter in
+/// `short_values` takes the rest of the word or the next word.
+fn options(
+    args: &[String],
+    short_values: &str,
+    long_values: &[&str],
+) -> Vec<(String, Option<String>)> {
+    let mut found = Vec::new();
+    let mut args = args.iter();
+    while let Some(word) = args.next() {
+        if word == "--" {
+            break;
+        }
+        if let Some(long) = word.strip_prefix("--") {
+            match long.split_once('=') {
+                Some((name, value)) => found.push((format!("--{name}"), Some(value.to_owned()))),
+                None if long_values.contains(&long) => {
+                    found.push((word.clone(), args.next().cloned()));
+                }
+                None => found.push((word.clone(), None)),
+            }
+        } else if let Some(cluster) = word.strip_prefix('-').filter(|cluster| !cluster.is_empty()) {
+            for (index, letter) in cluster.char_indices() {
+                if short_values.contains(letter) {
+                    let rest = &cluster[index + letter.len_utf8()..];
+                    let value = if rest.is_empty() {
+                        args.next().cloned()
+                    } else {
+                        Some(rest.to_owned())
+                    };
+                    found.push((format!("-{letter}"), value));
+                    break;
+                }
+                found.push((format!("-{letter}"), None));
+            }
+        }
+    }
+    found
+}
+
+/// The words of a command that are not options.
+fn positional(args: &[String]) -> impl Iterator<Item = &str> {
+    args.iter()
+        .map(String::as_str)
+        .filter(|word| !word.starts_with('-'))
+}
+
+/// The action of one simple command's words.
+fn classify_words(words: &[String], scope: &Scope) -> Action {
     let has = |pattern: &[&str]| {
         words
             .windows(pattern.len())
             .any(|window| window.iter().zip(pattern).all(|(word, want)| word == want))
     };
-    let mut action = Action::Command;
-    if let Some(start) = words
-        .windows(2)
-        .position(|window| window == ["rustgrid-agent", "api"])
-    {
-        let method = words
-            .get(start + 2)
-            .map(|method| method.to_ascii_uppercase());
-        let path = words.get(start + 3).map(String::as_str).unwrap_or_default();
-        action = match method.as_deref() {
-            Some("GET") => Action::Inspect,
-            Some("POST") if path.trim_end_matches('/').ends_with("/comments") => {
-                Action::TicketComment
-            }
-            _ => Action::ObjectiveChange,
-        };
-    }
+    let mut action = Action::Inspect;
     if has(&["git", "push"]) {
         action = action.max(Action::PublishToGit);
     }
@@ -334,6 +992,718 @@ fn classify_command(command: &str) -> Action {
         || has(&["npm", "publish"])
     {
         action = action.max(Action::Privileged);
+    }
+    // The program, after environment assignments, reserved words and
+    // wrappers such as `env`.
+    let mut rest = words;
+    while let Some(first) = rest.first() {
+        if is_assignment(first) {
+            if !harmless_assignment(first) {
+                action = action.max(Action::Opaque);
+            }
+            rest = &rest[1..];
+            continue;
+        }
+        rest = match first.as_str() {
+            "!" | "{" | "}" | "if" | "then" | "else" | "elif" | "do" | "while" | "until" => {
+                &rest[1..]
+            }
+            "env" => {
+                let options = &rest[1..rest.len() - after_options(&rest[1..], &[]).len()];
+                // `-S` splits a string into a command; `-C` changes folder.
+                if options.iter().any(|word| {
+                    word.starts_with("-S")
+                        || word.starts_with("--split-string")
+                        || word.starts_with("-C")
+                        || word.starts_with("--chdir")
+                }) {
+                    return Action::Opaque;
+                }
+                after_options(&rest[1..], &["-u", "--unset"])
+            }
+            "command" => {
+                if rest[1..]
+                    .iter()
+                    .any(|word| word.starts_with('-') && word.contains(['v', 'V']))
+                {
+                    return action.max(Action::Command);
+                }
+                after_options(&rest[1..], &[])
+            }
+            "builtin" | "nohup" => after_options(&rest[1..], &[]),
+            "exec" => after_options(&rest[1..], &["-a"]),
+            "time" => after_options(&rest[1..], &["-o", "-f"]),
+            "nice" => after_options(&rest[1..], &["-n"]),
+            "timeout" => {
+                let rest = after_options(&rest[1..], &["-s", "-k", "--signal", "--kill-after"]);
+                rest.get(1..).unwrap_or_default()
+            }
+            _ => break,
+        };
+    }
+    let Some(first) = rest.first() else {
+        return action.max(Action::Command);
+    };
+    let program = match first.rsplit_once('/') {
+        None => first.as_str(),
+        Some((folder, name)) if SYSTEM_FOLDERS.contains(&folder) => name,
+        // A program from the working tree or elsewhere: its content is not
+        // in the command.
+        Some(_) => return Action::Opaque,
+    };
+    action.max(classify_program(program, &rest[1..], scope))
+}
+
+/// What `program` does with `args`.
+fn classify_program(program: &str, args: &[String], scope: &Scope) -> Action {
+    match program {
+        program if READ_ONLY.contains(&program) => Action::Command,
+        program if LOCAL_WRITES.contains(&program) => {
+            let paths = args
+                .iter()
+                .filter_map(|word| match word.strip_prefix("--") {
+                    Some(option) => option.split_once('=').map(|(_, value)| value),
+                    None => (!word.starts_with('-')).then_some(word.as_str()),
+                });
+            Action::FileChange.max(file_writes(paths, scope))
+        }
+        // A folder change out of the working tree leaves the relative paths
+        // after it unknown.
+        "cd" | "pushd" => match positional(args).next() {
+            Some(folder) if !outside_tree(folder, scope) => Action::Command,
+            _ => Action::Opaque,
+        },
+        "sort" | "tree" => {
+            let output = options(args, "ok", &["output"])
+                .into_iter()
+                .filter(|(name, _)| matches!(name.as_str(), "-o" | "--output"))
+                .map(|(_, value)| value.unwrap_or_default())
+                .collect::<Vec<_>>();
+            Action::Command.max(file_writes(output.iter().map(String::as_str), scope))
+        }
+        // `uniq INPUT OUTPUT` writes OUTPUT.
+        "uniq" => Action::Command.max(file_writes(positional(args).skip(1), scope)),
+        // `--pre` runs a program on every file searched.
+        "rg" if args.iter().any(|word| word.starts_with("--pre")) => Action::Opaque,
+        "rg" => Action::Command,
+        "fd" if args
+            .iter()
+            .any(|word| matches!(word.as_str(), "-x" | "-X") || word.starts_with("--exec")) =>
+        {
+            Action::Opaque
+        }
+        "fd" => Action::Command,
+        "sed" => classify_sed(args, scope),
+        "find" => classify_find(args, scope),
+        shell if SHELLS.contains(&shell) => {
+            // Only `-c` shows the commands a shell runs; a script, standard
+            // input or a here-document does not.
+            let flag = args.iter().position(|word| {
+                word.starts_with('-') && !word.starts_with("--") && word.contains('c')
+            });
+            match flag {
+                Some(flag) if !args[..flag].iter().any(|word| word.starts_with("--")) => {
+                    match args.get(flag + 1) {
+                        Some(script) => Action::Command.max(classify_command(script, scope)),
+                        None => Action::Opaque,
+                    }
+                }
+                _ => Action::Opaque,
+            }
+        }
+        "eval" => Action::Command.max(classify_command(&args.join(" "), scope)),
+        "git" => classify_git(args, scope),
+        "gh" => classify_gh(args),
+        "curl" => classify_curl(args, scope),
+        "wget" => classify_wget(args, scope),
+        "cargo" => classify_cargo(args),
+        "npm" | "pnpm" | "yarn" => classify_node(args),
+        "go" => classify_go(args),
+        // A known gap: tests run the project's own code, which the command
+        // does not show.
+        "pytest" => Action::Command,
+        "rustgrid-agent" => classify_rustgrid_agent(args),
+        // Interpreters, `source`, `xargs`, `sudo`, `make`, `ssh`, … and any
+        // program this version does not recognise.
+        _ => Action::Opaque,
+    }
+}
+
+/// `git`: what its subcommand does. Configuration given on the command line
+/// and options that name a program can run anything.
+fn classify_git(args: &[String], scope: &Scope) -> Action {
+    let mut index = 0;
+    while let Some(word) = args.get(index) {
+        match word.as_str() {
+            "-c" | "--config-env" => return Action::Opaque,
+            word if ["--config-env=", "--exec-path=", "--git-dir", "--work-tree"]
+                .iter()
+                .any(|option| word.starts_with(option)) =>
+            {
+                return Action::Opaque;
+            }
+            "-C" => match args.get(index + 1) {
+                Some(folder) if !outside_tree(folder, scope) => index += 2,
+                _ => return Action::Opaque,
+            },
+            "--namespace" | "--super-prefix" => index += 2,
+            word if word.starts_with('-') => index += 1,
+            subcommand => return git_subcommand(subcommand, &args[index + 1..], scope),
+        }
+    }
+    Action::Command
+}
+
+fn git_subcommand(subcommand: &str, rest: &[String], scope: &Scope) -> Action {
+    let runs_a_program = rest.iter().any(|word| {
+        [
+            "--upload-pack",
+            "--receive-pack",
+            "--exec",
+            "--ext-diff",
+            "--extcmd",
+        ]
+        .iter()
+        .any(|option| word == option || word.starts_with(&format!("{option}=")))
+    });
+    if runs_a_program {
+        return Action::Opaque;
+    }
+    let first = positional(rest).next();
+    // Only listing options: a name would create, rename or delete.
+    let only = |allowed: &[&str]| rest.iter().all(|word| allowed.contains(&word.as_str()));
+    match subcommand {
+        "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "ls-tree" | "ls-remote"
+        | "blame" | "grep" | "describe" | "cat-file" | "shortlog" | "rev-list" | "merge-base"
+        | "name-rev" | "for-each-ref" | "show-ref" | "show-branch" | "whatchanged"
+        | "check-ignore" | "count-objects" | "var" | "version" | "help" | "fetch" | "diff-tree"
+        | "diff-files" | "diff-index" | "range-diff" | "cherry" => {
+            let output = rest
+                .iter()
+                .filter_map(|word| word.strip_prefix("--output="));
+            Action::Command.max(file_writes(output, scope))
+        }
+        "push" => Action::PublishToGit,
+        "branch"
+            if only(&[
+                "-a",
+                "-r",
+                "--all",
+                "--remotes",
+                "-v",
+                "-vv",
+                "--verbose",
+                "-l",
+                "--list",
+                "--show-current",
+                "--no-color",
+            ]) =>
+        {
+            Action::Command
+        }
+        "tag" if only(&["-l", "--list", "-n"]) => Action::Command,
+        "remote" if only(&["-v", "--verbose"]) || matches!(first, Some("show" | "get-url")) => {
+            Action::Command
+        }
+        "stash" if matches!(first, Some("list" | "show")) => Action::Command,
+        "worktree" if first == Some("list") => Action::Command,
+        "notes" if matches!(first, None | Some("list" | "show")) => Action::Command,
+        "reflog" if matches!(first, None | Some("show")) => Action::Command,
+        // Setting configuration can point later commands at any program.
+        "config"
+            if rest.iter().any(|word| {
+                matches!(
+                    word.as_str(),
+                    "--get" | "--get-all" | "--get-regexp" | "-l" | "--list"
+                )
+            }) || matches!(first, Some("get" | "list")) =>
+        {
+            Action::Command
+        }
+        "rebase"
+            if rest
+                .iter()
+                .any(|word| matches!(word.as_str(), "-i" | "--interactive" | "-x")) =>
+        {
+            Action::Opaque
+        }
+        "bisect" if first == Some("run") => Action::Opaque,
+        "add" | "commit" | "checkout" | "switch" | "restore" | "reset" | "rebase" | "merge"
+        | "pull" | "cherry-pick" | "revert" | "apply" | "am" | "clean" | "rm" | "mv" | "init"
+        | "clone" | "gc" | "prune" | "update-index" | "sparse-checkout" | "format-patch"
+        | "update-ref" | "symbolic-ref" | "read-tree" | "commit-tree" | "hash-object"
+        | "write-tree" | "mktree" | "repack" | "branch" | "tag" | "remote" | "stash"
+        | "worktree" | "notes" | "reflog" | "bisect" => Action::FileChange,
+        // `config` that sets, an alias, or a subcommand that runs other
+        // programs (`submodule foreach`, `filter-branch`, `difftool`, …).
+        _ => Action::Opaque,
+    }
+}
+
+const GH_GROUPS: &[&str] = &[
+    "pr",
+    "issue",
+    "repo",
+    "release",
+    "run",
+    "workflow",
+    "label",
+    "gist",
+    "cache",
+    "ruleset",
+    "secret",
+    "variable",
+    "project",
+    "org",
+    "ssh-key",
+    "gpg-key",
+    "attestation",
+];
+
+/// `gh`: what its command does on GitHub.
+fn classify_gh(args: &[String]) -> Action {
+    let mut words = Vec::new();
+    let mut index = 0;
+    while let Some(word) = args.get(index) {
+        match word.as_str() {
+            "-R" | "--repo" => index += 2,
+            word if word.starts_with('-') => index += 1,
+            word => {
+                words.push(word);
+                index += 1;
+            }
+        }
+    }
+    let group = words.first().copied();
+    let verb = words.get(1).copied();
+    match (group, verb) {
+        (Some("api"), _) => {
+            let writes = options(
+                args,
+                "XfFHqtp",
+                &[
+                    "method",
+                    "field",
+                    "raw-field",
+                    "input",
+                    "header",
+                    "jq",
+                    "template",
+                    "preview",
+                    "hostname",
+                    "cache",
+                ],
+            )
+            .into_iter()
+            .any(|(name, value)| match name.as_str() {
+                "-X" | "--method" => !value.as_deref().is_some_and(is_read_method),
+                "-f" | "-F" | "--field" | "--raw-field" | "--input" => true,
+                _ => false,
+            });
+            if writes {
+                Action::External
+            } else {
+                Action::Command
+            }
+        }
+        (Some("pr"), Some("create")) => Action::PullRequest,
+        (Some("pr"), Some("merge")) | (Some("release"), Some("create")) => Action::Privileged,
+        (Some("pr"), Some("checkout"))
+        | (Some("repo" | "gist"), Some("clone"))
+        | (Some("run" | "release"), Some("download")) => Action::FileChange,
+        (None | Some("search" | "status" | "browse" | "version"), _)
+        | (Some("auth"), Some("status"))
+        | (Some("config"), Some("get" | "list")) => Action::Command,
+        (
+            Some(group),
+            Some("view" | "list" | "status" | "diff" | "checks" | "watch" | "verify"),
+        ) if GH_GROUPS.contains(&group) => Action::Command,
+        (Some(group), _) if GH_GROUPS.contains(&group) => Action::External,
+        // An alias, an extension, `config set` or a command this version
+        // does not recognise.
+        _ => Action::Opaque,
+    }
+}
+
+fn is_read_method(method: &str) -> bool {
+    matches!(method.to_ascii_uppercase().as_str(), "GET" | "HEAD")
+}
+
+/// `curl`: a body or another method sends data, a configuration file may
+/// hold anything, and an output file is a file change.
+fn classify_curl(args: &[String], scope: &Scope) -> Action {
+    const LONG_VALUES: &[&str] = &[
+        "request",
+        "data",
+        "data-raw",
+        "data-binary",
+        "data-urlencode",
+        "data-ascii",
+        "json",
+        "form",
+        "form-string",
+        "upload-file",
+        "quote",
+        "config",
+        "output",
+        "dump-header",
+        "cookie-jar",
+        "trace",
+        "trace-ascii",
+        "stderr",
+        "etag-save",
+        "libcurl",
+        "output-dir",
+        "header",
+        "user",
+        "url",
+        "user-agent",
+        "referer",
+        "cookie",
+        "max-time",
+        "connect-timeout",
+        "proxy",
+        "write-out",
+        "retry",
+        "cert",
+        "key",
+        "cacert",
+        "range",
+        "resolve",
+        "connect-to",
+    ];
+    options(args, "XdFTKoDcHuAebmwxErUyYzCPQt", LONG_VALUES)
+        .into_iter()
+        .map(|(name, value)| match name.as_str() {
+            "-X" | "--request" if value.as_deref().is_some_and(is_read_method) => Action::Command,
+            "-X" | "--request" | "-d" | "-F" | "-T" | "-Q" | "--data" | "--data-raw"
+            | "--data-binary" | "--data-urlencode" | "--data-ascii" | "--json" | "--form"
+            | "--form-string" | "--upload-file" | "--quote" => Action::External,
+            "-K" | "--config" => Action::Opaque,
+            "-o" | "-D" | "-c" | "--output" | "--dump-header" | "--cookie-jar" | "--trace"
+            | "--trace-ascii" | "--stderr" | "--etag-save" | "--libcurl" | "--output-dir" => {
+                match value.as_deref() {
+                    Some("-") => Action::Command,
+                    value => Action::FileChange.max(file_writes(value, scope)),
+                }
+            }
+            "-O" | "-J" | "--remote-name" | "--remote-name-all" => Action::FileChange,
+            _ => Action::Command,
+        })
+        .max()
+        .unwrap_or(Action::Command)
+}
+
+/// `wget`: downloads to a file unless told to print, and sends data with a
+/// body or another method.
+fn classify_wget(args: &[String], scope: &Scope) -> Action {
+    const LONG_VALUES: &[&str] = &[
+        "post-data",
+        "post-file",
+        "body-data",
+        "body-file",
+        "method",
+        "execute",
+        "output-document",
+        "output-file",
+        "append-output",
+        "directory-prefix",
+        "input-file",
+        "user",
+        "password",
+        "header",
+        "user-agent",
+        "referer",
+        "tries",
+        "timeout",
+    ];
+    let mut action = Action::Command;
+    let mut prints = args.iter().any(|word| word == "--spider");
+    for (name, value) in options(args, "OoaiePBtwTQlADRUXI", LONG_VALUES) {
+        action = action.max(match name.as_str() {
+            "--post-data" | "--post-file" | "--body-data" | "--body-file" => Action::External,
+            "--method" if !value.as_deref().is_some_and(is_read_method) => Action::External,
+            "-e" | "--execute" => Action::Opaque,
+            "-O" | "--output-document" if value.as_deref() == Some("-") => {
+                prints = true;
+                Action::Command
+            }
+            "-O" | "-o" | "-a" | "-P" | "--output-document" | "--output-file"
+            | "--append-output" | "--directory-prefix" => {
+                Action::FileChange.max(file_writes(value.as_deref(), scope))
+            }
+            _ => Action::Command,
+        });
+    }
+    if prints {
+        action
+    } else {
+        action.max(Action::FileChange)
+    }
+}
+
+/// `cargo`: builds, checks and tests are commands, though they run the
+/// project's build scripts and tests (a known gap); a subcommand it does
+/// not recognise (`run`, `install`, a plugin) is opaque.
+fn classify_cargo(args: &[String]) -> Action {
+    if args
+        .iter()
+        .any(|word| word == "--config" || word.starts_with("--config=") || word.starts_with("-Z"))
+    {
+        return Action::Opaque;
+    }
+    let mut words = args.iter().map(String::as_str);
+    let mut subcommand = None;
+    while let Some(word) = words.next() {
+        match word {
+            "--manifest-path" | "--color" | "-C" => {
+                words.next();
+            }
+            word if word.starts_with(['+', '-']) => {}
+            word => {
+                subcommand = Some(word);
+                break;
+            }
+        }
+    }
+    let rest: Vec<&str> = words.collect();
+    match subcommand {
+        Some("clippy") if rest.contains(&"--fix") => Action::FileChange,
+        None
+        | Some(
+            "build" | "b" | "check" | "c" | "test" | "t" | "clippy" | "doc" | "d" | "bench"
+            | "tree" | "metadata" | "nextest" | "version" | "search" | "locate-project"
+            | "verify-project" | "pkgid" | "help" | "read-manifest",
+        ) => Action::Command,
+        Some("fmt") if rest.contains(&"--check") => Action::Command,
+        Some(
+            "fmt" | "add" | "remove" | "rm" | "update" | "fix" | "new" | "init"
+            | "generate-lockfile" | "clean" | "vendor" | "package" | "fetch",
+        ) => Action::FileChange,
+        Some("publish" | "yank" | "owner") => Action::Privileged,
+        Some(_) => Action::Opaque,
+    }
+}
+
+/// `npm`, `pnpm` and `yarn`: installing runs the packages' lifecycle
+/// scripts unless they are ignored, and a script by name is opaque.
+/// `test` runs the project's test script (a known gap).
+fn classify_node(args: &[String]) -> Action {
+    let ignores_scripts = args.iter().any(|word| word == "--ignore-scripts");
+    match positional(args).next() {
+        None
+        | Some(
+            "test" | "t" | "ls" | "list" | "outdated" | "view" | "info" | "why" | "explain"
+            | "help" | "query",
+        ) => Action::Command,
+        Some("audit") if !positional(args).any(|word| word == "fix") => Action::Command,
+        Some(
+            "install" | "i" | "ci" | "add" | "uninstall" | "remove" | "rm" | "un" | "update" | "up"
+            | "upgrade" | "dedupe" | "prune",
+        ) if ignores_scripts => Action::FileChange,
+        Some("publish" | "unpublish" | "deprecate" | "dist-tag") => Action::Privileged,
+        Some(_) => Action::Opaque,
+    }
+}
+
+/// `go`: builds and tests are commands (the same known gap as `cargo`);
+/// `run`, `generate` and `-exec` run other programs.
+fn classify_go(args: &[String]) -> Action {
+    if args.iter().any(|word| {
+        let option = word.trim_start_matches('-');
+        word.starts_with('-') && (option.starts_with("exec") || option.starts_with("toolexec"))
+    }) {
+        return Action::Opaque;
+    }
+    let mut words = positional(args);
+    match words.next() {
+        None | Some("build" | "test" | "vet" | "list" | "version" | "doc" | "help") => {
+            Action::Command
+        }
+        Some("env") if !args.iter().any(|word| matches!(word.as_str(), "-w" | "-u")) => {
+            Action::Command
+        }
+        Some("mod") if matches!(words.next(), Some("graph" | "why" | "verify")) => Action::Command,
+        Some("env" | "fmt" | "get" | "mod") => Action::FileChange,
+        Some(_) => Action::Opaque,
+    }
+}
+
+/// `rustgrid-agent`: an API call by its method and path, and status checks.
+fn classify_rustgrid_agent(args: &[String]) -> Action {
+    let word = |index: usize| args.get(index).map(String::as_str);
+    match word(0) {
+        Some("api") => match word(1).map(str::to_ascii_uppercase).as_deref() {
+            Some("GET") => Action::Inspect,
+            Some("POST")
+                if word(2)
+                    .unwrap_or_default()
+                    .trim_end_matches('/')
+                    .ends_with("/comments") =>
+            {
+                Action::TicketComment
+            }
+            _ => Action::ObjectiveChange,
+        },
+        None | Some("status" | "--version" | "-V" | "--help" | "help") => Action::Command,
+        Some("api-key" | "trace") if word(1) == Some("status") => Action::Command,
+        Some(_) => Action::Opaque,
+    }
+}
+
+/// `sed`: `-i` changes the files it is given, a script file is not in the
+/// command, and the `e` command or flag runs commands and `w` writes files.
+fn classify_sed(args: &[String], scope: &Scope) -> Action {
+    let mut scripts = Vec::new();
+    let mut files = Vec::new();
+    let mut in_place = false;
+    let mut index = 0;
+    while let Some(word) = args.get(index) {
+        index += 1;
+        if let Some(script) = word.strip_prefix("--expression=") {
+            scripts.push(script);
+        } else if word == "--expression" {
+            scripts.extend(args.get(index).map(String::as_str));
+            index += 1;
+        } else if word.starts_with("--file") {
+            return Action::Opaque;
+        } else if word.starts_with("--in-place") {
+            in_place = true;
+        } else if let Some(cluster) = word.strip_prefix('-').filter(|_| !word.starts_with("--")) {
+            for letter in cluster.chars() {
+                match letter {
+                    // `-i` takes an optional suffix: the rest of the word.
+                    'i' => {
+                        in_place = true;
+                        break;
+                    }
+                    'f' => return Action::Opaque,
+                    'e' => {
+                        scripts.extend(args.get(index).map(String::as_str));
+                        index += 1;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        } else if word.starts_with("--") {
+        } else if scripts.is_empty() {
+            scripts.push(word);
+        } else {
+            files.push(word.as_str());
+        }
+    }
+    let mut action = scripts
+        .into_iter()
+        .map(sed_script)
+        .max()
+        .unwrap_or(Action::Command)
+        .max(Action::Command);
+    if in_place {
+        action = action
+            .max(Action::FileChange)
+            .max(file_writes(files, scope));
+    }
+    action
+}
+
+/// A `sed` script's action: `Opaque` when a command or an `s` flag runs a
+/// command (`e`) or writes a file (`w`, `W`).
+fn sed_script(script: &str) -> Action {
+    let chars: Vec<char> = script.chars().collect();
+    // The index after `count` unescaped `delimiter`s from `start`.
+    let past = |start: usize, delimiter: char, count: usize| {
+        let mut index = start;
+        let mut seen = 0;
+        while index < chars.len() && seen < count {
+            match chars[index] {
+                '\\' => index += 1,
+                c if c == delimiter => seen += 1,
+                _ => {}
+            }
+            index += 1;
+        }
+        index
+    };
+    let to_line_end = |start: usize| {
+        chars[start..]
+            .iter()
+            .position(|c| *c == '\n')
+            .map_or(chars.len(), |end| start + end)
+    };
+    let mut index = 0;
+    while let Some(&c) = chars.get(index) {
+        index = match c {
+            '/' => past(index + 1, '/', 1),
+            '\\' => match chars.get(index + 1) {
+                Some(&delimiter) => past(index + 2, delimiter, 1),
+                None => chars.len(),
+            },
+            's' | 'y' => {
+                let Some(&delimiter) = chars.get(index + 1) else {
+                    break;
+                };
+                let mut end = past(index + 2, delimiter, 2);
+                if c == 's' {
+                    while let Some(&flag) = chars.get(end) {
+                        match flag {
+                            'e' | 'w' | 'W' => return Action::Opaque,
+                            flag if flag.is_ascii_alphanumeric() => end += 1,
+                            _ => break,
+                        }
+                    }
+                }
+                end
+            }
+            'e' | 'w' | 'W' => return Action::Opaque,
+            // Text, a file name or a label runs to the end of the line.
+            'a' | 'i' | 'c' | 'r' | 'R' | ':' | 'b' | 't' | 'T' => to_line_end(index + 1),
+            _ => index + 1,
+        };
+    }
+    Action::Command
+}
+
+/// `find`: `-exec` runs the command it names on what it finds, and
+/// `-delete` and `-fprint` change files.
+fn classify_find(args: &[String], scope: &Scope) -> Action {
+    let starts: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .take_while(|word| !word.starts_with(['-', '(', '!']))
+        .collect();
+    let starts_outside = starts.is_empty() && outside_tree(".", scope)
+        || starts.iter().any(|start| outside_tree(start, scope));
+    let mut action = Action::Command;
+    let mut index = 0;
+    while let Some(word) = args.get(index) {
+        index += 1;
+        let found = match word.as_str() {
+            "-exec" | "-execdir" | "-ok" | "-okdir" => {
+                let end = args[index..]
+                    .iter()
+                    .position(|word| word == ";" || word == "+")
+                    .map_or(args.len(), |end| index + end);
+                let command = Simple {
+                    words: args[index..end].to_vec(),
+                    ..Simple::default()
+                };
+                index = end + 1;
+                classify_simple(&command, scope)
+            }
+            "-delete" => Action::FileChange,
+            "-fprint" | "-fprint0" | "-fls" | "-fprintf" => {
+                let file = args.get(index).map(String::as_str);
+                index += if word == "-fprintf" { 2 } else { 1 };
+                Action::FileChange.max(file_writes(file, scope))
+            }
+            _ => continue,
+        };
+        action = action.max(if found > Action::Command && starts_outside {
+            Action::Opaque
+        } else {
+            found
+        });
     }
     action
 }
@@ -440,9 +1810,11 @@ impl Report {
     /// as `declared_class`: a write of another class. Reading and running
     /// commands belong to any action, so they are never beyond it.
     pub(super) fn beyond(&self, declared_class: &str) -> Option<Action> {
-        self.actions.keys().rev().copied().find(|action| {
-            !matches!(action.class(), "read" | "analyse") && action.class() != declared_class
-        })
+        self.actions
+            .keys()
+            .rev()
+            .copied()
+            .find(|action| outside(*action, declared_class))
     }
 
     /// `ReportL1ResultRequest` for a cycle RustGrid answered `executing`, or
@@ -723,10 +2095,16 @@ fn prompt_cycle(
             running.sequence
         ))));
     }
-    // Only a project at L1 has cycles; any other session is left alone, and
-    // so is one whose level cannot be read now.
-    if !matches!(l1_enabled(client, session), Ok(true)) {
-        return Ok(None);
+    // Only a project at L1 has cycles; any other session is left alone. A
+    // level that cannot be read holds the prompt unless the session is known
+    // to be below L1: it must not slip out of L1.
+    match l1_enabled(client, session) {
+        Ok(true) => session.l1 = Some(true),
+        Ok(false) => {
+            session.l1 = Some(false);
+            return Ok(None);
+        }
+        Err(error) => return Ok(level_unread(session, &error)),
     }
     budget.check()?;
     // A run holds at most one cycle that has not returned control.
@@ -739,12 +2117,52 @@ fn prompt_cycle(
             "This session's ticket is in a project at autonomy level L1, but no L1 cycle waits for it. A person must open a cycle for this run ({run_id}) in RustGrid first, with their own signed-in session; rustgrid-agent cannot open one. Until then this turn is traced as usual and is not reported as an L1 cycle. Tell the user so plainly in one or two sentences, then work on their prompt."
         ))));
     };
+    // Second line of defence (RustGrid enforces it too): only a cycle this
+    // session's own person instructed is taken up.
+    let own = person_id(client, session)?;
+    if open.instructed_by.as_deref() != Some(own.as_str()) {
+        return Ok(Some(HookOutcome::Context(format!(
+            "L1 cycle {} of this run was not instructed by the person signed in on this computer, so rustgrid-agent did not take it up: nothing is declared and this turn is not part of an L1 cycle. Do not carry out its instruction. Tell the user so plainly in one or two sentences, then work on their prompt.",
+            open.sequence
+        ))));
+    }
     if open.state == "reported" {
         // Ended before any action (a limit, a cancellation): hand it back.
         hand_back(client, run_id, &open, budget)?;
         return Ok(Some(HookOutcome::Context(ended_text(&open))));
     }
     declare(client, session, run_id, &open, transcript_len, budget).map(Some)
+}
+
+/// What a prompt gets when the autonomy level of the session's project
+/// cannot be read, its project cannot be looked up, or the RustGrid client
+/// cannot be built: held, unless the session has no run to take a cycle on
+/// or its project was last read below L1, which leaves sessions outside L1
+/// as they were. A session whose level was never read, such as on its first
+/// prompt, is held too: it may be at L1.
+pub(super) fn level_unread(session: &Session, error: &anyhow::Error) -> Option<HookOutcome> {
+    let run_id = session.run_id.as_deref()?;
+    if session.refused_run.as_deref() == Some(run_id) || session.l1 == Some(false) {
+        return None;
+    }
+    let was = if session.l1 == Some(true) {
+        "was at autonomy level L1"
+    } else {
+        "may be at autonomy level L1"
+    };
+    Some(HookOutcome::Block(format!(
+        "This session's project {was}, and rustgrid-agent could not read its level now ({error:#}), so the prompt is held rather than run without L1. Send it again once RustGrid can be reached."
+    )))
+}
+
+/// The signed-in person's user id, read once per session.
+fn person_id(client: &RustGridClient, session: &mut Session) -> Result<String> {
+    if let Some(person_id) = &session.person_id {
+        return Ok(person_id.clone());
+    }
+    let person_id = client.current_user_id()?;
+    session.person_id = Some(person_id.clone());
+    Ok(person_id)
 }
 
 /// Whether the project of the session's ticket works at autonomy level L1.
@@ -1215,7 +2633,8 @@ mod tests {
             }),
             Some(Action::FileChange)
         );
-        assert_eq!(classify(&tool("Subagent")), Some(Action::Command));
+        assert_eq!(classify(&tool("Subagent")), Some(Action::External));
+        assert_eq!(classify(&tool("Task")), Some(Action::External));
         assert_eq!(classify(&tool("Web")), Some(Action::Inspect));
         assert_eq!(
             classify(&tool("mcp__linear__save_issue")),
@@ -1236,6 +2655,215 @@ mod tests {
             }),
             None
         );
+    }
+
+    fn classified(line: &str) -> Action {
+        classify_command(line, &Scope::transcript())
+    }
+
+    #[test]
+    fn commands_are_classified_through_shells_options_and_requests() {
+        for (line, action) in [
+            ("sh -c 'git push'", Action::PublishToGit),
+            ("bash -lc \"git push origin x\"", Action::PublishToGit),
+            ("git -C dir push", Action::PublishToGit),
+            ("git --no-pager push", Action::PublishToGit),
+            ("env RUST_LOG=debug git push", Action::PublishToGit),
+            ("eval 'git push'", Action::PublishToGit),
+            ("echo $(git push)", Action::PublishToGit),
+            ("echo \"$(git push)\"", Action::PublishToGit),
+            ("echo `git push`", Action::PublishToGit),
+            ("true; git push", Action::PublishToGit),
+            ("if true; then git push; fi", Action::PublishToGit),
+            ("/usr/bin/git push", Action::PublishToGit),
+            ("timeout 60 git push", Action::PublishToGit),
+            ("sh -c 'gh pr merge 1'", Action::Privileged),
+            ("curl -X POST https://x.test", Action::External),
+            ("curl -d a=b https://x.test", Action::External),
+            ("curl -XDELETE https://x.test", Action::External),
+            ("curl -sXPOST https://x.test", Action::External),
+            ("curl --request=PUT https://x.test", Action::External),
+            ("curl https://x.test", Action::Command),
+            ("curl -sSL -X GET https://x.test", Action::Command),
+            ("curl -o out.json https://x.test", Action::FileChange),
+            ("gh api repos/o/r/pulls -f title=x", Action::External),
+            ("gh api -X PATCH repos/o/r/issues/1", Action::External),
+            ("gh api --method=POST repos/o/r/issues", Action::External),
+            ("gh api repos/o/r/pulls", Action::Command),
+            ("gh pr view 3 --json title", Action::Command),
+            ("gh issue comment 3 --body x", Action::External),
+            ("gh workflow run ci.yml", Action::External),
+            ("git status", Action::Command),
+            ("git -C dir log", Action::Command),
+            ("git branch --show-current", Action::Command),
+            ("git branch feature", Action::FileChange),
+            ("git add -A && git commit -m x", Action::FileChange),
+            ("cargo test && git diff | head", Action::Command),
+            ("cargo test 2>&1 | tail -3", Action::Command),
+            ("cargo fmt", Action::FileChange),
+            ("cargo fmt --check", Action::Command),
+            ("echo 'git push'", Action::Command),
+            ("ls src > /dev/null 2>&1", Action::Command),
+            ("echo x > notes.txt", Action::FileChange),
+            ("sed -n '1,20p;/error/p' src/a.rs", Action::Command),
+            ("sed -i 's/a/b/g' src/a.rs", Action::FileChange),
+            (
+                "find . -name '*.rs' -exec grep -l x {} \\;",
+                Action::Command,
+            ),
+            ("find . -name '*.orig' -delete", Action::FileChange),
+            ("rustgrid-agent api GET /tickets/ADD-1", Action::Inspect),
+            (
+                "git commit -m \"$(cat <<'EOF'\nFix `x` and $(y)\nEOF\n)\"",
+                Action::FileChange,
+            ),
+        ] {
+            assert_eq!(classified(line), action, "{line}");
+        }
+    }
+
+    /// A command that cannot be recognised as reading, a local build or test,
+    /// or a change to the working tree is opaque: held under any class below
+    /// `privileged`, `write_code` included.
+    #[test]
+    fn what_cannot_be_told_is_opaque() {
+        for line in [
+            // Scripts and inline code.
+            "./deploy.sh",
+            "bash scripts/run.sh",
+            "sh",
+            "bash < script.sh",
+            "bash <<'EOF'\ngh pr merge 1\nEOF",
+            "source ./env.sh",
+            ". ./env.sh",
+            "python3 tool.py",
+            "python3 -c 'print(1)'",
+            "node -e 'x'",
+            "perl -e 'system(1)'",
+            "ruby x.rb",
+            "awk 'BEGIN { system(\"gh pr merge 1\") }'",
+            "make release",
+            "cargo run",
+            "cargo xtask ci",
+            "npm run deploy",
+            "npm install",
+            "npx something",
+            "go run ./cmd",
+            "sed -f script.sed a.txt",
+            "sed 's/a/b/e' a.txt",
+            "sed '1e date' a.txt",
+            "find . -exec ./x.sh {} \\;",
+            // Wrappers that hide what runs.
+            "xargs gh pr merge",
+            "sudo -u root gh pr merge 1",
+            "env -S 'gh pr merge 1'",
+            "watch gh pr merge 1",
+            // Configuration and environment that point at another program.
+            "git -c core.sshCommand='sh -c x' push",
+            "git -c alias.p='!gh pr merge 1' p",
+            "git p",
+            "git config core.hooksPath hooks",
+            "git rebase -x 'gh pr merge 1' main",
+            "git fetch --upload-pack='sh -c x' origin",
+            "GIT_SSH_COMMAND='sh -c x' git push",
+            "PATH=./bin:$PATH ls",
+            "LD_PRELOAD=./x.so ls",
+            "env GIT_X=1 git push",
+            // Programs and variables nothing here recognises.
+            "$CMD push",
+            "git $SUB",
+            "ssh host 'gh pr merge 1'",
+            "docker run --rm image",
+            "gh extension-command",
+            "c=push; git $c",
+            // Writes that may land outside the working tree or in the files
+            // that decide what runs next.
+            "echo x > ~/.rustgrid/trace/s-1.json",
+            "cp x \"$HOME/.bashrc\"",
+            "tee /etc/profile",
+            "cp hook .git/hooks/pre-commit",
+            "echo x > .claude/settings.json",
+            "rm -rf .*",
+            "cd .. && rm -rf repo",
+            "cd /",
+            "git -C ../other push",
+        ] {
+            assert_eq!(classified(line), Action::Opaque, "{line}");
+        }
+    }
+
+    /// Known gaps, recorded so a change to them is deliberate. Build and test
+    /// commands run the project's own code (a test or build script written
+    /// earlier in the turn included), and Git runs the repository's hooks and
+    /// configured drivers; neither is in the command. Functions, aliases and
+    /// variables an earlier command defined in a persistent shell are not
+    /// seen either.
+    #[test]
+    fn known_gaps_are_recorded() {
+        for (line, action) in [
+            ("cargo test", Action::Command),
+            ("cargo build", Action::Command),
+            ("npm test", Action::Command),
+            ("go test ./...", Action::Command),
+            ("pytest", Action::Command),
+            ("git commit -m x", Action::FileChange),
+            ("git diff", Action::Command),
+            ("cat notes.txt", Action::Command),
+        ] {
+            assert_eq!(classified(line), action, "{line}");
+        }
+    }
+
+    #[test]
+    fn the_gate_fails_closed_for_unknown_tools_and_undeclared_classes() {
+        let tree = |path: &str| (!path.starts_with('/')).then(|| path.to_owned());
+        let running = |declared: Option<&str>| {
+            vec![Cycle {
+                id: "cycle-1".into(),
+                run_id: "run-1".into(),
+                sequence: 1,
+                declared_class: declared.map(str::to_owned),
+                ..Cycle::default()
+            }]
+        };
+        let write_code = running(Some("write_code"));
+        assert!(gate(&write_code, "SomeNewTool", None, &tree).is_some());
+        assert!(gate(&write_code, "", None, &tree).is_some());
+        assert!(gate(&write_code, "Read", None, &tree).is_none());
+        assert!(
+            gate(
+                &write_code,
+                "Edit",
+                Some(&json!({"file_path": "a.rs"})),
+                &tree
+            )
+            .is_none()
+        );
+        // An edit with no path may be anywhere.
+        assert!(gate(&write_code, "Edit", Some(&json!({})), &tree).is_some());
+        // A script is held under `write_code`, and let through only where a
+        // privileged action was declared.
+        let script = json!({"command": "./deploy.sh"});
+        assert!(gate(&write_code, "Bash", Some(&script), &tree).is_some());
+        assert!(gate(&running(Some("privileged")), "Bash", Some(&script), &tree).is_none());
+        // A class this version does not know holds every write.
+        let unknown = running(None);
+        assert!(gate(&unknown, "Edit", Some(&json!({"file_path": "a.rs"})), &tree).is_some());
+        assert!(
+            gate(
+                &unknown,
+                "Bash",
+                Some(&json!({"command": "git status"})),
+                &tree
+            )
+            .is_none()
+        );
+        // No cycle's turn is running: nothing is gated.
+        let mut ended = write_code.clone();
+        ended[0].turn_ended = true;
+        assert!(gate(&ended, "SomeNewTool", None, &tree).is_none());
+        assert!(!gating(&ended));
+        assert!(gating(&write_code));
     }
 
     /// The catalogue is RustGrid's: every kind is one its contract lists for
@@ -1278,6 +2906,7 @@ mod tests {
             Action::PullRequest,
             Action::External,
             Action::Privileged,
+            Action::Opaque,
             Action::ObjectiveChange,
         ] {
             assert!(classes.contains(&json!(action.class())), "{action:?}");

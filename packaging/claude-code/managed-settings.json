@@ -16,7 +16,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "matcher": "*",
         "hooks": [
           { "type": "command", "command": "/usr/local/bin/rustgrid-agent trace hook PreToolUse", "timeout": 5 }
         ]
