@@ -3,7 +3,9 @@
 This document defines the compatibility matrix that every MCP validation ticket
 records against, the meaning of each result, and how evidence is captured and
 redacted. The client setup steps live in [the client guide](mcp-clients.md);
-the local smoke test lives in [mcp.md](mcp.md).
+the local smoke test lives in [mcp.md](mcp.md). The test project, known ticket,
+out-of-scope project and tenant, and the read-only credentials every check uses
+are recorded in [the validation fixtures](mcp-validation-fixtures.md).
 
 ## Matrix
 
@@ -20,7 +22,9 @@ still listed so that nobody has to infer their status.
 | ChatGPT | Remote Streamable HTTP | Scoped OAuth | Blocked | Not recorded | Hosted check pending; see [client guide](mcp-clients.md#chatgpt) |
 
 Result values are set per row, not per client. A client name alone never means
-"verified".
+"verified". The table is a summary: the evidence file a row references holds
+every field in [row fields](#row-fields), and a row without all of them is not
+Verified.
 
 ### Row fields
 
@@ -61,10 +65,17 @@ transport, and auth mode, against the same server commit:
    without credentials, only `rustgrid_status` appears.
 2. **Exact retrieval.** One authorized test ticket is retrieved by exact key and
    by UUID, and the two records match.
-3. **Denied read-only write.** A mutation is rejected by authorization. Use the
-   mocked authorization tests for this. Never send a real write to test a denial.
-4. **Isolation.** Reads stay inside the test tenant and project, and a
-   credential for one tenant cannot read another tenant's ticket.
+3. **Denied read-only write.** Through the client under test, attempt one write
+   with the read-only credential against the known ticket's UUID, following
+   [refused-write evidence](mcp-validation-fixtures.md#refused-write-evidence).
+   It must be refused by authorization (403 or the MCP permission error), and a
+   re-read with an authorized credential must show the ticket's version and
+   comments unchanged. Only the known ticket in the test project is ever the
+   target, and only read-only credentials are used, so nothing can be mutated.
+   A 400 (for example, a ticket key in a UUID route) is not a denial.
+4. **Isolation.** Reads stay inside the test project: the credential cannot
+   read the out-of-scope project in the same tenant, and cannot read the
+   out-of-scope tenant's ticket.
 5. **Redaction review.** The evidence passes the [redaction checklist](#redaction-checklist)
    and the scripted scan, when it is available.
 
@@ -80,8 +91,9 @@ of a ticket beyond its key, UUID, and title.
 - **Naming.** `<client>-<transport>-<auth>-<yyyymmdd>.md`, using the lowercase
   slugs `codex`, `claude-code`, `chatgpt`, `stdio`, `http`, `oauth`, `local-key`.
   For example, `claude-code-stdio-local-key-20261217.md`.
-- **Content.** Each evidence file holds the matrix row, the checks with pass or
-  fail, the server commit, and the client version output. It never holds a raw
+- **Content.** Each evidence file holds the full matrix row (every field in
+  [row fields](#row-fields)), the checks with pass or fail, the server commit,
+  and the client version output. It never holds a raw
   request or response body.
 - **Reference.** The row's evidence reference names the file or the ticket
   comment. Each validation ticket links the matrix row it updates.
@@ -96,7 +108,7 @@ Remove or replace each item that appears:
 - [ ] OAuth authorization codes, access tokens, refresh tokens, and client secrets
 - [ ] OAuth state, PKCE verifiers, and session identifiers such as `MCP-Session-Id`
 - [ ] Cookies and `Set-Cookie` values
-- [ ] User email addresses, tenant names, and tenant identifiers beyond the test tenant's stated label
+- [ ] User email addresses, tenant names, and tenant identifiers other than those recorded in [the validation fixtures](mcp-validation-fixtures.md)
 - [ ] Ticket titles, descriptions, comments, and attachment names beyond the test ticket's key and UUID
 - [ ] Local absolute paths that reveal a person's account name
 - [ ] Hostnames or URLs that include credentials or query strings
@@ -106,7 +118,7 @@ placeholder kind so the reviewer can tell what was removed.
 
 ## Redaction scan
 
-A scripted scan is planned as a follow-up and is not yet built. Until it lands,
+A scripted scan is not yet built; AGENT-83 adds it with the regression suites. Until it lands,
 the redaction checklist above is the required review, and each validation ticket
 records that the review was done by hand. When the scan exists, it runs before
 any evidence is committed or posted, and a hit blocks the commit until the
