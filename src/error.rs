@@ -227,6 +227,9 @@ pub enum FailureKind {
     /// The pull request is open but a required check is red for a reason no
     /// code change addresses; a person looks at the check.
     CiNeedsAttention,
+    /// A ticket status update kept losing its `If-Match` race to concurrent
+    /// edits. Recoverable: the run's work is intact and the update can be retried.
+    TicketVersionConflict,
     Other,
 }
 
@@ -238,6 +241,7 @@ impl FailureKind {
             Self::ResourceLimit => "resource_limit",
             Self::MergeConflict => "merge_conflict",
             Self::CiNeedsAttention => "ci_needs_attention",
+            Self::TicketVersionConflict => "ticket_version_conflict",
             Self::Other => "other",
         }
     }
@@ -265,6 +269,53 @@ impl fmt::Display for ResourceLimitExceeded {
 }
 
 impl Error for ResourceLimitExceeded {}
+
+/// A ticket status update still failed with `412 Precondition Failed` after its
+/// bounded re-read and retry. Holds identifiers and versions only, never a
+/// credential or request body.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TicketVersionConflict {
+    pub run_id: String,
+    pub ticket_id: String,
+    pub operation: &'static str,
+    pub target_status: String,
+    pub attempts: u32,
+    /// Ticket row versions sent with each conflicting `If-Match`, oldest first.
+    pub row_versions: Vec<i64>,
+}
+
+impl TicketVersionConflict {
+    pub fn metadata(&self) -> serde_json::Map<String, serde_json::Value> {
+        serde_json::Map::from_iter([(
+            "ticket_version_conflict".to_owned(),
+            serde_json::json!({
+                "run_id": self.run_id,
+                "ticket_id": self.ticket_id,
+                "operation": self.operation,
+                "target_status": self.target_status,
+                "attempts": self.attempts,
+                "row_versions": self.row_versions,
+            }),
+        )])
+    }
+}
+
+impl fmt::Display for TicketVersionConflict {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "ticket version conflict: run {} could not {} ticket {} to {} after {} attempt(s); row versions seen {:?}. The ticket changed concurrently; run the ticket again or set its status by hand.",
+            self.run_id,
+            self.operation,
+            self.ticket_id,
+            self.target_status,
+            self.attempts,
+            self.row_versions
+        )
+    }
+}
+
+impl Error for TicketVersionConflict {}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExecutionFailureKind {
@@ -789,6 +840,24 @@ impl ExecutionFailure {
                 moved.to_string(),
                 "the remote branch changed after reconciliation",
             );
+        }
+        if let Some(conflict) = error.downcast_ref::<TicketVersionConflict>() {
+            return Self {
+                extra: Some(Box::new(FailureExtras {
+                    metadata: conflict.metadata(),
+                    ..FailureExtras::default()
+                })),
+                ..Self::with_safe_source(
+                    ExecutionFailureKind::ControlPlane(ControlPlaneError::Retryable {
+                        operation: conflict.operation.to_owned(),
+                        status: Some(412),
+                        request_id: None,
+                    }),
+                    conflict.to_string(),
+                    conflict.to_string(),
+                )
+                .with_failure_kind(FailureKind::TicketVersionConflict)
+            };
         }
         if let Some(control_plane) = crate::api::typed_control_plane_error(&error) {
             return Self::with_safe_source(

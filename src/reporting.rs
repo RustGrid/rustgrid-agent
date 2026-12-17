@@ -514,11 +514,32 @@ impl<'a> Reporter<'a> {
     }
 
     pub(crate) fn set_ticket_status(&self, status: TicketStatus) -> Result<()> {
+        // Failure cleanup must not reclaim a ticket after a lost conditional
+        // write, but a conflict that a retry resolved lost nothing: only an
+        // update that ends in an error after a 412 preserves the status.
+        let mut lost_write = false;
+        let result = self.update_ticket_status_reconciled(status, &mut lost_write);
+        if result.is_err() && lost_write {
+            self.preserve_ticket_status.set(true);
+        }
+        result
+    }
+
+    fn update_ticket_status_reconciled(
+        &self,
+        status: TicketStatus,
+        lost_write: &mut bool,
+    ) -> Result<()> {
         // A PR webhook can advance the ticket while we report completion.
         // Fetch only status + ETag, not comments and every quality gate.
         let review = status == TicketStatus::AwaitingReview;
-        let mut last_conflict = None;
+        let mut last_conflict: Option<(i64, anyhow::Error)> = None;
         let mut conflicts = 0;
+        let mut conflict_versions = Vec::new();
+        // The status read before the first write. After a conflict a non-review
+        // update retries only while the status is unchanged, so a concurrent
+        // status change (operator, webhook or terminal) is never overwritten.
+        let mut initial_status = None;
         loop {
             let (current, row_version) = self
                 .api
@@ -541,12 +562,32 @@ impl<'a> Reporter<'a> {
                     "ticket moved outside the active run before review; leaving its status unchanged"
                 );
             }
+            if !review {
+                let initial = initial_status.get_or_insert_with(|| current.clone());
+                if *initial != current {
+                    self.preserve_ticket_status.set(true);
+                    anyhow::bail!(
+                        "ticket status changed concurrently while moving it to {}; leaving its status unchanged",
+                        status.as_str()
+                    );
+                }
+            }
             // After a second conflict only confirm convergence. Never resend
             // an unchanged conditional request or retry indefinitely.
             if let Some((previous_version, error)) = last_conflict.take()
                 && (previous_version == row_version || conflicts >= 2)
             {
-                return Err(error);
+                // The versions each conditional write was sent with, then the
+                // version of the final read.
+                conflict_versions.push(row_version);
+                return Err(error.context(crate::error::TicketVersionConflict {
+                    run_id: self.run_id.to_owned(),
+                    ticket_id: self.ticket_id.to_owned(),
+                    operation: "update_ticket_status",
+                    target_status: status.as_str().to_owned(),
+                    attempts: conflicts,
+                    row_versions: conflict_versions,
+                }));
             }
             let key = format!(
                 "ticket-status-{}-{}-{row_version}",
@@ -567,12 +608,9 @@ impl<'a> Reporter<'a> {
                     return Ok(());
                 }
                 Err(error) if http_status(&error) == Some(412) => {
-                    // Failure cleanup must not reclaim a ticket after a lost conditional write.
-                    self.preserve_ticket_status.set(true);
-                    if !review {
-                        return Err(error);
-                    }
+                    *lost_write = true;
                     conflicts += 1;
+                    conflict_versions.push(row_version);
                     last_conflict = Some((row_version, error));
                 }
                 Err(error) => return Err(error),
@@ -1056,6 +1094,13 @@ mod tests {
     }
 
     fn review_transition(responses: &[(u16, i64, &str)]) -> (Result<()>, Vec<String>) {
+        status_transition(TicketStatus::AwaitingReview, responses)
+    }
+
+    fn status_transition(
+        status: TicketStatus,
+        responses: &[(u16, i64, &str)],
+    ) -> (Result<()>, Vec<String>) {
         let (api, requests) = ticket_responses(responses);
         let dir = tempfile::tempdir().unwrap();
         let journal = RunJournal::create(&dir.path().join("journal.json"), "run-1", "t-1").unwrap();
@@ -1068,7 +1113,7 @@ mod tests {
             journal,
             dir.path(),
         );
-        let result = reporter.set_ticket_status(TicketStatus::AwaitingReview);
+        let result = reporter.set_ticket_status(status);
         if let Err(error) = &result
             && http_status(error) != Some(403)
         {
@@ -1141,6 +1186,154 @@ mod tests {
         let (result, requests) = review_transition(&[(200, 4, "in_progress"), (403, 4, "")]);
         assert_eq!(http_status(&result.unwrap_err()), Some(403));
         assert_eq!(requests.len(), 2);
+    }
+
+    #[test]
+    fn non_review_update_retries_a_conflict_with_the_new_etag() {
+        let (result, requests) = status_transition(
+            TicketStatus::InProgress,
+            &[
+                (200, 4, "todo"),
+                (412, 5, ""),
+                (200, 5, "todo"),
+                (200, 6, "in_progress"),
+            ],
+        );
+        result.unwrap();
+        assert_eq!(requests.len(), 4);
+        for (request, version) in [(&requests[1], 4), (&requests[3], 5)] {
+            assert!(request.starts_with("PATCH /tickets/t-1 "), "{request}");
+            assert!(request.contains(&format!("if-match: \"tickets:t-1:{version}\"")));
+            assert!(request.contains(&format!("ticket-status-run-1-in_progress-{version}")));
+        }
+    }
+
+    #[test]
+    fn non_review_update_keeps_a_concurrent_status_change() {
+        for status in ["cancelled", "done", "blocked", "awaiting_review"] {
+            let (result, requests) = status_transition(
+                TicketStatus::InProgress,
+                // A fourth response is there for a write that must not happen.
+                &[
+                    (200, 4, "todo"),
+                    (412, 5, ""),
+                    (200, 5, status),
+                    (200, 6, "in_progress"),
+                ],
+            );
+            let error = result.unwrap_err();
+            assert!(
+                error
+                    .downcast_ref::<crate::error::TicketVersionConflict>()
+                    .is_none()
+            );
+            assert!(
+                error.to_string().contains("changed concurrently"),
+                "{error:#}"
+            );
+            // No further write, and failure cleanup leaves the ticket alone.
+            assert_eq!(requests.len(), 3);
+        }
+    }
+
+    #[test]
+    fn a_conflict_a_retry_resolved_leaves_failure_cleanup_on() {
+        let (api, requests) = ticket_responses(&[
+            (200, 4, "todo"),
+            (412, 5, ""),
+            (200, 5, "todo"),
+            (200, 6, "in_progress"),
+            // The run fails later: cleanup reads the ticket and returns it.
+            (200, 6, "in_progress"),
+            (200, 7, "todo"),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let journal = RunJournal::create(&dir.path().join("journal.json"), "run-1", "t-1").unwrap();
+        let reporter = Reporter::new(
+            &api,
+            "run-1",
+            Arc::new(AtomicI64::new(1)),
+            "t-1",
+            1,
+            journal,
+            dir.path(),
+        );
+        reporter
+            .set_ticket_status(TicketStatus::InProgress)
+            .unwrap();
+        reporter
+            .settle_unsuccessful_ticket(TicketStatus::Todo)
+            .unwrap();
+        // Claim: read, 412, read, write. Cleanup: read, write.
+        assert_eq!(requests.try_iter().count(), 6);
+    }
+
+    #[test]
+    fn persistent_conflicts_are_a_recoverable_ticket_version_conflict() {
+        let (result, requests) = status_transition(
+            TicketStatus::InProgress,
+            &[
+                (200, 4, "todo"),
+                (412, 5, ""),
+                (200, 5, "todo"),
+                (412, 6, ""),
+                (200, 6, "todo"),
+            ],
+        );
+        // Bounded: two conditional writes, then a final read and no cleanup write.
+        assert_eq!(requests.len(), 5);
+        let error = result.unwrap_err();
+        assert_eq!(http_status(&error), Some(412));
+        let conflict = error
+            .downcast_ref::<crate::error::TicketVersionConflict>()
+            .unwrap();
+        assert_eq!(conflict.run_id, "run-1");
+        assert_eq!(conflict.ticket_id, "t-1");
+        assert_eq!(conflict.operation, "update_ticket_status");
+        assert_eq!(conflict.target_status, "in_progress");
+        assert_eq!(conflict.attempts, 2);
+        assert_eq!(conflict.row_versions, vec![4, 5, 6]);
+        assert_eq!(
+            crate::run_error::classify(&error),
+            crate::run_error::RunErrorKind::Transient
+        );
+        let failure = ExecutionFailure::from_anyhow(error);
+        assert!(failure.retryable());
+        let metadata = failure.metadata();
+        assert_eq!(metadata["failure_kind"], "ticket_version_conflict");
+        assert_eq!(
+            metadata["ticket_version_conflict"],
+            json!({
+                "run_id": "run-1",
+                "ticket_id": "t-1",
+                "operation": "update_ticket_status",
+                "target_status": "in_progress",
+                "attempts": 2,
+                "row_versions": [4, 5, 6],
+            })
+        );
+        let message = failure.to_string();
+        assert!(message.contains("ticket version conflict"), "{message}");
+        assert!(
+            !message.contains("control-plane request failed"),
+            "{message}"
+        );
+        assert!(!message.contains("Ticket"), "{message}");
+
+        // The review path reports its persistent conflicts the same way.
+        let (result, _) = review_transition(&[
+            (200, 4, "in_progress"),
+            (412, 5, ""),
+            (200, 5, "in_progress"),
+            (412, 6, ""),
+            (200, 6, "in_progress"),
+        ]);
+        let conflict = result.unwrap_err();
+        let conflict = conflict
+            .downcast_ref::<crate::error::TicketVersionConflict>()
+            .unwrap();
+        assert_eq!(conflict.target_status, "awaiting_review");
+        assert_eq!(conflict.row_versions, vec![4, 5, 6]);
     }
 
     #[test]
