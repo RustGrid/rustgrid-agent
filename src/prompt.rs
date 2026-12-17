@@ -126,6 +126,11 @@ RUSTGRID_IMPLEMENTATION_COMPLETE: YES
 RUSTGRID_FOCUSED_VALIDATION: PASSED
 RUSTGRID_AGENT_STATUS: COMPLETED
 
+Only if every acceptance criterion is already satisfied and you have made no changes, explain the existing evidence for each criterion and run a focused check. Do not invent a diff. After a recorded passing check, use these lines instead of the implementation declaration. The worker must still pass all required gates and request review.
+RUSTGRID_NO_CHANGE: ALREADY_SATISFIED
+RUSTGRID_FOCUSED_VALIDATION: PASSED
+RUSTGRID_AGENT_STATUS: COMPLETED
+
 Execution ownership (audit record):
 {ownership}
 "#,

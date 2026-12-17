@@ -1797,7 +1797,7 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
         )?;
         (commit, None)
     } else {
-        implement_and_commit(ImplementationContext {
+        match implement_and_commit(ImplementationContext {
             app: context,
             api,
             run,
@@ -1811,7 +1811,30 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
             manifest,
             executor,
             executor_handle,
-        })?
+        })? {
+            crate::execution::ImplementationResult::Committed(commit, note) => (commit, note),
+            crate::execution::ImplementationResult::VerifiedUnchanged => {
+                let message = "Verified existing implementation on an unchanged tree. No commit or pull request was created. Review acceptance evidence.";
+                reporter.set_phase(RunPhase::AwaitingReview);
+                reporter.step(
+                    "run_complete",
+                    StepStatus::Completed,
+                    message,
+                    Some(json!({"outcome":"verified_unchanged","validated":true})),
+                )?;
+                reporter.set_ticket_status(TicketStatus::AwaitingReview)?;
+                return Ok(RunSummary {
+                    ticket_key: ticket.key.clone(),
+                    branch: String::new(),
+                    stale_branch: None,
+                    commit: String::new(),
+                    pull_request_url: String::new(),
+                    direct_operation_summary: Some(message.into()),
+                    validation_note: None,
+                    starting_point: starting_point_note,
+                });
+            }
+        }
     };
 
     let validation_note = [

@@ -134,9 +134,14 @@ impl QualityGateOutcome {
     }
 }
 
+pub(crate) enum ImplementationResult {
+    Committed(String, Option<UnvalidatedChange>),
+    VerifiedUnchanged,
+}
+
 pub(crate) fn implement_and_commit(
     implementation: ImplementationContext<'_>,
-) -> Result<(String, Option<UnvalidatedChange>)> {
+) -> Result<ImplementationResult> {
     let ImplementationContext {
         app: context,
         api,
@@ -175,29 +180,35 @@ pub(crate) fn implement_and_commit(
         baseline,
         ticket,
     };
-    let unvalidated = run_agent_prompt(
+    let gates = QualityGateContext {
+        app: context,
+        api,
+        run,
+        ticket,
+        reporter,
+        repo,
+        running,
+        manifest,
+        executor,
+        executor_handle,
+    };
+    let initial_tree = source_tree_hash(&repo.root)?;
+    let delivery = run_agent_session(
         &codex_context,
         generated_prompt,
         image_paths,
         provider.as_str(),
         &format!("Running {agent_name}"),
+        AgentSessionKind::Implementation,
     )?;
-    run_gates_with_repairs(
-        &codex_context,
-        QualityGateContext {
-            app: context,
-            api,
-            run,
-            ticket,
-            reporter,
-            repo,
-            running,
-            manifest,
-            executor,
-            executor_handle,
-        },
-        "local quality gates",
-    )?;
+    let unvalidated = match delivery {
+        AgentSession::Delivered(change) => change,
+        AgentSession::NoChangeNeeded { summary } => {
+            verify_unchanged(gates, &initial_tree, &summary)?;
+            return Ok(ImplementationResult::VerifiedUnchanged);
+        }
+    };
+    run_gates_with_repairs(&codex_context, gates, "local quality gates")?;
     if let Some(unvalidated) = &unvalidated {
         api.report_quality_gate_not_run(
             &ticket.id,
@@ -233,7 +244,7 @@ pub(crate) fn implement_and_commit(
         &format!("Created commit {}", short_sha(&commit)),
         Some(json!({"commit": commit})),
     )?;
-    Ok((commit, unvalidated))
+    Ok(ImplementationResult::Committed(commit, unvalidated))
 }
 
 /// Where workspace preparation records its progress: a run's reporter, or the
@@ -280,6 +291,7 @@ impl PreparationLog for Reporter<'_> {
 /// The limits and environment workspace preparation runs with.
 #[derive(Clone, Copy)]
 pub(crate) struct PreparationPolicy<'a> {
+    pub bootstrap_rust: bool,
     pub timeout_seconds: u64,
     pub environment_allowlist: &'a [String],
 }
@@ -289,6 +301,10 @@ impl<'a> PreparationPolicy<'a> {
         Self {
             timeout_seconds: policy.timeout_seconds,
             environment_allowlist: &policy.agent.environment_allowlist,
+            bootstrap_rust: policy
+                .quality_gates
+                .iter()
+                .any(|g| g.required && rust_toolchain::allows_bootstrap(&g.command)),
         }
     }
 }
@@ -1076,9 +1092,9 @@ pub(crate) fn dependency_bootstrap_command(
 }
 
 /// Installs the repository's pinned Rust toolchain and fetches locked crates
-/// before the agent starts. Failures never stop the run: they are recorded
-/// and returned so the agent, run summary and pull request say Rust builds
-/// could not run.
+/// before coding. Failure to provision explicitly required sandbox packages
+/// stops the run before model spend. Other unavailable tooling is reported
+/// to the agent and carried into the validation summary.
 pub(crate) fn prepare_rust_toolchain(
     app: &AppContext,
     reporter: &dyn PreparationLog,
@@ -1125,13 +1141,45 @@ pub(crate) fn prepare_rust_toolchain(
         })
     };
     if !run("rustup --version")?.0 {
-        reporter.step(
-            "rust_toolchain",
-            StepStatus::Completed,
-            "Skipped Rust toolchain preparation because rustup is not on PATH",
-            Some(json!({"channel": pin.channel, "rustup": false})),
-        )?;
-        return Ok(RustReadiness::NotApplicable);
+        // Only run the fixed package setup that the required gate already authorizes.
+        // Never run the gate itself, repository shell text, or host package installs.
+        if executor.externally_isolated() && policy.bootstrap_rust {
+            reporter.step(
+                "rust_bootstrap",
+                StepStatus::Running,
+                "Preparing Rust in the isolated worker before coding",
+                None,
+            )?;
+            if !run(rust_toolchain::BOOTSTRAP)?.0 || !run("rustup --version")?.0 {
+                reporter.step(
+                    "rust_bootstrap",
+                    StepStatus::Failed,
+                    "Rust bootstrap failed before coding",
+                    None,
+                )?;
+                bail!("isolated worker could not prepare required rustup before coding");
+            }
+            reporter.step(
+                "rust_bootstrap",
+                StepStatus::Completed,
+                "Rustup available in isolated worker",
+                None,
+            )?;
+        } else {
+            if run("cargo --version")?.0 {
+                return Ok(RustReadiness::NotApplicable);
+            }
+            let readiness = RustReadiness::Unavailable {
+                reason: "rustup and cargo are missing from PATH".into(),
+            };
+            reporter.step(
+                "rust_toolchain",
+                StepStatus::Failed,
+                readiness.note().as_deref().unwrap_or_default(),
+                None,
+            )?;
+            return Ok(readiness);
+        }
     }
     let started = Instant::now();
     reporter.step(
@@ -1144,7 +1192,7 @@ pub(crate) fn prepare_rust_toolchain(
             "sqlx_offline": !environment.is_empty()
         })),
     )?;
-    let mut commands = vec![pin.install_command()];
+    let mut commands = vec![pin.install_command(), "cargo --version".to_owned()];
     if repo.root.join("Cargo.lock").is_file() {
         commands.push("cargo fetch --locked".to_owned());
     }
@@ -1212,6 +1260,7 @@ impl std::error::Error for AgentControl {}
 /// What an agent session is for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum AgentSessionKind {
+    Implementation,
     Coding,
     /// Repairs a failed required CI check on an already published change.
     CiRepair,
@@ -1242,8 +1291,7 @@ pub(crate) fn run_agent_prompt(
         AgentSessionKind::Coding,
     )? {
         AgentSession::Delivered(unvalidated) => Ok(unvalidated),
-        // Only CI repair sessions accept a completion without a diff.
-        AgentSession::NoChangeNeeded { .. } => Ok(None),
+        AgentSession::NoChangeNeeded { .. } => bail!("A repair prompt requires a diff"),
     }
 }
 
@@ -1344,7 +1392,7 @@ fn run_agent_session(
     let completion_rejection_reported = Cell::new(false);
     // What the latest rejected completion lacked, for the failure a person reads.
     let last_missing_evidence = RefCell::new(Vec::<&'static str>::new());
-    // A CI repair's completion that changed nothing and found nothing to fix.
+    // Explicit unchanged outcome, provisional until the worker verifies the tree.
     let no_change_declared = RefCell::new(None::<String>);
     let deferred_validation_reason = RefCell::new(None::<String>);
     let started = Instant::now();
@@ -1586,9 +1634,18 @@ fn run_agent_session(
                     }
                     if is_completion_feedback(&message) {
                         let changed_paths = context.repo.new_agent_paths(context.baseline)?;
-                        if kind == AgentSessionKind::CiRepair
-                            && declares_no_change_needed(&message, &changed_paths)
-                        {
+                        let unchanged = match kind {
+                            AgentSessionKind::CiRepair => declares_no_change_needed(&message, &changed_paths),
+                            AgentSessionKind::Implementation if changed_paths.is_empty() => {
+                                verified_declaration(
+                                    &message,
+                                    &source_tree_hash(&context.repo.root)?,
+                                    &focused_validation.borrow(),
+                                )
+                            }
+                            _ => false,
+                        };
+                        if unchanged {
                             if no_change_declared.replace(Some(message.clone())).is_none() {
                                 completion_ready.set(true);
                                 context.reporter.step(
@@ -1722,6 +1779,17 @@ fn run_agent_session(
         let completion_holds = |exit_succeeded: bool| -> Result<bool> {
             if !completion_ready.get() {
                 return Ok(false);
+            }
+            if kind == AgentSessionKind::Implementation
+                && let Some(message) = no_change_declared.borrow().as_ref()
+            {
+                return Ok(exit_succeeded
+                    && context.repo.dirty_paths()?.is_empty()
+                    && verified_declaration(
+                        message,
+                        &source_tree_hash(&context.repo.root)?,
+                        &focused_validation.borrow(),
+                    ));
             }
             if exit_succeeded {
                 return Ok(true);
@@ -1980,13 +2048,14 @@ fn run_agent_session(
             }
         }
     }
-    if let Some(message) = no_change_declared.into_inner()
-        && context.repo.new_agent_paths(context.baseline)?.is_empty()
-    {
+    if let Some(message) = no_change_declared.into_inner() {
+        if !context.repo.new_agent_paths(context.baseline)?.is_empty() {
+            bail!("The checkout changed after the no-change declaration");
+        }
         context.reporter.step(
             step_id,
             StepStatus::Completed,
-            &format!("{agent_name} CI repair finished: no change needed"),
+            &format!("{agent_name} finished without changes"),
             Some(json!({
                 "outcome": "no_change_needed",
                 "usage": accumulated_usage,
@@ -2527,6 +2596,74 @@ fn completion_notice(
     } else {
         CompletionNotice::NotReady
     }
+}
+
+fn verified_declaration(message: &str, tree: &str, evidence: &[FocusedValidationEvidence]) -> bool {
+    let lines: Vec<_> = message.lines().map(str::trim).collect();
+    let exactly = |prefix: &str, expected: &str| {
+        lines
+            .iter()
+            .copied()
+            .filter(|l| l.starts_with(prefix))
+            .eq([expected])
+    };
+    exactly(
+        "RUSTGRID_NO_CHANGE:",
+        "RUSTGRID_NO_CHANGE: ALREADY_SATISFIED",
+    ) && exactly("RUSTGRID_AGENT_STATUS:", "RUSTGRID_AGENT_STATUS: COMPLETED")
+        && exactly(
+            "RUSTGRID_FOCUSED_VALIDATION:",
+            "RUSTGRID_FOCUSED_VALIDATION: PASSED",
+        )
+        && lines
+            .iter()
+            .any(|line| !line.is_empty() && !line.starts_with("RUSTGRID_"))
+        && evidence.iter().any(|e| e.source_tree_hash == tree)
+}
+
+fn required_gates_passed(
+    gates: &[crate::manifest::QualityGatePolicy],
+    history: &GateHistory,
+    tree: &str,
+) -> bool {
+    let mut required = gates.iter().filter(|g| g.required).peekable();
+    required.peek().is_some()
+        && required.all(|gate| {
+            history
+                .executed
+                .contains(&(gate.command.clone(), tree.to_owned()))
+        })
+}
+
+fn require_original_checkout(repo: &Repo, tree: &str) -> Result<()> {
+    if !repo.dirty_paths()?.is_empty() || source_tree_hash(&repo.root)? != tree {
+        bail!("Verification without changes requires the original clean source tree");
+    }
+    Ok(())
+}
+
+fn verify_unchanged(ctx: QualityGateContext<'_>, tree: &str, summary: &str) -> Result<()> {
+    require_original_checkout(ctx.repo, tree)?;
+    let policy = ctx.manifest.policy()?;
+    let mut history = GateHistory::default();
+    let result = run_quality_gates(ctx, &mut history)?;
+    require_original_checkout(ctx.repo, tree)?;
+    if !result.passed()
+        || !required_gates_passed(&policy.quality_gates, &history, tree)
+        || !ctx.reporter.repository_gate_skips().is_empty()
+    {
+        bail!(
+            "Cannot verify an unchanged implementation without passing every required gate: {}",
+            result.diagnostics()
+        );
+    }
+    ctx.reporter.step(
+        "verified_unchanged",
+        StepStatus::Completed,
+        "Focused validation and required gates passed on the unchanged checkout",
+        Some(json!({"source_tree_hash":tree,"reason":summary,"outcome":"verified_unchanged"})),
+    )?;
+    Ok(())
 }
 
 /// Whether a CI repair's completion says the failure needed no change: the
@@ -3077,6 +3214,10 @@ fn run_quality_gates(
             })),
         )?;
         if effective_command.is_empty() {
+            // A matching successful bootstrap satisfies this gate for this tree.
+            history
+                .executed
+                .insert((gate_policy.command.clone(), source_tree_hash.clone()));
             reporter.step(
                 &gate_policy.id,
                 StepStatus::Completed,
@@ -5126,6 +5267,84 @@ mod tests {
         );
         assert_eq!(successful_focused_validation_command(failed, &gates), None);
         assert_eq!(successful_focused_validation_command(full, &gates), None);
+    }
+
+    #[test]
+    fn unchanged_refuses_a_dirty_checkout_or_a_different_commit() {
+        let directory = initialized_source_hash_repository();
+        let repo = Repo {
+            root: directory.path().to_owned(),
+        };
+        let tree = source_tree_hash(&repo.root).unwrap();
+        require_original_checkout(&repo, &tree).unwrap();
+        let added = repo.root.join("unexpected.txt");
+        std::fs::write(&added, "new").unwrap();
+        assert!(require_original_checkout(&repo, &tree).is_err());
+        assert!(require_original_checkout(&repo, &source_tree_hash(&repo.root).unwrap()).is_err());
+        std::fs::remove_file(added).unwrap();
+        command::checked(
+            "git",
+            [
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "other",
+            ],
+            &repo.root,
+        )
+        .unwrap();
+        assert!(require_original_checkout(&repo, &tree).is_err());
+    }
+
+    #[test]
+    fn unchanged_requires_current_focused_evidence_and_explicit_declaration() {
+        let message = "Existing behavior satisfies the criteria.\nRUSTGRID_NO_CHANGE: ALREADY_SATISFIED\nRUSTGRID_FOCUSED_VALIDATION: PASSED\nRUSTGRID_AGENT_STATUS: COMPLETED";
+        let evidence = [FocusedValidationEvidence {
+            command: "cargo test writer".into(),
+            source_tree_hash: "tree".into(),
+            code_tree_hash: "code".into(),
+        }];
+        assert!(verified_declaration(message, "tree", &evidence));
+        assert!(!verified_declaration(message, "different", &evidence));
+        assert!(!verified_declaration(message, "tree", &[]));
+        assert!(!verified_declaration(
+            &format!("{message}\nRUSTGRID_AGENT_STATUS: BLOCKED"),
+            "tree",
+            &evidence
+        ));
+        assert!(!verified_declaration(
+            message.split_once('\n').unwrap().1,
+            "tree",
+            &evidence
+        ));
+        for marker in ["ALREADY_SATISFIED", "PASSED", "COMPLETED"] {
+            assert!(!verified_declaration(
+                &message.replace(marker, "DEFERRED_TO_WORKER"),
+                "tree",
+                &evidence
+            ));
+        }
+    }
+
+    #[test]
+    fn unchanged_requires_every_required_gate_on_the_original_tree() {
+        let gates = ["test", "lint"].map(|cmd| crate::manifest::QualityGatePolicy {
+            id: cmd.into(),
+            command: cmd.into(),
+            timeout_seconds: 60,
+            required: true,
+        });
+        let mut history = GateHistory::default();
+        assert!(!required_gates_passed(&[], &history, "tree"));
+        history.executed.insert(("test".into(), "tree".into()));
+        history.executed.insert(("lint".into(), "old".into()));
+        assert!(!required_gates_passed(&gates, &history, "tree"));
+        history.executed.insert(("lint".into(), "tree".into()));
+        assert!(required_gates_passed(&gates, &history, "tree"));
     }
 
     #[test]

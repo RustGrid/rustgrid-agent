@@ -361,6 +361,7 @@ fn run_job(
         .map(|name| (*name).to_owned())
         .collect::<Vec<_>>();
     let policy = PreparationPolicy {
+        bootstrap_rust: false,
         timeout_seconds: PREPARATION_TIMEOUT_SECONDS,
         environment_allowlist: &allowlist,
     };
