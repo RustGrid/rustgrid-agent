@@ -75,7 +75,7 @@ ignore:
       type: npm
       location: "/usr/local/lib/node_modules/npm/node_modules/tar/**"
   # GHSA-72fp-85cc-g945: zstd magic bytes crash Node runtimes without native zstd (< 22.15 / < 23.8).
-  # The image runs Node 24.22.3 (NODE_RUNTIME_IMAGE), which has zlib.ZstdDecompress, so the input
+  # The image runs Node 24.24.0 (NODE_RUNTIME_IMAGE), which has zlib.ZstdDecompress, so the input
   # is rejected catchably. Holds only while the runtime image's Node has native zstd.
   - vulnerability: GHSA-72fp-85cc-g945
     package:
