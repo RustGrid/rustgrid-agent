@@ -558,6 +558,7 @@ impl ExecutionFailure {
                     retryable: true,
                 })
             }
+            AgentExitCause::ProviderAccountRestricted => ExecutionFailureKind::HumanBlocked,
             AgentExitCause::KilledBySandbox => {
                 ExecutionFailureKind::Infrastructure(InfrastructureError {
                     component: "sandbox".into(),
@@ -573,16 +574,23 @@ impl ExecutionFailure {
             }
         };
         let failure_kind = match exit.cause {
-            AgentExitCause::OutOfCredits => FailureKind::HumanIntervention,
+            AgentExitCause::OutOfCredits | AgentExitCause::ProviderAccountRestricted => {
+                FailureKind::HumanIntervention
+            }
             _ => FailureKind::Other,
+        };
+        let source = match (exit.cause, exit.provider_message()) {
+            (AgentExitCause::ProviderAccountRestricted, Some(message)) => {
+                format!("{}: {message}", exit.cause.description())
+            }
+            _ => exit.cause.description().to_owned(),
         };
         Self {
             extra: Some(Box::new(FailureExtras {
                 details: Some(exit.details()),
                 ..FailureExtras::default()
             })),
-            ..Self::with_safe_source(kind, context, exit.cause.description())
-                .with_failure_kind(failure_kind)
+            ..Self::with_safe_source(kind, context, source).with_failure_kind(failure_kind)
         }
     }
 

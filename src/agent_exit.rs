@@ -11,6 +11,8 @@ use crate::{error::redact_diagnostic, trace::redact::redact};
 pub(crate) const STDERR_TAIL_LINES: usize = 50;
 /// Bounds each kept stderr line, so one huge line cannot fill the details.
 const MAX_STDERR_LINE_CHARS: usize = 2_000;
+/// Bounds the provider message quoted in a run's error message and comment.
+const MAX_PROVIDER_MESSAGE_CHARS: usize = 600;
 /// Bounds the whole kept tail in bytes. RustGrid rejects event data over
 /// 256 KiB, and JSON escaping can multiply control characters several times.
 const MAX_STDERR_TAIL_BYTES: usize = 16 * 1024;
@@ -20,6 +22,7 @@ const MAX_STDERR_TAIL_BYTES: usize = 16 * 1024;
 pub enum AgentExitCause {
     OutOfCredits,
     RateLimited,
+    ProviderAccountRestricted,
     KilledBySandbox,
     Timeout,
     Unrecognized,
@@ -30,6 +33,7 @@ impl AgentExitCause {
         match self {
             Self::OutOfCredits => "out_of_credits",
             Self::RateLimited => "rate_limited",
+            Self::ProviderAccountRestricted => "provider_account_restricted",
             Self::KilledBySandbox => "killed_by_sandbox",
             Self::Timeout => "timeout",
             Self::Unrecognized => "unrecognized",
@@ -40,6 +44,9 @@ impl AgentExitCause {
         match self {
             Self::OutOfCredits => "the model provider account is out of credits",
             Self::RateLimited => "the model provider rate limited the agent",
+            Self::ProviderAccountRestricted => {
+                "the model provider refused this account or organization"
+            }
             Self::KilledBySandbox => "the sandbox killed the agent process",
             Self::Timeout => "the agent timed out",
             Self::Unrecognized => "the agent process failed without a recognizable cause",
@@ -96,6 +103,27 @@ impl AgentProcessExit {
             stderr_tail,
             provider_error,
         }
+    }
+
+    /// The provider's own message for an account or organization restriction:
+    /// the `error.message` of its JSON error body, or the whole reported error.
+    /// Already redacted; bounded so it fits a run's error message.
+    pub fn provider_message(&self) -> Option<String> {
+        let reported = self.provider_error.as_deref()?;
+        let message = serde_json::from_str::<serde_json::Value>(reported)
+            .ok()
+            .and_then(|body| body["error"]["message"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| reported.to_owned());
+        let message = message.trim();
+        if message.chars().count() <= MAX_PROVIDER_MESSAGE_CHARS {
+            return Some(message.to_owned());
+        }
+        let mut cut = message
+            .chars()
+            .take(MAX_PROVIDER_MESSAGE_CHARS)
+            .collect::<String>();
+        cut.push_str(" …[truncated]");
+        Some(cut)
     }
 
     /// `exit code 1`, or `signal 9 (SIGKILL)`.
@@ -263,6 +291,9 @@ pub(crate) fn classify(
     if mentions(&reported, OUT_OF_CREDITS) || mentions(&output, OUT_OF_CREDITS) {
         return AgentExitCause::OutOfCredits;
     }
+    if provider_refused_account(provider_error.unwrap_or_default(), &reported) {
+        return AgentExitCause::ProviderAccountRestricted;
+    }
     if mentions(
         &reported,
         &[
@@ -285,6 +316,44 @@ pub(crate) fn classify(
         return AgentExitCause::KilledBySandbox;
     }
     AgentExitCause::Unrecognized
+}
+
+/// Error codes OpenAI and Anthropic use when they refuse an account or
+/// organization for a configuration reason a person must change.
+const ACCOUNT_RESTRICTED_CODES: &[&str] = &[
+    "codex_byok_restricted_by_api_credit_promo",
+    "organization_restricted",
+    "organization_not_verified",
+    "organization_disabled",
+    "account_deactivated",
+    "account_disabled",
+    "access_terminated",
+    "billing_not_active",
+    "permission_error",
+];
+
+/// Whether the reported error carries one of [`ACCOUNT_RESTRICTED_CODES`]: as
+/// the structured `error.code` or `error.type` when it is a JSON body, else
+/// anywhere in the text, since the codes are distinctive identifiers.
+fn provider_refused_account(reported: &str, reported_lowercase: &str) -> bool {
+    if let Ok(body) = serde_json::from_str::<serde_json::Value>(reported) {
+        let field = |name: &str| {
+            body["error"][name]
+                .as_str()
+                .or_else(|| body[name].as_str())
+                .map(str::to_ascii_lowercase)
+        };
+        if [field("code"), field("type")]
+            .into_iter()
+            .flatten()
+            .any(|value| ACCOUNT_RESTRICTED_CODES.contains(&value.as_str()))
+        {
+            return true;
+        }
+    }
+    ACCOUNT_RESTRICTED_CODES
+        .iter()
+        .any(|code| reported_lowercase.contains(code))
 }
 
 const SIGKILL: i32 = 9;
@@ -387,6 +456,37 @@ mod tests {
                 None,
                 "TypeError: undefined is not a function"
             ),
+            AgentExitCause::Unrecognized
+        );
+    }
+
+    #[test]
+    fn provider_account_restrictions_are_recognized() {
+        let reported = r#"{"error": {"code": "codex_byok_restricted_by_api_credit_promo", "message": "This organization cannot be used for Codex usage because it is enrolled in the monthly API Credits benefit. An Organization Owner must cancel the benefit.", "type": "invalid_request_error"}}"#;
+        assert_eq!(
+            classify(Some(1), None, Some(reported), ""),
+            AgentExitCause::ProviderAccountRestricted
+        );
+        let exit = AgentProcessExit::from_parts("Codex", Some(1), None, "", Some(reported));
+        assert_eq!(exit.cause.as_str(), "provider_account_restricted");
+        assert!(
+            exit.provider_message()
+                .unwrap()
+                .starts_with("This organization cannot be used for Codex usage")
+        );
+        // A text-only report with the code still counts.
+        assert_eq!(
+            classify(
+                Some(1),
+                None,
+                Some("unexpected status 400: organization_restricted"),
+                ""
+            ),
+            AgentExitCause::ProviderAccountRestricted
+        );
+        // The code on stderr alone is not the final reported error.
+        assert_eq!(
+            classify(Some(1), None, None, "organization_restricted"),
             AgentExitCause::Unrecognized
         );
     }
