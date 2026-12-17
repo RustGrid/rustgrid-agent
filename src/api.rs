@@ -170,15 +170,20 @@ impl RateLimitBudget {
         }
         let started = Instant::now();
         let delay = delay.min(remaining);
+        // Charge the time actually spent, so a wait shorter than the clock's
+        // resolution still draws the budget down.
+        let mut charged = Duration::ZERO;
         loop {
-            let left = delay.saturating_sub(started.elapsed());
+            let elapsed = started.elapsed();
+            *lock(&self.0.spent) += elapsed.saturating_sub(charged);
+            charged = elapsed;
+            let left = delay.saturating_sub(elapsed);
             if left.is_zero() {
                 break;
             }
-            let slice = left.min(RATE_LIMIT_WAIT_SLICE);
-            std::thread::sleep(slice);
-            *lock(&self.0.spent) += slice;
+            std::thread::sleep(left.min(RATE_LIMIT_WAIT_SLICE));
             if self.stopped() {
+                *lock(&self.0.spent) += started.elapsed().saturating_sub(charged);
                 return false;
             }
         }
