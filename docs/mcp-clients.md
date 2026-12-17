@@ -15,6 +15,8 @@ Local checks used isolated macOS configurations and the debug build of
 in each client. The HTTP transport fixture covers these operations in process.
 It does not exercise hosted OAuth or ChatGPT.
 
+Record every validation against the [compatibility matrix](mcp-compatibility-matrix.md),
+using its status definitions, verified bar, evidence rules and redaction checklist.
 See also [validation fixtures and credential register](mcp-validation-fixtures.md).
 
 ## Codex
