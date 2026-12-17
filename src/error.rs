@@ -558,6 +558,7 @@ impl ExecutionFailure {
                     retryable: true,
                 })
             }
+            AgentExitCause::ProviderAccountRestricted => ExecutionFailureKind::HumanBlocked,
             AgentExitCause::KilledBySandbox => {
                 ExecutionFailureKind::Infrastructure(InfrastructureError {
                     component: "sandbox".into(),
@@ -573,16 +574,23 @@ impl ExecutionFailure {
             }
         };
         let failure_kind = match exit.cause {
-            AgentExitCause::OutOfCredits => FailureKind::HumanIntervention,
+            AgentExitCause::OutOfCredits | AgentExitCause::ProviderAccountRestricted => {
+                FailureKind::HumanIntervention
+            }
             _ => FailureKind::Other,
+        };
+        let source = match (exit.cause, exit.provider_message()) {
+            (AgentExitCause::ProviderAccountRestricted, Some(message)) => {
+                format!("{}: {message}", exit.cause.description())
+            }
+            _ => exit.cause.description().to_owned(),
         };
         Self {
             extra: Some(Box::new(FailureExtras {
                 details: Some(exit.details()),
                 ..FailureExtras::default()
             })),
-            ..Self::with_safe_source(kind, context, exit.cause.description())
-                .with_failure_kind(failure_kind)
+            ..Self::with_safe_source(kind, context, source).with_failure_kind(failure_kind)
         }
     }
 
@@ -1316,6 +1324,31 @@ mod tests {
         assert_eq!(details["max_workspace_bytes"], 5_368_709_120u64);
         assert_eq!(details["workspace_bytes"], 5_368_709_121u64);
         assert_eq!(details["error_code"], "resource_limit_exceeded");
+    }
+
+    #[test]
+    fn provider_account_restrictions_block_for_a_person_with_the_provider_message() {
+        let path = Path::new("/etc/rustgrid-agent/agent.json");
+        let reported = r#"{"error": {"code": "codex_byok_restricted_by_api_credit_promo", "message": "This organization cannot be used for Codex usage. An Organization Owner must cancel the benefit.", "type": "invalid_request_error"}}"#;
+        let exit = AgentProcessExit::from_parts(
+            "Codex",
+            Some(1),
+            None,
+            "Reading prompt from stdin...",
+            Some(reported),
+        );
+        let failure = ExecutionFailure::from_anyhow_with_config(anyhow::Error::new(exit), path);
+        assert_eq!(failure.kind(), &ExecutionFailureKind::HumanBlocked);
+        assert_eq!(failure.terminal_outcome(), TerminalOutcome::Blocked);
+        assert_eq!(failure.failure_kind(), FailureKind::HumanIntervention);
+        let details = failure.diagnostic_details().unwrap();
+        assert_eq!(details["cause"], "provider_account_restricted");
+        assert_ne!(details["error_code"], "local_infrastructure_failed");
+        let message = format!("{:#}", anyhow::Error::new(failure));
+        assert_eq!(
+            message,
+            "Codex exited unsuccessfully (exit code 1): the model provider refused this account or organization: This organization cannot be used for Codex usage. An Organization Owner must cancel the benefit."
+        );
     }
 
     #[test]
