@@ -285,9 +285,11 @@ fn execute_claimed(
     let row_version = Arc::new(AtomicI64::new(run.row_version));
     // Every call of this run shares one allowance for riding out 429s. Until
     // the supervisor renews the lease, waits end well within it.
-    let rate_limits = RateLimitBudget::for_run(Duration::from_secs(context.config.lease_seconds));
-    rate_limits.stop_when(rate_limit_wait_stop(Arc::clone(&running), None));
-    let run_api = api.with_rate_limit_budget(rate_limits.clone());
+    let (run_api, rate_limits) = run_rate_limited_api(
+        api,
+        Duration::from_secs(context.config.lease_seconds),
+        Arc::clone(&running),
+    );
     let api = &run_api;
     let journal_path = RunWorkspace::journal_path(&context.workspace_root, &run.id)?;
     let manifest_and_policy = (|| {
@@ -388,11 +390,7 @@ fn execute_claimed(
             deadline: time_budget.deadline(),
         },
     );
-    rate_limits.set_until(None);
-    rate_limits.stop_when(rate_limit_wait_stop(
-        Arc::clone(&running),
-        Some((Instant::now(), time_budget.deadline())),
-    ));
+    bind_rate_limits_to_deadline(&rate_limits, Arc::clone(&running), time_budget.deadline());
     let sampler = BudgetSampler::start(Arc::clone(&time_budget), Arc::clone(&running));
     let workspace = RefCell::new(None::<RunWorkspace>);
     let executor = Executor::from_config(&context.config.executor);
@@ -1062,14 +1060,45 @@ fn report_preparation_failure(
     }
 }
 
+/// The client for one run's own calls, which share one [`RateLimitBudget`].
+/// Until the supervisor renews the lease, waits end well within it.
+fn run_rate_limited_api(
+    api: &RustGridClient,
+    lease: Duration,
+    running: Arc<AtomicBool>,
+) -> (RustGridClient, RateLimitBudget) {
+    let rate_limits = RateLimitBudget::for_run(lease);
+    rate_limits.stop_when(rate_limit_wait_stop(running, None, shutdown_signals));
+    (api.with_rate_limit_budget(rate_limits.clone()), rate_limits)
+}
+
+/// Once the supervisor renews the lease, waits are bounded by the run's
+/// deadline instead.
+fn bind_rate_limits_to_deadline(
+    rate_limits: &RateLimitBudget,
+    running: Arc<AtomicBool>,
+    deadline: RunDeadline,
+) {
+    rate_limits.set_until(None);
+    rate_limits.stop_when(rate_limit_wait_stop(
+        running,
+        Some((Instant::now(), deadline)),
+        shutdown_signals,
+    ));
+}
+
 /// How long the `index`th run started in one pass waits before its first
-/// RustGrid call, so a group start does not hit RustGrid in one burst.
-fn run_start_stagger(index: usize) -> Duration {
+/// RustGrid call, so a group start does not hit RustGrid in one burst. The
+/// lease runs from assignment, so the stagger stays within a sixth of it:
+/// with the third the manifest may spend riding out a `429`, a run still
+/// reaches lease renewal with half its lease left.
+fn run_start_stagger(index: usize, lease: Duration) -> Duration {
     if index == 0 {
         return Duration::ZERO;
     }
     let jitter_ms = (uuid::Uuid::new_v4().as_u128() % 1_000) as u64;
     Duration::from_millis(RUN_START_STAGGER_MS.saturating_mul(index as u64) + jitter_ms)
+        .min(lease / 6)
 }
 
 const RUN_START_STAGGER_MS: u64 = 2_000;
@@ -1090,17 +1119,24 @@ fn wait_for_run_start(delay: Duration, stopping: impl Fn() -> bool) -> bool {
     }
 }
 
+/// The worker's shutdown and drain requests, in that order.
+fn shutdown_signals() -> (bool, bool) {
+    (shutdown::requested(), shutdown::drain_requested())
+}
+
 /// When a run's wait on a RustGrid `429` gives up early: the run stopped
-/// (cancelled, lease lost or timed out), the worker is shutting down or
-/// draining, or the run passed its deadline, measured from `started`.
+/// (cancelled, lease lost or timed out), the worker is shutting down, or the
+/// run passed its deadline, measured from `started`. A drain does not count:
+/// it lets in-flight runs finish.
 fn rate_limit_wait_stop(
     running: Arc<AtomicBool>,
     deadline: Option<(Instant, RunDeadline)>,
+    signals: fn() -> (bool, bool),
 ) -> impl Fn() -> bool + Send + Sync + 'static {
     move || {
+        let (shutdown_requested, _drain_requested) = signals();
         !running.load(Ordering::SeqCst)
-            || shutdown::requested()
-            || shutdown::drain_requested()
+            || shutdown_requested
             || deadline
                 .as_ref()
                 .is_some_and(|(started, deadline)| started.elapsed() >= deadline.current())
@@ -2646,7 +2682,8 @@ fn watch_impl(
             let task_api = api.clone();
             let task_worker = worker.clone();
             let task_running = Arc::new(AtomicBool::new(true));
-            let start_delay = run_start_stagger(assigned);
+            let start_delay =
+                run_start_stagger(assigned, Duration::from_secs(context.config.lease_seconds));
             tasks.push((
                 task_ticket_id,
                 thread::spawn(move || {
@@ -3154,24 +3191,76 @@ mod tests {
                 Instant::now(),
                 RunDeadline::fixed(Duration::from_secs(3600)),
             )),
+            || (false, false),
         );
         assert!(!open());
         let past_deadline = rate_limit_wait_stop(
             Arc::clone(&running),
             Some((Instant::now(), RunDeadline::fixed(Duration::ZERO))),
+            || (false, false),
         );
         assert!(past_deadline());
+        let shutting_down = rate_limit_wait_stop(Arc::clone(&running), None, || (true, false));
+        assert!(shutting_down());
+        // In-flight runs keep riding out 429s through a drain.
+        let draining = rate_limit_wait_stop(Arc::clone(&running), None, || (false, true));
+        assert!(!draining());
         running.store(false, Ordering::SeqCst);
         assert!(open());
+        assert!(draining());
+    }
+
+    #[test]
+    fn a_runs_calls_ride_out_429s_on_its_budget_until_it_stops_or_passes_its_deadline() {
+        // More 429s than the standard attempts, then success: only a client
+        // bound to the run's budget gets through.
+        let streak = 8;
+        let mut responses = vec![crate::api::test_support::too_many_requests(); streak];
+        responses.push(("200 OK", r#"{"items":[],"next_sequence":3}"#.to_owned()));
+        let (api, _requests) = crate::api::test_support::retrying_server(responses, 0);
+        let running = Arc::new(AtomicBool::new(true));
+        let (run_api, rate_limits) =
+            run_rate_limited_api(&api, Duration::from_secs(900), Arc::clone(&running));
+        assert_eq!(
+            run_api.progress_events("run-1", 0).unwrap().next_sequence,
+            3
+        );
+
+        // The budget stops waiting when the run stops...
+        running.store(false, Ordering::SeqCst);
+        let started = Instant::now();
+        assert!(!rate_limits_wait(&rate_limits));
+        running.store(true, Ordering::SeqCst);
+        // ...and, once bound to it, when the run passes its deadline.
+        bind_rate_limits_to_deadline(
+            &rate_limits,
+            Arc::clone(&running),
+            RunDeadline::fixed(Duration::ZERO),
+        );
+        assert!(!rate_limits_wait(&rate_limits));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    fn rate_limits_wait(rate_limits: &RateLimitBudget) -> bool {
+        rate_limits.wait(Duration::from_secs(30))
     }
 
     #[test]
     fn runs_started_together_are_spread_out() {
-        assert_eq!(run_start_stagger(0), Duration::ZERO);
+        let lease = Duration::from_secs(900);
+        assert_eq!(run_start_stagger(0, lease), Duration::ZERO);
         for index in 1..4 {
-            let delay = run_start_stagger(index);
+            let delay = run_start_stagger(index, lease);
             let floor = Duration::from_millis(RUN_START_STAGGER_MS * index as u64);
             assert!(delay >= floor && delay < floor + Duration::from_secs(1));
+        }
+    }
+
+    #[test]
+    fn a_runs_start_stagger_leaves_most_of_its_lease() {
+        let lease = Duration::from_secs(30);
+        for index in 1..20 {
+            assert!(run_start_stagger(index, lease) <= lease / 6);
         }
     }
 

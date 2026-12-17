@@ -108,8 +108,10 @@ type StopCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 /// The time one run may spend waiting out RustGrid `429`s. Every clone of a
 /// client bound to it with [`RustGridClient::with_rate_limit_budget`] draws on
 /// the same allowance, so a step report, an event publish and the event poll
-/// that reconciles it share what is left. A wait ends early when the run
-/// stops or reaches the budget's end.
+/// that reconciles it share what is left. Only time spent waiting is charged:
+/// request round trips and the standard retries of other failures are not.
+/// A wait ends early when the run stops or reaches the budget's end; the call
+/// then falls back to the standard retry attempts instead of failing at once.
 #[derive(Clone)]
 pub struct RateLimitBudget(Arc<RateLimitBudgetState>);
 
@@ -163,7 +165,7 @@ impl RateLimitBudget {
 
     /// Waits up to `delay`, within what is left. `false`, without waiting
     /// out the delay, when nothing is left or the run stopped.
-    fn wait(&self, delay: Duration) -> bool {
+    pub(crate) fn wait(&self, delay: Duration) -> bool {
         let remaining = self.remaining();
         if remaining.is_zero() || self.stopped() {
             return false;
@@ -1967,6 +1969,9 @@ impl RustGridClient {
         let retry_safe = method == Method::GET || idempotency.is_some();
         let mut call_rate_limits = None;
         let mut rate_limited: u32 = 0;
+        // Set once the budget refuses a wait; later 429s use the standard
+        // attempts, which riding out has not consumed.
+        let mut ride_out_refused = false;
         let mut attempt: u32 = 0;
         loop {
             let mut request = self.request(method.clone(), path);
@@ -2021,6 +2026,7 @@ impl RustGridClient {
                 if retry_safe
                     && status == StatusCode::TOO_MANY_REQUESTS
                     && retry_policy.rides_out_rate_limits
+                    && !ride_out_refused
                 {
                     let budget = self.rate_limits.as_ref().unwrap_or_else(|| {
                         call_rate_limits
@@ -2041,9 +2047,11 @@ impl RustGridClient {
                         continue;
                     }
                     eprintln!(
-                        "[warning] RustGrid {path} is still rate limited and the run's rate-limit budget is spent or the run stopped; giving up"
+                        "[warning] RustGrid {path} is still rate limited and the run's rate-limit budget is spent or the run stopped; falling back to the standard retry attempts"
                     );
-                } else if retry_safe
+                    ride_out_refused = true;
+                }
+                if retry_safe
                     && attempt + 1 < retry_policy.max_attempts
                     && (status == StatusCode::TOO_MANY_REQUESTS
                         || status.is_server_error()
@@ -3118,49 +3126,100 @@ mod tests {
         ));
         let spent_on_the_step = requests.try_iter().count();
         assert!(spent_on_the_step > 1);
-        // The reconciliation's poll, on a clone, finds the budget spent.
+        // The reconciliation's poll, on a clone, finds the budget spent and
+        // gets only the standard attempts.
         let poll = client.clone().progress_events("run-1", 0).unwrap_err();
         assert!(is_rate_limited(&poll));
-        assert_eq!(requests.try_iter().count(), 1);
+        assert_eq!(
+            requests.try_iter().count(),
+            STANDARD_RETRY_POLICY.max_attempts as usize
+        );
+    }
+
+    #[test]
+    fn a_429_retries_with_standard_attempts_once_the_run_stopped() {
+        let (client, requests) = retrying_server(
+            vec![too_many_requests(), ("201 Created", "{}".to_owned())],
+            0,
+        );
+        let budget = RateLimitBudget::new(RUN_RATE_LIMIT_BUDGET);
+        budget.stop_when(|| true);
+        let client = client.with_rate_limit_budget(budget);
+        report_workspace_prepare(&client).expect("the standard retry still applies");
+        assert_eq!(requests.try_iter().count(), 2);
+    }
+
+    #[test]
+    fn a_429_retries_with_standard_attempts_once_the_budget_is_spent() {
+        let (client, requests) = retrying_server(
+            vec![too_many_requests(), ("201 Created", "{}".to_owned())],
+            0,
+        );
+        let client = client.with_rate_limit_budget(RateLimitBudget::new(Duration::ZERO));
+        report_workspace_prepare(&client).expect("the standard retry still applies");
+        assert_eq!(requests.try_iter().count(), 2);
+    }
+
+    #[test]
+    fn riding_out_429s_does_not_use_up_the_standard_attempts() {
+        // Waits draw the 100 ms budget down; a 429 that outlasts it still gets
+        // every standard attempt afterwards.
+        let (client, requests) = retrying_server(vec![too_many_requests(); 400], 0);
+        let budget = RateLimitBudget::new(Duration::from_millis(100));
+        let check = budget.clone();
+        let client = client.with_rate_limit_budget(budget);
+        report_workspace_prepare(&client).unwrap_err();
+        assert!(check.remaining().is_zero());
+        let ridden_out = requests.try_iter().count();
+        assert!(ridden_out > STANDARD_RETRY_POLICY.max_attempts as usize);
+        // A second call, on the spent budget, makes exactly the standard attempts.
+        report_workspace_prepare(&client).unwrap_err();
+        assert_eq!(
+            requests.try_iter().count(),
+            STANDARD_RETRY_POLICY.max_attempts as usize
+        );
+    }
+
+    #[test]
+    fn only_waits_on_429s_draw_the_rate_limit_budget_down() {
+        let (client, _requests) = retrying_server(
+            vec![
+                ("503 Service Unavailable", "{}".to_owned()),
+                ("503 Service Unavailable", "{}".to_owned()),
+                ("201 Created", "{}".to_owned()),
+            ],
+            0,
+        );
+        let budget = RateLimitBudget::new(Duration::from_millis(500));
+        let check = budget.clone();
+        let client = client.with_rate_limit_budget(budget);
+        report_workspace_prepare(&client).unwrap();
+        assert_eq!(check.remaining(), Duration::from_millis(500));
     }
 
     #[test]
     fn a_wait_on_a_429_ends_when_the_run_stops() {
-        let (client, _requests) = retrying_server(
-            vec![too_many_requests(), ("201 Created", "{}".to_owned())],
-            30,
-        );
         let budget = RateLimitBudget::new(RUN_RATE_LIMIT_BUDGET);
         let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let check = Arc::clone(&running);
         budget.stop_when(move || !check.load(std::sync::atomic::Ordering::SeqCst));
-        let client = client.with_rate_limit_budget(budget);
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));
             running.store(false, std::sync::atomic::Ordering::SeqCst);
         });
         let started = Instant::now();
-        let error = report_workspace_prepare(&client).unwrap_err();
-        assert!(is_rate_limited(&error));
+        assert!(!budget.wait(Duration::from_secs(30)));
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
     fn riding_out_a_429_on_the_manifest_cannot_outlive_a_short_lease() {
         let lease = Duration::from_millis(900);
-        let (client, _requests) = retrying_server(
-            vec![
-                too_many_requests(),
-                too_many_requests(),
-                ("200 OK", "{}".to_owned()),
-            ],
-            30,
-        );
-        let client = client.with_rate_limit_budget(RateLimitBudget::for_run(lease));
+        let budget = RateLimitBudget::for_run(lease);
         let started = Instant::now();
-        let error = client.execution_manifest("run-1").unwrap_err();
-        assert!(is_rate_limited(&error), "{error:#}");
+        budget.wait(Duration::from_secs(30));
         assert!(started.elapsed() < lease, "waited {:?}", started.elapsed());
+        assert!(!budget.wait(Duration::from_secs(30)));
     }
 
     #[test]
