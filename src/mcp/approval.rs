@@ -274,6 +274,85 @@ mod tests {
         assert!(wire[1].contains(r#""maximum_cost_usd":"0.100000""#));
         assert!(wire[1].contains(r#""maximum_duration_seconds":60"#));
     }
+
+    fn refused_dispatch(status: u16, body: Value) -> (Value, Value, usize) {
+        use crate::mcp::server::Session;
+        let worker = "11111111-2222-4333-8444-555555555556";
+        let (api_url, calls) = personal_api::tests::replies(vec![
+            (
+                200,
+                json!({"items":[{"id":worker,"available_slots":1,"status":"online"}]}).to_string(),
+                None,
+            ),
+            (status, body.to_string(), None),
+        ]);
+        let args = json!({"worker_id":worker,"ticket_id":"11111111-2222-4333-8444-555555555555",
+            "idempotency_key":"11111111-2222-5333-8444-555555555557","maximum_cost_micros":100000,
+            "maximum_duration_seconds":60,"input_prompt":"one task"});
+        let c = Approved {
+            api_url,
+            key: Zeroizing::new("mock".into()),
+            grant: Grant {
+                name: "dispatch_agent_run".into(),
+                arguments: args.clone(),
+            },
+            consumed: Cell::new(false),
+            sent: Cell::new(false),
+        };
+        let req=json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dispatch_agent_run","arguments":args}}).to_string();
+        let mut session = Session::Ready;
+        let first = session.handle(req.as_bytes(), &c).unwrap();
+        let replay = session.handle(req.as_bytes(), &c).unwrap();
+        (first, replay, calls.try_iter().count())
+    }
+
+    #[test]
+    fn dispatch_route_refusal_codes_reach_caller_and_consume_grant() {
+        for code in personal_api::SAFE_ERROR_CODES {
+            let status = if code == "security_rate_limit_exceeded" {
+                429
+            } else {
+                409
+            };
+            let (resp, replay, sent) =
+                refused_dispatch(status, json!({"error":{"code":code,"message":"m"}}));
+            assert_eq!(resp["result"]["isError"], true, "{code}");
+            assert!(
+                resp.to_string()
+                    .contains(&format!("HTTP {status} ({code})")),
+                "{code}: {resp}"
+            );
+            assert_eq!(replay["error"]["code"], -32602, "{code}");
+            assert_eq!(sent, 2, "{code}");
+        }
+    }
+
+    #[test]
+    fn dispatch_refusal_drops_unknown_codes_and_never_leaks_body() {
+        let secret = "backend-private-marker-7f3a";
+        for code in [
+            "run_budget_exhausted",
+            "recursive_budget_exhausted",
+            "ticket_blocked",
+        ] {
+            let (resp, replay, sent) = refused_dispatch(
+                409,
+                json!({"error":{"code":code,"message":secret,
+                    "details":{"blockers":[secret],"branch":secret}}}),
+            );
+            let text = resp.to_string();
+            assert_eq!(resp["result"]["isError"], true, "{code}");
+            assert!(!text.contains(secret), "{code}: {text}");
+            assert!(!text.contains("blockers"), "{code}: {text}");
+            assert_eq!(
+                text.contains(code),
+                code == "ticket_blocked",
+                "{code}: {text}"
+            );
+            assert_eq!(replay["error"]["code"], -32602, "{code}");
+            assert_eq!(sent, 2, "{code}");
+        }
+    }
 }
 
 #[cfg(test)]
