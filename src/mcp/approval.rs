@@ -272,3 +272,80 @@ mod tests {
         assert!(wire[1].contains(r#""maximum_duration_seconds":60"#));
     }
 }
+
+#[cfg(test)]
+mod ticket_policy_tests {
+    use super::*;
+    use crate::mcp::server::Session;
+    use serde_json::json;
+
+    #[test]
+    fn denied_ticket_writes_keep_identity_and_never_replay_or_leak_details() {
+        let a = "11111111-2222-4333-8444-555555555555";
+        let b = "11111111-2222-4333-8444-555555555556";
+        let key = "11111111-2222-4333-8444-555555555557";
+        for (name, mut args, path, status, expected) in [
+            (
+                "link_tickets",
+                json!({"ticket_id":a,"to_ticket_id":b,"relation_type":"BLOCKS"}),
+                format!("/tickets/{a}/relations"),
+                409,
+                "Conflict (409)",
+            ),
+            (
+                "create_ticket",
+                json!({"project_key":"PRIVATE","title":"Test"}),
+                "/tickets".into(),
+                403,
+                "Forbidden",
+            ),
+            (
+                "set_ticket_labels",
+                json!({"ticket_id":a,"if_match":format!("\"tickets:{a}:1\""),"label_ids":[b]}),
+                format!("/tickets/{a}/labels"),
+                422,
+                "Request rejected",
+            ),
+        ] {
+            let (api_url, calls) = personal_api::tests::server(
+                status,
+                r#"{"details":{"reason":"blocker_cycle","path":"private audit data"}}"#,
+            );
+            args["idempotency_key"] = json!(key);
+            let c = Approved {
+                api_url,
+                key: Zeroizing::new("mock".into()),
+                grant: Grant {
+                    name: name.into(),
+                    arguments: args.clone(),
+                },
+                consumed: Cell::new(false),
+                sent: Cell::new(false),
+            };
+            let request=json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}).to_string();
+            let mut session = Session::Ready;
+            let response = session.handle(request.as_bytes(), &c).unwrap();
+            assert_eq!(response["result"]["isError"], true);
+            assert!(
+                response["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(expected),
+                "{response}"
+            );
+            assert!(!response.to_string().contains("private audit data"));
+            let wire = calls
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap()
+                .to_ascii_lowercase();
+            assert!(wire.starts_with(&format!("post /api/v1{path} ")));
+            assert!(wire.contains("authorization: bearer mock"));
+            assert!(wire.contains(&format!("idempotency-key: {key}")));
+            assert!(!wire.contains("actor_id"));
+            assert_eq!(
+                session.handle(request.as_bytes(), &c).unwrap()["error"]["code"],
+                -32602
+            );
+        }
+    }
+}
