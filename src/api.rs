@@ -1,5 +1,6 @@
 use std::{
     io::{BufRead, BufReader, Read},
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -90,12 +91,113 @@ const CI_RERUN_RETRY_POLICY: RetryPolicy = RetryPolicy::new(2, 500, 2_000);
 const QUICK_RETRY_POLICY: RetryPolicy = RetryPolicy::new(2, 250, 1_000);
 /// For reads made while a person waits on a hook with a hard time limit.
 const SINGLE_ATTEMPT_POLICY: RetryPolicy = RetryPolicy::new(1, 0, 0);
+/// For a run's own calls (manifest, step reports, lifecycle events): a `429`
+/// does not use up attempts but is retried with jittered backoff, honouring
+/// `Retry-After`, while the run's [`RateLimitBudget`] lasts. Other failures
+/// keep the standard policy.
+const RUN_CONTROL_PLANE_RETRY_POLICY: RetryPolicy = STANDARD_RETRY_POLICY.riding_out_rate_limits();
+/// The longest single wait on a `429`, whatever `Retry-After` asks for.
+const MAX_RATE_LIMIT_DELAY: Duration = Duration::from_secs(60);
+/// How long one run may spend in total waiting out `429`s on its own calls.
+pub const RUN_RATE_LIMIT_BUDGET: Duration = Duration::from_secs(300);
+/// How often a wait on a `429` checks whether the run stopped.
+const RATE_LIMIT_WAIT_SLICE: Duration = Duration::from_millis(100);
+
+type StopCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// The time one run may spend waiting out RustGrid `429`s. Every clone of a
+/// client bound to it with [`RustGridClient::with_rate_limit_budget`] draws on
+/// the same allowance, so a step report, an event publish and the event poll
+/// that reconciles it share what is left. A wait ends early when the run
+/// stops or reaches the budget's end.
+#[derive(Clone)]
+pub struct RateLimitBudget(Arc<RateLimitBudgetState>);
+
+struct RateLimitBudgetState {
+    total: Duration,
+    spent: Mutex<Duration>,
+    until: Mutex<Option<Instant>>,
+    stop: Mutex<Option<StopCheck>>,
+}
+
+impl RateLimitBudget {
+    pub fn new(total: Duration) -> Self {
+        Self(Arc::new(RateLimitBudgetState {
+            total,
+            spent: Mutex::new(Duration::ZERO),
+            until: Mutex::new(None),
+            stop: Mutex::new(None),
+        }))
+    }
+
+    /// A run's budget before its lease is renewed: waits end within a third
+    /// of `lease`, so riding out a `429` on the manifest cannot outlive it.
+    pub fn for_run(lease: Duration) -> Self {
+        let budget = Self::new(RUN_RATE_LIMIT_BUDGET);
+        budget.set_until(Some(Instant::now() + lease / 3));
+        budget
+    }
+
+    /// The moment no wait may pass, or `None` for no such limit.
+    pub fn set_until(&self, until: Option<Instant>) {
+        *lock(&self.0.until) = until;
+    }
+
+    /// Stops waiting, and gives up on the `429`, once `stop` returns true.
+    pub fn stop_when(&self, stop: impl Fn() -> bool + Send + Sync + 'static) {
+        *lock(&self.0.stop) = Some(Arc::new(stop));
+    }
+
+    fn remaining(&self) -> Duration {
+        let left = self.0.total.saturating_sub(*lock(&self.0.spent));
+        match *lock(&self.0.until) {
+            Some(until) => left.min(until.saturating_duration_since(Instant::now())),
+            None => left,
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        let stop = lock(&self.0.stop).clone();
+        stop.is_some_and(|stop| stop())
+    }
+
+    /// Waits up to `delay`, within what is left. `false`, without waiting
+    /// out the delay, when nothing is left or the run stopped.
+    fn wait(&self, delay: Duration) -> bool {
+        let remaining = self.remaining();
+        if remaining.is_zero() || self.stopped() {
+            return false;
+        }
+        let started = Instant::now();
+        let delay = delay.min(remaining);
+        loop {
+            let left = delay.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            let slice = left.min(RATE_LIMIT_WAIT_SLICE);
+            std::thread::sleep(slice);
+            *lock(&self.0.spent) += slice;
+            if self.stopped() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 #[derive(Clone, Copy)]
 struct RetryPolicy {
     max_attempts: u32,
     base_delay_ms: u64,
     max_delay_ms: u64,
+    /// Whether a `429` draws on the run's [`RateLimitBudget`] instead of
+    /// using up attempts.
+    rides_out_rate_limits: bool,
 }
 
 impl RetryPolicy {
@@ -104,7 +206,13 @@ impl RetryPolicy {
             max_attempts,
             base_delay_ms,
             max_delay_ms,
+            rides_out_rate_limits: false,
         }
+    }
+
+    const fn riding_out_rate_limits(mut self) -> Self {
+        self.rides_out_rate_limits = true;
+        self
     }
 }
 
@@ -118,6 +226,9 @@ pub struct RustGridClient {
     capabilities: Vec<String>,
     /// Replaces every call's retry policy; see [`RustGridClient::with_single_attempts`].
     retry_override: Option<RetryPolicy>,
+    /// The run's shared allowance for waiting out `429`s; without one each
+    /// call gets [`RUN_RATE_LIMIT_BUDGET`] of its own.
+    rate_limits: Option<RateLimitBudget>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -595,6 +706,7 @@ impl RustGridClient {
             max_concurrency: context.config.max_concurrency,
             capabilities: default_capabilities(),
             retry_override: None,
+            rate_limits: None,
         })
     }
 
@@ -612,6 +724,7 @@ impl RustGridClient {
             max_concurrency: 1,
             capabilities: default_capabilities(),
             retry_override: None,
+            rate_limits: None,
         }
     }
 
@@ -627,6 +740,14 @@ impl RustGridClient {
     pub fn with_single_attempts(mut self) -> Self {
         self.retry_override = Some(SINGLE_ATTEMPT_POLICY);
         self
+    }
+
+    /// A client whose run calls, and those of its clones, share `budget` for
+    /// waiting out `429`s.
+    pub fn with_rate_limit_budget(&self, budget: RateLimitBudget) -> Self {
+        let mut client = self.clone();
+        client.rate_limits = Some(budget);
+        client
     }
 
     /// Whether this worker advertises `capability`, and so may run its jobs.
@@ -679,13 +800,16 @@ impl RustGridClient {
     }
 
     pub fn execution_manifest(&self, run_id: &str) -> Result<ExecutionManifest> {
-        self.send_json(
-            Method::GET,
-            &format!("{RUNS}/{run_id}/manifest"),
-            None,
-            None,
+        deserialize_envelope(
+            self.send_value_with_policy(
+                Method::GET,
+                &format!("{RUNS}/{run_id}/manifest"),
+                None,
+                None,
+                None,
+                RUN_CONTROL_PLANE_RETRY_POLICY,
+            )?,
             &[],
-            None,
         )
     }
 
@@ -900,27 +1024,35 @@ impl RustGridClient {
         event_kind: &str,
         event: &LifecycleEvent,
     ) -> Result<AgentRunEvent> {
-        self.send_json(
-            Method::POST,
-            &format!("{RUNS}/{run_id}/events"),
-            Some(json!({
-                "event_type": event_kind,
-                "data": event.metadata()
-            })),
-            Some(&format!("progress-{run_id}-{}", event.sequence)),
+        deserialize_envelope(
+            self.send_value_with_policy(
+                Method::POST,
+                &format!("{RUNS}/{run_id}/events"),
+                Some(json!({
+                    "event_type": event_kind,
+                    "data": event.metadata()
+                })),
+                Some(&format!("progress-{run_id}-{}", event.sequence)),
+                None,
+                RUN_CONTROL_PLANE_RETRY_POLICY,
+            )?,
             &[],
-            None,
         )
     }
 
+    /// Polls the run's events. A `429` slows the poll down instead of
+    /// stopping it; see `RUN_CONTROL_PLANE_RETRY_POLICY`.
     pub fn progress_events(&self, run_id: &str, after_sequence: u64) -> Result<AgentRunEvents> {
-        self.send_json(
-            Method::GET,
-            &format!("{RUNS}/{run_id}/events?after_sequence={after_sequence}&limit=500"),
-            None,
-            None,
+        deserialize_envelope(
+            self.send_value_with_policy(
+                Method::GET,
+                &format!("{RUNS}/{run_id}/events?after_sequence={after_sequence}&limit=500"),
+                None,
+                None,
+                None,
+                RUN_CONTROL_PLANE_RETRY_POLICY,
+            )?,
             &[],
-            None,
         )
     }
 
@@ -1310,7 +1442,7 @@ impl RustGridClient {
         let fingerprint = hex::encode(Sha256::digest(
             serde_json::to_vec(&body).expect("step request body is serializable"),
         ));
-        self.send_empty(
+        self.send_value_with_policy(
             Method::POST,
             &format!("{RUNS}/{run_id}/steps"),
             Some(body),
@@ -1318,7 +1450,11 @@ impl RustGridClient {
                 "step-{run_id}-{client_sequence}-{}",
                 &fingerprint[..16]
             )),
+            None,
+            RUN_CONTROL_PLANE_RETRY_POLICY,
         )
+        .map(|_| ())
+        .map_err(Into::into)
     }
 
     pub fn update_run(
@@ -1824,7 +1960,10 @@ impl RustGridClient {
     ) -> std::result::Result<(Value, Option<String>), HttpFailure> {
         let retry_policy = self.retry_override.unwrap_or(retry_policy);
         let retry_safe = method == Method::GET || idempotency.is_some();
-        for attempt in 0..retry_policy.max_attempts {
+        let mut call_rate_limits = None;
+        let mut rate_limited: u32 = 0;
+        let mut attempt: u32 = 0;
+        loop {
             let mut request = self.request(method.clone(), path);
             if let Some(body) = body.as_ref() {
                 request = request.json(body);
@@ -1846,6 +1985,7 @@ impl RustGridClient {
                         delay.as_millis()
                     );
                     std::thread::sleep(delay);
+                    attempt += 1;
                     continue;
                 }
                 Err(error) => return Err(HttpFailure::transport(path, error)),
@@ -1874,6 +2014,31 @@ impl RustGridClient {
                     && status == StatusCode::CONFLICT
                     && is_idempotency_busy_body(&text);
                 if retry_safe
+                    && status == StatusCode::TOO_MANY_REQUESTS
+                    && retry_policy.rides_out_rate_limits
+                {
+                    let budget = self.rate_limits.as_ref().unwrap_or_else(|| {
+                        call_rate_limits
+                            .get_or_insert_with(|| RateLimitBudget::new(RUN_RATE_LIMIT_BUDGET))
+                    });
+                    let remaining = budget.remaining();
+                    let delay =
+                        rate_limit_delay(rate_limited, retry_after, retry_policy).min(remaining);
+                    rate_limited = rate_limited.saturating_add(1);
+                    if !remaining.is_zero() {
+                        eprintln!(
+                            "[warning] RustGrid {path} returned {status}; rate limited, retrying in {}ms ({}s of the rate-limit budget left)",
+                            delay.as_millis(),
+                            remaining.as_secs()
+                        );
+                    }
+                    if budget.wait(delay) {
+                        continue;
+                    }
+                    eprintln!(
+                        "[warning] RustGrid {path} is still rate limited and the run's rate-limit budget is spent or the run stopped; giving up"
+                    );
+                } else if retry_safe
                     && attempt + 1 < retry_policy.max_attempts
                     && (status == StatusCode::TOO_MANY_REQUESTS
                         || status.is_server_error()
@@ -1892,6 +2057,7 @@ impl RustGridClient {
                         delay.as_millis()
                     );
                     std::thread::sleep(delay);
+                    attempt += 1;
                     continue;
                 }
                 return Err(HttpFailure {
@@ -1914,7 +2080,6 @@ impl RustGridClient {
             })?;
             return Ok((value, etag));
         }
-        unreachable!("retry loop always returns")
     }
 
     fn send_json<T: DeserializeOwned>(
@@ -2108,10 +2273,36 @@ pub fn guardrail_escalation_refusal(
     }
 }
 
+/// Whether RustGrid answered `429 Too Many Requests` and nothing else failed.
+pub fn is_rate_limited(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<HttpFailure>()
+        .is_some_and(|failure| failure.status == StatusCode::TOO_MANY_REQUESTS)
+}
+
 pub fn is_conflict(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<HttpFailure>()
         .is_some_and(|failure| failure.status == StatusCode::CONFLICT)
+}
+
+/// The wait before retrying a `429`: `Retry-After` when RustGrid sent one,
+/// otherwise exponential backoff; both plus random jitter so runs that were
+/// limited together do not retry together.
+fn rate_limit_delay(rate_limited: u32, retry_after: Option<u64>, policy: RetryPolicy) -> Duration {
+    let base = match retry_after {
+        Some(seconds) => Duration::from_secs(seconds),
+        None => Duration::from_millis(
+            policy
+                .base_delay_ms
+                .saturating_mul(1u64 << rate_limited.min(8))
+                .min(policy.max_delay_ms),
+        ),
+    };
+    let jitter_ceiling_ms = (base.as_millis() as u64 / 2).max(250);
+    let jitter_ms = (Uuid::new_v4().as_u128() % u128::from(jitter_ceiling_ms)) as u64;
+    let jitter = Duration::from_millis(jitter_ms);
+    base.saturating_add(jitter).min(MAX_RATE_LIMIT_DELAY)
 }
 
 fn retry_delay(attempt: u32, session_id: Uuid, policy: RetryPolicy) -> Duration {
@@ -2556,9 +2747,35 @@ pub(crate) mod test_support {
     pub(crate) fn run_server(
         responses: Vec<(&'static str, String)>,
     ) -> (RustGridClient, std::sync::mpsc::Receiver<String>) {
+        serve(responses, String::new())
+    }
+
+    /// Like [`run_server`], but each failure asks to be retried after
+    /// `retry_after` seconds.
+    pub(crate) fn retrying_server(
+        responses: Vec<(&'static str, String)>,
+        retry_after: u64,
+    ) -> (RustGridClient, std::sync::mpsc::Receiver<String>) {
+        serve(responses, format!("Retry-After: {retry_after}\r\n"))
+    }
+
+    /// A `429` response for [`retrying_server`].
+    pub(crate) fn too_many_requests() -> (&'static str, String) {
+        (
+            "429 Too Many Requests",
+            r#"{"error":{"code":"rate_limited"}}"#.to_owned(),
+        )
+    }
+
+    fn serve(
+        responses: Vec<(&'static str, String)>,
+        failure_headers: String,
+    ) -> (RustGridClient, std::sync::mpsc::Receiver<String>) {
         use std::io::{BufRead, BufReader, Read, Write};
 
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // Fail loudly: a test that cannot reach its server must not pass.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap_or_else(|error| panic!("could not bind the loopback test server: {error}"));
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -2586,8 +2803,13 @@ pub(crate) mod test_support {
                 reader.read_exact(&mut payload).unwrap();
                 request.push_str(&String::from_utf8(payload).unwrap());
                 let _ = sender.send(request);
+                let extra = if status.starts_with('2') {
+                    ""
+                } else {
+                    failure_headers.as_str()
+                };
                 let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = stream.write_all(response.as_bytes());
@@ -2599,7 +2821,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::run_server;
+    use super::test_support::{retrying_server, run_server, too_many_requests};
     use super::*;
 
     /// `ErrorEnvelope` as RustGrid sends it.
@@ -2812,6 +3034,145 @@ mod tests {
         server.join().unwrap();
         assert_eq!(http_status(&error), Some(401));
         assert!(worker_credential_rejection(&error).is_some());
+    }
+
+    fn report_workspace_prepare(client: &RustGridClient) -> Result<()> {
+        client
+            .append_step(
+                "run-1",
+                1,
+                "workspace_prepare",
+                StepStatus::Completed,
+                "workspace ready",
+                None,
+            )
+            .context("could not report step workspace_prepare to RustGrid")
+    }
+
+    #[test]
+    fn a_run_rides_out_repeated_429s_on_workspace_prepare_and_the_events_poll() {
+        // More 429s in a row than the standard policy's attempts.
+        let streak = STANDARD_RETRY_POLICY.max_attempts as usize + 2;
+        let mut responses = vec![too_many_requests(); streak];
+        responses.push(("201 Created", "{}".to_owned()));
+        responses.extend(std::iter::repeat_n(too_many_requests(), streak));
+        responses.push(("200 OK", r#"{"items":[],"next_sequence":7}"#.to_owned()));
+        let (client, requests) = retrying_server(responses, 0);
+        let client = client.with_rate_limit_budget(RateLimitBudget::new(RUN_RATE_LIMIT_BUDGET));
+        report_workspace_prepare(&client)
+            .expect("workspace_prepare is reported once the rate limit lifts");
+        let events = client
+            .progress_events("run-1", 6)
+            .expect("the events poll slows down instead of failing");
+        assert_eq!(events.next_sequence, 7);
+        assert_eq!(requests.try_iter().count(), 2 * streak + 2);
+    }
+
+    #[test]
+    fn a_429_past_the_budget_fails_the_run_as_rate_limited_and_retryable() {
+        let budget = Duration::from_millis(600);
+        // Ends in a success the client must not reach within the budget.
+        let mut responses = vec![too_many_requests(); 200];
+        responses.push(("201 Created", "{}".to_owned()));
+        let (client, requests) = retrying_server(responses, 0);
+        let client = client.with_rate_limit_budget(RateLimitBudget::new(budget));
+        let started = Instant::now();
+        let error = report_workspace_prepare(&client).unwrap_err();
+        let elapsed = started.elapsed();
+        let attempts = requests.try_iter().count();
+        // Each wait is under 250 ms, so the budget took at least three.
+        assert!((4..200).contains(&attempts), "{attempts} requests");
+        assert!(
+            elapsed >= budget && elapsed < budget + Duration::from_secs(3),
+            "gave up after {elapsed:?}"
+        );
+        assert!(is_rate_limited(&error));
+        assert_eq!(
+            crate::run_error::classify(&error),
+            crate::run_error::RunErrorKind::Transient
+        );
+        let failure = crate::error::ExecutionFailure::from_anyhow(error);
+        assert!(failure.retryable());
+        assert_eq!(
+            failure.telemetry_code(),
+            crate::error::TelemetryErrorCode::ControlPlaneRateLimited
+        );
+        assert_eq!(
+            failure.terminal_outcome(),
+            crate::error::TerminalOutcome::Failed
+        );
+    }
+
+    #[test]
+    fn a_runs_calls_share_one_rate_limit_budget() {
+        let (client, requests) = retrying_server(vec![too_many_requests(); 100], 0);
+        let client =
+            client.with_rate_limit_budget(RateLimitBudget::new(Duration::from_millis(300)));
+        assert!(is_rate_limited(
+            &report_workspace_prepare(&client).unwrap_err()
+        ));
+        let spent_on_the_step = requests.try_iter().count();
+        assert!(spent_on_the_step > 1);
+        // The reconciliation's poll, on a clone, finds the budget spent.
+        let poll = client.clone().progress_events("run-1", 0).unwrap_err();
+        assert!(is_rate_limited(&poll));
+        assert_eq!(requests.try_iter().count(), 1);
+    }
+
+    #[test]
+    fn a_wait_on_a_429_ends_when_the_run_stops() {
+        let (client, _requests) = retrying_server(
+            vec![too_many_requests(), ("201 Created", "{}".to_owned())],
+            30,
+        );
+        let budget = RateLimitBudget::new(RUN_RATE_LIMIT_BUDGET);
+        let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let check = Arc::clone(&running);
+        budget.stop_when(move || !check.load(std::sync::atomic::Ordering::SeqCst));
+        let client = client.with_rate_limit_budget(budget);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            running.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let error = report_workspace_prepare(&client).unwrap_err();
+        assert!(is_rate_limited(&error));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn riding_out_a_429_on_the_manifest_cannot_outlive_a_short_lease() {
+        let lease = Duration::from_millis(900);
+        let (client, _requests) = retrying_server(
+            vec![
+                too_many_requests(),
+                too_many_requests(),
+                ("200 OK", "{}".to_owned()),
+            ],
+            30,
+        );
+        let client = client.with_rate_limit_budget(RateLimitBudget::for_run(lease));
+        let started = Instant::now();
+        let error = client.execution_manifest("run-1").unwrap_err();
+        assert!(is_rate_limited(&error), "{error:#}");
+        assert!(started.elapsed() < lease, "waited {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn non_429_failures_keep_the_standard_attempt_limit() {
+        let attempts = STANDARD_RETRY_POLICY.max_attempts as usize;
+        let mut responses = vec![("503 Service Unavailable", "{}".to_owned()); attempts];
+        responses.push(("200 OK", r#"{"items":[],"next_sequence":1}"#.to_owned()));
+        let (client, requests) = retrying_server(responses, 0);
+        let client = client.with_rate_limit_budget(RateLimitBudget::new(RUN_RATE_LIMIT_BUDGET));
+        let error = client.progress_events("run-1", 0).unwrap_err();
+        assert_eq!(http_status(&error), Some(503));
+        assert_eq!(requests.try_iter().count(), attempts);
+        let failure = crate::error::ExecutionFailure::from_anyhow(error);
+        assert_eq!(
+            failure.telemetry_code(),
+            crate::error::TelemetryErrorCode::ControlPlaneUnavailable
+        );
     }
 
     #[test]

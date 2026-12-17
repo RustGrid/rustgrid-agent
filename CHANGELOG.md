@@ -5,6 +5,20 @@ Semantic Versioning.
 
 ## Unreleased
 
+### Fixed
+
+- A RustGrid `429` on a run's own calls (manifest, step reports such as
+  `workspace_prepare`, publishing and polling lifecycle events) no longer
+  fails the run once the standard attempts run out. The worker keeps retrying
+  with jittered backoff, honouring `Retry-After`, from one 5-minute budget
+  that all of the run's calls share. Waits end early when the run is
+  cancelled, reaches its deadline or the worker drains, and the manifest
+  fetch stays within a third of the lease. If the rate limit outlasts the
+  budget, the run fails as retryable with `control_plane_rate_limited`, so
+  re-running the group is the next step. Other errors are retried as before.
+  Runs the watcher takes up together now start about 2 s apart, and a run
+  still waiting to start is left for recovery when the worker drains.
+
 ### Security
 
 - The container image moves to Node 24.24.0, which fixes the High-severity

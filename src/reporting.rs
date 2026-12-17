@@ -944,6 +944,58 @@ mod tests {
     }
 
     #[test]
+    fn a_step_completes_once_429s_on_its_event_and_report_clear() {
+        use crate::api::test_support::{retrying_server, too_many_requests};
+        let accepted = |body: &str| ("201 Created", body.to_owned());
+        let streak = 8;
+        let mut responses = vec![too_many_requests(); streak];
+        responses.push(accepted(r#"{"sequence":1,"data":{}}"#));
+        responses.extend(std::iter::repeat_n(too_many_requests(), streak));
+        responses.push(accepted("{}"));
+        let (api, requests) = retrying_server(responses, 0);
+        let api = api.with_rate_limit_budget(crate::api::RateLimitBudget::new(
+            crate::api::RUN_RATE_LIMIT_BUDGET,
+        ));
+        let directory = tempfile::tempdir().unwrap();
+        let journal =
+            RunJournal::create(&directory.path().join("journal.json"), "run-1", "t-1").unwrap();
+        let reporter = Reporter::new(
+            &api,
+            "run-1",
+            Arc::new(AtomicI64::new(1)),
+            "t-1",
+            1,
+            journal,
+            directory.path(),
+        );
+
+        reporter
+            .step(
+                "workspace_prepare",
+                StepStatus::Running,
+                "Preparing the isolated checkout",
+                None,
+            )
+            .expect("the step completes once the rate limit lifts");
+
+        let requests: Vec<_> = requests.try_iter().collect();
+        assert_eq!(requests.len(), 2 * streak + 2);
+        let (events, steps) = requests.split_at(streak + 1);
+        assert!(
+            events
+                .iter()
+                .all(|r| r.starts_with("POST /agent-runs/run-1/events ")),
+            "{events:?}"
+        );
+        assert!(
+            steps
+                .iter()
+                .all(|r| r.starts_with("POST /agent-runs/run-1/steps ")),
+            "{steps:?}"
+        );
+    }
+
+    #[test]
     fn a_failed_run_restores_a_ticket_left_in_gates_running() {
         let (api, requests) = ticket_server("quality_gate_running");
         let directory = tempfile::tempdir().unwrap();
