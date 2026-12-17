@@ -1092,9 +1092,9 @@ pub(crate) fn dependency_bootstrap_command(
 }
 
 /// Installs the repository's pinned Rust toolchain and fetches locked crates
-/// before the agent starts. Failures never stop the run: they are recorded
-/// and returned so the agent, run summary and pull request say Rust builds
-/// could not run.
+/// before coding. Failure to provision explicitly required sandbox packages
+/// stops the run before model spend. Other unavailable tooling is reported
+/// to the agent and carried into the validation summary.
 pub(crate) fn prepare_rust_toolchain(
     app: &AppContext,
     reporter: &dyn PreparationLog,
@@ -2635,18 +2635,19 @@ fn required_gates_passed(
         })
 }
 
+fn require_original_checkout(repo: &Repo, tree: &str) -> Result<()> {
+    if !repo.dirty_paths()?.is_empty() || source_tree_hash(&repo.root)? != tree {
+        bail!("Verification without changes requires the original clean source tree");
+    }
+    Ok(())
+}
+
 fn verify_unchanged(ctx: QualityGateContext<'_>, tree: &str, summary: &str) -> Result<()> {
-    let check_tree = || -> Result<()> {
-        if !ctx.repo.dirty_paths()?.is_empty() || source_tree_hash(&ctx.repo.root)? != tree {
-            bail!("Verification without changes requires the original clean source tree");
-        }
-        Ok(())
-    };
-    check_tree()?;
+    require_original_checkout(ctx.repo, tree)?;
     let policy = ctx.manifest.policy()?;
     let mut history = GateHistory::default();
     let result = run_quality_gates(ctx, &mut history)?;
-    check_tree()?;
+    require_original_checkout(ctx.repo, tree)?;
     if !result.passed()
         || !required_gates_passed(&policy.quality_gates, &history, tree)
         || !ctx.reporter.repository_gate_skips().is_empty()
@@ -3213,6 +3214,10 @@ fn run_quality_gates(
             })),
         )?;
         if effective_command.is_empty() {
+            // A matching successful bootstrap satisfies this gate for this tree.
+            history
+                .executed
+                .insert((gate_policy.command.clone(), source_tree_hash.clone()));
             reporter.step(
                 &gate_policy.id,
                 StepStatus::Completed,
@@ -5262,6 +5267,37 @@ mod tests {
         );
         assert_eq!(successful_focused_validation_command(failed, &gates), None);
         assert_eq!(successful_focused_validation_command(full, &gates), None);
+    }
+
+    #[test]
+    fn unchanged_refuses_a_dirty_checkout_or_a_different_commit() {
+        let directory = initialized_source_hash_repository();
+        let repo = Repo {
+            root: directory.path().to_owned(),
+        };
+        let tree = source_tree_hash(&repo.root).unwrap();
+        require_original_checkout(&repo, &tree).unwrap();
+        let added = repo.root.join("unexpected.txt");
+        std::fs::write(&added, "new").unwrap();
+        assert!(require_original_checkout(&repo, &tree).is_err());
+        assert!(require_original_checkout(&repo, &source_tree_hash(&repo.root).unwrap()).is_err());
+        std::fs::remove_file(added).unwrap();
+        command::checked(
+            "git",
+            [
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "other",
+            ],
+            &repo.root,
+        )
+        .unwrap();
+        assert!(require_original_checkout(&repo, &tree).is_err());
     }
 
     #[test]
