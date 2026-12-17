@@ -18,8 +18,10 @@ Semantic Versioning.
   standard retry attempts. If the rate limit outlasts both, the run fails as
   retryable with `control_plane_rate_limited`, so re-running the group is the
   next step. Other errors are retried as before. Runs the watcher takes up
-  together now start about 2 s apart, at most a sixth of the lease, and a run
-  still waiting to start is left for recovery when the worker drains.
+  together normally start about 2 s apart, at most a sixth of the lease. A
+  deploy drain skips the remaining delay for runs this worker already took
+  up, letting them start and finish rather than waiting for lease recovery.
+  Shutdown still stops a staggered start.
 
 ### Security
 
