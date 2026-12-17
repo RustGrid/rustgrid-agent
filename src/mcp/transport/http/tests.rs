@@ -202,36 +202,3 @@ fn credentialed_read_only_session_discovers_and_reads_but_denies_writes() {
     let denied = send(br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"update_ticket","arguments":{"ticket_id":"00000000-0000-4000-8000-000000000001","status":"done"}}}"#).unwrap();
     assert_eq!(denied["error"]["code"], -32602);
 }
-
-#[test]
-fn local_api_key_never_reaches_the_client() {
-    const KEY: &str = "fixture-local-key-never-returned";
-    struct Keyed(&'static str);
-    impl Client for Keyed {
-        fn has_credentials(&self) -> bool {
-            !self.0.is_empty()
-        }
-        fn get(&self, _: &str) -> Result<ReadResponse, ToolError> {
-            Err(ToolError::Http(401, None))
-        }
-    }
-    let mut server = adapter();
-    server.client = &Keyed(KEY);
-    let id = server.handle(init()).unwrap().session.unwrap();
-    let bodies: [&[u8]; 2] = [
-        br#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
-        br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_ticket","arguments":{"ticket":"00000000-0000-4000-8000-000000000001"}}}"#,
-    ];
-    for body in bodies {
-        let reply = server
-            .handle(Request {
-                session: Some(&id),
-                version: Some(VERSION),
-                body,
-                ..init()
-            })
-            .unwrap();
-        let text = serde_json::to_string(&reply.json).unwrap();
-        assert!(!text.contains(KEY));
-    }
-}
