@@ -229,6 +229,9 @@ pub enum FailureKind {
     /// The pull request is open but a required check is red for a reason no
     /// code change addresses; a person looks at the check.
     CiNeedsAttention,
+    /// A required quality gate failed because the machine lacks a browser,
+    /// command, shared library or toolchain; no code change fixes it.
+    MissingEnvironment,
     /// A ticket status update kept losing its `If-Match` race to concurrent
     /// edits. Recoverable: the run's work is intact and the update can be retried.
     TicketVersionConflict,
@@ -243,6 +246,7 @@ impl FailureKind {
             Self::ResourceLimit => "resource_limit",
             Self::MergeConflict => "merge_conflict",
             Self::CiNeedsAttention => "ci_needs_attention",
+            Self::MissingEnvironment => "missing_environment",
             Self::TicketVersionConflict => "ticket_version_conflict",
             Self::Other => "other",
         }
@@ -768,6 +772,7 @@ impl ExecutionFailure {
                 RunFailure::ValidationRepairsExhausted { .. }
                 | RunFailure::RequiredCheckNeedsAttention { .. }
                 | RunFailure::CiRepairDeclinedCodeFailure { .. }
+                | RunFailure::ValidationRepairDeclinedChange { .. }
                 | RunFailure::HumanIntervention { .. } => ExecutionFailureKind::HumanBlocked,
                 RunFailure::InfrastructureTransient { .. } => {
                     ExecutionFailureKind::Infrastructure(InfrastructureError {
@@ -778,6 +783,12 @@ impl ExecutionFailure {
                 RunFailure::GateOutOfMemory { .. } => {
                     ExecutionFailureKind::Infrastructure(InfrastructureError {
                         component: "sandbox".into(),
+                        retryable: false,
+                    })
+                }
+                RunFailure::GateEnvironmentMissing { .. } => {
+                    ExecutionFailureKind::Infrastructure(InfrastructureError {
+                        component: "gate_environment".into(),
                         retryable: false,
                     })
                 }
@@ -793,13 +804,18 @@ impl ExecutionFailure {
             };
             let failure_kind = match failure {
                 RunFailure::HumanIntervention { .. }
-                | RunFailure::CiRepairDeclinedCodeFailure { .. } => FailureKind::HumanIntervention,
+                | RunFailure::CiRepairDeclinedCodeFailure { .. }
+                | RunFailure::ValidationRepairDeclinedChange { .. } => {
+                    FailureKind::HumanIntervention
+                }
                 RunFailure::MergeConflict { .. } => FailureKind::MergeConflict,
                 RunFailure::RequiredCheckNeedsAttention { .. } => FailureKind::CiNeedsAttention,
                 RunFailure::GateOutOfMemory { .. } => FailureKind::ResourceLimit,
+                RunFailure::GateEnvironmentMissing { .. } => FailureKind::MissingEnvironment,
                 _ => FailureKind::Other,
             };
-            let failure_details = gate_out_of_memory_details(failure);
+            let failure_details =
+                gate_out_of_memory_details(failure).or_else(|| gate_environment_details(failure));
             return Self {
                 extra: failure_details.map(|details| {
                     Box::new(FailureExtras {
@@ -910,6 +926,22 @@ fn gate_out_of_memory_details(failure: &RunFailure) -> Option<serde_json::Value>
         "retried": retry.build_jobs().is_some(),
         "retry_outcome": retry.as_str(),
         "build_jobs": retry.build_jobs(),
+    }))
+}
+
+/// The failure step's details for a gate that failed because the machine
+/// lacks something: the gate, the matched signature and the remedy.
+fn gate_environment_details(failure: &RunFailure) -> Option<serde_json::Value> {
+    let RunFailure::GateEnvironmentMissing { gate_id, missing } = failure else {
+        return None;
+    };
+    Some(serde_json::json!({
+        "classification": "infrastructure",
+        "cause": "missing_environment",
+        "gate_id": gate_id,
+        "signature": missing.signature,
+        "missing": missing.missing,
+        "remedy": missing.remedy,
     }))
 }
 
