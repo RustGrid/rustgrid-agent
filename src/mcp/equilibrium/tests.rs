@@ -254,3 +254,13 @@ fn operator_file_must_be_private_regular_and_bounded() {
     fs::write(&path, vec![0; 16385]).unwrap();
     assert!(evidence::load(&path).is_none());
 }
+
+#[test]
+fn health_accepts_exact_key_and_uuid() {
+    let call = TOOLS[0].call;
+    for project in ["ADD", ID] {
+        let r = call(&Fake(fixture), &json!({"project_id":project})).unwrap();
+        assert_eq!(r["projects"][0]["project_id"], ID);
+    }
+    assert!(call(&Fake(fixture), &json!({"project_id":"AD"})).is_err());
+}
