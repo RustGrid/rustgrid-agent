@@ -1103,13 +1103,17 @@ fn run_start_stagger(index: usize, lease: Duration) -> Duration {
 
 const RUN_START_STAGGER_MS: u64 = 2_000;
 
-/// Waits out a run's start stagger. `false` once `stopping` reports the
-/// worker is shutting down or draining, so the run is left for recovery.
-fn wait_for_run_start(delay: Duration, stopping: impl Fn() -> bool) -> bool {
+/// Waits out a claimed run's start stagger. A drain starts it immediately so
+/// it can finish with the other in-flight runs. Shutdown still stops the wait.
+fn wait_for_run_start(delay: Duration, signals: impl Fn() -> (bool, bool)) -> bool {
     let started = Instant::now();
     loop {
-        if stopping() {
+        let (shutdown_requested, drain_requested) = signals();
+        if shutdown_requested {
             return false;
+        }
+        if drain_requested {
+            return true;
         }
         let left = delay.saturating_sub(started.elapsed());
         if left.is_zero() {
@@ -2687,9 +2691,7 @@ fn watch_impl(
             tasks.push((
                 task_ticket_id,
                 thread::spawn(move || {
-                    if !wait_for_run_start(start_delay, || {
-                        shutdown::requested() || shutdown::drain_requested()
-                    }) {
+                    if !wait_for_run_start(start_delay, shutdown_signals) {
                         eprintln!(
                             "[ notice] ticket {} was not started because the worker is stopping",
                             ticket.key
@@ -3169,17 +3171,32 @@ mod tests {
     }
 
     #[test]
-    fn a_staggered_start_waits_its_delay_and_yields_to_a_drain() {
+    fn a_staggered_start_waits_its_delay() {
+        let delay = Duration::from_millis(250);
         let started = Instant::now();
-        assert!(wait_for_run_start(Duration::from_millis(250), || false));
-        assert!(started.elapsed() >= Duration::from_millis(250));
+        assert!(wait_for_run_start(delay, || (false, false)));
+        assert!(started.elapsed() >= delay);
+    }
 
+    #[test]
+    fn drain_starts_an_already_claimed_run_without_waiting_out_its_stagger() {
         let started = Instant::now();
-        let draining_after = started + Duration::from_millis(150);
-        assert!(!wait_for_run_start(Duration::from_secs(30), || {
-            Instant::now() >= draining_after
+        let drain_after = Duration::from_millis(150);
+        assert!(wait_for_run_start(Duration::from_secs(4), || {
+            (false, started.elapsed() >= drain_after)
         }));
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() >= drain_after);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn shutdown_aborts_a_stagger_even_if_a_drain_was_requested() {
+        let started = Instant::now();
+        assert!(!wait_for_run_start(Duration::from_secs(4), || {
+            (started.elapsed() >= Duration::from_millis(150), false)
+        }));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!wait_for_run_start(Duration::ZERO, || (true, true)));
     }
 
     #[test]
