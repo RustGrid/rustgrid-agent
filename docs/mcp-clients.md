@@ -15,6 +15,8 @@ Local checks used isolated macOS configurations and the debug build of
 in each client. The HTTP transport fixture covers these operations in process.
 It does not exercise hosted OAuth or ChatGPT.
 
+See also [validation fixtures and credential register](mcp-validation-fixtures.md).
+
 ## Codex
 
 In [Codex MCP settings](https://developers.openai.com/codex/mcp/), set a
