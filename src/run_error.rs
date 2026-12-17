@@ -202,6 +202,12 @@ pub fn classify(error: &anyhow::Error) -> RunErrorKind {
             RunFailure::MergeConflict { .. } => RunErrorKind::HumanBlocked,
         };
     }
+    if error
+        .downcast_ref::<crate::error::TicketVersionConflict>()
+        .is_some()
+    {
+        return RunErrorKind::Transient;
+    }
     if crate::api::typed_access_error(error).is_some() {
         return RunErrorKind::Authentication;
     }
