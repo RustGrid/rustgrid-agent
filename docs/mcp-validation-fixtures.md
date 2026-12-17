@@ -5,18 +5,19 @@ epic AGENT-74. Record **identifiers only**. Never write a credential value,
 bearer token, or key here, in a ticket, or in a log. Values live in the OS
 keychain, the owner-only credential file, or the operator's secret store.
 
-Fill every `TBD` below when the fixture is created, in the pull request that
-records it. A `TBD` means the fixture has not been created yet; no matrix
-entry may rely on it.
+This register describes the disposable local STDIO fixture, not a staging
+deployment. Tenant and workspace identifiers and the operator-designated
+cross-tenant ticket are recorded only in the private AGENT-88 evidence.
+Remote OAuth is deferred to AGENT-92.
 
 ## Fixtures
 
 | Fixture | Purpose | Key | UUID |
 | --- | --- | --- | --- |
-| Test project (non-production) | In-scope target for every check | TBD | TBD |
-| Known ticket in the test project | Read and refused-write target | TBD | TBD |
-| Out-of-scope project, same tenant | Negative project-isolation check | TBD | TBD |
-| Out-of-scope tenant | Negative tenant-isolation check | TBD | TBD |
+| Test project (non-production) | In-scope target for local checks | `MCPVAL` | `2c6e1b39-3827-49c5-9853-b01d43a61dfc` |
+| Known ticket in the test project | Read and refused-write target | `MCPVAL-1` | `110b3d3f-4118-4d5a-807d-468f420deefd` |
+| Out-of-scope project, same tenant | Negative project-isolation check | `MCPVALOUT` | `9fe84bec-0ac7-4397-9829-8cd4bae6e6b6` |
+| Out-of-scope tenant | Negative tenant-isolation check | Private AGENT-88 evidence | Not published |
 
 Rules: the test project holds only disposable data; the known ticket's title
 and description carry no sensitive content; every API key below is created
@@ -27,8 +28,8 @@ not a membership), so the isolation checks test a key that is limited to it.
 
 | Name | Auth path | Minimum scopes | Can write | Used by | Created | Revoke |
 | --- | --- | --- | --- | --- | --- | --- |
-| `mcp-val-readonly-key` | API key, STDIO; `project_id` = test project | `projects:read`, `projects:list`, `tickets:read`, `tickets:list`, `tickets:search`, `comments:read` | No | Codex and Claude Code STDIO checks (AGENT-78, AGENT-79) | TBD | API key revoke, below |
-| `mcp-val-oauth-readonly` | Scoped OAuth client (after AGENT-73) | the same read scopes only | No | Claude Code, Codex and ChatGPT remote checks (AGENT-80, AGENT-81, AGENT-82) | TBD | OAuth revoke, below |
+| `mcp-val-readonly-key` | API key, STDIO; `project_id` = test project | `projects:read`, `projects:list`, `tickets:read`, `tickets:list`, `tickets:search`, `comments:read` | No | Codex and Claude Code STDIO checks (AGENT-78, AGENT-79) | 2026-12-17, dedicated `mcp-val-readonly` config | API key revoke, below |
+| `mcp-val-oauth-readonly` | Scoped OAuth client (after AGENT-73) | the same read scopes only | No | Claude Code, Codex and ChatGPT remote checks (AGENT-80, AGENT-81, AGENT-82) | Not provisioned; deferred to AGENT-92 | OAuth revoke, below |
 
 Why these scopes: the MCP read tools resolve a ticket key through
 `GET /tickets?q=` (`tickets:list`), search through `GET /tickets/search`
@@ -67,8 +68,8 @@ version are unchanged on re-read with an authorized credential.
 
 | Credential | Attempt | Result | Date |
 | --- | --- | --- | --- |
-| `mcp-val-readonly-key` | Comment on known ticket | TBD | TBD |
-| `mcp-val-oauth-readonly` | Comment on known ticket | TBD | TBD |
+| `mcp-val-readonly-key` | Comment on `MCPVAL-1` by UUID | 403; version 0 and zero comments unchanged | 2026-12-17 19:45 UTC |
+| `mcp-val-oauth-readonly` | Not attempted | Deferred to AGENT-92 | Not run |
 
 ## Revocation
 
@@ -91,13 +92,13 @@ the epic.
 
 | Component | Command | Version |
 | --- | --- | --- |
-| MCP server / `rustgrid-agent` | `rustgrid-agent --version` | TBD (commit TBD) |
+| MCP server / `rustgrid-agent` | `rustgrid-agent --version` | 1.22.3 (release tag resolves to `039b0600`; CLI reports version only) |
 | MCP protocol revision | `docs/mcp.md` smoke test | 2025-11-25 |
-| Codex | `codex --version` | TBD |
-| Claude Code | `claude --version` | TBD |
-| ChatGPT | Settings, plan and connector UI date | TBD |
-| OS | `uname -srm` | TBD |
-| Runtime | `rustc --version` | TBD |
+| Codex | `codex --version` | 0.178.0 |
+| Claude Code | `claude --version` | 2.1.347 |
+| ChatGPT | Settings, plan and connector UI date | Not exercised on this local STDIO fixture |
+| OS | `uname -srm` | Darwin 27.2.0 arm64 |
+| Runtime | `rustc --version` | 1.100.1 |
 
 ## Follow-ups
 
