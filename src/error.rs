@@ -699,6 +699,17 @@ impl ExecutionFailure {
             )
             .with_failure_kind(FailureKind::GitHubUnavailable);
         }
+        if let Some(unavailable) = error.downcast_ref::<crate::api::AttachmentStorageUnavailable>()
+        {
+            return Self::with_safe_source(
+                ExecutionFailureKind::Infrastructure(InfrastructureError {
+                    component: "attachment_storage".into(),
+                    retryable: true,
+                }),
+                error.to_string(),
+                unavailable.to_string(),
+            );
+        }
         if let Some(limit) = error.downcast_ref::<ResourceLimitExceeded>() {
             return Self::with_safe_source(
                 ExecutionFailureKind::Infrastructure(InfrastructureError {

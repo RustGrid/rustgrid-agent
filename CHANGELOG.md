@@ -7,6 +7,12 @@ Semantic Versioning.
 
 ### Fixed
 
+- A dropped connection, timeout, `408`, `429` or `5xx` from attachment storage
+  no longer fails a run: attachment and preview downloads are retried up to
+  three times with backoff, each with a fresh signed URL. A download that
+  keeps failing is reported as a retryable `attachment_storage` failure that
+  names the cause (such as `connection refused` or `returned 503`), never the
+  signed URL. Other `4xx` answers and the size caps still fail at once.
 - A RustGrid `429` on a run's own calls (manifest, step reports such as
   `workspace_prepare`, publishing and polling lifecycle events) no longer
   fails the run once the standard attempts run out. The worker keeps retrying
