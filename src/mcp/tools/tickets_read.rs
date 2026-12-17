@@ -87,6 +87,7 @@ fn detail(c: &dyn Client, a: &Value, suffix: &str) -> Result<Value, ToolError> {
 }
 
 // Never use a partial match or assume the first page proves uniqueness.
+// A project-scoped credential always sends its own project; never query unscoped.
 fn resolve(c: &dyn Client, key: &str) -> Result<Uuid, ToolError> {
     let (prefix, n) = key.rsplit_once('-').ok_or(Invalid)?;
     if key.len() > 64
@@ -99,11 +100,14 @@ fn resolve(c: &dyn Client, key: &str) -> Result<Uuid, ToolError> {
     {
         return Err(Invalid);
     }
+    let scope = c
+        .project_scope()?
+        .map_or_else(String::new, |id| format!("project_id={id}&"));
     let mut found = None;
     for page in 1..=10 {
         let body = read(
             c,
-            &format!("/tickets?q={key}&page={page}&size=100&include_total=true"),
+            &format!("/tickets?{scope}q={key}&page={page}&size=100&include_total=true"),
         )?;
         let rows = body["items"].as_array().ok_or(Unavailable)?;
         for row in rows {
@@ -235,6 +239,81 @@ mod tests {
             detail(&c, &json!({"ticket":"OTHER-1"}), ""),
             Err(Unavailable)
         ));
+    }
+
+    const PROJECT: &str = "00000000-0000-4000-8000-0000000000aa";
+    fn scoped(key: &str) -> String {
+        format!("/tickets?project_id={PROJECT}&q={key}&page=1&size=100&include_total=true")
+    }
+    // Mirrors RustGrid: a project-scoped key is refused unless the query names its project.
+    struct Scoped(Option<Option<Uuid>>, RefCell<Vec<String>>);
+    impl Client for Scoped {
+        fn has_credentials(&self) -> bool {
+            true
+        }
+        fn project_scope(&self) -> Result<Option<Uuid>, ToolError> {
+            self.0.ok_or(Unavailable)
+        }
+        fn get(&self, path: &str) -> Result<ReadResponse, ToolError> {
+            self.1.borrow_mut().push(path.into());
+            let body = if path == scoped("MCPVAL-1") {
+                json!({"items":[{"key":"MCPVAL-1","id":ID}],"total":1})
+            } else if path.starts_with(&format!("/tickets?project_id={PROJECT}&")) {
+                json!({"items":[],"total":0})
+            } else if path.starts_with(&format!("/tickets/{ID}")) {
+                json!({"id":ID,"key":"MCPVAL-1"})
+            } else {
+                return Err(ToolError::Http(403, None));
+            };
+            Ok(ReadResponse { body, etag: None })
+        }
+    }
+
+    #[test]
+    fn project_scoped_key_lookup_sends_credential_project() {
+        let scope = Some(Uuid::parse_str(PROJECT).unwrap());
+        for (index, suffix) in [(2, ""), (3, "/activity"), (4, "/comments")] {
+            let c = Scoped(Some(scope), RefCell::new(vec![]));
+            (TOOLS[index].call)(&c, &json!({"ticket":"MCPVAL-1"})).unwrap();
+            let calls = c.1.borrow();
+            assert_eq!(calls[0], scoped("MCPVAL-1"));
+            assert!(calls[1].starts_with(&format!("/tickets/{ID}{suffix}")));
+            assert_eq!(calls.len(), 2);
+        }
+    }
+
+    #[test]
+    fn project_scoped_key_from_other_project_is_refused_without_unscoped_query() {
+        let scope = Some(Uuid::parse_str(PROJECT).unwrap());
+        let c = Scoped(Some(scope), RefCell::new(vec![]));
+        assert!(matches!(
+            detail(&c, &json!({"ticket":"OTHER-1"}), ""),
+            Err(Unavailable)
+        ));
+        assert_eq!(*c.1.borrow(), [scoped("OTHER-1")]);
+    }
+
+    #[test]
+    fn unscoped_credential_lookup_is_unchanged() {
+        let c = Scoped(Some(None), RefCell::new(vec![]));
+        assert!(matches!(
+            detail(&c, &json!({"ticket":"MCPVAL-1"}), ""),
+            Err(ToolError::Http(403, None))
+        ));
+        assert_eq!(
+            *c.1.borrow(),
+            ["/tickets?q=MCPVAL-1&page=1&size=100&include_total=true"]
+        );
+    }
+
+    #[test]
+    fn malformed_project_scope_fails_closed() {
+        let c = Scoped(None, RefCell::new(vec![]));
+        assert!(matches!(
+            detail(&c, &json!({"ticket":"MCPVAL-1"}), ""),
+            Err(Unavailable)
+        ));
+        assert!(c.1.borrow().is_empty());
     }
 
     #[test]

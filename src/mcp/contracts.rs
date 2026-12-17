@@ -16,6 +16,10 @@ pub trait Client {
     fn approved_tool(&self) -> Option<&str> {
         None
     }
+    /// The single project a project-scoped credential may read; `None` is tenant-wide.
+    fn project_scope(&self) -> Result<Option<uuid::Uuid>, ToolError> {
+        Ok(None)
+    }
     fn consume_approval(&self, _name: &str, _args: &Value) -> bool {
         false
     }
@@ -29,6 +33,15 @@ pub trait Client {
     ) -> Result<Value, ToolError> {
         Err(ToolError::Unavailable)
     }
+}
+
+/// Operator-configured project of a project-scoped key. A malformed value fails closed.
+pub fn configured_project_scope() -> Result<Option<uuid::Uuid>, ToolError> {
+    std::env::var("RUSTGRID_MCP_PROJECT_ID")
+        .ok()
+        .map(|id| uuid::Uuid::parse_str(id.trim()))
+        .transpose()
+        .map_err(|_| ToolError::Unavailable)
 }
 
 #[derive(Clone, Copy, PartialEq)]
