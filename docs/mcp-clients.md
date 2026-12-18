@@ -96,7 +96,7 @@ the variable, or on an older build such as 1.22.3, `get_ticket` by key returns
 
 | Symptom | Cause and fix |
 | --- | --- |
-| `get_ticket` by key returns `Forbidden … HTTP 403`, by UUID works | Project-scoped key without `RUSTGRID_MCP_PROJECT_ID`, or a build without #213. Set the variable and use a release that includes #213. |
+| `get_ticket` by key returns `Forbidden … HTTP 403`, by UUID works | Project-scoped key without `RUSTGRID_MCP_PROJECT_ID`, or a build without #213. Set the variable and use rustgrid-agent 1.23.0 or later. |
 | "Tool unavailable" and no data | The ticket key belongs to a project outside the key's scope. This is the expected denial. |
 | Every lookup by key returns `Forbidden … HTTP 403`, even for the key's own project | `RUSTGRID_MCP_PROJECT_ID` names a project the key does not belong to. Set it to the key's project UUID. |
 | `get_project` or `list_tickets` returns `Forbidden … HTTP 403` | The project is outside the key's scope. This is the expected denial. |

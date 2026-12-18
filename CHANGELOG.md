@@ -3,7 +3,23 @@
 All notable changes to rustgrid-agent are documented here. The project follows
 Semantic Versioning.
 
-## Unreleased
+## 1.23.0 - 2026-12-18
+
+### Added
+
+- MCP can run as a separately configured remote Streamable HTTP server with
+  OAuth 2.1: tenant-bound scoped tokens, TLS, token validation and
+  revocation, origin checks, session isolation and bounded streams. A local
+  API key is never forwarded to a client, and STDIO works independently.
+  `docs/mcp-clients.md` covers deployment and rollback. The remote transport
+  has not been validated in a client or staging yet.
+- `RUSTGRID_MCP_PROJECT_ID` scopes MCP ticket-key lookups to one project, so
+  a project-scoped API key can read tickets by key (for example `MCPVAL-1`),
+  not only by UUID. A malformed value fails closed, and a key from another
+  project is refused, never looked up tenant-wide.
+- Setup guides for Claude Code and Codex over local STDIO, a client
+  compatibility matrix and the local validation fixtures, in
+  `docs/mcp-clients.md`.
 
 ### Fixed
 
@@ -40,6 +56,25 @@ Semantic Versioning.
   deploy drain skips the remaining delay for runs this worker already took
   up, letting them start and finish rather than waiting for lease recovery.
   Shutdown still stops a staggered start.
+
+- MCP ticket reads and list or search filters accept exact project keys as
+  well as UUIDs.
+- A refused `dispatch_agent_run` reports the create-run refusal code
+  (`ticket_blocked`, `architecture_approval_pending`, `worker_not_yours`,
+  `starting_branch_not_owned`, `ai_provider_not_configured` and the others
+  listed in `docs/mcp.md`) instead of a bare HTTP status. The backend message
+  and details still never reach the caller.
+- A provider refusing the account or organization (for example
+  `codex_byok_restricted_by_api_credit_promo`) is reported as that
+  restriction, not as an unrecognized local failure, so the run is not
+  retried as if the worker were broken.
+- A `412` on any ticket status update after a run is re-read, re-validated
+  and retried within a bound, without overwriting a concurrent change. A
+  conflict that persists is reported as a ticket version conflict.
+- Isolated workers whose required gate includes the pinned Rust setup install
+  it before coding. An implementation that is already satisfied can finish
+  with a reason, provided the checkout stays clean and the required gates
+  pass on it.
 
 ### Security
 
