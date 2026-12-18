@@ -5,6 +5,18 @@ Semantic Versioning.
 
 ## Unreleased
 
+### Changed
+
+- Remote Streamable HTTP MCP now requires `RUSTGRID_MCP_PROJECT_ID` and a
+  dedicated project-scoped, read-only key with `tickets:read`. At startup it
+  checks the key's user, tenant and project with the backend's
+  `GET /api/v1/api-keys/self` (RUSTGRID-170) and refuses to listen on any
+  mismatch; it no longer uses `/account/me` or falls back to a tenant-wide
+  key. Deploy the backend first: an older backend answers 404, which the
+  startup error now names, as it names 401 (invalid or revoked key) and 403
+  (key not bound to the project or missing `tickets:read`). Local STDIO is
+  unchanged.
+
 ### Fixed
 
 - A missing Playwright browser stops a run only when every failed test block
