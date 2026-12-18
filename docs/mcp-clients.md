@@ -6,12 +6,14 @@ process only. No live client sign-in or hosted deployment is implied.
 
 | Client | Connection to test | Prerequisite | Verification status |
 | --- | --- | --- | --- |
-| Codex | STDIO | Local executable and a dedicated read-only key config | 0.178.0 guide steps validated in AGENT-79; matrix row Unverified until the by-key check is repeated on a release that includes #213 |
-| Claude Code | STDIO | Local executable and a dedicated read-only key config | 2.1.347 guide steps validated in AGENT-78; matrix row Unverified until the by-key check is repeated on a release that includes #213 |
+| Codex | STDIO | Local executable and a dedicated read-only key config | Verified 2026-12-18 with Codex 0.178.0 and rustgrid-agent 1.23.0 (AGENT-79) |
+| Claude Code | STDIO | Local executable and a dedicated read-only key config | Verified 2026-12-18 with Claude Code 2.1.347 and rustgrid-agent 1.23.0 (AGENT-78) |
 | ChatGPT | Streamable HTTP | Allowed custom plugins, HTTPS ingress and OAuth provider | Hosted check pending |
 
 The Codex and Claude Code STDIO guides below use only the steps validated on
 2026-12-17 (macOS arm64, rustgrid-agent 1.22.3, MCP protocol 2025-11-25). The
+lookup by ticket key with a project-scoped key was repeated on 2026-12-18
+with the published rustgrid-agent 1.23.0 binary. The
 full results are in the comments on AGENT-78 (Claude Code) and AGENT-79
 (Codex). Those runs checked discovery, authenticated reads, out-of-scope
 denials, the absence of write tools and that the test ticket was unchanged.
