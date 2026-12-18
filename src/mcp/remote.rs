@@ -4,11 +4,13 @@ use super::{contracts::*, transport};
 use crate::{config::AppContext, personal_api};
 use anyhow::{Result, ensure};
 use std::{env, path::Path, sync::Arc};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 #[derive(Clone)]
 struct ReadOnly {
     api_url: String,
+    project_id: Uuid,
     key: Arc<Zeroizing<String>>,
 }
 
@@ -16,8 +18,8 @@ impl Client for ReadOnly {
     fn has_credentials(&self) -> bool {
         true
     }
-    fn project_scope(&self) -> Result<Option<uuid::Uuid>, ToolError> {
-        crate::mcp::contracts::configured_project_scope()
+    fn project_scope(&self) -> Result<Option<Uuid>, ToolError> {
+        Ok(Some(self.project_id))
     }
     fn get(&self, path: &str) -> Result<ReadResponse, ToolError> {
         personal_api::mcp_request(&self.api_url, &self.key, "GET", path, None)
@@ -26,11 +28,24 @@ impl Client for ReadOnly {
     }
 }
 
-fn identity_matches(me: &serde_json::Value, subject: &str, tenant: &str) -> bool {
-    !subject.is_empty()
-        && !tenant.is_empty()
-        && me["user_id"] == subject
-        && me["tenant_id"] == tenant
+fn verify_key_identity(client: &ReadOnly, subject: &str, tenant: &str) -> Result<()> {
+    let path = format!("/api-keys/self?project_id={}", client.project_id);
+    let response = client
+        .get(&path)
+        .map_err(|_| anyhow::anyhow!("Cannot verify dedicated RustGrid project key"))?;
+    let identity = response.body;
+    ensure!(
+        !subject.is_empty()
+            && !tenant.is_empty()
+            && identity["user_id"] == subject
+            && identity["tenant_id"] == tenant
+            && identity["project_id"]
+                .as_str()
+                .and_then(|id| Uuid::try_parse(id).ok())
+                == Some(client.project_id),
+        "Dedicated RustGrid key identity or project mismatch"
+    );
+    Ok(())
 }
 
 pub fn http(config: &Path, port: u16, origin: String) -> Result<()> {
@@ -46,15 +61,16 @@ pub fn http(config: &Path, port: u16, origin: String) -> Result<()> {
     );
     let subject = env::var("RUSTGRID_MCP_SUBJECT")?;
     let tenant = env::var("RUSTGRID_MCP_TENANT")?;
+    let project_id = configured_project_scope().ok().flatten().ok_or_else(|| {
+        anyhow::anyhow!("RUSTGRID_MCP_PROJECT_ID must be a project UUID for HTTP MCP")
+    })?;
     let key = Arc::new(Zeroizing::new(env::var("RUSTGRID_MCP_READ_API_KEY")?));
-    let client = ReadOnly { api_url, key };
-    let me = client
-        .get("/account/me")
-        .map_err(|_| anyhow::anyhow!("Cannot verify dedicated RustGrid key"))?;
-    ensure!(
-        identity_matches(&me.body, &subject, &tenant),
-        "Dedicated key identity mismatch"
-    );
+    let client = ReadOnly {
+        api_url,
+        project_id,
+        key,
+    };
+    verify_key_identity(&client, &subject, &tenant)?;
     transport::serve_http(port, origin, factory(subject, tenant, client))
 }
 
@@ -83,19 +99,74 @@ pub(super) fn test_factory(
     key: String,
 ) -> impl Fn(&str, &str) -> Option<Box<dyn Client>> + Send + Sync + 'static {
     let key = Arc::new(Zeroizing::new(key));
-    factory(subject.into(), tenant.into(), ReadOnly { api_url, key })
+    factory(
+        subject.into(),
+        tenant.into(),
+        ReadOnly {
+            api_url,
+            project_id: Uuid::from_u128(1),
+            key,
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn exact_tenant_and_user() {
-        let me = serde_json::json!({"user_id":"u","tenant_id":"t"});
-        assert!(identity_matches(&me, "u", "t"));
-        assert!(!identity_matches(&me, "other", "t"));
-        assert!(!identity_matches(&me, "u", "other"));
-        assert!(!identity_matches(&serde_json::Value::Null, "u", "t"));
+    fn only_a_verified_project_identity_can_start_remote_mcp() {
+        let project_id = Uuid::from_u128(15);
+        let other_project = Uuid::from_u128(42);
+        let identity = |user, tenant, project| serde_json::json!({"user_id":user, "tenant_id":tenant, "project_id":project});
+        let success = identity("alice", "fixture", project_id);
+        let key = format!("rgk_{}", "k".repeat(32));
+        let (api_url, calls) = crate::personal_api::tests::replies(vec![
+            (200, success.to_string(), None),
+            (
+                200,
+                identity("alice", "foreign", project_id).to_string(),
+                None,
+            ),
+            (
+                200,
+                identity("other", "fixture", project_id).to_string(),
+                None,
+            ),
+            (
+                200,
+                identity("alice", "fixture", other_project).to_string(),
+                None,
+            ),
+            (
+                200,
+                serde_json::json!({"user_id":"alice","tenant_id":"fixture"}).to_string(),
+                None,
+            ),
+            (403, "{}".into(), None),
+            (401, "{}".into(), None),
+            (404, "{}".into(), None),
+        ]);
+        let client = ReadOnly {
+            api_url,
+            project_id,
+            key: Arc::new(Zeroizing::new(key.clone())),
+        };
+        assert_eq!(client.project_scope().expect("scope"), Some(project_id));
+        verify_key_identity(&client, "alice", "fixture").expect("matching identity");
+        for _ in 0..7 {
+            assert!(verify_key_identity(&client, "alice", "fixture").is_err());
+        }
+        let calls: Vec<_> = calls.try_iter().collect();
+        assert_eq!(calls.len(), 8, "one request per attempt; no fallback");
+        for call in calls {
+            assert!(
+                call.starts_with(&format!(
+                    "GET /api/v1/api-keys/self?project_id={project_id} "
+                )),
+                "dedicated key identity path did not match"
+            );
+            assert!(call.contains(&key));
+        }
     }
     #[test]
     fn other_subjects_and_tenants_get_no_client() {

@@ -258,9 +258,12 @@ The list matches the output recorded before adding. Then
 
 Use a dedicated deployment for one mapped subject and tenant. An external
 OAuth authorization server handles client registration, login and consent.
-The RustGrid service acts as a resource server. Provision a restricted
-read-only API key and a separate introspection client credential via the
-deployment secret manager.
+The RustGrid service acts as a resource server. Provision a dedicated
+project-scoped, read-only API key with `tickets:read` and a separate
+introspection client credential via the deployment secret manager. Remote
+MCP requires the backend's `GET /api/v1/api-keys/self?project_id=…` contract
+(RUSTGRID-170); it does not fall back to a tenant-wide credential or
+`/account/me`. Local STDIO is unchanged.
 
 | Environment variable | Value |
 | --- | --- |
@@ -268,8 +271,9 @@ deployment secret manager.
 | `RUSTGRID_MCP_ISSUER` | Exact HTTPS issuer |
 | `RUSTGRID_MCP_INTROSPECTION_URL` | HTTPS RFC 7662 endpoint accepting client_secret_basic |
 | `RUSTGRID_MCP_CLIENT_ID`, `RUSTGRID_MCP_CLIENT_SECRET` | Introspection client credentials |
-| `RUSTGRID_MCP_SUBJECT`, `RUSTGRID_MCP_TENANT` | OAuth sub and tenant_id matching the dedicated key's /account/me user_id and tenant_id |
-| `RUSTGRID_MCP_READ_API_KEY` | Dedicated backend key for this identity |
+| `RUSTGRID_MCP_SUBJECT`, `RUSTGRID_MCP_TENANT` | OAuth sub and tenant_id matching the dedicated key's verified user_id and tenant_id |
+| `RUSTGRID_MCP_PROJECT_ID` | Required project UUID, verified against the dedicated key at startup |
+| `RUSTGRID_MCP_READ_API_KEY` | Dedicated project-scoped read-only backend key for this identity |
 
 Use absolute HTTPS URLs without userinfo, query or fragment. Configure the
 agent's HTTPS RustGrid API URL. Set the exact trusted browser origin for
