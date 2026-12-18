@@ -3,6 +3,20 @@
 All notable changes to rustgrid-agent are documented here. The project follows
 Semantic Versioning.
 
+## Unreleased
+
+### Fixed
+
+- A missing Playwright browser stops a run only when every failed test block
+  carries its own launch error for that browser, matched by the exact
+  `ms-playwright/<browser>-<revision>` directory. A project whose name merely
+  contains a browser name no longer counts as missing. If the same gate also
+  reports Go test failures, a `cargo fmt --check` diff or Prettier style
+  warnings, the run goes to repair instead of stopping. A shared library is
+  treated as part of the workspace when its path is inside the checkout,
+  absolute or relative, so a library the project builds itself goes to
+  repair.
+
 ## 1.23.0 - 2026-12-18
 
 ### Added
