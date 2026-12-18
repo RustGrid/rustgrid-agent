@@ -14,9 +14,9 @@ still listed so that nobody has to infer their status.
 
 | Client | Transport | Auth mode | Result | Client version | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| Codex | Local STDIO | Local key store | Unverified | 0.178.0 (guide steps validated; by-key check pending on a release with #213) | AGENT-79 ticket comments |
+| Codex | Local STDIO | Local key store | Verified | 0.178.0 (rustgrid-agent 1.23.0, 2026-12-18) | AGENT-79 ticket comments |
 | Codex | Remote Streamable HTTP | Scoped OAuth | Unverified | Not recorded | Not recorded |
-| Claude Code | Local STDIO | Local key store | Unverified | 2.1.347 (guide steps validated; by-key check pending on a release with #213) | AGENT-78 ticket comments |
+| Claude Code | Local STDIO | Local key store | Verified | 2.1.347 (rustgrid-agent 1.23.0, 2026-12-18) | AGENT-78 ticket comments |
 | Claude Code | Remote Streamable HTTP | Scoped OAuth | Unverified | Not recorded | Not recorded |
 | ChatGPT | Local STDIO | Not applicable | Unavailable | Not applicable | See [known-unavailable rows](#known-unavailable-rows) |
 | ChatGPT | Remote Streamable HTTP | Scoped OAuth | Blocked | Not recorded | Hosted check pending; see [client guide](mcp-clients.md#chatgpt) |
