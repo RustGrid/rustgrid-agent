@@ -1,7 +1,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
@@ -3541,6 +3541,7 @@ fn run_quality_gates(
         let infrastructure = gate_infrastructure_failure(
             &gate_policy.id,
             &gate_output,
+            &repo.root,
             passed,
             unavailable.is_some(),
             out_of_memory,
@@ -3686,12 +3687,14 @@ fn record_gate_result(
 fn gate_infrastructure_failure(
     gate_id: &str,
     output: &str,
+    repo_root: &Path,
     passed: bool,
     unavailable: bool,
     out_of_memory: Option<RunFailure>,
 ) -> Option<RunFailure> {
     let explained = unavailable || out_of_memory.is_some();
-    out_of_memory.or_else(|| gate_missing_environment(gate_id, output, passed, explained))
+    out_of_memory
+        .or_else(|| gate_missing_environment(gate_id, output, repo_root, passed, explained))
 }
 
 /// The missing-environment failure for a gate that failed and was not
@@ -3699,20 +3702,27 @@ fn gate_infrastructure_failure(
 fn gate_missing_environment(
     gate_id: &str,
     output: &str,
+    repo_root: &Path,
     passed: bool,
     already_explained: bool,
 ) -> Option<RunFailure> {
     (!passed && !already_explained)
-        .then(|| missing_environment_failure(gate_id, output))
+        .then(|| missing_environment_failure(gate_id, output, repo_root))
         .flatten()
 }
 
 /// The run's failure when a failed gate's output says the machine lacks a
 /// Playwright browser or a shared library.
-fn missing_environment_failure(gate_id: &str, output: &str) -> Option<RunFailure> {
-    gate_environment::classify(output).map(|missing| RunFailure::GateEnvironmentMissing {
-        gate_id: gate_id.to_owned(),
-        missing,
+fn missing_environment_failure(
+    gate_id: &str,
+    output: &str,
+    repo_root: &Path,
+) -> Option<RunFailure> {
+    gate_environment::classify(output, repo_root).map(|missing| {
+        RunFailure::GateEnvironmentMissing {
+            gate_id: gate_id.to_owned(),
+            missing,
+        }
     })
 }
 
@@ -4756,6 +4766,177 @@ mod tests {
     /// Playwright with Firefox and WebKit missing, as in WEB-11.
     const MISSING_BROWSERS_OUTPUT: &str = "  ✓  1 [chromium] › tests/board.spec.ts:12:3 › shows columns\n  1) [firefox] › tests/board.spec.ts:12:3 › shows columns\n    Error: browserType.launch: Executable doesn't exist at /home/agent/.cache/ms-playwright/firefox-1532/firefox/firefox\n  2) [webkit] › tests/board.spec.ts:12:3 › shows columns\n    Error: browserType.launch: Executable doesn't exist at /home/agent/.cache/ms-playwright/webkit-2248/pw_run.sh\n  96 failed\n  48 passed (41.0s)\n";
 
+    /// Drive the same repair loop as a real run, but with a local gate, a
+    /// scripted Codex event stream and a loopback-only RustGrid reporter.
+    fn run_gate_repair_fixture(output: &str) -> (anyhow::Error, usize, usize) {
+        use crate::{
+            api::test_support::run_server,
+            credentials::{CredentialSource, CredentialStore},
+            journal::RunJournal,
+        };
+        use std::sync::{Arc, atomic::AtomicI64};
+
+        let checkout = initialized_source_hash_repository();
+        let tools = tempfile::tempdir().unwrap();
+        let repo = Repo {
+            root: checkout.path().to_path_buf(),
+        };
+        // A pre-existing implementation diff must not count as a repair.
+        std::fs::write(repo.root.join("tracked.txt"), "implemented\n").unwrap();
+        let gate = tools.path().join("gate.sh");
+        std::fs::write(
+            &gate,
+            format!(
+                "echo gate >> .git/fixture-gates\ncat <<'GATE_RESULT'\n{output}\nGATE_RESULT\nexit 1\n"
+            ),
+        )
+        .unwrap();
+        let agent = tools.path().join("agent.sh");
+        std::fs::write(
+            &agent,
+            r#"cat >/dev/null
+echo repair >> .git/fixture-repairs
+cat <<'AGENT_EVENTS'
+{"type":"item.completed","item":{"id":"fixture","type":"agent_message","text":"The host lacks a required tool.\nRUSTGRID_VALIDATION_REPAIR: NO_CHANGE_NEEDED\nRUSTGRID_AGENT_STATUS: COMPLETED"}}
+AGENT_EVENTS
+"#,
+        )
+        .unwrap();
+
+        let local = "http://127.0.0.1:9".to_owned();
+        let app = AppContext {
+            config: serde_json::from_value(json!({})).unwrap(),
+            config_path: tools.path().join("config.json"),
+            instance_url: local.clone(),
+            api_url: local.clone(),
+            api_key: None,
+            worker_id: None,
+            tenant_id: None,
+            worker_name: None,
+            installation_id: "fixture".into(),
+            credential_source: CredentialSource::Missing,
+            credential_expires_at_unix: None,
+            credential_store: CredentialStore::new(&local, "fixture").unwrap(),
+            credentials_path: tools.path().join("no-credentials"),
+            workspace_root: tools.path().to_path_buf(),
+        };
+        let (api, _requests) = run_server(vec![
+            ("200 OK", r#"{"sequence":1,"data":{}}"#.to_owned());
+            128
+        ]);
+        let journal = RunJournal::create(
+            &tools.path().join("journal.json"),
+            "fixture-run",
+            "fixture-ticket",
+        )
+        .unwrap();
+        let reporter = Reporter::new(
+            &api,
+            "fixture-run",
+            Arc::new(AtomicI64::new(1)),
+            "fixture-ticket",
+            1,
+            journal,
+            tools.path(),
+        );
+        reporter.set_phase(RunPhase::Preparing);
+        reporter.set_phase(RunPhase::Executing);
+        let run = AgentRun {
+            id: "fixture-run".into(),
+            ticket_id: "fixture-ticket".into(),
+            row_version: 1,
+        };
+        let ticket: Ticket = serde_json::from_value(json!({
+            "id": run.ticket_id, "key": "TEST-1", "title": "Synthetic gate fixture"
+        }))
+        .unwrap();
+        let manifest: ExecutionManifest = serde_json::from_value(json!({
+            "manifest_version": 1,
+            "run": {"id": run.id, "ticket_id": ticket.id},
+            "project_id": "fixture-project", "project_key": "TEST", "project_name": "Fixture",
+            "ticket_id": ticket.id, "ticket_key": ticket.key, "ticket_title": ticket.title,
+            "repository_id": 1, "repository": "fixture/example",
+            "clone_url": "https://example.invalid/fixture/example.git", "web_base_url": "https://example.invalid",
+            "installation_id": 1, "execution_policy_sha256": "",
+            "execution_policy": {
+                "policy_version": 1,
+                "codex": {"command": ["/bin/sh", agent, "-"], "environment_allowlist": []},
+                "quality_gates": [{
+                    "id": "fixture_gate", "command": format!("/bin/sh '{}'", gate.display()),
+                    "required": true, "timeout_seconds": 120
+                }],
+                "timeout_seconds": 600,
+                "sandbox": {"mode": "workspace-write", "network_access": false, "writable_roots": [], "approval_policy": "never"}
+            }
+        }))
+        .unwrap();
+        let running = AtomicBool::new(true);
+        let gate_context = QualityGateContext {
+            app: &app,
+            api: &api,
+            run: &run,
+            ticket: &ticket,
+            reporter: &reporter,
+            repo: &repo,
+            running: &running,
+            manifest: &manifest,
+            executor: &Executor::Local,
+            executor_handle: &ExecutionHandle::Local,
+        };
+        let agent_context = AgentContext {
+            app: &app,
+            api: &api,
+            ticket: &ticket,
+            reporter: &reporter,
+            repo: &repo,
+            running: &running,
+            manifest: &manifest,
+            executor: &Executor::Local,
+            executor_handle: &ExecutionHandle::Local,
+            mission_class: MissionClass::SingleFile,
+            budget: MissionClass::SingleFile.budget(),
+            baseline: &BTreeSet::new(),
+        };
+        let error = run_gates_with_repairs(&agent_context, gate_context, "fixture").unwrap_err();
+        let count = |path| match std::fs::read_to_string(repo.root.join(path)) {
+            Ok(log) => log.lines().count(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(err) => panic!("read fixture trace {path}: {err}"),
+        };
+        (
+            error,
+            count(".git/fixture-gates"),
+            count(".git/fixture-repairs"),
+        )
+    }
+
+    #[test]
+    fn required_gate_environment_failure_never_launches_the_repair_process() {
+        let (error, gates, repairs) = run_gate_repair_fixture(MISSING_BROWSERS_OUTPUT);
+        assert!(
+            matches!(
+                error.downcast_ref::<RunFailure>(),
+                Some(RunFailure::GateEnvironmentMissing { gate_id, .. }) if gate_id == "fixture_gate"
+            ),
+            "{error:#}"
+        );
+        assert_eq!((gates, repairs), (1, 0));
+    }
+
+    #[test]
+    fn unchanged_validation_repair_stops_the_loop_after_one_agent_session() {
+        let (error, gates, repairs) = run_gate_repair_fixture("sh: 1: fixture-tool: not found");
+        assert!(
+            matches!(
+                error.downcast_ref::<RunFailure>(),
+                Some(RunFailure::ValidationRepairDeclinedChange { summary, diagnostics })
+                    if summary == "The host lacks a required tool." && diagnostics.contains("fixture-tool: not found")
+            ),
+            "{error:#}"
+        );
+        assert_eq!((gates, repairs), (1, 1));
+    }
+
     fn record_failed_gate(output: &str) -> (Result<()>, QualityGateOutcome) {
         let mut outcome = QualityGateOutcome::default();
         let result = record_gate_result(
@@ -4763,7 +4944,7 @@ mod tests {
             true,
             false,
             false,
-            missing_environment_failure("npm_test", output),
+            missing_environment_failure("npm_test", output, Path::new("/fixture")),
             || QualityGateFailure {
                 gate_id: "npm_test".into(),
                 command: "npm test".into(),
@@ -4822,12 +5003,25 @@ mod tests {
     fn only_a_failed_unexplained_gate_is_checked_for_a_missing_environment() {
         let output = "chrome: error while loading shared libraries: libnss3.so: cannot open shared object file: No such file or directory\n";
         assert!(matches!(
-            gate_missing_environment("e2e", output, false, false),
+            gate_missing_environment("e2e", output, Path::new("/fixture"), false, false),
             Some(RunFailure::GateEnvironmentMissing { gate_id, .. }) if gate_id == "e2e"
         ));
-        assert!(gate_missing_environment("e2e", output, true, false).is_none());
-        assert!(gate_missing_environment("e2e", output, false, true).is_none());
-        assert!(gate_missing_environment("e2e", "assertion failed\n", false, false).is_none());
+        assert!(
+            gate_missing_environment("e2e", output, Path::new("/fixture"), true, false).is_none()
+        );
+        assert!(
+            gate_missing_environment("e2e", output, Path::new("/fixture"), false, true).is_none()
+        );
+        assert!(
+            gate_missing_environment(
+                "e2e",
+                "assertion failed\n",
+                Path::new("/fixture"),
+                false,
+                false
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -4870,6 +5064,7 @@ mod tests {
         let infrastructure = gate_infrastructure_failure(
             "repository_gate",
             &output,
+            Path::new("/fixture"),
             passed,
             false,
             checked.out_of_memory,

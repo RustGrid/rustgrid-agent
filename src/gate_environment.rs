@@ -9,7 +9,10 @@
 //! (a typo, an undeclared dependency, a bad toolchain pin), so it goes to a
 //! repair session with a hint naming what the gate could not find.
 
-use std::collections::BTreeSet;
+use std::{
+    collections::BTreeSet,
+    path::{Component, Path, PathBuf},
+};
 
 /// What a failed gate's output says the machine lacks.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -34,8 +37,8 @@ const PLAYWRIGHT_BROWSERS: [(&str, &str); 3] = [
 /// it cannot find what it needs. Only whole, tool-specific lines count, so
 /// test names and assertion messages that mention the same words are not
 /// taken for a missing environment.
-pub(crate) fn classify(output: &str) -> Option<MissingEnvironment> {
-    missing_playwright_browsers(output).or_else(|| missing_shared_library(output))
+pub(crate) fn classify(output: &str, repo_root: &Path) -> Option<MissingEnvironment> {
+    missing_playwright_browsers(output).or_else(|| missing_shared_library(output, repo_root))
 }
 
 /// A hint for the repair session when the failed gate's output says a
@@ -61,8 +64,11 @@ fn reports_failure(line: &str) -> bool {
         || lower.contains("timeout")
         || lower.contains("panicked at")
         || line.starts_with("E ")
-        || line.starts_with("FAIL ")
+        || matches!(lower.split_whitespace().next(), Some("fail" | "failed"))
+        || lower.starts_with("--- fail:")
+        || lower.starts_with("diff in ")
         || line.ends_with(" FAILED")
+        || lower.starts_with("[warn] code style issues found")
 }
 
 /// Whether any line other than the missing-environment reports themselves
@@ -84,49 +90,58 @@ fn launch_failure(line: &str) -> Option<&'static str> {
     let directory = rest.split('/').next()?;
     PLAYWRIGHT_BROWSERS
         .iter()
-        .find(|(prefix, _)| directory.starts_with(prefix))
+        .find(|(prefix, _)| {
+            directory
+                .strip_prefix(prefix)
+                .and_then(|tail| {
+                    tail.strip_prefix('-')
+                        .or_else(|| tail.strip_prefix("_headless_shell-"))
+                })
+                .is_some_and(|revision| {
+                    !revision.is_empty() && revision.bytes().all(|byte| byte.is_ascii_digit())
+                })
+        })
         .map(|(id, _)| *id)
 }
 
-/// The project of a Playwright failed-test header, such as
-/// `1) [firefox] › tests/board.spec.ts:12:3 › board › shows columns`.
-fn failed_test_project(line: &str) -> Option<&str> {
-    let line = line.trim();
-    let (number, rest) = line.split_once(") [")?;
-    if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    let (project, rest) = rest.split_once("] › ")?;
-    (!project.is_empty() && !rest.is_empty()).then_some(project)
+/// A Playwright failed-test header, with or without a named project.
+fn failed_test_header(line: &str) -> bool {
+    let Some((number, rest)) = line.trim().split_once(") ") else {
+        return false;
+    };
+    !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()) && rest.contains(" › ")
 }
 
 /// Playwright, when a browser it launches is not installed:
 /// `browserType.launch: Executable doesn't exist at
 /// /root/.cache/ms-playwright/firefox-1532/firefox/firefox`.
 ///
-/// Only a Playwright report whose every failed test belongs to a project
-/// named for a browser that could not launch, and that shows no other
-/// failure, counts.
+/// Every failed test block must report its own missing browser, with no
+/// other failure. A project may use a custom name unrelated to the browser.
 fn missing_playwright_browsers(output: &str) -> Option<MissingEnvironment> {
-    let missing = output
-        .lines()
-        .filter_map(launch_failure)
-        .collect::<BTreeSet<_>>();
-    if missing.is_empty() {
+    if other_failure(output, |line| launch_failure(line).is_some()) {
         return None;
     }
-    let projects = output
-        .lines()
-        .filter_map(failed_test_project)
-        .collect::<Vec<_>>();
-    let all_missing = !projects.is_empty()
-        && projects.iter().all(|project| {
-            let project = project.to_ascii_lowercase();
-            missing.iter().any(|id| project.contains(id))
-        });
-    if !all_missing || other_failure(output, |line| launch_failure(line).is_some()) {
-        return None;
+    let mut missing = BTreeSet::new();
+    let mut in_test = false;
+    let mut test_browser = None;
+    for line in output.lines() {
+        if failed_test_header(line) {
+            if in_test {
+                missing.insert(test_browser?);
+            }
+            in_test = true;
+            test_browser = None;
+        } else if let Some(browser) = launch_failure(line) {
+            if !in_test || test_browser.is_some_and(|previous| previous != browser) {
+                return None;
+            }
+            test_browser = Some(browser);
+        }
     }
+    // Another block's browser error never explains a failed test, even if
+    // both use the same project or their names contain the same browser ID.
+    missing.insert(test_browser?);
     let browsers = PLAYWRIGHT_BROWSERS
         .iter()
         .filter(|(id, _)| missing.contains(id))
@@ -157,9 +172,11 @@ fn missing_playwright_browsers(output: &str) -> Option<MissingEnvironment> {
 /// libnss3.so: cannot open shared object file: No such file or directory`.
 /// A binary or library built in the workspace, such as
 /// `./target/debug/app`, is the change's own and goes to repair.
-fn missing_shared_library(output: &str) -> Option<MissingEnvironment> {
-    let library = output.lines().find_map(loader_failure)?;
-    if other_failure(output, |line| loader_failure(line).is_some()) {
+fn missing_shared_library(output: &str, repo_root: &Path) -> Option<MissingEnvironment> {
+    let library = output
+        .lines()
+        .find_map(|line| loader_failure(line, repo_root))?;
+    if other_failure(output, |line| loader_failure(line, repo_root).is_some()) {
         return None;
     }
     Some(MissingEnvironment {
@@ -173,22 +190,45 @@ fn missing_shared_library(output: &str) -> Option<MissingEnvironment> {
 
 /// The library a loader failure line names, unless the binary or the
 /// library is in the workspace.
-fn loader_failure(line: &str) -> Option<&str> {
+fn loader_failure<'a>(line: &'a str, repo_root: &Path) -> Option<&'a str> {
     let (binary, rest) = line.split_once(": error while loading shared libraries: ")?;
     let (library, _) = rest.split_once(": cannot open shared object file")?;
     let library = library.trim();
     let binary = binary.trim();
     (!library.is_empty()
         && !library.contains(char::is_whitespace)
-        && !in_workspace(binary)
-        && !in_workspace(library))
+        && !in_workspace(binary, repo_root)
+        && !in_workspace(library, repo_root))
     .then_some(library)
 }
 
-/// Whether a path the loader names is the workspace's own: relative, or in
-/// a build output directory.
-fn in_workspace(path: &str) -> bool {
-    (path.contains('/') && !path.starts_with('/')) || path.contains("/target/")
+/// The loader can name a host tool by bare name; a path belongs to the
+/// workspace only when its normalized components lie under the repo root.
+fn in_workspace(path: &str, repo_root: &Path) -> bool {
+    if !path.contains('/') {
+        return false;
+    }
+    let path = Path::new(path);
+    let absolute = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        repo_root.join(path)
+    };
+    normalize_path(&absolute).starts_with(normalize_path(repo_root))
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            _ => normalized.push(component.as_os_str()),
+        }
+    }
+    normalized
 }
 
 /// rustup, when the pinned toolchain is absent:
@@ -248,6 +288,10 @@ fn join_names(names: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn classify(output: &str) -> Option<MissingEnvironment> {
+        super::classify(output, Path::new("/home/agent/repo"))
+    }
 
     /// Trimmed from WEB-11's cloud run `9090c230`: Chromium passed, Firefox
     /// and WebKit could not launch.
@@ -369,6 +413,62 @@ Running 144 tests using 4 workers
             "node: error while loading shared libraries: ./build/libaddon.so: cannot open shared object file: No such file or directory\n",
         ] {
             assert_eq!(classify(output), None, "{output}");
+        }
+    }
+
+    #[test]
+    fn mixed_playwright_and_other_checks_go_to_repair() {
+        for failure in [
+            "--- FAIL: TestParser (0.00s)\nFAIL\nFAIL  fixture/parser 0.1s",
+            "fail",
+            "Diff in /home/agent/repo/src/lib.rs:3:",
+            "[warn] Code style issues found in the above file. Run Prettier with --write to fix.",
+        ] {
+            assert_eq!(
+                classify(&format!("{WEB_11_OUTPUT}\n{failure}")),
+                None,
+                "{failure}"
+            );
+        }
+    }
+
+    #[test]
+    fn similar_or_identical_project_names_do_not_borrow_another_tests_launch_error() {
+        for project in ["chromium-vs-firefox", "firefox", "desktop-firefox"] {
+            let output = missing_firefox_next_to(project, "unclassified failure detail");
+            assert_eq!(classify(&output), None, "{project}");
+        }
+        let unnamed = format!(
+            "{WEB_11_OUTPUT}\n  3) tests/board.spec.ts:20:3 › adds a card\n    unclassified failure detail"
+        );
+        assert_eq!(classify(&unnamed), None);
+        let custom = WEB_11_OUTPUT.replace("[firefox]", "[desktop-custom]");
+        assert_eq!(
+            classify(&custom).unwrap().missing,
+            "Firefox and WebKit aren't installed"
+        );
+    }
+
+    #[test]
+    fn loader_paths_are_relative_to_the_checkout_not_name_or_build_directory() {
+        let diagnostic = |path| {
+            format!(
+                "node: error while loading shared libraries: {path}: cannot open shared object file: No such file or directory"
+            )
+        };
+        for path in [
+            "/home/agent/repo/build/libaddon.so",
+            "/home/agent/repo/src/../build/libaddon.so",
+            "./build/libaddon.so",
+        ] {
+            assert!(classify(&diagnostic(path)).is_none(), "{path}");
+        }
+        for path in [
+            "/home/agent/repo-copy/build/libaddon.so",
+            "/home/agent/repo/../target/libaddon.so",
+            "../target/libaddon.so",
+        ] {
+            assert!(classify(&diagnostic(path)).is_some(), "{path}");
         }
     }
 
