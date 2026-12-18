@@ -2202,9 +2202,10 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
                     failure.into(),
                 ));
             }
-            // A gate killed for lack of memory stops the run for an operator
-            // while the pull request stays open: link it, as for a check
-            // that needs attention.
+            // A gate killed for lack of memory, missing part of its
+            // environment, or whose repair declined to change anything stops
+            // the run for a person while the pull request stays open: link
+            // it, as for a check that needs attention.
             run_gates_with_repairs(
                 &codex,
                 QualityGateContext {
@@ -2222,10 +2223,7 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
                 "CI repair local quality gates",
             )
             .map_err(|error| {
-                if matches!(
-                    error.downcast_ref::<RunFailure>(),
-                    Some(RunFailure::GateOutOfMemory { .. })
-                ) {
+                if gate_failure_needs_pull_request(&error) {
                     attach_pull_request_for_attention(api, ticket, run, &pr, error)
                 } else {
                     error
@@ -2375,6 +2373,18 @@ fn ci_repair_prompt(
         changed.join(", "),
         bounded_text(failure, 20_000),
         bounded_text(diff, 20_000),
+    )
+}
+
+/// Whether a CI repair's local gate failure stops the run with its pull request open.
+fn gate_failure_needs_pull_request(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<RunFailure>(),
+        Some(
+            RunFailure::GateOutOfMemory { .. }
+                | RunFailure::GateEnvironmentMissing { .. }
+                | RunFailure::ValidationRepairDeclinedChange { .. }
+        )
     )
 }
 
@@ -3010,6 +3020,32 @@ fn model_gateway_hosts(uses_model_gateway: bool, api_url: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gate_stops_for_a_person_link_the_pull_request() {
+        let missing = RunFailure::GateEnvironmentMissing {
+            gate_id: "npm_test".into(),
+            missing: crate::gate_environment::MissingEnvironment {
+                signature: "error while loading shared libraries".into(),
+                missing: "the shared library `libnss3.so` isn't installed".into(),
+                remedy: "install it".into(),
+            },
+        };
+        assert!(gate_failure_needs_pull_request(&missing.into()));
+        let declined = RunFailure::ValidationRepairDeclinedChange {
+            summary: "No change needed.".into(),
+            diagnostics: "npm test failed".into(),
+        };
+        assert!(gate_failure_needs_pull_request(&declined.into()));
+        let exhausted = RunFailure::ValidationRepairsExhausted {
+            attempts: 3,
+            diagnostics: "npm test failed".into(),
+        };
+        assert!(!gate_failure_needs_pull_request(&exhausted.into()));
+        assert!(!gate_failure_needs_pull_request(&anyhow::anyhow!(
+            "disk is read-only"
+        )));
+    }
 
     #[test]
     fn a_run_from_a_branch_updates_its_open_pull_request_instead_of_opening_one() {

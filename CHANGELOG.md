@@ -7,6 +7,18 @@ Semantic Versioning.
 
 ### Fixed
 
+- A required quality gate that fails only because the machine lacks a
+  Playwright browser or a shared library no longer spends repair attempts.
+  The run stops for a person with the gate, the signature and the remedy,
+  for example "Firefox and WebKit aren't installed; run `playwright install
+  firefox webkit` or limit the gate to `--project=chromium`". A Playwright
+  gate stops only when every failed test is in a project whose browser is
+  missing and nothing else failed; any other failure, and a library built in
+  the workspace, still goes to repair. A missing command or toolchain goes
+  to repair with a hint naming it. A validation repair session that changes
+  nothing and ends with `RUSTGRID_VALIDATION_REPAIR: NO_CHANGE_NEEDED` now
+  stops the run for a person with its diagnosis instead of being restarted
+  for evidence until the attempts run out.
 - A dropped connection, timeout, `408`, `429` or `5xx` from attachment storage
   no longer fails a run: attachment and preview downloads are retried up to
   three times with backoff, each with a fresh signed URL. A download that

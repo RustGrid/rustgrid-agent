@@ -20,7 +20,7 @@ use crate::{
     command,
     config::AppContext,
     executor::{ExecutionHandle, Executor, RunCommand},
-    gate_memory,
+    gate_environment, gate_memory,
     gate_tools::{self, GatePlan},
     git::Repo,
     lifecycle::{RunPhase, StepStatus},
@@ -1264,6 +1264,8 @@ enum AgentSessionKind {
     Coding,
     /// Repairs a failed required CI check on an already published change.
     CiRepair,
+    /// Repairs a failed required local quality gate.
+    ValidationRepair,
 }
 
 /// How a CI repair session ended.
@@ -1293,6 +1295,29 @@ pub(crate) fn run_agent_prompt(
         AgentSession::Delivered(unvalidated) => Ok(unvalidated),
         AgentSession::NoChangeNeeded { .. } => bail!("A repair prompt requires a diff"),
     }
+}
+
+/// Runs a validation repair session. It may end with no change, and the
+/// agent's reason, when the agent finds the gate failure needs none.
+fn run_validation_repair_prompt(
+    context: &AgentContext<'_>,
+    prompt: &str,
+    step_id: &str,
+    message: &str,
+) -> Result<Option<String>> {
+    Ok(
+        match run_agent_session(
+            context,
+            prompt,
+            &[],
+            step_id,
+            message,
+            AgentSessionKind::ValidationRepair,
+        )? {
+            AgentSession::Delivered(_) => None,
+            AgentSession::NoChangeNeeded { summary } => Some(summary),
+        },
+    )
 }
 
 /// Runs a CI repair session. Unlike a coding session, it may end with no
@@ -1360,6 +1385,7 @@ fn run_agent_session(
     )?;
     let blocked_action = RefCell::new(None);
     let escalation_signal = RefCell::new(None);
+    let session_tree = session_start_tree(kind, &context.repo.root)?;
     let agent_args = policy.agent_args(externally_isolated, image_paths);
     let mut agent_sessions = 0u32;
     // Idle attempts are counted per phase: the completion handoff gets its own.
@@ -1636,6 +1662,11 @@ fn run_agent_session(
                         let changed_paths = context.repo.new_agent_paths(context.baseline)?;
                         let unchanged = match kind {
                             AgentSessionKind::CiRepair => declares_no_change_needed(&message, &changed_paths),
+                            AgentSessionKind::ValidationRepair => validation_repair_declines(
+                                &message,
+                                session_tree.as_deref(),
+                                &context.repo.root,
+                            )?,
                             AgentSessionKind::Implementation if changed_paths.is_empty() => {
                                 verified_declaration(
                                     &message,
@@ -2049,7 +2080,9 @@ fn run_agent_session(
         }
     }
     if let Some(message) = no_change_declared.into_inner() {
-        if !context.repo.new_agent_paths(context.baseline)?.is_empty() {
+        if checkout_changed_since(session_tree.as_deref(), &context.repo.root, || {
+            context.repo.new_agent_paths(context.baseline)
+        })? {
             bail!("The checkout changed after the no-change declaration");
         }
         context.reporter.step(
@@ -2679,6 +2712,65 @@ fn declares_no_change_needed(message: &str, changed_paths: &[String]) -> bool {
         })
 }
 
+/// The tree a validation repair session starts from. It starts from the
+/// implementation's diff, so "changed nothing" means the tree is still this
+/// one. Other sessions compare against the baseline instead.
+fn session_start_tree(kind: AgentSessionKind, root: &std::path::Path) -> Result<Option<String>> {
+    (kind == AgentSessionKind::ValidationRepair)
+        .then(|| source_tree_hash(root))
+        .transpose()
+}
+
+/// Whether a validation repair's completion `message` declines the repair:
+/// it declares no change needed and the tree is still `session_tree`.
+fn validation_repair_declines(
+    message: &str,
+    session_tree: Option<&str>,
+    root: &std::path::Path,
+) -> Result<bool> {
+    let unchanged = session_tree == Some(source_tree_hash(root)?.as_str());
+    Ok(declares_validation_no_change(message, unchanged))
+}
+
+/// Whether the checkout changed after a no-change declaration: against the
+/// tree the validation repair session started from, or else any new agent
+/// path at all.
+fn checkout_changed_since(
+    session_tree: Option<&str>,
+    root: &std::path::Path,
+    new_agent_paths: impl FnOnce() -> Result<Vec<String>>,
+) -> Result<bool> {
+    Ok(match session_tree {
+        Some(tree) => source_tree_hash(root)? != tree,
+        None => !new_agent_paths()?.is_empty(),
+    })
+}
+
+/// How a validation repair session ended: on, or stopped for a person when
+/// the agent changed nothing and declared no change needed.
+fn validation_repair_outcome(declined: Option<String>, diagnostics: &str) -> Result<()> {
+    match declined {
+        Some(summary) => Err(RunFailure::ValidationRepairDeclinedChange {
+            summary,
+            diagnostics: truncate_text(diagnostics, 20_000),
+        }
+        .into()),
+        None => Ok(()),
+    }
+}
+
+/// Whether a validation repair's completion says the gate failure needed no
+/// change: the session left the tree as it found it and the agent wrote the
+/// explicit `RUSTGRID_VALIDATION_REPAIR: NO_CHANGE_NEEDED` line. Anything else
+/// goes through the usual evidence check.
+fn declares_validation_no_change(message: &str, unchanged: bool) -> bool {
+    unchanged
+        && message.lines().any(|line| {
+            line.trim()
+                .eq_ignore_ascii_case("RUSTGRID_VALIDATION_REPAIR: NO_CHANGE_NEEDED")
+        })
+}
+
 /// The agent's own words from a no-change completion, without the protocol lines.
 fn no_change_summary(message: &str) -> String {
     let summary = message
@@ -3056,30 +3148,64 @@ pub(crate) fn run_gates_with_repairs(
         )?
         .stdout;
         let changed = codex.repo.new_agent_paths(codex.baseline)?;
-        let prompt = format!(
-            "This is a new compact repair session. Fix only the worker-gate failure below in the existing workspace. Do not replay broad discovery, reinstall dependencies, run full repository gates, commit, push, or open a pull request. Run at most one focused diagnostic or test, inspect the diff, and finish. {}\n\nTicket: {} - {}\nValidation source: {source}\nRemaining repair cycles: {}\nFailure fingerprint: {}\nChanged files: {}\n\nFailure summary:\n{}\n\nCurrent bounded diff:\n{}",
-            if *repetitions > 1 {
-                "The same failure repeated without a meaningful source-tree change; inspect the relevant test setup or one neighboring test instead of retrying the same command blindly."
-            } else {
-                ""
-            },
-            gates.ticket.key,
-            gates.ticket.title,
-            VALIDATION_REPAIR_ATTEMPTS - attempt,
-            failure_fingerprint,
-            changed.join(", "),
-            truncate_text(&diagnostics, 20_000),
-            truncate_text(&diff, 20_000),
-        );
-        run_agent_prompt(
+        let prompt = validation_repair_prompt(&ValidationRepairPrompt {
+            ticket_key: &gates.ticket.key,
+            ticket_title: &gates.ticket.title,
+            source,
+            remaining_cycles: VALIDATION_REPAIR_ATTEMPTS - attempt,
+            repeated: *repetitions > 1,
+            failure_fingerprint: &failure_fingerprint,
+            changed: &changed,
+            diagnostics: &diagnostics,
+            diff: &diff,
+        });
+        let declined = run_validation_repair_prompt(
             codex,
             &prompt,
-            &[],
             &format!("validation_repair_{repair_attempt}_{}", provider.as_str()),
             &format!("Running {agent_name} validation repair"),
         )?;
+        validation_repair_outcome(declined, &diagnostics)?;
     }
     unreachable!("bounded validation repair loop always returns")
+}
+
+/// What a validation repair session is told about the failure.
+struct ValidationRepairPrompt<'a> {
+    ticket_key: &'a str,
+    ticket_title: &'a str,
+    source: &'a str,
+    remaining_cycles: u32,
+    /// The same failure repeated on an unchanged source tree.
+    repeated: bool,
+    failure_fingerprint: &'a str,
+    changed: &'a [String],
+    diagnostics: &'a str,
+    diff: &'a str,
+}
+
+fn validation_repair_prompt(prompt: &ValidationRepairPrompt<'_>) -> String {
+    // A missing command or toolchain may be the agent's own doing, so it
+    // is repaired, but the session is told what the gate could not find.
+    let hint = gate_environment::repair_hint(prompt.diagnostics)
+        .map(|hint| format!(" {hint}"))
+        .unwrap_or_default();
+    format!(
+        "This is a new compact repair session. Fix only the worker-gate failure below in the existing workspace. Do not replay broad discovery, reinstall dependencies, run full repository gates, commit, push, or open a pull request. Run at most one focused diagnostic or test, inspect the diff, and finish. If the failure needs no code change (for example the machine lacks a tool or browser the gate needs), change nothing and end with `RUSTGRID_VALIDATION_REPAIR: NO_CHANGE_NEEDED`, a one-sentence diagnosis, and `RUSTGRID_AGENT_STATUS: COMPLETED`. {}{hint}\n\nTicket: {} - {}\nValidation source: {}\nRemaining repair cycles: {}\nFailure fingerprint: {}\nChanged files: {}\n\nFailure summary:\n{}\n\nCurrent bounded diff:\n{}",
+        if prompt.repeated {
+            "The same failure repeated without a meaningful source-tree change; inspect the relevant test setup or one neighboring test instead of retrying the same command blindly."
+        } else {
+            ""
+        },
+        prompt.ticket_key,
+        prompt.ticket_title,
+        prompt.source,
+        prompt.remaining_cycles,
+        prompt.failure_fingerprint,
+        prompt.changed.join(", "),
+        truncate_text(prompt.diagnostics, 20_000),
+        truncate_text(prompt.diff, 20_000),
+    )
 }
 
 /// What earlier rounds of the quality gates in this run established.
@@ -3412,6 +3538,13 @@ fn run_quality_gates(
         } else {
             None
         };
+        let infrastructure = gate_infrastructure_failure(
+            &gate_policy.id,
+            &gate_output,
+            passed,
+            unavailable.is_some(),
+            out_of_memory,
+        );
         let mut skips = Vec::new();
         if is_repository_gate {
             skips = repository_gate::skipped_parts(&gate_output);
@@ -3476,12 +3609,14 @@ fn run_quality_gates(
             },
             if passed {
                 "Quality gate passed"
-            } else if let Some(RunFailure::GateOutOfMemory { retry, .. }) = &out_of_memory {
+            } else if let Some(RunFailure::GateOutOfMemory { retry, .. }) = &infrastructure {
                 match retry {
                     gate_memory::OutOfMemoryRetry::KilledAgain { .. } => "Quality gate was killed for lack of memory again on the retry with fewer build jobs; the sandbox needs more memory",
                     gate_memory::OutOfMemoryRetry::TimedOut { .. } => "Quality gate was killed for lack of memory, and the retry with fewer build jobs ran out of the gate's time",
                     gate_memory::OutOfMemoryRetry::NotRun => "Quality gate was killed for lack of memory; no time left to retry with fewer build jobs",
                 }
+            } else if matches!(infrastructure, Some(RunFailure::GateEnvironmentMissing { .. })) {
+                "Quality gate failed because the machine lacks something it needs; no repair attempt is spent on it"
             } else if tool_only_failure.is_some() {
                 "Repository gate passed except for a check skipped because its tool could not be prepared"
             } else if unavailable.is_some() {
@@ -3499,7 +3634,8 @@ fn run_quality_gates(
                 "duration_ms": gate_total_started.elapsed().as_millis(),
                 "output_mode": processed.mode,
                 "truncated": processed.truncated,
-                "out_of_memory": out_of_memory.is_some()
+                "out_of_memory": matches!(infrastructure, Some(RunFailure::GateOutOfMemory { .. })),
+                "missing_environment": matches!(infrastructure, Some(RunFailure::GateEnvironmentMissing { .. }))
             })),
         )?;
         record_gate_result(
@@ -3507,7 +3643,7 @@ fn run_quality_gates(
             gate_policy.required,
             passed,
             unavailable.is_some(),
-            out_of_memory,
+            infrastructure,
             || QualityGateFailure {
                 gate_id: gate_policy.id.clone(),
                 command: effective_command,
@@ -3521,18 +3657,19 @@ fn run_quality_gates(
     Ok(outcome)
 }
 
-/// Records how a gate ended. A required gate killed for lack of memory stops
-/// the run, never a repair session: the agent cannot give the sandbox
-/// memory. Any other failure of a required gate that ran is left for repair.
+/// Records how a gate ended. A required gate killed for lack of memory, or
+/// failed because the machine lacks a browser or library, stops the run, never a repair
+/// session: the agent cannot give the sandbox memory or install it. Any
+/// other failure of a required gate that ran is left for repair.
 fn record_gate_result(
     outcome: &mut QualityGateOutcome,
     required: bool,
     passed: bool,
     unavailable: bool,
-    out_of_memory: Option<RunFailure>,
+    infrastructure_failure: Option<RunFailure>,
     failure: impl FnOnce() -> QualityGateFailure,
 ) -> Result<()> {
-    if let Some(stop) = out_of_memory
+    if let Some(stop) = infrastructure_failure
         && required
     {
         return Err(stop.into());
@@ -3541,6 +3678,42 @@ fn record_gate_result(
         outcome.failures.push(failure());
     }
     Ok(())
+}
+
+/// Why a failed gate stops the run without a repair, if it does: killed
+/// for lack of memory, which wins, or failed because the machine lacks a
+/// Playwright browser or a shared library. No repair attempt fixes either.
+fn gate_infrastructure_failure(
+    gate_id: &str,
+    output: &str,
+    passed: bool,
+    unavailable: bool,
+    out_of_memory: Option<RunFailure>,
+) -> Option<RunFailure> {
+    let explained = unavailable || out_of_memory.is_some();
+    out_of_memory.or_else(|| gate_missing_environment(gate_id, output, passed, explained))
+}
+
+/// The missing-environment failure for a gate that failed and was not
+/// already explained as unavailable or out of memory.
+fn gate_missing_environment(
+    gate_id: &str,
+    output: &str,
+    passed: bool,
+    already_explained: bool,
+) -> Option<RunFailure> {
+    (!passed && !already_explained)
+        .then(|| missing_environment_failure(gate_id, output))
+        .flatten()
+}
+
+/// The run's failure when a failed gate's output says the machine lacks a
+/// Playwright browser or a shared library.
+fn missing_environment_failure(gate_id: &str, output: &str) -> Option<RunFailure> {
+    gate_environment::classify(output).map(|missing| RunFailure::GateEnvironmentMissing {
+        gate_id: gate_id.to_owned(),
+        missing,
+    })
 }
 
 /// Where a quality gate's progress goes: the run's reporter, or a recorder
@@ -4580,6 +4753,241 @@ mod tests {
         assert!(outcome.failures.is_empty(), "no repair session");
     }
 
+    /// Playwright with Firefox and WebKit missing, as in WEB-11.
+    const MISSING_BROWSERS_OUTPUT: &str = "  ✓  1 [chromium] › tests/board.spec.ts:12:3 › shows columns\n  1) [firefox] › tests/board.spec.ts:12:3 › shows columns\n    Error: browserType.launch: Executable doesn't exist at /home/agent/.cache/ms-playwright/firefox-1532/firefox/firefox\n  2) [webkit] › tests/board.spec.ts:12:3 › shows columns\n    Error: browserType.launch: Executable doesn't exist at /home/agent/.cache/ms-playwright/webkit-2248/pw_run.sh\n  96 failed\n  48 passed (41.0s)\n";
+
+    fn record_failed_gate(output: &str) -> (Result<()>, QualityGateOutcome) {
+        let mut outcome = QualityGateOutcome::default();
+        let result = record_gate_result(
+            &mut outcome,
+            true,
+            false,
+            false,
+            missing_environment_failure("npm_test", output),
+            || QualityGateFailure {
+                gate_id: "npm_test".into(),
+                command: "npm test".into(),
+                status: "exit status: 1".into(),
+                output: output.to_owned(),
+            },
+        );
+        (result, outcome)
+    }
+
+    #[test]
+    fn a_missing_playwright_browser_stops_the_run_without_a_repair() {
+        let (result, outcome) = record_failed_gate(MISSING_BROWSERS_OUTPUT);
+        let error = result.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<RunFailure>(),
+            Some(RunFailure::GateEnvironmentMissing { gate_id, .. }) if gate_id == "npm_test"
+        ));
+        let message = error.to_string();
+        assert!(
+            message.contains("Firefox and WebKit aren't installed"),
+            "{message}"
+        );
+        assert!(
+            message.contains("`playwright install firefox webkit`"),
+            "{message}"
+        );
+        assert!(outcome.failures.is_empty(), "no repair session");
+    }
+
+    #[test]
+    fn an_ordinary_test_failure_is_left_for_repair() {
+        let output = "  ✘  1 [chromium] › tests/board.spec.ts:12:3\n    Error: expect(received).toBe(expected)\n";
+        let (result, outcome) = record_failed_gate(output);
+        assert!(result.is_ok());
+        assert_eq!(outcome.failures.len(), 1);
+    }
+
+    #[test]
+    fn missing_commands_toolchains_and_mixed_failures_are_left_for_repair() {
+        let outputs = [
+            "sh: 1: vitest: not found\n",
+            "scripts/check.sh: line 4: jqq: command not found\n",
+            "npm warn: git: command not found\ntest parser::rejects_empty ... FAILED\nassertion `left == right` failed\n",
+            "error: toolchain 'nightly-2099-01-01' is not installed\n",
+            "    Error: browserType.launch: Executable doesn't exist at /home/agent/.cache/ms-playwright/firefox-1532/firefox/firefox\n    Error: expect(received).toBe(expected)\n",
+        ];
+        for output in outputs {
+            let (result, outcome) = record_failed_gate(output);
+            assert!(result.is_ok(), "{output}");
+            assert_eq!(outcome.failures.len(), 1, "{output}");
+        }
+    }
+
+    #[test]
+    fn only_a_failed_unexplained_gate_is_checked_for_a_missing_environment() {
+        let output = "chrome: error while loading shared libraries: libnss3.so: cannot open shared object file: No such file or directory\n";
+        assert!(matches!(
+            gate_missing_environment("e2e", output, false, false),
+            Some(RunFailure::GateEnvironmentMissing { gate_id, .. }) if gate_id == "e2e"
+        ));
+        assert!(gate_missing_environment("e2e", output, true, false).is_none());
+        assert!(gate_missing_environment("e2e", output, false, true).is_none());
+        assert!(gate_missing_environment("e2e", "assertion failed\n", false, false).is_none());
+    }
+
+    #[test]
+    fn a_declined_validation_repair_stops_the_loop_with_its_reason() {
+        assert!(validation_repair_outcome(None, "npm test failed").is_ok());
+        let error = validation_repair_outcome(
+            Some("Only Chromium is installed.".into()),
+            "npm test failed",
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<RunFailure>(),
+            Some(RunFailure::ValidationRepairDeclinedChange { summary, diagnostics })
+                if summary == "Only Chromium is installed." && diagnostics == "npm test failed"
+        ));
+    }
+
+    #[test]
+    fn a_no_change_declaration_is_checked_against_the_session_tree() {
+        let directory = initialized_source_hash_repository();
+        let tree = source_tree_hash(directory.path()).unwrap();
+        let no_paths = || -> Result<Vec<String>> { panic!("session tree is used") };
+        assert!(!checkout_changed_since(Some(&tree), directory.path(), no_paths).unwrap());
+        std::fs::write(directory.path().join("tracked.txt"), "two\n").unwrap();
+        assert!(checkout_changed_since(Some(&tree), directory.path(), no_paths).unwrap());
+        assert!(
+            checkout_changed_since(None, directory.path(), || Ok(vec!["a.rs".into()])).unwrap()
+        );
+        assert!(!checkout_changed_since(None, directory.path(), || Ok(Vec::new())).unwrap());
+    }
+
+    /// What the quality gates do with a gate that ran as `results` did:
+    /// the memory retry, the infrastructure check and the recorded result,
+    /// as `run_quality_gates` chains them.
+    fn gate_round(results: Vec<GateRun>) -> (Result<()>, QualityGateOutcome) {
+        let progress = RecordedProgress::default();
+        let (checked, _) = memory_checked(&progress, budget(Duration::from_secs(600)), results);
+        let output = combine_output(&checked.gate.stdout, &checked.gate.stderr);
+        let passed = checked.gate.success;
+        let infrastructure = gate_infrastructure_failure(
+            "repository_gate",
+            &output,
+            passed,
+            false,
+            checked.out_of_memory,
+        );
+        let mut outcome = QualityGateOutcome::default();
+        let result = record_gate_result(&mut outcome, true, passed, false, infrastructure, || {
+            QualityGateFailure {
+                gate_id: "repository_gate".into(),
+                command: "npm test".into(),
+                status: checked.gate.status.clone(),
+                output,
+            }
+        });
+        (result, outcome)
+    }
+
+    #[test]
+    fn a_gate_round_with_a_missing_browser_stops_for_its_environment() {
+        let (result, outcome) = gate_round(vec![finished_gate(1, MISSING_BROWSERS_OUTPUT)]);
+        let error = result.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<RunFailure>(),
+            Some(RunFailure::GateEnvironmentMissing { gate_id, missing })
+                if gate_id == "repository_gate" && missing.missing == "Firefox and WebKit aren't installed"
+        ));
+        assert!(outcome.failures.is_empty(), "no repair session");
+    }
+
+    #[test]
+    fn a_gate_round_killed_for_memory_stops_for_memory_before_its_environment() {
+        let (result, outcome) = gate_round(vec![
+            finished_gate(137, MISSING_BROWSERS_OUTPUT),
+            finished_gate(137, MISSING_BROWSERS_OUTPUT),
+        ]);
+        assert!(matches!(
+            result.unwrap_err().downcast_ref::<RunFailure>(),
+            Some(RunFailure::GateOutOfMemory { .. })
+        ));
+        assert!(outcome.failures.is_empty(), "no repair session");
+    }
+
+    #[test]
+    fn only_a_validation_repair_session_captures_its_start_tree() {
+        let directory = initialized_source_hash_repository();
+        assert_eq!(
+            session_start_tree(AgentSessionKind::ValidationRepair, directory.path()).unwrap(),
+            Some(source_tree_hash(directory.path()).unwrap())
+        );
+        for kind in [
+            AgentSessionKind::Implementation,
+            AgentSessionKind::Coding,
+            AgentSessionKind::CiRepair,
+        ] {
+            assert_eq!(session_start_tree(kind, directory.path()).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn a_validation_repair_that_declines_on_an_unchanged_tree_stops_with_its_reason() {
+        let directory = initialized_source_hash_repository();
+        // The implementation's diff, which the repair session starts from.
+        std::fs::write(directory.path().join("tracked.txt"), "implemented\n").unwrap();
+        let tree =
+            session_start_tree(AgentSessionKind::ValidationRepair, directory.path()).unwrap();
+        let message = "Only Chromium is installed on this machine.\nRUSTGRID_VALIDATION_REPAIR: NO_CHANGE_NEEDED\nRUSTGRID_AGENT_STATUS: COMPLETED";
+        assert!(validation_repair_declines(message, tree.as_deref(), directory.path()).unwrap());
+        let error = validation_repair_outcome(Some(no_change_summary(message)), "npm test failed")
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<RunFailure>(),
+            Some(RunFailure::ValidationRepairDeclinedChange { summary, .. })
+                if summary == "Only Chromium is installed on this machine."
+        ));
+        // Without the declaration it is an ordinary completion.
+        assert!(
+            !validation_repair_declines(
+                "RUSTGRID_AGENT_STATUS: COMPLETED",
+                tree.as_deref(),
+                directory.path()
+            )
+            .unwrap()
+        );
+        // Reverting the implementation's diff leaves no new agent path, but
+        // it is a change: the declaration is not accepted.
+        std::fs::write(directory.path().join("tracked.txt"), "one\n").unwrap();
+        assert!(!validation_repair_declines(message, tree.as_deref(), directory.path()).unwrap());
+        assert!(
+            checkout_changed_since(tree.as_deref(), directory.path(), || Ok(Vec::new())).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_validation_repair_prompt_names_a_missing_command() {
+        let changed = vec!["package.json".to_owned()];
+        let prompt = |diagnostics| {
+            validation_repair_prompt(&ValidationRepairPrompt {
+                ticket_key: "WEB-11",
+                ticket_title: "Board",
+                source: "local quality gates",
+                remaining_cycles: 2,
+                repeated: false,
+                failure_fingerprint: "abc",
+                changed: &changed,
+                diagnostics,
+                diff: "",
+            })
+        };
+        let missing = prompt("sh: 1: vitest: not found\n");
+        assert!(
+            missing.contains("the command `vitest` isn't installed"),
+            "{missing}"
+        );
+        assert!(missing.contains("RUSTGRID_VALIDATION_REPAIR: NO_CHANGE_NEEDED"));
+        let ordinary = prompt("assertion failed\n");
+        assert!(!ordinary.contains("isn't installed"), "{ordinary}");
+        assert!(ordinary.contains("Ticket: WEB-11 - Board"));
+    }
+
     #[test]
     fn a_retry_that_fails_on_its_code_is_left_for_repair() {
         let progress = RecordedProgress::default();
@@ -5345,6 +5753,31 @@ mod tests {
         assert!(!required_gates_passed(&gates, &history, "tree"));
         history.executed.insert(("lint".into(), "tree".into()));
         assert!(required_gates_passed(&gates, &history, "tree"));
+    }
+
+    #[test]
+    fn a_validation_repair_ends_without_change_only_when_declared_and_unchanged() {
+        let declared = "The cloud machine only has Chromium; no code change is needed.\nRUSTGRID_VALIDATION_REPAIR: NO_CHANGE_NEEDED\nRUSTGRID_AGENT_STATUS: COMPLETED";
+        assert!(declares_validation_no_change(declared, true));
+        assert!(!declares_validation_no_change(declared, false));
+        assert!(!declares_validation_no_change(
+            "RUSTGRID_CI_REPAIR: NO_CHANGE_NEEDED\nRUSTGRID_AGENT_STATUS: COMPLETED",
+            true
+        ));
+        assert!(!declares_validation_no_change(
+            "RUSTGRID_IMPLEMENTATION_COMPLETE: YES\nRUSTGRID_AGENT_STATUS: COMPLETED",
+            true
+        ));
+        let failure = RunFailure::ValidationRepairDeclinedChange {
+            summary: no_change_summary(declared),
+            diagnostics: "npm test failed".into(),
+        };
+        let message = failure.to_string();
+        assert!(message.contains("only has Chromium"), "{message}");
+        assert_eq!(
+            crate::run_error::classify(&failure.into()),
+            crate::run_error::RunErrorKind::HumanBlocked
+        );
     }
 
     #[test]

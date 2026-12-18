@@ -779,6 +779,7 @@ impl ExecutionFailure {
                 RunFailure::ValidationRepairsExhausted { .. }
                 | RunFailure::RequiredCheckNeedsAttention { .. }
                 | RunFailure::CiRepairDeclinedCodeFailure { .. }
+                | RunFailure::ValidationRepairDeclinedChange { .. }
                 | RunFailure::HumanIntervention { .. } => ExecutionFailureKind::HumanBlocked,
                 RunFailure::InfrastructureTransient { .. } => {
                     ExecutionFailureKind::Infrastructure(InfrastructureError {
@@ -789,6 +790,12 @@ impl ExecutionFailure {
                 RunFailure::GateOutOfMemory { .. } => {
                     ExecutionFailureKind::Infrastructure(InfrastructureError {
                         component: "sandbox".into(),
+                        retryable: false,
+                    })
+                }
+                RunFailure::GateEnvironmentMissing { .. } => {
+                    ExecutionFailureKind::Infrastructure(InfrastructureError {
+                        component: "gate_environment".into(),
                         retryable: false,
                     })
                 }
@@ -803,14 +810,19 @@ impl ExecutionFailure {
                 }),
             };
             let failure_kind = match failure {
+                // RustGrid has no missing-environment kind: a person installs
+                // what is missing. The details keep the infrastructure cause.
                 RunFailure::HumanIntervention { .. }
-                | RunFailure::CiRepairDeclinedCodeFailure { .. } => FailureKind::HumanIntervention,
+                | RunFailure::CiRepairDeclinedCodeFailure { .. }
+                | RunFailure::ValidationRepairDeclinedChange { .. }
+                | RunFailure::GateEnvironmentMissing { .. } => FailureKind::HumanIntervention,
                 RunFailure::MergeConflict { .. } => FailureKind::MergeConflict,
                 RunFailure::RequiredCheckNeedsAttention { .. } => FailureKind::CiNeedsAttention,
                 RunFailure::GateOutOfMemory { .. } => FailureKind::ResourceLimit,
                 _ => FailureKind::Other,
             };
-            let failure_details = gate_out_of_memory_details(failure);
+            let failure_details =
+                gate_out_of_memory_details(failure).or_else(|| gate_environment_details(failure));
             return Self {
                 extra: failure_details.map(|details| {
                     Box::new(FailureExtras {
@@ -921,6 +933,22 @@ fn gate_out_of_memory_details(failure: &RunFailure) -> Option<serde_json::Value>
         "retried": retry.build_jobs().is_some(),
         "retry_outcome": retry.as_str(),
         "build_jobs": retry.build_jobs(),
+    }))
+}
+
+/// The failure step's details for a gate that failed because the machine
+/// lacks something: the gate, the matched signature and the remedy.
+fn gate_environment_details(failure: &RunFailure) -> Option<serde_json::Value> {
+    let RunFailure::GateEnvironmentMissing { gate_id, missing } = failure else {
+        return None;
+    };
+    Some(serde_json::json!({
+        "classification": "infrastructure",
+        "cause": "missing_environment",
+        "gate_id": gate_id,
+        "signature": missing.signature,
+        "missing": missing.missing,
+        "remedy": missing.remedy,
     }))
 }
 
@@ -1540,6 +1568,45 @@ mod tests {
         assert!(message.contains("not a code failure"), "{message}");
         assert!(message.contains("`executor.memory`"), "{message}");
         assert!(message.contains("8 GiB"), "{message}");
+    }
+
+    #[test]
+    fn a_missing_gate_environment_is_sent_as_human_intervention_with_its_details() {
+        let failure = ExecutionFailure::from_anyhow(
+            RunFailure::GateEnvironmentMissing {
+                gate_id: "npm_test".into(),
+                missing: crate::gate_environment::MissingEnvironment {
+                    signature: "Playwright browserType.launch: Executable doesn't exist".into(),
+                    missing: "Firefox and WebKit aren't installed".into(),
+                    remedy: "run `playwright install firefox webkit`".into(),
+                },
+            }
+            .into(),
+        );
+        assert_eq!(failure.terminal_outcome(), TerminalOutcome::Blocked);
+        assert!(!failure.retryable());
+        // RustGrid's AgentRunFailureKind has no missing-environment value.
+        assert_eq!(failure.failure_kind(), FailureKind::HumanIntervention);
+        assert_eq!(failure.failure_kind().as_str(), "human_intervention");
+        let details = failure.diagnostic_details().unwrap();
+        assert_eq!(details["classification"], "infrastructure");
+        assert_eq!(details["gate_id"], "npm_test");
+        assert_eq!(
+            details["signature"],
+            "Playwright browserType.launch: Executable doesn't exist"
+        );
+        assert_eq!(details["missing"], "Firefox and WebKit aren't installed");
+        assert_eq!(details["remedy"], "run `playwright install firefox webkit`");
+
+        let declined = ExecutionFailure::from_anyhow(
+            RunFailure::ValidationRepairDeclinedChange {
+                summary: "Only Chromium is installed.".into(),
+                diagnostics: "npm test failed".into(),
+            }
+            .into(),
+        );
+        assert_eq!(declined.failure_kind(), FailureKind::HumanIntervention);
+        assert_eq!(declined.terminal_outcome(), TerminalOutcome::Blocked);
     }
 
     #[test]

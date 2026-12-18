@@ -57,6 +57,20 @@ pub enum RunFailure {
         /// The sandbox's CPUs and memory, when the executor sets them.
         sandbox: Option<crate::gate_memory::SandboxResources>,
     },
+    /// A required quality gate failed because the machine lacks something
+    /// it needs (a browser, a command, a shared library or a toolchain).
+    /// No code change installs it, so no coding agent attempt is spent on it.
+    GateEnvironmentMissing {
+        gate_id: String,
+        missing: crate::gate_environment::MissingEnvironment,
+    },
+    /// A required quality gate failed, but the validation repair session
+    /// changed nothing and declared no change needed. The agent's diagnosis
+    /// goes to a person instead of another repair attempt.
+    ValidationRepairDeclinedChange {
+        summary: String,
+        diagnostics: String,
+    },
     InfrastructureTransient {
         detail: String,
     },
@@ -136,6 +150,19 @@ impl std::fmt::Display for RunFailure {
                     ),
                 }
             }
+            Self::GateEnvironmentMissing { gate_id, missing } => write!(
+                formatter,
+                "quality gate `{gate_id}` failed because the machine that runs it lacks something: {} ({}). This is an infrastructure failure, not a code failure, so no repair attempt was spent on it. To fix it, {}; then run the ticket again. The workspace is kept where the worker retains it.",
+                missing.missing, missing.signature, missing.remedy
+            ),
+            Self::ValidationRepairDeclinedChange {
+                summary,
+                diagnostics,
+            } => write!(
+                formatter,
+                "a required quality gate failed, but the coding agent changed nothing and said no change is needed: {} A person needs to look at the failing gate before the agent can continue.\n{diagnostics}",
+                summary.trim_end()
+            ),
             Self::InfrastructureTransient { detail } => {
                 write!(
                     formatter,
@@ -195,6 +222,8 @@ pub fn classify(error: &anyhow::Error) -> RunErrorKind {
             RunFailure::CiRepairDeclinedCodeFailure { .. } => RunErrorKind::HumanBlocked,
             RunFailure::ValidationRepairsExhausted { .. } => RunErrorKind::HumanBlocked,
             RunFailure::GateOutOfMemory { .. } => RunErrorKind::HumanBlocked,
+            RunFailure::GateEnvironmentMissing { .. } => RunErrorKind::HumanBlocked,
+            RunFailure::ValidationRepairDeclinedChange { .. } => RunErrorKind::HumanBlocked,
             RunFailure::InfrastructureTransient { .. } => RunErrorKind::Transient,
             RunFailure::HumanIntervention { .. } => RunErrorKind::HumanBlocked,
             RunFailure::PolicyViolation { .. } => RunErrorKind::PolicyViolation,
@@ -222,6 +251,24 @@ pub fn classify(error: &anyhow::Error) -> RunErrorKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_gate_environment_blocks_for_a_person_and_keeps_the_workspace() {
+        let failure = RunFailure::GateEnvironmentMissing {
+            gate_id: "npm_test".into(),
+            missing: crate::gate_environment::MissingEnvironment {
+                signature: "Playwright browserType.launch: Executable doesn't exist".into(),
+                missing: "Firefox and WebKit aren't installed".into(),
+                remedy: "run `playwright install firefox webkit`".into(),
+            },
+        };
+        let message = failure.to_string();
+        assert!(message.contains("`npm_test`"), "{message}");
+        assert!(message.contains("Firefox and WebKit"), "{message}");
+        assert!(message.contains("where the worker retains it"), "{message}");
+        assert!(!message.contains("committed work"), "{message}");
+        assert_eq!(classify(&failure.into()), RunErrorKind::HumanBlocked);
+    }
 
     #[test]
     fn classifies_typed_failures_without_message_matching() {
