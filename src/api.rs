@@ -96,6 +96,9 @@ const SINGLE_ATTEMPT_POLICY: RetryPolicy = RetryPolicy::new(1, 0, 0);
 /// `Retry-After`, while the run's [`RateLimitBudget`] lasts. Other failures
 /// keep the standard policy.
 const RUN_CONTROL_PLANE_RETRY_POLICY: RetryPolicy = STANDARD_RETRY_POLICY.riding_out_rate_limits();
+/// For the storage `GET` behind an attachment download; each attempt fetches
+/// a fresh signed URL.
+const ATTACHMENT_DOWNLOAD_RETRY_POLICY: RetryPolicy = RetryPolicy::new(3, 500, 5_000);
 /// The longest single wait on a `429`, whatever `Retry-After` asks for.
 const MAX_RATE_LIMIT_DELAY: Duration = Duration::from_secs(60);
 /// How long one run may spend in total waiting out `429`s on its own calls.
@@ -871,34 +874,149 @@ impl RustGridClient {
         )
     }
 
+    /// Fetches attachment bytes from storage, retrying a dropped connection,
+    /// timeout, `408`, `429` or `5xx` with backoff. Each attempt asks RustGrid
+    /// for a fresh signed URL, since an earlier one may have expired. Errors
+    /// name the status or transport error kind, never the signed URL.
     fn download_attachment_path(&self, path: &str, max_bytes: u64) -> Result<Vec<u8>> {
-        let target: AttachmentDownloadTarget =
-            self.send_json(Method::GET, path, None, None, &[], None)?;
-        let mut response = self
-            .http
-            .get(&target.url)
-            .send()
-            .with_context(|| format!("could not download attachment bytes from {path}"))?;
-        if !response.status().is_success() {
-            bail!(
-                "attachment storage download for {path} returned {}",
-                response.status()
+        let policy = self
+            .retry_override
+            .unwrap_or(ATTACHMENT_DOWNLOAD_RETRY_POLICY);
+        let mut attempt: u32 = 0;
+        loop {
+            let target: AttachmentDownloadTarget =
+                self.send_json(Method::GET, path, None, None, &[], None)?;
+            let (cause, retry_after) = match self.fetch_attachment_bytes(&target.url, max_bytes) {
+                Ok(bytes) => return Ok(bytes),
+                Err(StorageFetchError::Permanent(message)) => {
+                    bail!("attachment storage download for {path} {message}")
+                }
+                Err(StorageFetchError::Transient { cause, retry_after }) => (cause, retry_after),
+            };
+            attempt += 1;
+            if attempt >= policy.max_attempts {
+                return Err(AttachmentStorageUnavailable {
+                    path: path.to_owned(),
+                    attempts: attempt,
+                    cause,
+                }
+                .into());
+            }
+            let mut delay = match retry_after {
+                Some(seconds) => {
+                    Duration::from_secs(seconds).min(Duration::from_millis(policy.max_delay_ms))
+                }
+                None => retry_delay(attempt - 1, self.session_id, policy),
+            };
+            if let Some(budget) = &self.rate_limits {
+                delay = delay.min(budget.remaining());
+            }
+            let stopped = || AttachmentStorageUnavailable {
+                path: path.to_owned(),
+                attempts: attempt,
+                cause: format!("{cause}; the run stopped before the next attempt"),
+            };
+            if self
+                .rate_limits
+                .as_ref()
+                .is_some_and(RateLimitBudget::stopped)
+            {
+                return Err(stopped().into());
+            }
+            let (next, max_attempts) = (attempt + 1, policy.max_attempts);
+            let wait_ms = delay.as_millis();
+            eprintln!(
+                "[warning] attachment storage download for {path} failed ({cause}); retrying attempt {next} of {max_attempts} in {wait_ms}ms"
             );
+            if !self.wait_before_storage_retry(delay) {
+                return Err(stopped().into());
+            }
+        }
+    }
+
+    /// Waits `delay` before another storage attempt. With a run's budget the
+    /// wait is sliced so it ends, returning `false`, as soon as the run stops.
+    fn wait_before_storage_retry(&self, delay: Duration) -> bool {
+        let Some(budget) = &self.rate_limits else {
+            std::thread::sleep(delay);
+            return true;
+        };
+        let deadline = Instant::now() + delay;
+        loop {
+            if budget.stopped() {
+                return false;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            std::thread::sleep(left.min(RATE_LIMIT_WAIT_SLICE));
+        }
+    }
+
+    fn fetch_attachment_bytes(
+        &self,
+        url: &str,
+        max_bytes: u64,
+    ) -> std::result::Result<Vec<u8>, StorageFetchError> {
+        let mut response = match self.http.get(url).send() {
+            Ok(response) => response,
+            Err(error) => {
+                return Err(StorageFetchError::Transient {
+                    cause: transport_error_kind(&error).to_owned(),
+                    retry_after: None,
+                });
+            }
+        };
+        let status = response.status();
+        if !status.is_success() {
+            if status.is_server_error()
+                || status == StatusCode::TOO_MANY_REQUESTS
+                || status == StatusCode::REQUEST_TIMEOUT
+            {
+                let retry_after = response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.trim().parse::<u64>().ok());
+                return Err(StorageFetchError::Transient {
+                    cause: format!("returned {status}"),
+                    retry_after,
+                });
+            }
+            return Err(StorageFetchError::Permanent(format!("returned {status}")));
         }
         if response
             .content_length()
             .is_some_and(|length| length > max_bytes)
         {
-            bail!("attachment storage download for {path} exceeds {max_bytes} bytes");
+            return Err(StorageFetchError::Permanent(format!(
+                "exceeds {max_bytes} bytes"
+            )));
         }
         let mut bytes = Vec::new();
         response
             .by_ref()
             .take(max_bytes.saturating_add(1))
             .read_to_end(&mut bytes)
-            .with_context(|| format!("could not read attachment bytes from {path}"))?;
+            .map_err(|error| {
+                // Only the error kind: reqwest's message includes the signed URL.
+                let cause = match error
+                    .get_ref()
+                    .and_then(|inner| inner.downcast_ref::<reqwest::Error>())
+                {
+                    Some(inner) => format!("body read failed ({})", transport_error_kind(inner)),
+                    None => format!("body read failed ({:?})", error.kind()),
+                };
+                StorageFetchError::Transient {
+                    cause,
+                    retry_after: None,
+                }
+            })?;
         if bytes.len() as u64 > max_bytes {
-            bail!("attachment storage download for {path} exceeds {max_bytes} bytes");
+            return Err(StorageFetchError::Permanent(format!(
+                "exceeds {max_bytes} bytes"
+            )));
         }
         Ok(bytes)
     }
@@ -2304,6 +2422,84 @@ pub fn guardrail_escalation_refusal(
                 truncate(failure.body.trim(), 300)
             ))
         }
+    }
+}
+
+/// Attachment storage stayed unreachable for every download attempt. The run
+/// can be retried; the message carries the cause but never the signed URL.
+#[derive(Debug)]
+pub struct AttachmentStorageUnavailable {
+    pub path: String,
+    pub attempts: u32,
+    pub cause: String,
+}
+
+impl std::fmt::Display for AttachmentStorageUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            path,
+            attempts,
+            cause,
+        } = self;
+        write!(
+            formatter,
+            "attachment storage was unreachable for {path} after {attempts} attempts: {cause}"
+        )
+    }
+}
+
+impl std::error::Error for AttachmentStorageUnavailable {}
+
+enum StorageFetchError {
+    Transient {
+        cause: String,
+        retry_after: Option<u64>,
+    },
+    Permanent(String),
+}
+
+/// A transport error's kind, such as `connect` or `timeout`. reqwest's own
+/// message includes the request URL, which for storage is a signed URL.
+fn transport_error_kind(error: &reqwest::Error) -> &'static str {
+    let mut source = std::error::Error::source(error);
+    let mut chain = String::new();
+    while let Some(cause) = source {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            match io.kind() {
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted => {
+                    return "connection reset";
+                }
+                std::io::ErrorKind::ConnectionRefused => return "connection refused",
+                std::io::ErrorKind::TimedOut => return "timeout",
+                _ => {}
+            }
+        }
+        chain.push_str(&cause.to_string().to_ascii_lowercase());
+        chain.push(' ');
+        source = std::error::Error::source(cause);
+    }
+    if error.is_timeout() {
+        "timeout"
+    } else if chain.contains("refused") {
+        "connection refused"
+    } else if chain.contains("reset") {
+        "connection reset"
+    } else if ["dns", "resolve", "lookup"]
+        .iter()
+        .any(|word| chain.contains(word))
+    {
+        "dns"
+    } else if ["tls", "certificate", "handshake"]
+        .iter()
+        .any(|word| chain.contains(word))
+    {
+        "tls"
+    } else if error.is_connect() {
+        "connect"
+    } else if error.is_body() || error.is_decode() {
+        "body"
+    } else {
+        "request"
     }
 }
 
@@ -3739,5 +3935,239 @@ mod tests {
             .raise_architecture_escalation("run-1", &boundary_only)
             .unwrap_err();
         assert!(guardrail_escalation_refusal(&error, &boundary_only).is_none());
+    }
+
+    /// A signed storage URL served by `storage`, with a secret query.
+    fn signed_url(storage: &RustGridClient) -> String {
+        format!("{}/blob?X-Signature=s3cr3t-signature", storage.base_url)
+    }
+
+    /// A signed URL whose host refuses connections.
+    fn unreachable_signed_url() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        format!("http://{address}/blob?X-Signature=s3cr3t-signature")
+    }
+
+    fn download_target(url: &str) -> (&'static str, String) {
+        ("200 OK", json!({ "url": url }).to_string())
+    }
+
+    #[test]
+    fn an_attachment_download_rides_out_a_dropped_connection_and_a_5xx() {
+        let (storage, storage_requests) = run_server(vec![
+            ("503 Service Unavailable", String::new()),
+            ("200 OK", "png-bytes".to_owned()),
+        ]);
+        let (client, requests) = run_server(vec![
+            download_target(&unreachable_signed_url()),
+            download_target(&signed_url(&storage)),
+            download_target(&signed_url(&storage)),
+        ]);
+        let bytes = client
+            .download_attachment("a1", 1024)
+            .expect("a transient storage failure does not fail the download");
+        assert_eq!(bytes, b"png-bytes");
+        // A fresh signed URL for every attempt.
+        assert_eq!(requests.try_iter().count(), 3);
+        assert_eq!(storage_requests.try_iter().count(), 2);
+    }
+
+    #[test]
+    fn an_attachment_download_that_keeps_failing_is_retryable_and_names_the_cause() {
+        let (client, requests) = run_server(vec![
+            download_target(&unreachable_signed_url()),
+            download_target(&unreachable_signed_url()),
+            download_target(&unreachable_signed_url()),
+        ]);
+        let error = client.download_attachment("a1", 1024).unwrap_err();
+        assert_eq!(requests.try_iter().count(), 3);
+        let unavailable = error
+            .downcast_ref::<AttachmentStorageUnavailable>()
+            .expect("a typed attachment storage failure");
+        assert_eq!(unavailable.cause, "connection refused");
+        let failure = crate::error::ExecutionFailure::from_anyhow(error);
+        assert!(failure.retryable());
+        assert!(matches!(
+            failure.kind(),
+            crate::error::ExecutionFailureKind::Infrastructure(infrastructure)
+                if infrastructure.component == "attachment_storage"
+        ));
+        let source = std::error::Error::source(&failure).unwrap().to_string();
+        assert!(
+            source.starts_with("attachment storage was unreachable for"),
+            "{source}"
+        );
+        assert!(
+            source.ends_with("after 3 attempts: connection refused"),
+            "{source}"
+        );
+        for text in [source, failure.to_string(), format!("{failure:?}")] {
+            assert!(!text.contains("s3cr3t"), "{text}");
+            assert!(!text.contains("/blob"), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_attachment_download_does_not_retry_a_4xx_or_pass_the_size_cap() {
+        let (storage, _) = run_server(vec![
+            ("403 Forbidden", String::new()),
+            ("200 OK", "too-many-bytes".to_owned()),
+        ]);
+        let (client, requests) = run_server(vec![
+            download_target(&signed_url(&storage)),
+            download_target(&signed_url(&storage)),
+        ]);
+        let error = client.download_attachment("a1", 1024).unwrap_err();
+        assert_eq!(requests.try_iter().count(), 1);
+        assert!(
+            error.to_string().ends_with("returned 403 Forbidden"),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("s3cr3t"));
+        let error = client.download_attachment("a1", 4).unwrap_err();
+        assert!(error.to_string().ends_with("exceeds 4 bytes"), "{error}");
+    }
+
+    #[test]
+    fn an_attachment_download_retries_a_429_and_a_408_with_retry_after() {
+        let (storage, storage_requests) = retrying_server(
+            vec![
+                too_many_requests(),
+                ("408 Request Timeout", String::new()),
+                ("200 OK", "png-bytes".to_owned()),
+            ],
+            0,
+        );
+        let (client, requests) = run_server(vec![download_target(&signed_url(&storage)); 3]);
+        let bytes = client.download_attachment("a1", 1024).unwrap();
+        assert_eq!(bytes, b"png-bytes");
+        assert_eq!(requests.try_iter().count(), 3);
+        assert_eq!(storage_requests.try_iter().count(), 3);
+    }
+
+    #[test]
+    fn an_attachment_download_caps_retry_after_at_the_policy_delay() {
+        let (storage, _) = retrying_server(
+            vec![
+                ("503 Service Unavailable", String::new()),
+                ("200 OK", "png-bytes".to_owned()),
+            ],
+            3600,
+        );
+        let (mut client, _) = run_server(vec![download_target(&signed_url(&storage)); 2]);
+        client.retry_override = Some(RetryPolicy::new(3, 1, 50));
+        let started = Instant::now();
+        let bytes = client.download_attachment("a1", 1024).unwrap();
+        assert_eq!(bytes, b"png-bytes");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn an_attachment_download_gives_up_at_once_when_the_run_stopped() {
+        let (client, requests) = run_server(vec![
+            download_target(&unreachable_signed_url()),
+            download_target(&unreachable_signed_url()),
+        ]);
+        let budget = RateLimitBudget::new(RUN_RATE_LIMIT_BUDGET);
+        budget.stop_when(|| true);
+        let client = client.with_rate_limit_budget(budget);
+        let started = Instant::now();
+        let error = client.download_attachment("a1", 1024).unwrap_err();
+        assert!(started.elapsed() < Duration::from_millis(400));
+        assert_eq!(requests.try_iter().count(), 1);
+        let unavailable = error
+            .downcast_ref::<AttachmentStorageUnavailable>()
+            .expect("a typed attachment storage failure");
+        assert_eq!(unavailable.attempts, 1);
+        assert!(unavailable.cause.starts_with("connection refused"));
+        assert!(!error.to_string().contains("s3cr3t"));
+    }
+
+    #[test]
+    fn an_attachment_download_waits_no_longer_than_the_budget_left() {
+        let (storage, _) = retrying_server(
+            vec![
+                ("503 Service Unavailable", String::new()),
+                ("200 OK", "png-bytes".to_owned()),
+            ],
+            3600,
+        );
+        let (mut client, _) = run_server(vec![download_target(&signed_url(&storage)); 2]);
+        client.retry_override = Some(RetryPolicy::new(3, 1, 3_600_000));
+        let budget = RateLimitBudget::new(Duration::from_millis(50));
+        let client = client.with_rate_limit_budget(budget);
+        let started = Instant::now();
+        assert_eq!(
+            client.download_attachment("a1", 1024).unwrap(),
+            b"png-bytes"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// A storage server that writes each raw HTTP response and closes.
+    fn raw_storage(responses: Vec<&'static str>) -> String {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://{}/blob?X-Signature=s3cr3t-signature",
+            listener.local_addr().unwrap()
+        );
+        std::thread::spawn(move || {
+            for response in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn an_attachment_download_retries_a_body_cut_off_partway() {
+        let cut_off = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\npng";
+        let url = raw_storage(vec![
+            cut_off,
+            "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\npng-bytes",
+        ]);
+        let (client, requests) = run_server(vec![download_target(&url); 2]);
+        let bytes = client.download_attachment("a1", 1024).unwrap();
+        assert_eq!(bytes, b"png-bytes");
+        assert_eq!(requests.try_iter().count(), 2);
+
+        let url = raw_storage(vec![cut_off; 3]);
+        let (client, _) = run_server(vec![download_target(&url); 3]);
+        let error = client.download_attachment("a1", 1024).unwrap_err();
+        let unavailable = error
+            .downcast_ref::<AttachmentStorageUnavailable>()
+            .expect("a typed attachment storage failure");
+        assert!(
+            unavailable.cause.starts_with("body read failed ("),
+            "{}",
+            unavailable.cause
+        );
+        assert!(!error.to_string().contains("s3cr3t"), "{error}");
+        assert!(!error.to_string().contains("/blob?"), "{error}");
+    }
+
+    #[test]
+    fn an_attachment_download_rejects_a_chunked_body_over_the_size_cap() {
+        let url = raw_storage(vec![
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\ne\r\ntoo-many-bytes\r\n0\r\n\r\n",
+        ]);
+        let (client, requests) = run_server(vec![download_target(&url)]);
+        let error = client.download_attachment("a1", 4).unwrap_err();
+        assert!(error.to_string().ends_with("exceeds 4 bytes"), "{error}");
+        assert_eq!(requests.try_iter().count(), 1);
     }
 }
