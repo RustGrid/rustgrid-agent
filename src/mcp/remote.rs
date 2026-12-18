@@ -30,9 +30,7 @@ impl Client for ReadOnly {
 
 fn verify_key_identity(client: &ReadOnly, subject: &str, tenant: &str) -> Result<()> {
     let path = format!("/api-keys/self?project_id={}", client.project_id);
-    let response = client
-        .get(&path)
-        .map_err(|_| anyhow::anyhow!("Cannot verify dedicated RustGrid project key"))?;
+    let response = client.get(&path).map_err(identity_error)?;
     let identity = response.body;
     ensure!(
         !subject.is_empty()
@@ -46,6 +44,27 @@ fn verify_key_identity(client: &ReadOnly, subject: &str, tenant: &str) -> Result
         "Dedicated RustGrid key identity or project mismatch"
     );
     Ok(())
+}
+
+/// Why the startup identity check failed, without any backend response body.
+fn identity_error(error: ToolError) -> anyhow::Error {
+    match error {
+        ToolError::Http(404, _) => anyhow::anyhow!(
+            "Cannot verify dedicated RustGrid project key: HTTP 404, the RustGrid backend has no /api-keys/self yet (deploy RUSTGRID-170 first)"
+        ),
+        ToolError::Http(401, _) => anyhow::anyhow!(
+            "Cannot verify dedicated RustGrid project key: HTTP 401, the key is invalid or revoked"
+        ),
+        ToolError::Http(403, _) => anyhow::anyhow!(
+            "Cannot verify dedicated RustGrid project key: HTTP 403, the key is not bound to RUSTGRID_MCP_PROJECT_ID or lacks tickets:read"
+        ),
+        ToolError::Http(status, _) => {
+            anyhow::anyhow!("Cannot verify dedicated RustGrid project key: HTTP {status}")
+        }
+        _ => anyhow::anyhow!(
+            "Cannot verify dedicated RustGrid project key: RustGrid could not be reached"
+        ),
+    }
 }
 
 pub fn http(config: &Path, port: u16, origin: String) -> Result<()> {
@@ -153,8 +172,19 @@ mod tests {
         };
         assert_eq!(client.project_scope().expect("scope"), Some(project_id));
         verify_key_identity(&client, "alice", "fixture").expect("matching identity");
-        for _ in 0..7 {
-            assert!(verify_key_identity(&client, "alice", "fixture").is_err());
+        for _ in 0..4 {
+            let error = verify_key_identity(&client, "alice", "fixture").unwrap_err();
+            assert!(error.to_string().contains("mismatch"), "{error}");
+        }
+        for status in ["HTTP 403", "HTTP 401", "HTTP 404"] {
+            let error = verify_key_identity(&client, "alice", "fixture")
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(status), "{error}");
+            assert!(
+                !error.contains(&key),
+                "the key must never reach the message"
+            );
         }
         let calls: Vec<_> = calls.try_iter().collect();
         assert_eq!(calls.len(), 8, "one request per attempt; no fallback");
