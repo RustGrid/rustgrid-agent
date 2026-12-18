@@ -128,6 +128,23 @@ pub(crate) struct ApiRejection(
     pub Option<&'static str>,
 );
 
+pub(crate) const SAFE_ERROR_CODES: [&str; 14] = [
+    "ticket_blocked",
+    "architecture_approval_pending",
+    "worker_not_yours",
+    "hosted_worker_not_claimable",
+    "agent_worker_not_found",
+    "agent_worker_upgrade_required",
+    "starting_point_not_supported",
+    "starting_branch_is_default",
+    "starting_branch_is_fork",
+    "starting_branch_not_owned",
+    "invalid_starting_patch",
+    "repository_not_linked",
+    "default_branch_unknown",
+    "ai_provider_not_configured",
+];
+
 fn safe_error_code(text: &str) -> Option<&'static str> {
     if text.len() > 65536 {
         return None;
@@ -136,15 +153,11 @@ fn safe_error_code(text: &str) -> Option<&'static str> {
     let code = body["error"]["code"]
         .as_str()
         .or_else(|| body["code"].as_str())?;
-    [
-        "worker_not_yours",
-        "hosted_worker_not_claimable",
-        "agent_worker_not_found",
-        "agent_worker_upgrade_required",
-        "starting_point_not_supported",
-    ]
-    .into_iter()
-    .find(|known| *known == code)
+    // Refusal codes that `POST /tickets/{id}/agent-runs` can return (RustGrid
+    // ticket-service run_starts, agents and verification_target, and the
+    // route docs). Every MCP call shares this list. Only the code is shown;
+    // messages and `details` can name blockers or branches.
+    SAFE_ERROR_CODES.into_iter().find(|known| *known == code)
 }
 
 #[test]

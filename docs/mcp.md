@@ -102,6 +102,20 @@ actual usage may exceed them before a stop takes effect. Use `get_agent_run`
 to inspect the applied limits and stop reason. Missing token consumption
 does not establish zero spend. Cancellation requires a separate approval.
 
+A refused dispatch consumes the approval and returns a tool error with the
+HTTP status and, when RustGrid sends one of its create-run refusal codes, that
+code, for example `HTTP 409 (ticket_blocked)`. The passed codes are
+`ticket_blocked`, `architecture_approval_pending`, `worker_not_yours`,
+`hosted_worker_not_claimable`, `agent_worker_not_found`,
+`agent_worker_upgrade_required`, `starting_point_not_supported`,
+`starting_branch_is_default`, `starting_branch_is_fork`,
+`starting_branch_not_owned`, `invalid_starting_patch`,
+`repository_not_linked`, `default_branch_unknown` and
+`ai_provider_not_configured`. Other codes are dropped, and the backend
+message and details never reach the caller. Errors from every other MCP tool
+pass through the same list. RustGrid has no budget-exhaustion
+code for this route.
+
 See [client setup and remote deployment](mcp-clients.md) for the read-only
 HTTP boundary, setup examples and troubleshooting.
 
