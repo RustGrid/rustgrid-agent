@@ -5,6 +5,8 @@ Semantic Versioning.
 
 ## Unreleased
 
+## 1.24.0 - 2026-12-18
+
 ### Changed
 
 - Remote Streamable HTTP MCP now requires `RUSTGRID_MCP_PROJECT_ID` and a
