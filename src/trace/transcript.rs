@@ -288,11 +288,13 @@ fn user(
                         .unwrap_or_default(),
                     MAX_COMMAND_CHARS,
                 ),
-                exit_code: Some(if failed {
-                    reported_exit_code(&output).unwrap_or(1)
+                // Claude also reports pre-execution holds as tool errors.
+                // Without a reported exit code, execution is unconfirmed.
+                exit_code: if failed {
+                    reported_exit_code(&output)
                 } else {
-                    0
-                }),
+                    Some(0)
+                },
                 output: redact_truncated(output.trim(), MAX_OUTPUT_CHARS),
             }),
             Some("file_change") => {
@@ -645,6 +647,21 @@ mod tests {
         };
         assert!(position("The redirect is fixed.") < position("Thanks, now the docs"));
         assert!(finish_turn(&mut state).is_none());
+    }
+
+    #[test]
+    fn a_tool_error_without_a_process_status_does_not_invent_an_exit_code() {
+        let mut state = TranslatorState::default();
+        translate(&mut state, SAME_MESSAGE_BASH);
+        let result = r#"{"type":"user","uuid":"u2","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","is_error":true,"content":"The tool call was held before it ran."}]}}"#;
+        let items = translate(&mut state, result);
+        assert!(matches!(
+            items.as_slice(),
+            [TraceItem::Command {
+                exit_code: None,
+                ..
+            }]
+        ));
     }
 
     #[test]
