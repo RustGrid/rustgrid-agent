@@ -3584,11 +3584,13 @@ fn run_quality_gates(
         reporter.log(&processed.model_summary)?;
         api.report_quality_gate(
             &ticket.id,
-            &run.id,
-            &gate_policy.id,
-            &effective_command,
-            passed,
-            &gate_output,
+            &crate::api::QualityGateReport {
+                run_id: &run.id,
+                gate_id: &gate_policy.id,
+                command: &effective_command,
+                passed,
+                output: &gate_output,
+            },
         )?;
         // A gate that ran only in part must not look like a pass: the parts
         // it skipped show on the ticket as `not_run`.
@@ -6636,6 +6638,69 @@ AGENT_EVENTS
         )
         .unwrap();
         directory
+    }
+
+    /// Why a gate report names no commit (ADD-652): the checkout looks the
+    /// same before and after a gate that read inputs no commit holds.
+    #[test]
+    fn a_clean_checkout_before_and_after_a_gate_does_not_show_what_it_read() {
+        let directory = initialized_source_hash_repository();
+        let root = directory.path();
+        let repo = Repo {
+            root: root.to_path_buf(),
+        };
+        let outside = tempfile::tempdir().unwrap();
+        let seen = outside.path().join("seen.txt");
+        let sample = || {
+            (
+                command::checked("git", ["rev-parse", "HEAD"], root).unwrap(),
+                repo.dirty_paths().unwrap(),
+            )
+        };
+        // An input git ignores is in no commit and in no status.
+        std::fs::write(root.join(".git/info/exclude"), "local.cfg\n").unwrap();
+        std::fs::write(root.join("local.cfg"), "ignored input\n").unwrap();
+
+        let before = sample();
+        assert!(before.1.is_empty());
+        // An ordinary gate: it generates a source input, tests with it and
+        // the ignored one, then puts the tracked file back.
+        let gate = format!(
+            "printf 'generated\\n' > tracked.txt && cat tracked.txt local.cfg > '{}' && git checkout -q -- tracked.txt",
+            seen.display()
+        );
+        command::checked("sh", ["-c", gate.as_str()], root).unwrap();
+        let after = sample();
+
+        // Same commit, clean both times: the samples cannot tell this gate
+        // from one that read the committed file.
+        assert_eq!(before, after);
+        // Yet what it tested is in no commit.
+        assert_eq!(
+            std::fs::read_to_string(&seen).unwrap(),
+            "generated\nignored input\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
+            "one\n"
+        );
+    }
+
+    /// A result is reported for a gate whose command never ran. It is a
+    /// failure with nothing tested, so there is no commit it could name.
+    #[test]
+    fn a_gate_that_never_executed_is_a_failure_with_no_exit_code() {
+        let preparation = GateRun::failed(
+            "cargo sqlx migrate run failed on a fresh database before the gate ran:\nboom"
+                .to_owned(),
+        );
+        let no_time = GateRun::out_of_time();
+        for gate in [&preparation, &no_time] {
+            assert!(!gate.success);
+            assert_eq!(gate.code, None);
+            assert!(gate.stdout.is_empty());
+        }
+        assert!(no_time.out_of_time && !preparation.out_of_time);
     }
 
     #[test]

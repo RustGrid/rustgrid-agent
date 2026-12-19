@@ -1677,24 +1677,15 @@ impl RustGridClient {
     pub fn report_quality_gate(
         &self,
         ticket_id: &str,
-        run_id: &str,
-        gate_id: &str,
-        command: &str,
-        passed: bool,
-        output: &str,
+        report: &QualityGateReport<'_>,
     ) -> Result<()> {
-        let body = json!({
-            "run_id": run_id,
-            "status": if passed { "passed" } else { "failed" },
-            "checks": [{"id": gate_id, "name": command, "status": if passed { "passed" } else { "failed" }, "summary": truncate(output, 16000)}],
-            "summary": truncate(if passed { "Local quality gate passed" } else { output }, 5000)
-        });
+        let body = quality_gate_body(report);
         let fingerprint = payload_fingerprint(&body);
         self.send_empty(
             Method::POST,
             &format!("tickets/{ticket_id}/quality-gate-results"),
             Some(body),
-            Some(&format!("gate-{run_id}-{fingerprint}")),
+            Some(&format!("gate-{}-{fingerprint}", report.run_id)),
         )
     }
 
@@ -2971,6 +2962,43 @@ fn run_update_body(
     body
 }
 
+/// One gate result, as the worker reports it on the ticket.
+///
+/// It has no commit, on purpose (ADD-652). The API takes a
+/// `reported_commit_sha`, the commit a result was produced on, and the worker
+/// cannot establish one:
+///
+/// - Gates run in the run's working checkout, usually on the agent's
+///   uncommitted edits, which are committed afterwards.
+/// - Even on a clean checkout, `HEAD` and `git status` sampled before and
+///   after a gate do not show what the command read in between: it can
+///   generate or rewrite inputs and restore them, and ignored files never show
+///   in the status at all.
+/// - A result is also reported when the command never ran (a failed
+///   preparation step, or no time left).
+///
+/// Naming a commit needs a gate that runs on an export of that commit which
+/// the worker made and the command could not prepare. Until the worker has
+/// one, a field here would only invite a claim it cannot back.
+#[derive(Debug, Clone, Copy)]
+pub struct QualityGateReport<'a> {
+    pub run_id: &'a str,
+    pub gate_id: &'a str,
+    pub command: &'a str,
+    pub passed: bool,
+    pub output: &'a str,
+}
+
+fn quality_gate_body(report: &QualityGateReport<'_>) -> Value {
+    let status = if report.passed { "passed" } else { "failed" };
+    json!({
+        "run_id": report.run_id,
+        "status": status,
+        "checks": [{"id": report.gate_id, "name": report.command, "status": status, "summary": truncate(report.output, 16000)}],
+        "summary": truncate(if report.passed { "Local quality gate passed" } else { report.output }, 5000)
+    })
+}
+
 fn quality_gate_not_run_body(run_id: &str, gate_id: &str, name: &str, summary: &str) -> Value {
     json!({
         "run_id": run_id,
@@ -3186,6 +3214,37 @@ mod tests {
         assert_eq!(body["metadata"]["external_service"], "github");
         let plain = run_update_body(AgentRunStatus::Succeeded, Some("done"), None);
         assert!(plain.get("metadata").is_none());
+    }
+
+    #[test]
+    fn no_gate_report_names_a_commit() {
+        let report = QualityGateReport {
+            run_id: "run-1",
+            gate_id: "gate-1",
+            command: "cargo test",
+            passed: true,
+            output: "ok",
+        };
+        let passed = quality_gate_body(&report);
+        assert_eq!(passed["status"], "passed");
+        assert_eq!(passed["checks"][0]["status"], "passed");
+        assert_eq!(passed["checks"][0]["id"], "gate-1");
+        assert_eq!(passed["summary"], "Local quality gate passed");
+        let failed = quality_gate_body(&QualityGateReport {
+            passed: false,
+            output: "1 test failed",
+            ..report
+        });
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["checks"][0]["status"], "failed");
+        assert_eq!(failed["summary"], "1 test failed");
+        let not_run = quality_gate_not_run_body("run-1", "gate-1", "Gate", "Not run.");
+        // The worker cannot establish the commit a gate ran on, so no report
+        // says one: not as a value, not as null.
+        for body in [&passed, &failed, &not_run] {
+            assert!(body.get("reported_commit_sha").is_none(), "{body}");
+            assert!(!body.to_string().contains("commit"), "{body}");
+        }
     }
 
     #[test]
