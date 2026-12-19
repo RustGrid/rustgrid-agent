@@ -1677,24 +1677,15 @@ impl RustGridClient {
     pub fn report_quality_gate(
         &self,
         ticket_id: &str,
-        run_id: &str,
-        gate_id: &str,
-        command: &str,
-        passed: bool,
-        output: &str,
+        report: &QualityGateReport<'_>,
     ) -> Result<()> {
-        let body = json!({
-            "run_id": run_id,
-            "status": if passed { "passed" } else { "failed" },
-            "checks": [{"id": gate_id, "name": command, "status": if passed { "passed" } else { "failed" }, "summary": truncate(output, 16000)}],
-            "summary": truncate(if passed { "Local quality gate passed" } else { output }, 5000)
-        });
+        let body = quality_gate_body(report);
         let fingerprint = payload_fingerprint(&body);
         self.send_empty(
             Method::POST,
             &format!("tickets/{ticket_id}/quality-gate-results"),
             Some(body),
-            Some(&format!("gate-{run_id}-{fingerprint}")),
+            Some(&format!("gate-{}-{fingerprint}", report.run_id)),
         )
     }
 
@@ -2971,6 +2962,36 @@ fn run_update_body(
     body
 }
 
+/// One gate the worker ran, as it is reported on the ticket.
+#[derive(Debug, Clone, Copy)]
+pub struct QualityGateReport<'a> {
+    pub run_id: &'a str,
+    pub gate_id: &'a str,
+    pub command: &'a str,
+    pub passed: bool,
+    pub output: &'a str,
+    /// The commit the gate ran on, when the checkout was exactly that commit
+    /// for the whole gate. `None` when it ran on uncommitted changes: the
+    /// result then names no commit, never the one the changes sit on.
+    pub tested_commit: Option<&'a str>,
+}
+
+fn quality_gate_body(report: &QualityGateReport<'_>) -> Value {
+    let status = if report.passed { "passed" } else { "failed" };
+    let mut body = json!({
+        "run_id": report.run_id,
+        "status": status,
+        "checks": [{"id": report.gate_id, "name": report.command, "status": status, "summary": truncate(report.output, 16000)}],
+        "summary": truncate(if report.passed { "Local quality gate passed" } else { report.output }, 5000)
+    });
+    // Left out, not null, when there is none: an API that predates the field
+    // sees the report it always saw.
+    if let Some(commit) = report.tested_commit {
+        body["reported_commit_sha"] = json!(commit);
+    }
+    body
+}
+
 fn quality_gate_not_run_body(run_id: &str, gate_id: &str, name: &str, summary: &str) -> Value {
     json!({
         "run_id": run_id,
@@ -3186,6 +3207,46 @@ mod tests {
         assert_eq!(body["metadata"]["external_service"], "github");
         let plain = run_update_body(AgentRunStatus::Succeeded, Some("done"), None);
         assert!(plain.get("metadata").is_none());
+    }
+
+    #[test]
+    fn a_gate_report_names_a_commit_only_when_it_has_one() {
+        let report = QualityGateReport {
+            run_id: "run-1",
+            gate_id: "gate-1",
+            command: "cargo test",
+            passed: true,
+            output: "ok",
+            tested_commit: None,
+        };
+        let unnamed = quality_gate_body(&report);
+        assert_eq!(unnamed["status"], "passed");
+        assert_eq!(unnamed["checks"][0]["status"], "passed");
+        assert_eq!(unnamed["checks"][0]["id"], "gate-1");
+        assert_eq!(unnamed["summary"], "Local quality gate passed");
+        assert!(unnamed.get("reported_commit_sha").is_none());
+
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let named = quality_gate_body(&QualityGateReport {
+            passed: false,
+            output: "1 test failed",
+            tested_commit: Some(commit),
+            ..report
+        });
+        assert_eq!(named["status"], "failed");
+        assert_eq!(named["checks"][0]["status"], "failed");
+        assert_eq!(named["summary"], "1 test failed");
+        assert_eq!(named["reported_commit_sha"], commit);
+        // The commit is part of what was reported, so it is part of the
+        // idempotency fingerprint too.
+        assert_ne!(
+            payload_fingerprint(&named),
+            payload_fingerprint(&quality_gate_body(&QualityGateReport {
+                passed: false,
+                output: "1 test failed",
+                ..report
+            }))
+        );
     }
 
     #[test]

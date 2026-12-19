@@ -93,6 +93,16 @@ impl Repo {
         })
     }
 
+    /// The commit the checkout is exactly at: `HEAD`, when no tracked or
+    /// untracked path differs from it. `None` for a checkout with changes,
+    /// whose contents no commit describes.
+    pub fn clean_head(&self) -> Result<Option<String>> {
+        if !self.dirty_paths()?.is_empty() {
+            return Ok(None);
+        }
+        command::checked("git", ["rev-parse", "HEAD"], &self.root).map(Some)
+    }
+
     pub fn dirty_paths(&self) -> Result<BTreeSet<String>> {
         let output = command::capture(
             "git",

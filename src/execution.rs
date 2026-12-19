@@ -3445,6 +3445,8 @@ fn run_quality_gates(
         // Set when a required gate was killed for lack of memory and no retry
         // with fewer build jobs passed: the run stops once it is reported.
         let mut out_of_memory = None;
+        // The commit the checkout is exactly at as the gate starts, if any.
+        let commit_before = repo.clean_head().ok().flatten();
         let gate = if let Some(failure) = ci_gate
             .as_ref()
             .and_then(|preparation| preparation.migration_failure.as_ref())
@@ -3582,13 +3584,17 @@ fn run_quality_gates(
             gate_duration,
         )?;
         reporter.log(&processed.model_summary)?;
+        let tested = tested_commit(commit_before, repo.clean_head().ok().flatten());
         api.report_quality_gate(
             &ticket.id,
-            &run.id,
-            &gate_policy.id,
-            &effective_command,
-            passed,
-            &gate_output,
+            &crate::api::QualityGateReport {
+                run_id: &run.id,
+                gate_id: &gate_policy.id,
+                command: &effective_command,
+                passed,
+                output: &gate_output,
+                tested_commit: tested.as_deref(),
+            },
         )?;
         // A gate that ran only in part must not look like a pass: the parts
         // it skipped show on the ticket as `not_run`.
@@ -4035,6 +4041,21 @@ fn documentation_exclude_pathspecs() -> impl Iterator<Item = String> {
                 .iter()
                 .map(|name| format!(":(exclude,icase,glob)**/{name}")),
         )
+}
+
+/// The commit a gate result may name: the one the checkout was exactly at
+/// both as the gate started and as it ended. A gate that ran on uncommitted
+/// changes, or that left changes or another commit behind, names none: the
+/// agent's edits are committed only after the gates, so `HEAD` at that point
+/// is the commit they sit on, not what was tested. Only a 40-digit SHA-1 is
+/// named, which is what the API takes.
+fn tested_commit(before: Option<String>, after: Option<String>) -> Option<String> {
+    let commit = before.filter(|commit| after.as_deref() == Some(commit.as_str()))?;
+    (commit.len() == 40
+        && commit
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    .then_some(commit)
 }
 
 fn source_tree_hash(root: &std::path::Path) -> Result<String> {
@@ -6636,6 +6657,41 @@ AGENT_EVENTS
         )
         .unwrap();
         directory
+    }
+
+    #[test]
+    fn a_gate_names_a_commit_only_for_a_checkout_that_stayed_on_it() {
+        let directory = initialized_source_hash_repository();
+        let repo = Repo {
+            root: directory.path().to_path_buf(),
+        };
+        let head = command::checked("git", ["rev-parse", "HEAD"], directory.path()).unwrap();
+
+        // A clean checkout is exactly its commit.
+        let clean = repo.clean_head().unwrap();
+        assert_eq!(clean.as_deref(), Some(head.as_str()));
+        assert_eq!(
+            tested_commit(clean.clone(), clean.clone()),
+            Some(head.clone())
+        );
+
+        // Uncommitted work, tracked or untracked, is described by no commit.
+        std::fs::write(directory.path().join("tracked.txt"), "two\n").unwrap();
+        assert_eq!(repo.clean_head().unwrap(), None);
+        std::fs::write(directory.path().join("tracked.txt"), "one\n").unwrap();
+        std::fs::write(directory.path().join("new.txt"), "new\n").unwrap();
+        assert_eq!(repo.clean_head().unwrap(), None);
+
+        // A gate that started or ended on changes names none, and so does one
+        // that ended on another commit.
+        assert_eq!(tested_commit(None, clean.clone()), None);
+        assert_eq!(tested_commit(clean.clone(), None), None);
+        assert_eq!(tested_commit(clean, Some("0a".repeat(20))), None);
+        // Only what the API takes: 40 lower-case hex digits.
+        let sha256 = Some("0a".repeat(32));
+        assert_eq!(tested_commit(sha256.clone(), sha256), None);
+        let upper = Some("0A".repeat(20));
+        assert_eq!(tested_commit(upper.clone(), upper), None);
     }
 
     #[test]
