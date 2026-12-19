@@ -1701,7 +1701,11 @@ fn report_item(
             "progress",
             json!({
                 "event_type": "ide.command",
-                "message": if *exit_code == Some(0) { "Ran a command" } else { "A command failed" },
+                "message": match exit_code {
+                    Some(0) => "Ran a command",
+                    Some(_) => "A command failed",
+                    None => "The command tool reported an error without a process exit code",
+                },
                 "command": command,
                 "exit_code": exit_code,
                 "output": output,
