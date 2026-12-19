@@ -5,6 +5,13 @@ Semantic Versioning.
 
 ## Unreleased
 
+### Fixed
+
+- A failed execution manifest read or terminal stale ticket write now reports a stable
+  recovery observation without copying the server response (ADD-669). A
+  manifest 404 does not diagnose a missing branch or repository binding.
+  Existing retry and lease rules are unchanged.
+
 ## 1.24.0 - 2026-12-18
 
 ### Changed

@@ -862,7 +862,7 @@ fn failure_metadata(error: &anyhow::Error) -> serde_json::Value {
     {
         return failure.metadata();
     }
-    match error
+    let mut metadata = match error
         .chain()
         .find_map(|cause| cause.downcast_ref::<RunFailure>())
     {
@@ -874,7 +874,13 @@ fn failure_metadata(error: &anyhow::Error) -> serde_json::Value {
             metadata
         }
         _ => FailureKind::Other.metadata(),
+    };
+    // Setup can fail before the runner builds an ExecutionFailure. The
+    // typed HTTP-boundary observation still belongs on the terminal update.
+    if let Some(observation) = error.downcast_ref::<crate::error::RecoveryFailureObservation>() {
+        metadata["recovery_failure"] = observation.metadata();
     }
+    metadata
 }
 
 /// The run's failure message. A merge conflict is reported only by its short, human
@@ -913,6 +919,193 @@ mod tests {
 
     use super::*;
     use crate::error::ExecutionFailure;
+
+    #[test]
+    fn manifest_recovery_metadata_uses_typed_answers_and_never_copies_payloads() {
+        use crate::api::test_support::run_server;
+        use crate::run_error::{RunErrorKind, classify};
+
+        let cases = [
+            (
+                "404 Not Found",
+                "not_found",
+                "not_found_or_inaccessible",
+                RunErrorKind::ExternalPermanent,
+            ),
+            (
+                "401 Unauthorized",
+                "expired_token",
+                "authentication_rejected",
+                RunErrorKind::Authentication,
+            ),
+            (
+                "403 Forbidden",
+                "forbidden",
+                "authorization_rejected",
+                RunErrorKind::Authentication,
+            ),
+            (
+                "503 Service Unavailable",
+                "overloaded",
+                "temporarily_unavailable",
+                RunErrorKind::Transient,
+            ),
+            (
+                "409 Conflict",
+                "starting_point_unavailable",
+                "starting_point_unavailable",
+                RunErrorKind::ExternalPermanent,
+            ),
+            (
+                "409 Conflict",
+                "unrecognised_code",
+                "unknown",
+                RunErrorKind::ExternalPermanent,
+            ),
+            (
+                "409 Conflict",
+                "run_lease_lost",
+                "unknown",
+                RunErrorKind::LeaseLost,
+            ),
+        ];
+        for (status, code, reason, classification) in cases {
+            let (api, requests) = run_server(vec![(
+                status,
+                json!({"code": code, "message": "opaque upstream marker: missing branch",
+                       "secret": "secret-fixture-marker"})
+                .to_string(),
+            )]);
+            let error = api
+                .with_single_attempts()
+                .execution_manifest("run-1")
+                .unwrap_err()
+                .context("manifest preparation failed");
+            assert_eq!(classify(&error), classification);
+            assert_eq!(requests.try_iter().count(), 1);
+            let expected = json!({
+                "failure_kind": "other",
+                "recovery_failure": {"operation": "fetch_execution_manifest", "reason": reason}
+            });
+            assert_eq!(failure_metadata(&error), expected);
+            let diagnostic = failure_message(&error);
+            assert!(
+                !diagnostic.contains("opaque upstream marker"),
+                "{diagnostic}"
+            );
+            assert!(
+                !diagnostic.contains("secret-fixture-marker"),
+                "{diagnostic}"
+            );
+            let typed = ExecutionFailure::from_anyhow(error);
+            assert_eq!(typed.metadata(), expected);
+        }
+    }
+
+    #[test]
+    fn terminal_manifest_report_carries_only_the_stable_observation() {
+        use crate::api::test_support::run_server;
+
+        let (api, requests) = run_server(vec![
+            (
+                "404 Not Found",
+                r#"{"code":"not_found","message":"opaque upstream marker"}"#.into(),
+            ),
+            ("201 Created", r#"{"sequence":1,"data":{}}"#.into()),
+            ("201 Created", "{}".into()),
+            ("201 Created", "{}".into()),
+            (
+                "200 OK",
+                r#"{"id":"run-1","ticket_id":"t-1","row_version":2}"#.into(),
+            ),
+        ]);
+        let error = api.execution_manifest("run-1").unwrap_err();
+        let directory = tempfile::tempdir().unwrap();
+        let journal =
+            RunJournal::create(&directory.path().join("journal.json"), "run-1", "t-1").unwrap();
+        let reporter = Reporter::new(
+            &api,
+            "run-1",
+            Arc::new(AtomicI64::new(1)),
+            "t-1",
+            1,
+            journal,
+            directory.path(),
+        );
+        // This fixture leaves ticket status unchanged: failure reporting must
+        // still update the existing run, not claim or create another.
+        reporter.preserve_ticket_status.set(true);
+        reporter.fail(&error).unwrap();
+
+        let sent: Vec<_> = requests.try_iter().collect();
+        assert_eq!(sent.len(), 5);
+        assert!(sent[4].starts_with("PATCH /agent-runs/run-1 "));
+        assert!(
+            sent.iter()
+                .all(|request| !request.contains("opaque upstream marker"))
+        );
+        let body: serde_json::Value =
+            serde_json::from_str(sent[4].lines().last().unwrap()).unwrap();
+        assert_eq!(body["status"], "failed");
+        assert_eq!(
+            body["metadata"],
+            json!({
+                "failure_kind": "other",
+                "recovery_failure": {
+                    "operation": "fetch_execution_manifest",
+                    "reason": "not_found_or_inaccessible",
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn a_stale_direct_ticket_update_is_reported_without_retrying() {
+        use crate::api::test_support::run_server;
+        use crate::run_error::{RunErrorKind, classify};
+
+        let (api, requests) = run_server(vec![(
+            "412 Precondition Failed",
+            json!({"code":"precondition_failed", "message":"opaque upstream marker"}).to_string(),
+        )]);
+        let error = api
+            .mutate_ticket_status("t-1", 4, "in_progress", "direct-operation-run-1")
+            .unwrap_err();
+        assert_eq!(http_status(&error), Some(412));
+        assert_eq!(classify(&error), RunErrorKind::ExternalPermanent);
+        let sent: Vec<_> = requests.try_iter().collect();
+        assert_eq!(
+            sent.len(),
+            1,
+            "do not re-read or resend a stale direct operation"
+        );
+        assert!(sent[0].starts_with("PATCH /tickets/t-1 "));
+        assert!(sent[0].contains("if-match: \"tickets:t-1:4\""));
+        let metadata = json!({
+            "failure_kind": "other",
+            "recovery_failure": {"operation": "update_ticket_status", "reason": "stale_ticket_version"}
+        });
+        assert_eq!(failure_metadata(&error), metadata);
+        assert!(!failure_message(&error).contains("opaque upstream marker"));
+        let typed = ExecutionFailure::from_anyhow(error);
+        assert!(!typed.retryable());
+        assert_eq!(typed.metadata(), metadata);
+    }
+
+    #[test]
+    fn an_unrelated_run_update_412_is_not_a_stale_ticket_failure() {
+        use crate::api::test_support::run_server;
+
+        let (api, _) = run_server(vec![(
+            "412 Precondition Failed",
+            json!({"code":"precondition_failed"}).to_string(),
+        )]);
+        let error = api
+            .update_run("run-1", 4, AgentRunStatus::Failed, None, None)
+            .unwrap_err();
+        assert_eq!(http_status(&error), Some(412));
+        assert_eq!(failure_metadata(&error), json!({"failure_kind": "other"}));
+    }
 
     #[test]
     fn an_unsuccessful_run_never_leaves_the_ticket_in_a_stage_status() {
@@ -1353,6 +1546,10 @@ mod tests {
         assert!(failure.retryable());
         let metadata = failure.metadata();
         assert_eq!(metadata["failure_kind"], "ticket_version_conflict");
+        assert_eq!(
+            metadata["recovery_failure"],
+            json!({"operation": "update_ticket_status", "reason": "stale_ticket_version"})
+        );
         assert_eq!(
             metadata["ticket_version_conflict"],
             json!({

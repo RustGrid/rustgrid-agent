@@ -258,6 +258,70 @@ impl FailureKind {
     }
 }
 
+/// A diagnostic from a specific API operation, not a decision to retry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RecoveryFailureObservation {
+    ManifestRead(ManifestReadFailure),
+    StaleTicketVersion,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ManifestReadFailure {
+    NotFoundOrInaccessible,
+    AuthenticationRejected,
+    AuthorizationRejected,
+    TemporarilyUnavailable,
+    StartingPointUnavailable,
+    Unknown,
+}
+
+impl RecoveryFailureObservation {
+    pub(crate) fn metadata(self) -> serde_json::Value {
+        let (operation, reason) = match self {
+            Self::ManifestRead(reason) => (
+                "fetch_execution_manifest",
+                match reason {
+                    ManifestReadFailure::NotFoundOrInaccessible => "not_found_or_inaccessible",
+                    ManifestReadFailure::AuthenticationRejected => "authentication_rejected",
+                    ManifestReadFailure::AuthorizationRejected => "authorization_rejected",
+                    ManifestReadFailure::TemporarilyUnavailable => "temporarily_unavailable",
+                    ManifestReadFailure::StartingPointUnavailable => "starting_point_unavailable",
+                    ManifestReadFailure::Unknown => "unknown",
+                },
+            ),
+            Self::StaleTicketVersion => ("update_ticket_status", "stale_ticket_version"),
+        };
+        serde_json::json!({"operation": operation, "reason": reason})
+    }
+}
+
+impl fmt::Display for RecoveryFailureObservation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use ManifestReadFailure::*;
+        formatter.write_str(match self {
+            Self::ManifestRead(NotFoundOrInaccessible) => {
+                "the execution manifest was not found or is inaccessible"
+            }
+            Self::ManifestRead(AuthenticationRejected) => {
+                "RustGrid rejected authentication for the execution manifest"
+            }
+            Self::ManifestRead(AuthorizationRejected) => {
+                "RustGrid denied access to the execution manifest"
+            }
+            Self::ManifestRead(TemporarilyUnavailable) => {
+                "the execution manifest could not be retrieved after a temporary failure"
+            }
+            Self::ManifestRead(StartingPointUnavailable) => {
+                "RustGrid refused the run's starting point"
+            }
+            Self::ManifestRead(Unknown) => "the execution manifest could not be read",
+            Self::StaleTicketVersion => "RustGrid rejected the stale ticket version",
+        })
+    }
+}
+
+impl Error for RecoveryFailureObservation {}
+
 /// The run workspace outgrew its configured size limit.
 #[derive(Debug)]
 pub struct ResourceLimitExceeded {
@@ -652,6 +716,19 @@ impl ExecutionFailure {
     }
 
     pub fn from_anyhow(error: anyhow::Error) -> Self {
+        let observation = error.downcast_ref::<RecoveryFailureObservation>().copied();
+        let mut failure = Self::classify_anyhow(error);
+        if let Some(observation) = observation {
+            failure
+                .extra
+                .get_or_insert_with(Default::default)
+                .metadata
+                .insert("recovery_failure".into(), observation.metadata());
+        }
+        failure
+    }
+
+    fn classify_anyhow(error: anyhow::Error) -> Self {
         if let Some(limit) = error.downcast_ref::<WorkspaceLimitExceeded>() {
             return Self::workspace_limit(*limit, None);
         }
