@@ -3445,8 +3445,6 @@ fn run_quality_gates(
         // Set when a required gate was killed for lack of memory and no retry
         // with fewer build jobs passed: the run stops once it is reported.
         let mut out_of_memory = None;
-        // The commit the checkout is exactly at as the gate starts, if any.
-        let commit_before = repo.clean_head().ok().flatten();
         let gate = if let Some(failure) = ci_gate
             .as_ref()
             .and_then(|preparation| preparation.migration_failure.as_ref())
@@ -3584,7 +3582,6 @@ fn run_quality_gates(
             gate_duration,
         )?;
         reporter.log(&processed.model_summary)?;
-        let tested = tested_commit(commit_before, repo.clean_head().ok().flatten());
         api.report_quality_gate(
             &ticket.id,
             &crate::api::QualityGateReport {
@@ -3593,7 +3590,6 @@ fn run_quality_gates(
                 command: &effective_command,
                 passed,
                 output: &gate_output,
-                tested_commit: tested.as_deref(),
             },
         )?;
         // A gate that ran only in part must not look like a pass: the parts
@@ -4041,21 +4037,6 @@ fn documentation_exclude_pathspecs() -> impl Iterator<Item = String> {
                 .iter()
                 .map(|name| format!(":(exclude,icase,glob)**/{name}")),
         )
-}
-
-/// The commit a gate result may name: the one the checkout was exactly at
-/// both as the gate started and as it ended. A gate that ran on uncommitted
-/// changes, or that left changes or another commit behind, names none: the
-/// agent's edits are committed only after the gates, so `HEAD` at that point
-/// is the commit they sit on, not what was tested. Only a 40-digit SHA-1 is
-/// named, which is what the API takes.
-fn tested_commit(before: Option<String>, after: Option<String>) -> Option<String> {
-    let commit = before.filter(|commit| after.as_deref() == Some(commit.as_str()))?;
-    (commit.len() == 40
-        && commit
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-    .then_some(commit)
 }
 
 fn source_tree_hash(root: &std::path::Path) -> Result<String> {
@@ -6659,39 +6640,67 @@ AGENT_EVENTS
         directory
     }
 
+    /// Why a gate report names no commit (ADD-652): the checkout looks the
+    /// same before and after a gate that read inputs no commit holds.
     #[test]
-    fn a_gate_names_a_commit_only_for_a_checkout_that_stayed_on_it() {
+    fn a_clean_checkout_before_and_after_a_gate_does_not_show_what_it_read() {
         let directory = initialized_source_hash_repository();
+        let root = directory.path();
         let repo = Repo {
-            root: directory.path().to_path_buf(),
+            root: root.to_path_buf(),
         };
-        let head = command::checked("git", ["rev-parse", "HEAD"], directory.path()).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let seen = outside.path().join("seen.txt");
+        let sample = || {
+            (
+                command::checked("git", ["rev-parse", "HEAD"], root).unwrap(),
+                repo.dirty_paths().unwrap(),
+            )
+        };
+        // An input git ignores is in no commit and in no status.
+        std::fs::write(root.join(".git/info/exclude"), "local.cfg\n").unwrap();
+        std::fs::write(root.join("local.cfg"), "ignored input\n").unwrap();
 
-        // A clean checkout is exactly its commit.
-        let clean = repo.clean_head().unwrap();
-        assert_eq!(clean.as_deref(), Some(head.as_str()));
-        assert_eq!(
-            tested_commit(clean.clone(), clean.clone()),
-            Some(head.clone())
+        let before = sample();
+        assert!(before.1.is_empty());
+        // An ordinary gate: it generates a source input, tests with it and
+        // the ignored one, then puts the tracked file back.
+        let gate = format!(
+            "printf 'generated\\n' > tracked.txt && cat tracked.txt local.cfg > '{}' && git checkout -q -- tracked.txt",
+            seen.display()
         );
+        command::checked("sh", ["-c", gate.as_str()], root).unwrap();
+        let after = sample();
 
-        // Uncommitted work, tracked or untracked, is described by no commit.
-        std::fs::write(directory.path().join("tracked.txt"), "two\n").unwrap();
-        assert_eq!(repo.clean_head().unwrap(), None);
-        std::fs::write(directory.path().join("tracked.txt"), "one\n").unwrap();
-        std::fs::write(directory.path().join("new.txt"), "new\n").unwrap();
-        assert_eq!(repo.clean_head().unwrap(), None);
+        // Same commit, clean both times: the samples cannot tell this gate
+        // from one that read the committed file.
+        assert_eq!(before, after);
+        // Yet what it tested is in no commit.
+        assert_eq!(
+            std::fs::read_to_string(&seen).unwrap(),
+            "generated\nignored input\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
+            "one\n"
+        );
+    }
 
-        // A gate that started or ended on changes names none, and so does one
-        // that ended on another commit.
-        assert_eq!(tested_commit(None, clean.clone()), None);
-        assert_eq!(tested_commit(clean.clone(), None), None);
-        assert_eq!(tested_commit(clean, Some("0a".repeat(20))), None);
-        // Only what the API takes: 40 lower-case hex digits.
-        let sha256 = Some("0a".repeat(32));
-        assert_eq!(tested_commit(sha256.clone(), sha256), None);
-        let upper = Some("0A".repeat(20));
-        assert_eq!(tested_commit(upper.clone(), upper), None);
+    /// A result is reported for a gate whose command never ran. It is a
+    /// failure with nothing tested, so there is no commit it could name.
+    #[test]
+    fn a_gate_that_never_executed_is_a_failure_with_no_exit_code() {
+        let preparation = GateRun::failed(
+            "cargo sqlx migrate run failed on a fresh database before the gate ran:\nboom"
+                .to_owned(),
+        );
+        let no_time = GateRun::out_of_time();
+        for gate in [&preparation, &no_time] {
+            assert!(!gate.success);
+            assert_eq!(gate.code, None);
+            assert!(gate.stdout.is_empty());
+        }
+        assert!(no_time.out_of_time && !preparation.out_of_time);
     }
 
     #[test]

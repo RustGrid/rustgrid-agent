@@ -5,14 +5,6 @@ Semantic Versioning.
 
 ## Unreleased
 
-### Added
-
-- A quality gate result names the commit the gate ran on (`reported_commit_sha`,
-  ADD-652) when the checkout was exactly that commit as the gate started and as
-  it ended. A gate that ran on uncommitted changes names none: the agent's
-  edits are committed after the gates, so the commit under them is not what was
-  tested. An API without the field ignores it.
-
 ### Fixed
 
 - A failed execution manifest read or terminal stale ticket write now reports a stable

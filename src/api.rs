@@ -2962,7 +2962,24 @@ fn run_update_body(
     body
 }
 
-/// One gate the worker ran, as it is reported on the ticket.
+/// One gate result, as the worker reports it on the ticket.
+///
+/// It has no commit, on purpose (ADD-652). The API takes a
+/// `reported_commit_sha`, the commit a result was produced on, and the worker
+/// cannot establish one:
+///
+/// - Gates run in the run's working checkout, usually on the agent's
+///   uncommitted edits, which are committed afterwards.
+/// - Even on a clean checkout, `HEAD` and `git status` sampled before and
+///   after a gate do not show what the command read in between: it can
+///   generate or rewrite inputs and restore them, and ignored files never show
+///   in the status at all.
+/// - A result is also reported when the command never ran (a failed
+///   preparation step, or no time left).
+///
+/// Naming a commit needs a gate that runs on an export of that commit which
+/// the worker made and the command could not prepare. Until the worker has
+/// one, a field here would only invite a claim it cannot back.
 #[derive(Debug, Clone, Copy)]
 pub struct QualityGateReport<'a> {
     pub run_id: &'a str,
@@ -2970,26 +2987,16 @@ pub struct QualityGateReport<'a> {
     pub command: &'a str,
     pub passed: bool,
     pub output: &'a str,
-    /// The commit the gate ran on, when the checkout was exactly that commit
-    /// for the whole gate. `None` when it ran on uncommitted changes: the
-    /// result then names no commit, never the one the changes sit on.
-    pub tested_commit: Option<&'a str>,
 }
 
 fn quality_gate_body(report: &QualityGateReport<'_>) -> Value {
     let status = if report.passed { "passed" } else { "failed" };
-    let mut body = json!({
+    json!({
         "run_id": report.run_id,
         "status": status,
         "checks": [{"id": report.gate_id, "name": report.command, "status": status, "summary": truncate(report.output, 16000)}],
         "summary": truncate(if report.passed { "Local quality gate passed" } else { report.output }, 5000)
-    });
-    // Left out, not null, when there is none: an API that predates the field
-    // sees the report it always saw.
-    if let Some(commit) = report.tested_commit {
-        body["reported_commit_sha"] = json!(commit);
-    }
-    body
+    })
 }
 
 fn quality_gate_not_run_body(run_id: &str, gate_id: &str, name: &str, summary: &str) -> Value {
@@ -3210,43 +3217,34 @@ mod tests {
     }
 
     #[test]
-    fn a_gate_report_names_a_commit_only_when_it_has_one() {
+    fn no_gate_report_names_a_commit() {
         let report = QualityGateReport {
             run_id: "run-1",
             gate_id: "gate-1",
             command: "cargo test",
             passed: true,
             output: "ok",
-            tested_commit: None,
         };
-        let unnamed = quality_gate_body(&report);
-        assert_eq!(unnamed["status"], "passed");
-        assert_eq!(unnamed["checks"][0]["status"], "passed");
-        assert_eq!(unnamed["checks"][0]["id"], "gate-1");
-        assert_eq!(unnamed["summary"], "Local quality gate passed");
-        assert!(unnamed.get("reported_commit_sha").is_none());
-
-        let commit = "0123456789abcdef0123456789abcdef01234567";
-        let named = quality_gate_body(&QualityGateReport {
+        let passed = quality_gate_body(&report);
+        assert_eq!(passed["status"], "passed");
+        assert_eq!(passed["checks"][0]["status"], "passed");
+        assert_eq!(passed["checks"][0]["id"], "gate-1");
+        assert_eq!(passed["summary"], "Local quality gate passed");
+        let failed = quality_gate_body(&QualityGateReport {
             passed: false,
             output: "1 test failed",
-            tested_commit: Some(commit),
             ..report
         });
-        assert_eq!(named["status"], "failed");
-        assert_eq!(named["checks"][0]["status"], "failed");
-        assert_eq!(named["summary"], "1 test failed");
-        assert_eq!(named["reported_commit_sha"], commit);
-        // The commit is part of what was reported, so it is part of the
-        // idempotency fingerprint too.
-        assert_ne!(
-            payload_fingerprint(&named),
-            payload_fingerprint(&quality_gate_body(&QualityGateReport {
-                passed: false,
-                output: "1 test failed",
-                ..report
-            }))
-        );
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["checks"][0]["status"], "failed");
+        assert_eq!(failed["summary"], "1 test failed");
+        let not_run = quality_gate_not_run_body("run-1", "gate-1", "Gate", "Not run.");
+        // The worker cannot establish the commit a gate ran on, so no report
+        // says one: not as a value, not as null.
+        for body in [&passed, &failed, &not_run] {
+            assert!(body.get("reported_commit_sha").is_none(), "{body}");
+            assert!(!body.to_string().contains("commit"), "{body}");
+        }
     }
 
     #[test]
