@@ -2,9 +2,12 @@
 """Exercise the actual STDIO server without configuring a client or printing data."""
 import argparse
 import json
+import queue
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 
@@ -13,13 +16,74 @@ def check(ok, message):
         raise RuntimeError(message)
 
 
+def exchange(command, frames, phases, timeout):
+    deadline = time.monotonic() + timeout
+    output = queue.SimpleQueue()
+    replies = []
+
+    def collect(stream):
+        try:
+            for line in stream:
+                output.put(line)
+        finally:
+            output.put(None)
+
+    def receive(phase):
+        try:
+            return output.get(timeout=max(0, deadline - time.monotonic()))
+        except queue.Empty:
+            raise RuntimeError("timeout waiting for " + phase) from None
+
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as child:
+        reader = threading.Thread(target=collect, args=(child.stdout,), daemon=True)
+        reader.start()
+        try:
+            for frame in frames:
+                seq = frame.get("id")
+                phase = phases[seq] if seq is not None else "initialized notification"
+                started = time.monotonic()
+                # Every request fits in an empty pipe, including a caller-supplied ticket ID.
+                wire = (json.dumps(frame) + "\n").encode()
+                check(len(wire) <= 512, "oversized smoke request for " + phase)
+                try:
+                    child.stdin.write(wire)
+                    child.stdin.flush()
+                except BrokenPipeError:
+                    raise RuntimeError("server closed input during " + phase) from None
+                if seq is not None:
+                    line = receive(phase)
+                    check(line is not None, "server exited before " + phase)
+                    reply = json.loads(line)
+                    check(type(reply.get("id")) is int and reply["id"] == seq,
+                          "unexpected response ID for " + phase)
+                    print(f"{phase}: {(time.monotonic() - started) * 1000:.0f} ms",
+                          file=sys.stderr)
+                    replies.append(reply)
+            child.stdin.close()
+            check(receive("stdout EOF") is None, "unexpected trailing response")
+            try:
+                status = child.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                raise RuntimeError("timeout waiting for server exit") from None
+            check(status == 0, "server exited unsuccessfully")
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+            reader.join(timeout=1)
+    return replies
+
+
 def smoke(binary, config, ticket):
     frames = []
     methods = {}
+    phases = {}
 
-    def request(method, **params):
+    def request(method, *, phase=None, **params):
         seq = len(methods) + 1
         methods[seq] = method
+        phases[seq] = phase or method
         frames.append(dict(jsonrpc="2.0", id=seq, method=method, params=params))
         return seq
 
@@ -28,20 +92,17 @@ def smoke(binary, config, ticket):
                    clientInfo={"name": "rustgrid-smoke", "version": "1"})
     frames.append(dict(jsonrpc="2.0", method="notifications/initialized"))
     inventory = request("tools/list")
-    status = request("tools/call", name="rustgrid_status", arguments={})
-    bad = request("tools/call", name="rustgrid_status", arguments={"unexpected": True})
+    status = request("tools/call", phase="credential status",
+                     name="rustgrid_status", arguments={})
+    bad = request("tools/call", phase="invalid argument check",
+                  name="rustgrid_status", arguments={"unexpected": True})
     if ticket:
-        lookup = request("tools/call", name="get_ticket", arguments={"ticket": ticket})
+        lookup = request("tools/call", phase="ticket read",
+                         name="get_ticket", arguments={"ticket": ticket})
     ping = request("ping")
-    result = subprocess.run(
-        [binary, "--config", str(config), "mcp", "serve"],
-        input="".join(json.dumps(f) + "\n" for f in frames),
-        capture_output=True, text=True, timeout=100 if ticket else 15,
-    )
-    check(result.returncode == 0, "server exited unsuccessfully")
+    command = [binary, "--config", str(config), "mcp", "serve"]
     replies = {}
-    for line in result.stdout.splitlines():
-        obj = json.loads(line)
+    for obj in exchange(command, frames, phases, timeout=100 if ticket else 15):
         seq = obj.get("id")
         check(obj.get("jsonrpc") == "2.0" and type(seq) is int and
               seq in methods and seq not in replies, "invalid response envelope")

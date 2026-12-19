@@ -19,7 +19,10 @@ The test supplies a temporary missing config. It checks protocol negotiation,
 silent initialization notification, tool discovery, status, invalid argument
 handling, recovery via ping and clean exit on EOF. It does not configure an
 MCP host or require a network request. This checks a subset of MCP 2025-11-25,
-not full protocol compliance.
+not full protocol compliance. The probe reports reply timings and names the
+first phase that hits its deadline without printing server output. A timeout
+at `tools/list` can occur during local credential lookup before any API
+request. That timing alone does not identify a Keychain prompt.
 
 To test a live read, first select a configuration with access to a test project.
 Store a least-privilege key with `rustgrid-agent --config PATH api-key set`
