@@ -814,17 +814,22 @@ impl RustGridClient {
     }
 
     pub fn execution_manifest(&self, run_id: &str) -> Result<ExecutionManifest> {
-        deserialize_envelope(
-            self.send_value_with_policy(
+        let value = self
+            .send_value_with_policy(
                 Method::GET,
                 &format!("{RUNS}/{run_id}/manifest"),
                 None,
                 None,
                 None,
                 RUN_CONTROL_PLANE_RETRY_POLICY,
-            )?,
-            &[],
-        )
+            )
+            .map_err(HttpFailure::execution_manifest_error)?;
+        deserialize_envelope(value, &[]).map_err(|_| {
+            crate::error::RecoveryFailureObservation::ManifestRead(
+                crate::error::ManifestReadFailure::Unknown,
+            )
+            .into()
+        })
     }
 
     /// Raises an architecture escalation instead of crossing a boundary. Requires
@@ -1326,13 +1331,15 @@ impl RustGridClient {
         status: TicketStatus,
         idempotency_key: &str,
     ) -> Result<i64> {
-        let (_, etag) = self.send_value_with_etag(
-            Method::PATCH,
-            &format!("tickets/{ticket_id}"),
-            Some(json!({"status": status.as_str()})),
-            Some(idempotency_key),
-            Some(&format!("\"tickets:{ticket_id}:{row_version}\"")),
-        )?;
+        let (_, etag) = self
+            .send_value_with_etag(
+                Method::PATCH,
+                &format!("tickets/{ticket_id}"),
+                Some(json!({"status": status.as_str()})),
+                Some(idempotency_key),
+                Some(&format!("\"tickets:{ticket_id}:{row_version}\"")),
+            )
+            .map_err(HttpFailure::ticket_update_error)?;
         parse_etag_row_version(
             etag.as_deref()
                 .context("ticket update did not include an ETag")?,
@@ -1367,13 +1374,15 @@ impl RustGridClient {
         status: &str,
         idempotency_key: &str,
     ) -> Result<i64> {
-        let (_, etag) = self.send_value_with_etag(
-            Method::PATCH,
-            &format!("tickets/{ticket_id}"),
-            Some(json!({"status": status})),
-            Some(idempotency_key),
-            Some(&format!("\"tickets:{ticket_id}:{row_version}\"")),
-        )?;
+        let (_, etag) = self
+            .send_value_with_etag(
+                Method::PATCH,
+                &format!("tickets/{ticket_id}"),
+                Some(json!({"status": status})),
+                Some(idempotency_key),
+                Some(&format!("\"tickets:{ticket_id}:{row_version}\"")),
+            )
+            .map_err(HttpFailure::ticket_update_error)?;
         parse_etag_row_version(
             etag.as_deref()
                 .context("ticket update did not include an ETag")?,
@@ -2554,18 +2563,23 @@ pub fn is_lease_lost(error: &anyhow::Error) -> bool {
                         || failure.path.ends_with("/architecture-escalations")
                         || failure.path.ends_with("/github-token")
                         || failure.path.ends_with("/model-gateway-token"))
-                        && matches!(
-                            failure.error_code.as_deref(),
-                            Some(
-                                "lease_lost"
-                                    | "run_lease_lost"
-                                    | "worker_lease_lost"
-                                    | "execution_lost"
-                                    | "execution_ownership_lost"
-                                    | "assigned_worker_mismatch"
-                            )
-                        ))))
+                        && failure
+                            .error_code
+                            .as_deref()
+                            .is_some_and(is_run_lease_loss_code))))
     })
+}
+
+fn is_run_lease_loss_code(code: &str) -> bool {
+    matches!(
+        code,
+        "lease_lost"
+            | "run_lease_lost"
+            | "worker_lease_lost"
+            | "execution_lost"
+            | "execution_ownership_lost"
+            | "assigned_worker_mismatch"
+    )
 }
 
 /// RustGrid has no valid tenant Anthropic connection for a Claude run.
@@ -2736,6 +2750,47 @@ struct HttpFailure {
 }
 
 impl HttpFailure {
+    fn execution_manifest_error(self) -> anyhow::Error {
+        use crate::error::{ManifestReadFailure, RecoveryFailureObservation};
+
+        let reason = match self.status {
+            StatusCode::NOT_FOUND => ManifestReadFailure::NotFoundOrInaccessible,
+            StatusCode::UNAUTHORIZED => ManifestReadFailure::AuthenticationRejected,
+            StatusCode::FORBIDDEN => ManifestReadFailure::AuthorizationRejected,
+            StatusCode::CONFLICT
+                if self.error_code.as_deref() == Some("starting_point_unavailable") =>
+            {
+                ManifestReadFailure::StartingPointUnavailable
+            }
+            status if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() => {
+                ManifestReadFailure::TemporarilyUnavailable
+            }
+            _ => ManifestReadFailure::Unknown,
+        };
+        self.with_recovery_observation(RecoveryFailureObservation::ManifestRead(reason))
+    }
+
+    fn ticket_update_error(self) -> anyhow::Error {
+        if self.status == StatusCode::PRECONDITION_FAILED {
+            return self.with_recovery_observation(
+                crate::error::RecoveryFailureObservation::StaleTicketVersion,
+            );
+        }
+        self.into()
+    }
+
+    fn with_recovery_observation(
+        mut self,
+        observation: crate::error::RecoveryFailureObservation,
+    ) -> anyhow::Error {
+        // Keep the typed HTTP status and ownership refusals for the existing
+        // retry/lease checks. Do not copy upstream data into run reports.
+        self.body = "remote response omitted from the run report".to_owned();
+        self.request_id = self.request_id.filter(|id| Uuid::parse_str(id).is_ok());
+        self.error_code = self.error_code.filter(|code| is_run_lease_loss_code(code));
+        anyhow::Error::new(self).context(observation)
+    }
+
     fn transport(path: &str, error: reqwest::Error) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
