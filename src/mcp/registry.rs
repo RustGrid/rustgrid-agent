@@ -25,6 +25,7 @@ fn enabled<'a>(
     let credentials = std::cell::OnceCell::new();
     std::iter::once(&STATUS).chain(tools.filter(move |tool| {
         tool.name != STATUS.name
+            && client.offers(tool.name)
             && (auth::allowed(tool.access) || client.approved_tool() == Some(tool.name))
             && *credentials.get_or_init(|| client.has_credentials())
     }))
