@@ -78,6 +78,62 @@ and error once all fail. If an install fails, run `sbx policy log <sandbox>` on
 the worker host: a host listed under blocked requests needs reviewing before it
 is allowlisted.
 
+### Playwright Chromium for runs
+
+When a repository's lockfile resolves `@playwright/test` or `playwright`, the
+worker makes that version's Chromium available before the coding agent starts
+and reports it as the `playwright_browser` step. Host-run executors install
+into `<workspace_root>/.cache/ms-playwright/<version>`. A Docker Sandbox
+installs into its own `~/.cache/ms-playwright`; nothing is shared between
+sandboxes, so every new sandbox downloads Chromium once.
+
+- **Reuse within a sandbox.** The worker first launches Chromium through the
+  repository's own Playwright. If it launches, nothing is downloaded
+  (`source: already_installed`). That is how a later attempt in a retained
+  sandbox avoids a second download. A partial download does not launch and is
+  installed again.
+- **Install.** Otherwise the executor runs
+  `node_modules/.bin/playwright install chromium`. After a successful exit the
+  worker launches Chromium again. Only if that launch succeeds is the browser
+  reported as installed (`source: installed`). If it fails, the step fails
+  with `cause: playwright_launch_unverified`, the run continues, and the
+  agent, the summary and the pull request are told that browser tests could
+  not run because the installed browser could not be launched. A gate that
+  needs the browser is still run, not skipped.
+- **Budget.** `playwright_install_timeout_seconds` bounds the install over all
+  its attempts, their pauses and the time spent reporting them: 1800 seconds
+  unless set, held between 60 and 7200. It is separate from the run timeout
+  and never extends the coding agent's time. The run's own deadline and
+  cancellation still stop an install, including during a pause. An install
+  that does not finish in its budget ends the attempt as a retryable
+  infrastructure failure (`cause: playwright_install_budget_exhausted`); the
+  worker does not know whether a partial download remains. It is not tried
+  again within the attempt. The two launch checks are not part of the budget;
+  each may take up to 120 seconds.
+- **Retry.** An install that exits non-zero is tried again only when its output
+  shows a failed download (a reset, refused or timed-out connection, a name
+  lookup failure, an HTTP 5xx), at most three attempts in all, after pauses of
+  2 and 4 seconds, and never past the budget. Any other failure, or a third
+  failed download, fails the step with `transient` and the output; the run
+  then continues and the agent is told browser tests cannot run.
+- **Progress.** Each attempt is a step with the attempt number and the budget
+  left. While an install runs, a "still installing" step follows at most once
+  a minute.
+
+- **A launch check that times out.** A timed-out command stops a Docker
+  Sandbox. After a launch check times out the worker runs one command in the
+  executor. If it answers, the check counts as "does not launch". If it does
+  not, the attempt ends as a retryable infrastructure failure
+  (`cause: playwright_launch_check_timeout`) and nothing more is run in that
+  executor.
+
+These rules are tested against a stand-in for `sbx` and a synthetic installer
+only. Nothing here has been observed with a real Docker Sandbox, a real
+Playwright or a real download. Not established: whether a sandbox stopped by
+a timed-out install or launch check starts again, and whether the launch
+check passes for a working Chromium. Validate on a disposable worker before
+relying on this.
+
 The example systemd unit is in
 `packaging/systemd/rustgrid-agent.service`. Prefer logging in once as the
 dedicated service account so the credential lands in that account's secret

@@ -34,6 +34,13 @@ Semantic Versioning.
 
 ### Fixed
 
+- The session trace no longer invents `exit_code: 1` when Claude Code reports a
+  command tool error without a process exit code, for example a command that a
+  PreToolUse gate held before it ran. The exit code stays empty and the progress
+  message reads "The command tool reported an error without a process exit
+  code" instead of "A command failed". A command that ran and failed is
+  reported as before. This does not resolve AGENT-101, whose key the commit
+  borrowed.
 - A failed execution manifest read or terminal stale ticket write now reports a stable
   recovery observation without copying the server response (ADD-669). A
   manifest 404 does not diagnose a missing branch or repository binding.
@@ -59,6 +66,19 @@ Semantic Versioning.
   stopped (AGENT-103). In two failure paths the stop's result was ignored and
   `retained` recorded regardless; a failed stop is now recorded as
   `retain_failed` and logged apart from a journal that refused the record.
+- Installing Playwright's Chromium before a run has its own time budget,
+  `playwright_install_timeout_seconds` (1800 seconds unless set, between 60
+  and 7200), instead of the run timeout capped at 900 seconds per attempt
+  (AGENT-103). Running out of it is reported as a retryable infrastructure
+  failure rather than a bare command timeout. A failed install is retried
+  only when the download failed. An executor whose Chromium already launches
+  downloads nothing, and an install whose Chromium does not launch afterwards
+  is reported as unavailable instead of installed. A launch check that times
+  out ends the attempt as an infrastructure failure unless the executor
+  answers a command afterwards. Each Docker Sandbox still downloads Chromium
+  once. Tested with a stand-in for `sbx` only; not observed with a real
+  Docker Sandbox. See
+  [Playwright Chromium for runs](docs/operations.md#playwright-chromium-for-runs).
 
 ## 1.24.0 - 2026-12-18
 
