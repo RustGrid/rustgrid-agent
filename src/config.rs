@@ -1104,6 +1104,52 @@ mod tests {
     }
 
     #[test]
+    fn playwright_templates_are_off_by_default_and_checked_when_loaded() {
+        let config: Config = serde_json::from_str("{}").unwrap();
+        assert!(config.playwright_templates.is_empty());
+        assert_eq!(config.sandbox_guest_platform, None);
+        config.validate().unwrap();
+
+        let digest = "a".repeat(64);
+        let listed = |template: &str, guest: &str| -> Config {
+            serde_json::from_value(serde_json::json!({
+                "sandbox_guest_platform": guest,
+                "playwright_templates": [{
+                    "template": template,
+                    "playwright_version": "1.61.1",
+                    "platform": "linux/arm64",
+                    "browsers_path": "/opt/rustgrid/ms-playwright",
+                }],
+            }))
+            .unwrap()
+        };
+        let pinned = format!("registry.example/template@sha256:{digest}");
+        listed(&pinned, "linux/arm64").validate().unwrap();
+        let error = listed("registry.example/template:latest", "linux/arm64")
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("64-character @sha256: digest"), "{error}");
+        let error = listed(&pinned, "darwin/arm64")
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("sandbox_guest_platform"), "{error}");
+        // An entry field this worker does not know is refused, not ignored.
+        assert!(
+            serde_json::from_value::<Config>(serde_json::json!({
+                "playwright_templates": [{
+                    "template": pinned,
+                    "playwright_version": "1.61.1",
+                    "platform": "linux/arm64",
+                    "tag": "latest",
+                }],
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
     fn legacy_project_selectors_do_not_lock_the_worker() {
         let config: Config = serde_json::from_str(
             r#"{"project_id":"legacy-id","project_key":"LEGACY","max_concurrency":1}"#,

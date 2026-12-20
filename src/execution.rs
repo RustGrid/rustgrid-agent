@@ -7378,8 +7378,9 @@ case "$0" in
                     mv "$state/uname-hangs-once" "$state/uname-hung"
                     sleep 30
                 fi
+                cat "$state/uname"
                 [ -f "$state/uname-fails" ] && exit 1
-                cat "$state/uname" ;;
+                exit 0 ;;
             node)
                 # The launch probe: Chromium starts if it is fully installed
                 # in the sandbox's own browser directory.
@@ -7656,6 +7657,12 @@ done
         );
         assert_eq!(details["source"], "already_installed");
         assert_eq!(details["install_seconds"], 0);
+        // With no template listed, that is the reason given, for a retained
+        // sandbox as for a new one.
+        assert_eq!(
+            details["template"],
+            json!({"used": false, "reason": "feature_off"})
+        );
         assert_eq!(steps.0.borrow().len(), 1);
         assert_eq!(run.installs(), 1);
 
@@ -8284,7 +8291,8 @@ done
             json!({"used": false, "reason": "guest_platform_mismatch"})
         );
 
-        // The guest does not say, or says something this worker cannot read.
+        // The guest's command fails (even with the right line printed), or
+        // it says something this worker cannot read.
         let silent: &dyn Fn(&Run) = &|run| run.set("uname-fails", "");
         let darwin: &dyn Fn(&Run) = &|run| run.set("uname", "Darwin arm64");
         let riscv: &dyn Fn(&Run) = &|run| run.set("uname", "Linux riscv64");
