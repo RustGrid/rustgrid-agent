@@ -293,29 +293,68 @@ build stops if `image.json` names another one.
 ### Building and publishing
 
 The image is built only by the `Sandbox template image` workflow
-(`.github/workflows/sandbox-template.yml`), and only when a person starts it
-from `main` with two inputs: the Playwright version and the base template
-digest. No push, pull request, tag or schedule starts it. For linux/amd64 and
-linux/arm64, each on its own runner, it builds the image, reports all
-vulnerabilities, refuses to continue while a high-severity vulnerability with
-an available fix is present, and only then signs in to the registry, pushes
-and attests provenance. A last job joins both platforms under one digest,
-attests that digest and prints it, the digest and unpacked size of each guest
-platform's image, and the worker mapping, one line per guest platform:
+(`.github/workflows/sandbox-template.yml`), and only when a person starts it.
+No push, pull request, tag or schedule starts it. Its inputs are the
+Playwright version, the base template digest and `publish`, which is off
+unless the person turns it on. It has two phases.
+
+**Validation** always runs and cannot write anywhere: its token is read-only,
+it does not sign in to a registry and it names no environment. For
+linux/amd64 and linux/arm64, each on its own runner, it builds the image
+(which includes the Chromium launch), reports all vulnerabilities and fails
+while a high-severity vulnerability with an available fix is present. A run
+with `publish` off ends here, so the real build, launch and scan on both
+guest architectures can be approved and run without publishing anything.
+
+**Publishing** runs only with `publish` on, only from `main`, and only after
+both validations have passed, so one platform is never published when the
+other failed. It is the only job with write permissions (`packages`,
+`id-token`, `attestations`) and the only one that names the
+`sandbox-template` environment. It does not build: each validation hands
+over the image it scanned with its checksum and image id, and the publish job
+refuses an image that does not match both. It then pushes the two platform
+images, attests each, joins them under one digest, attests that digest, reads
+all three back from the registry and verifies their attestations. Only then
+does it print the approved template with the digest and unpacked size of each
+guest platform's image and the worker mapping, one line per guest platform:
 
 ```text
 ghcr.io/<owner>/rustgrid-agent-sandbox-playwright@sha256:<64 hex digits>
 {"template":"ghcr.io/<owner>/rustgrid-agent-sandbox-playwright@sha256:<64 hex digits>","playwright_version":"1.61.1","platform":"linux/arm64","browsers_path":"/opt/rustgrid/ms-playwright"}
 ```
 
-Before the first run, a repository administrator should create the
-`sandbox-template` environment that both jobs name, with required reviewers
-and deployments limited to `main`. Without it GitHub creates the environment
-unprotected on the first run, and anyone who can start workflows in the
-repository can publish an image. The scan covers Docker's base as well: if
-the pinned base has a fixable high-severity vulnerability, the workflow stops
-before anything is pushed, and the answer is a newer base digest, not a
-weaker scan.
+If anything after the first push fails, the run's summary says
+`NOT APPROVED`. An image may then exist in the package; do not pin any digest
+from such a run.
+
+**Prerequisite, before the workflow is ever started with `publish`:** a
+repository owner must create the `sandbox-template` environment with required
+reviewers and with deployment branches set to selected branches, `main` and
+nothing else, and must confirm that in the repository's settings. GitHub
+creates a missing environment without any protection the moment a job names
+it, so this cannot be left for later. The workflow enforces it as far as it
+can: before the publish job is created, and again as that job's first step,
+`scripts/check-sandbox-template-environment.sh` reads the environment and its
+deployment branch policies through the GitHub API (the run's own token with
+`actions: read`) and stops the run unless there is at least one required
+reviewer and exactly one deployment branch policy, the branch `main`. An
+environment that is missing, unreadable or shaped differently counts as
+unprotected. The check does not look at whether administrators may bypass
+the environment's rules; decide that when creating it.
+
+What this does and does not enforce: the environment's reviewers and its
+`main`-only rule gate the reviewed workflow on `main`. They cannot gate a
+copy of the workflow that a person with write access edits on a branch to
+drop the environment and the check, because any workflow in the repository
+may ask for `packages: write`. Such a run could push to the package, but it
+cannot produce an attestation that names this workflow on `refs/heads/main`.
+That is why verifying the attestation with `--signer-workflow` and
+`--source-ref refs/heads/main`, as below, is required before any digest is
+pinned, and why a digest is never taken from the package listing alone.
+
+The scan covers Docker's base as well: if the pinned base has a fixable
+high-severity vulnerability, validation fails and nothing is published, and
+the answer is a newer base digest, not a weaker scan.
 
 The size of the image is not known: it has not been built. Docker's pinned
 base alone is about 757 MiB compressed for linux/arm64 and 785 MiB for

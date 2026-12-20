@@ -44,13 +44,22 @@ def keys(block, indent):
             if re.match(rf"^ {{{indent}}}[^\s#-]", line)]
 
 
+def jobs(text):
+    """Each job's text, keyed by its id."""
+    parts = re.split(r"^  (?=[a-z-]+:$)", "\n".join(top_level(text, "jobs")), flags=re.M)[1:]
+    return {part.split(":", 1)[0]: part for part in parts}
+
+
 def run_scripts(text):
-    """Every `run: |` script, keyed by the name of its step."""
-    scripts, name, lines = {}, None, text.splitlines()
+    """Every `run: |` script, keyed by its job and the name of its step."""
+    scripts, name, job, lines = {}, None, None, text.splitlines()
     for n, line in enumerate(lines):
+        in_job = re.match(r"^  ([a-z-]+):$", line)
+        if in_job:
+            job = in_job.group(1)
         named = re.match(r"^\s*- name:\s*(.+)$", line)
         if named:
-            name = named.group(1)
+            name = (job, named.group(1))
         if re.match(r"^\s*run:\s*\S", line):
             assert line.strip() == "run: |", f"unexpected run form: {line.strip()}"
             indent = len(line) - len(line.lstrip()) + 2
@@ -79,35 +88,148 @@ class WorkflowTest(unittest.TestCase):
     def test_every_action_is_pinned_as_the_release_pins_it(self):
         release = set(uses(RELEASE.read_text()))
         found = uses(self.text)
-        self.assertGreaterEqual(len(found), 5)
+        self.assertEqual(sorted({action.split("@")[0] for action, _ in found}),
+                         ["actions/attest", "actions/checkout", "actions/upload-artifact", "anchore/scan-action"])
         for action, comment in found:
             self.assertRegex(action, PINNED)
             self.assertIn((action, comment), release)
         self.assertNotIn("docker://", self.text)
 
-    def test_only_the_publishing_jobs_can_write(self):
+    def test_only_the_publish_job_can_write(self):
         self.assertEqual([line.strip() for line in top_level(self.text, "permissions")
                           if line.strip()], ["contents: read"])
         self.assertNotIn("write-all", self.text)
-        granted = re.findall(r"^\s+([a-z-]+): write$", self.text, re.M)
-        self.assertEqual(sorted(set(granted)), ["attestations", "id-token", "packages"])
-        jobs = re.split(r"^  (?=[a-z-]+:$)", "\n".join(top_level(self.text, "jobs")), flags=re.M)[1:]
-        self.assertEqual(len(jobs), 2)
-        for job in jobs:
-            self.assertIn("contents: read", job)
-            self.assertIn("docker push" if job.startswith("image:") else "imagetools create", job)
-            self.assertIn("actions/attest@", job)
-            self.assertIn("if: github.ref == 'refs/heads/main'", job)
-            self.assertIn("environment: sandbox-template", job)
+        found = jobs(self.text)
+        self.assertEqual(list(found), ["validate", "gate", "publish"])
+
+        def permissions(job):
+            block = re.search(r"^    permissions:\n((?:      .+\n)+)", found[job], re.M).group(1)
+            return [line.strip() for line in block.splitlines()]
+        self.assertEqual(permissions("validate"), ["contents: read"])
+        self.assertEqual(permissions("gate"), ["contents: read", "actions: read"])
+        self.assertEqual(permissions("publish"), ["contents: read", "actions: read", "packages: write",
+                                                   "id-token: write", "attestations: write"])
+        self.assertEqual(len(re.findall(r"^ +permissions:", self.text, re.M)), 3)
+
+    def test_validation_cannot_reach_the_registry_or_the_environment(self):
+        found = jobs(self.text)
+        for job in ("validate", "gate"):
+            for word in ("docker login", "docker push", "imagetools", "actions/attest", "environment:",
+                         "ghcr.io", "GITHUB_ACTOR", "packages:", "id-token", "attestations"):
+                self.assertNotIn(word, found[job], (job, word))
+        self.assertNotIn("github.token", found["validate"])
+        self.assertNotIn("GH_TOKEN", found["validate"])
+        self.assertNotIn("needs:", found["validate"])
+        self.assertNotIn("\n    if:", found["validate"])
+        self.assertIn("fail-fast: false", found["validate"])
+
+    def test_publishing_is_off_by_default_and_needs_both_validations_and_the_gate(self):
+        inputs = "\n".join(top_level(self.text, "on"))
+        self.assertRegex(inputs, r"      publish:\n(?:        .+\n)*        default: false\n(?:        .+\n)*        type: boolean")
+        found = jobs(self.text)
+        condition = "    if: ${{ inputs.publish && github.ref == 'refs/heads/main' }}\n"
+        for job in ("gate", "publish"):
+            self.assertIn(condition, found[job])
+            self.assertEqual(found[job].count("\n    if:"), 1)
+        self.assertIn("    needs: [validate, gate]\n", found["publish"])
+        self.assertNotIn("continue-on-error", self.text)
+        self.assertNotIn("always()", found["validate"] + found["gate"])
+        self.assertEqual(self.text.count("    environment: sandbox-template\n"), 1)
+        self.assertIn("    environment: sandbox-template\n", found["publish"])
+        # Nothing is saved or uploaded unless the run was started to publish.
+        for step in ("Save the scanned image", "Hand the scanned image to the publish job"):
+            self.assertRegex(found["validate"], rf"- name: {step}\n(?:        id: save\n)?        if: \$\{{\{{ inputs\.publish \}}\}}\n")
+
+    def test_the_environment_is_checked_before_and_inside_the_publish_job(self):
+        found = jobs(self.text)
+        check = 'bash scripts/check-sandbox-template-environment.sh "${GITHUB_REPOSITORY}" sandbox-template\n'
+        self.assertIn(check, self.scripts[("gate", "Refuse an unprotected environment")])
+        self.assertIn(check, self.scripts[("publish", "Refuse an unprotected environment")])
+        steps = re.findall(r"      - name: (.+)", found["publish"])
+        self.assertEqual(steps[:2], ["Check out the reviewed check", "Refuse an unprotected environment"])
+        self.assertNotIn("environment: sandbox-template", found["gate"])
+
+    def test_the_pushed_image_is_the_scanned_image(self):
+        found = jobs(self.text)
+        self.assertNotIn("docker buildx build", found["publish"])
+        self.assertNotIn("docker build ", found["publish"])
+        save = self.scripts[("validate", "Save the scanned image")]
+        self.assertIn('docker save "${IMAGE}"', save)
+        self.assertIn('echo "sha256-${ARCH}=${sha256}" >> "${GITHUB_OUTPUT}"', save)
+        load = self.scripts[("publish", "Load the scanned images")]
+        self.assertLess(load.index('= "${sha256}"'), load.index("docker load"))
+        self.assertLess(load.index("docker load"), load.index('= "${id}"'))
+        self.assertLess(load.index('= "${id}"'), load.index("docker tag"))
+        for arch in ("amd64", "arm64"):
+            upper = arch.upper()
+            self.assertIn(f'load {arch} "${{SHA256_{upper}}}" "${{ID_{upper}}}"', load)
+            self.assertIn(f"SHA256_{upper}: ${{{{ needs.validate.outputs.sha256-{arch} }}}}", found["publish"])
+            self.assertIn(f"ID_{upper}: ${{{{ needs.validate.outputs.id-{arch} }}}}", found["publish"])
+
+    def test_a_template_is_approved_only_after_digests_and_attestations_verify(self):
+        found = jobs(self.text)
+        steps = re.findall(r"      - name: (.+)", found["publish"])
+        self.assertEqual(steps[2:], [
+            "Load the scanned images", "Push both platform images and resolve their digests",
+            "Attest linux/amd64 provenance", "Attest linux/arm64 provenance",
+            "Join both platforms and resolve the template digest", "Attest template provenance",
+            "Verify the published digests and their attestations",
+            "Report whether the template is approved"])
+        self.assertEqual(found["publish"].count("actions/attest@"), 3)
+        verify = self.scripts[("publish", "Verify the published digests and their attestations")]
+        self.assertIn('for digest in "${AMD64}" "${ARM64}" "${DIGEST}"; do\n  gh attestation verify "oci://${NAME}@${digest}"', verify)
+        self.assertIn('--signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/sandbox-template.yml"', verify)
+        self.assertIn("--source-ref refs/heads/main", verify)
+        self.assertIn('\'. == {"linux/amd64": $amd64, "linux/arm64": $arm64}\'', verify)
+        self.assertIn("VERIFIED: ${{ steps.verify.outcome }}", found["publish"])
+        self.assertEqual(found["publish"].count("always()"), 1)
+
+    def report(self, **values):
+        with tempfile.TemporaryDirectory() as scratch:
+            step = Path(scratch, "step")
+            step.write_text(self.scripts[("publish", "Report whether the template is approved")])
+            env = {"PATH": os.environ["PATH"], "GITHUB_STEP_SUMMARY": str(Path(scratch, "summary")),
+                   "GITHUB_REPOSITORY": "Example/agent", "BASE_REPOSITORY": "docker.io/docker/sandbox-templates",
+                   "NAME": "ghcr.io/example/rustgrid-agent-sandbox-playwright", "DIGEST": DIGEST,
+                   "AMD64": "sha256:" + "b" * 64, "ARM64": "sha256:" + "c" * 64,
+                   "SIZE_AMD64": "1", "SIZE_ARM64": "2", "PLAYWRIGHT_VERSION": "1.61.1",
+                   "BASE_TEMPLATE_DIGEST": DIGEST, "CHROMIUM": "chromium-1228",
+                   "BROWSERS_PATH": "/opt/rustgrid/ms-playwright", **values}
+            done = subprocess.run(["bash", str(step)], cwd=scratch, env=env, capture_output=True, text=True)
+            return done.returncode, Path(scratch, "summary").read_text()
+
+    def test_the_report_says_not_approved_unless_verification_succeeded(self):
+        status, summary = self.report(VERIFIED="success")
+        self.assertEqual(status, 0)
+        self.assertIn("### Sandbox template: approved", summary)
+        self.assertIn(f"`ghcr.io/example/rustgrid-agent-sandbox-playwright@{DIGEST}`", summary)
+        self.assertIn(f"guest linux/arm64: `ghcr.io/example/rustgrid-agent-sandbox-playwright@sha256:{'c' * 64}`", summary)
+        lines = [json.loads(line) for line in summary.splitlines() if line.startswith("{")]
+        self.assertEqual([line["platform"] for line in lines], ["linux/amd64", "linux/arm64"])
+        for line in lines:
+            self.assertEqual(line, {"template": f"ghcr.io/example/rustgrid-agent-sandbox-playwright@{DIGEST}",
+                                    "playwright_version": "1.61.1", "platform": line["platform"],
+                                    "browsers_path": "/opt/rustgrid/ms-playwright"})
+        for outcome in ("failure", "skipped", "cancelled", ""):
+            with self.subTest(outcome=outcome):
+                status, summary = self.report(VERIFIED=outcome)
+                self.assertEqual(status, 1)
+                self.assertIn("NOT APPROVED", summary)
+                self.assertNotIn("approved\n", summary)
+                self.assertNotIn('"template"', summary)
+        status, summary = self.report(VERIFIED="failure", DIGEST="", ARM64="")
+        self.assertEqual(status, 1)
+        self.assertIn("arm64 `not pushed`, template `not created`", summary)
 
     def test_nothing_makes_the_package_public_or_uses_a_secret(self):
-        for word in ("visibility", "public", "gh api", "curl", "secrets."):
+        for word in ("visibility", "gh api", "curl", "secrets.", "gh auth", "git push"):
             self.assertNotIn(word, self.text)
+        self.assertNotIn("public", self.text.replace("publish", ""))
         self.assertEqual(set(re.findall(r"\$\{\{\s*(github\.token|secrets\.\w+)", self.text)),
                          {"github.token"})
 
     def test_scripts_take_inputs_from_the_environment_only(self):
-        self.assertEqual(len(self.scripts), 4)
+        self.assertEqual(len(self.scripts), 9)
         for name, script in self.scripts.items():
             self.assertNotIn("${{", script, name)
             self.assertIn("set -euo pipefail", script, name)
@@ -117,9 +239,12 @@ class WorkflowTest(unittest.TestCase):
             "name: Build the image and prove Chromium starts",
             "name: Report all container vulnerabilities",
             "name: Block fixable high-severity vulnerabilities",
+            "name: Save the scanned image",
+            "\n  publish:\n",
+            "name: Load the scanned images",
             "docker login ghcr.io")]
         self.assertEqual(order, sorted(order))
-        self.assertNotIn("docker login", self.scripts["Build the image and prove Chromium starts"])
+        self.assertEqual(self.text.count("docker login"), 1)
 
     def test_the_scan_steps_are_the_release_container_job_s(self):
         def scans(text):
@@ -132,10 +257,10 @@ class WorkflowTest(unittest.TestCase):
 
     def test_both_guest_platforms_are_built_and_named_per_digest(self):
         self.assertEqual(re.findall(r"- platform: (\S+)", self.text), ["linux/amd64", "linux/arm64"])
-        build = self.scripts["Build the image and prove Chromium starts"]
+        build = self.scripts[("validate", "Build the image and prove Chromium starts")]
         self.assertIn('test "$(label com.rustgrid.sandbox.platform)" = "${PLATFORM}"', build)
         self.assertIn("'.platform == $platform'", build)
-        printed = self.scripts["Print the template and the worker mapping"]
+        printed = self.scripts[("publish", "Report whether the template is approved")]
         for arch in ("amd64", "arm64"):
             self.assertIn(f"guest linux/{arch}: \\`${{NAME}}@${{{arch.upper()}}}\\`", printed)
             self.assertIn(f"mapping linux/{arch}\n", printed)
@@ -157,7 +282,7 @@ class WorkflowTest(unittest.TestCase):
             docker.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$CALLED"\nexit 97\n')
             docker.chmod(0o755)
             step = Path(scratch, "step")
-            step.write_text(self.scripts["Build the image and prove Chromium starts"])
+            step.write_text(self.scripts[("validate", "Build the image and prove Chromium starts")])
             called = Path(scratch, "called")
             env = {"PATH": f"{docker.parent}:{os.environ['PATH']}", "CALLED": str(called),
                    "PLAYWRIGHT_VERSION": version, "BASE_TEMPLATE_DIGEST": digest,
@@ -180,7 +305,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("PLAYWRIGHT_VERSION=1.61.1", called)
         self.assertIn("CHROMIUM_REVISION_DIR=chromium-1228", called)
         self.assertIn("BASE_OS=ubuntu26.04", called)
-        self.assertIn("ghcr.io/example/rustgrid-agent-sandbox-playwright:pw1.61.1-aaaaaaaaaaaa-7-1-arm64", called)
+        self.assertIn("rustgrid-agent-sandbox-playwright:validated-arm64", called)
         self.assertEqual(called[-2], "packaging/sandbox-playwright")
         self.assertNotIn("--push", called)
 
@@ -199,6 +324,76 @@ class WorkflowTest(unittest.TestCase):
                 self.assertEqual(status, 1)
                 self.assertIn(reason, stderr)
                 self.assertIsNone(called)
+
+
+class EnvironmentTest(unittest.TestCase):
+    """The check that refuses to publish through an unprotected environment."""
+    PROTECTED = {"name": "sandbox-template", "can_admins_bypass": False,
+                 "protection_rules": [{"type": "branch_policy"},
+                                      {"type": "required_reviewers", "reviewers": [{"type": "User"}]}],
+                 "deployment_branch_policy": {"protected_branches": False, "custom_branch_policies": True}}
+    MAIN = {"total_count": 1, "branch_policies": [{"name": "main", "type": "branch"}]}
+
+    def check(self, environment, policies):
+        """Run the check against stand-in API answers; None means the read fails."""
+        with tempfile.TemporaryDirectory() as scratch:
+            gh = Path(scratch, "bin/gh")
+            gh.parent.mkdir()
+            gh.write_text('#!/bin/sh\n[ "$1" = api ] || exit 9\necho "$2" >> "$CALLS"\n'
+                          'case "$2" in\n'
+                          '  repos/Example/agent/environments/sandbox-template) f=environment ;;\n'
+                          '  repos/Example/agent/environments/sandbox-template/deployment-branch-policies) f=policies ;;\n'
+                          '  *) exit 9 ;;\nesac\n[ -f "$ANSWERS/$f" ] || { echo "{\\"message\\":\\"Not Found\\"}"; exit 1; }\n'
+                          'cat "$ANSWERS/$f"\n')
+            gh.chmod(0o755)
+            for file, answer in (("environment", environment), ("policies", policies)):
+                if answer is not None:
+                    Path(scratch, file).write_text(answer if isinstance(answer, str) else json.dumps(answer))
+            env = {"PATH": f"{gh.parent}:{os.environ['PATH']}", "ANSWERS": scratch,
+                   "CALLS": str(Path(scratch, "calls"))}
+            done = subprocess.run(["bash", str(ROOT / "scripts/check-sandbox-template-environment.sh"),
+                                   "Example/agent", "sandbox-template"], env=env, capture_output=True, text=True)
+            return done.returncode, done.stdout + done.stderr
+
+    def test_a_reviewed_main_only_environment_is_accepted(self):
+        status, output = self.check(self.PROTECTED, self.MAIN)
+        self.assertEqual((status, output),
+                         (0, "The sandbox-template environment has 1 required reviewer(s) and deploys from main only.\n"))
+
+    def test_everything_else_is_refused(self):
+        def environment(**changes):
+            return {**self.PROTECTED, **changes}
+        cases = {
+            "missing environment": (None, self.MAIN),
+            "empty answer": ("", self.MAIN),
+            "not json": ("<html>", self.MAIN),
+            "an error body": ({"message": "Not Found"}, self.MAIN),
+            "another environment": (environment(name="production-release"), self.MAIN),
+            "auto-created, no rules": (environment(protection_rules=[], deployment_branch_policy=None), self.MAIN),
+            "no rules key": ({"name": "sandbox-template"}, self.MAIN),
+            "no reviewers rule": (environment(protection_rules=[{"type": "branch_policy"}]), self.MAIN),
+            "empty reviewers": (environment(protection_rules=[{"type": "required_reviewers", "reviewers": []}]), self.MAIN),
+            "wait timer only": (environment(protection_rules=[{"type": "wait_timer", "wait_timer": 5}]), self.MAIN),
+            "any branch": (environment(deployment_branch_policy=None), self.MAIN),
+            "no branch restriction": (environment(deployment_branch_policy={"protected_branches": False, "custom_branch_policies": False}), self.MAIN),
+            "protected branches": (environment(deployment_branch_policy={"protected_branches": True, "custom_branch_policies": False}), self.MAIN),
+            "both kinds": (environment(deployment_branch_policy={"protected_branches": True, "custom_branch_policies": True}), self.MAIN),
+            "policies unreadable": (self.PROTECTED, None),
+            "policies not json": (self.PROTECTED, "nope"),
+            "no policies": (self.PROTECTED, {"total_count": 0, "branch_policies": []}),
+            "another branch": (self.PROTECTED, {"total_count": 1, "branch_policies": [{"name": "release", "type": "branch"}]}),
+            "a pattern": (self.PROTECTED, {"total_count": 1, "branch_policies": [{"name": "main*", "type": "branch"}]}),
+            "a tag named main": (self.PROTECTED, {"total_count": 1, "branch_policies": [{"name": "main", "type": "tag"}]}),
+            "main and more": (self.PROTECTED, {"total_count": 2, "branch_policies": [
+                {"name": "main", "type": "branch"}, {"name": "*", "type": "branch"}]}),
+            "more on a later page": (self.PROTECTED, {"total_count": 2, "branch_policies": [{"name": "main", "type": "branch"}]}),
+            "untyped policy": (self.PROTECTED, {"total_count": 1, "branch_policies": [{"name": "main"}]}),
+        }
+        for case, (answer, policies) in cases.items():
+            with self.subTest(case=case):
+                status, output = self.check(answer, policies)
+                self.assertEqual(status, 1)
+                self.assertTrue(output.startswith("Not publishing: "), output)
 
 
 class ImageTest(unittest.TestCase):
