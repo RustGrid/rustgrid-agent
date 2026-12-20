@@ -1,0 +1,275 @@
+name: Sandbox template image
+
+# Builds the RustGrid sandbox template with one Playwright version's Chromium
+# installed and publishes it by digest. Started by a person only: nothing here
+# runs on a push, a pull request, a tag or a schedule. Publishing an image
+# enables nothing; a worker uses one only when its operator pins the digest.
+# See "Sandbox template with Playwright's Chromium" in docs/operations.md.
+on:
+  workflow_dispatch:
+    inputs:
+      playwright_version:
+        description: Exact Playwright version; packaging/sandbox-playwright/versions/<version>/ must exist.
+        required: true
+        default: "1.61.1"
+        type: string
+      base_template_digest:
+        description: Digest (sha256:<64 hex>) of the docker.io/docker/sandbox-templates image to build on.
+        required: true
+        default: "sha256:943c52aa48a4f4473a9c91e43aced8def51667935ad9866ffc29a821d5982f97"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sandbox-template
+  cancel-in-progress: false
+
+env:
+  BASE_REPOSITORY: docker.io/docker/sandbox-templates
+  IMAGE_NAME: rustgrid-agent-sandbox-playwright
+
+jobs:
+  image:
+    name: Build, scan and publish (${{ matrix.platform }})
+    if: github.ref == 'refs/heads/main'
+    runs-on: ${{ matrix.runner }}
+    environment: sandbox-template
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    outputs:
+      name: ${{ steps.push.outputs.name }}
+      tag: ${{ steps.build.outputs.tag }}
+      chromium: ${{ steps.build.outputs.chromium }}
+      browsers-path: ${{ steps.build.outputs.browsers-path }}
+      digest-amd64: ${{ steps.push.outputs.digest-amd64 }}
+      digest-arm64: ${{ steps.push.outputs.digest-arm64 }}
+      size-amd64: ${{ steps.build.outputs.size-amd64 }}
+      size-arm64: ${{ steps.build.outputs.size-arm64 }}
+    steps:
+      - name: Check out the reviewed build files
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the image and prove Chromium starts
+        id: build
+        env:
+          PLAYWRIGHT_VERSION: ${{ inputs.playwright_version }}
+          BASE_TEMPLATE_DIGEST: ${{ inputs.base_template_digest }}
+          PLATFORM: ${{ matrix.platform }}
+          ARCH: ${{ matrix.arch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "${PLAYWRIGHT_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+            || { echo "playwright_version must be an exact version such as 1.61.1" >&2; exit 1; }
+          [[ "${BASE_TEMPLATE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]] \
+            || { echo "base_template_digest must be sha256: followed by 64 hex digits" >&2; exit 1; }
+          context=packaging/sandbox-playwright
+          version_dir="${context}/versions/${PLAYWRIGHT_VERSION}"
+          test -f "${version_dir}/image.json" \
+            || { echo "Playwright ${PLAYWRIGHT_VERSION} is not a supported version: ${version_dir} is missing" >&2; exit 1; }
+          test "$(jq -r .playwright_version "${version_dir}/image.json")" = "${PLAYWRIGHT_VERSION}" \
+            && test "$(jq -r '.packages["node_modules/playwright"].version' "${version_dir}/package-lock.json")" = "${PLAYWRIGHT_VERSION}" \
+            || { echo "${version_dir} does not pin Playwright ${PLAYWRIGHT_VERSION}" >&2; exit 1; }
+          chromium="$(jq -r .chromium_revision_dir "${version_dir}/image.json")"
+          base_os="$(jq -r .base_os "${version_dir}/image.json")"
+          base="${BASE_REPOSITORY}@${BASE_TEMPLATE_DIGEST}"
+          tag="pw${PLAYWRIGHT_VERSION}-${BASE_TEMPLATE_DIGEST:7:12}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          owner="$(tr '[:upper:]' '[:lower:]' <<< "${GITHUB_REPOSITORY_OWNER}")"
+          image="ghcr.io/${owner}/${IMAGE_NAME}:${tag}-${ARCH}"
+          # One plain image manifest per platform: no build attestation is
+          # attached here, provenance is attested after the push instead.
+          docker buildx build \
+            --load \
+            --provenance=false \
+            --sbom=false \
+            --platform "${PLATFORM}" \
+            --build-arg "SANDBOX_TEMPLATE=${base}" \
+            --build-arg "PLAYWRIGHT_VERSION=${PLAYWRIGHT_VERSION}" \
+            --build-arg "CHROMIUM_REVISION_DIR=${chromium}" \
+            --build-arg "BASE_OS=${base_os}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --tag "${image}" \
+            "${context}"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "${image}")" = "${PLATFORM}"
+          label() { docker image inspect --format "{{index .Config.Labels \"$1\"}}" "${image}"; }
+          test "$(label com.rustgrid.sandbox.platform)" = "${PLATFORM}"
+          test "$(label com.rustgrid.sandbox.base-template)" = "${base}"
+          test "$(label com.rustgrid.sandbox.playwright-version)" = "${PLAYWRIGHT_VERSION}"
+          test "$(label com.rustgrid.sandbox.chromium-revision-dir)" = "${chromium}"
+          browsers_path="$(label com.rustgrid.sandbox.browsers-path)"
+          test -n "${browsers_path}"
+          test "$(docker image inspect --format '{{.Config.User}}' "${image}")" = agent
+          # What the image itself recorded when Chromium started, read with
+          # no network and without the template's own entrypoint.
+          record="$(docker run --rm --network none --entrypoint cat "${image}" /opt/rustgrid/sandbox-playwright.json)"
+          echo "${record}"
+          jq -e --arg platform "${PLATFORM}" '.platform == $platform' <<< "${record}" > /dev/null
+          docker run --rm --network none --entrypoint test "${image}" -d "${browsers_path}/${chromium}"
+          {
+            echo "image=${image}"
+            echo "tag=${tag}"
+            echo "chromium=${chromium}"
+            echo "browsers-path=${browsers_path}"
+            echo "size-${ARCH}=$(docker image inspect --format '{{.Size}}' "${image}")"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Report all container vulnerabilities
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: ${{ steps.build.outputs.image }}
+          fail-build: false
+          severity-cutoff: high
+          output-format: table
+          grype-version: v0.100.0
+          cache-db: true
+
+      - name: Block fixable high-severity vulnerabilities
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: ${{ steps.build.outputs.image }}
+          fail-build: true
+          severity-cutoff: high
+          output-format: table
+          only-fixed: true
+          grype-version: v0.100.0
+          cache-db: true
+
+      # The registry credential is used only from here on, after the build
+      # and the scans, so nothing the build downloads runs with it.
+      - name: Push image and resolve digest
+        id: push
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ steps.build.outputs.image }}
+          ARCH: ${{ matrix.arch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "${GH_TOKEN}" | docker login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
+          image="${IMAGE}"
+          docker push "${image}"
+          digest="$(docker inspect --format='{{index .RepoDigests 0}}' "${image}" | cut -d@ -f2)"
+          [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "name=${image%%:*}" >> "${GITHUB_OUTPUT}"
+          echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
+          echo "digest-${ARCH}=${digest}" >> "${GITHUB_OUTPUT}"
+
+      - name: Attest container provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ${{ steps.push.outputs.name }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+  template:
+    name: Publish the template digest
+    if: github.ref == 'refs/heads/main'
+    needs: image
+    runs-on: ubuntu-24.04
+    environment: sandbox-template
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Join both platforms and resolve the template digest
+        id: template
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ needs.image.outputs.name }}
+          TAG: ${{ needs.image.outputs.tag }}
+          AMD64: ${{ needs.image.outputs.digest-amd64 }}
+          ARM64: ${{ needs.image.outputs.digest-arm64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for digest in "${AMD64}" "${ARM64}"; do
+            [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          done
+          owner="$(tr '[:upper:]' '[:lower:]' <<< "${GITHUB_REPOSITORY_OWNER}")"
+          test "${NAME}" = "ghcr.io/${owner}/${IMAGE_NAME}"
+          echo "${GH_TOKEN}" | docker login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
+          docker buildx imagetools create --tag "${NAME}:${TAG}" "${NAME}@${AMD64}" "${NAME}@${ARM64}"
+          digest="$(docker buildx imagetools inspect "${NAME}:${TAG}" --format '{{json .Manifest}}' | jq -r .digest)"
+          [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          platforms="$(docker buildx imagetools inspect "${NAME}@${digest}" --format '{{json .Manifest}}' \
+            | jq -c '[.manifests[] | select(.platform.os == "linux") | {(.platform.architecture): .digest}] | add')"
+          test "$(jq -r .amd64 <<< "${platforms}")" = "${AMD64}"
+          test "$(jq -r .arm64 <<< "${platforms}")" = "${ARM64}"
+          echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
+
+      - name: Attest template provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ${{ needs.image.outputs.name }}
+          subject-digest: ${{ steps.template.outputs.digest }}
+          push-to-registry: true
+
+      - name: Print the template and the worker mapping
+        env:
+          NAME: ${{ needs.image.outputs.name }}
+          DIGEST: ${{ steps.template.outputs.digest }}
+          AMD64: ${{ needs.image.outputs.digest-amd64 }}
+          ARM64: ${{ needs.image.outputs.digest-arm64 }}
+          SIZE_AMD64: ${{ needs.image.outputs.size-amd64 }}
+          SIZE_ARM64: ${{ needs.image.outputs.size-arm64 }}
+          PLAYWRIGHT_VERSION: ${{ inputs.playwright_version }}
+          BASE_TEMPLATE_DIGEST: ${{ inputs.base_template_digest }}
+          CHROMIUM: ${{ needs.image.outputs.chromium }}
+          BROWSERS_PATH: ${{ needs.image.outputs.browsers-path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          template="${NAME}@${DIGEST}"
+          [[ "${template}" == *@sha256:* ]]
+          mapping() {
+            jq -cn --arg template "${template}" --arg version "${PLAYWRIGHT_VERSION}" \
+              --arg platform "$1" --arg path "${BROWSERS_PATH}" \
+              '{template: $template, playwright_version: $version, platform: $platform, browsers_path: $path}'
+          }
+          {
+            echo "### Sandbox template"
+            echo
+            echo "\`${template}\`"
+            echo
+            echo "- Playwright ${PLAYWRIGHT_VERSION}, ${CHROMIUM}, browsers in \`${BROWSERS_PATH}\`"
+            echo "- Base: \`${BASE_REPOSITORY}@${BASE_TEMPLATE_DIGEST}\`"
+            echo
+            echo "The platform is that of the sandbox's Linux guest, not of the worker's host:"
+            echo
+            echo "- guest linux/amd64: \`${NAME}@${AMD64}\`, ${SIZE_AMD64} bytes unpacked"
+            echo "- guest linux/arm64: \`${NAME}@${ARM64}\`, ${SIZE_ARM64} bytes unpacked"
+            echo
+            echo "Verify before use:"
+            echo
+            echo "\`gh attestation verify oci://${template} --repo ${GITHUB_REPOSITORY}\`"
+            echo
+            echo "Worker mapping, one entry per sandbox guest platform (a Mac host runs a Linux guest):"
+            echo
+            echo '```json'
+            mapping linux/amd64
+            mapping linux/arm64
+            echo '```'
+            echo
+            echo "Nothing uses this image until an operator pins this digest on a worker."
+          } | tee -a "${GITHUB_STEP_SUMMARY}"

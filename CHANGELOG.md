@@ -7,6 +7,17 @@ Semantic Versioning.
 
 ### Added
 
+- A sandbox template image with Playwright's Chromium installed can be built
+  from `packaging/sandbox-playwright/` (AGENT-103): Docker's sandbox
+  template, pinned by digest, plus Playwright 1.61.1's Chromium and its
+  system packages, installed by the template's non-root user and shown to
+  start headless with no network before the build succeeds. The manually
+  started `Sandbox template image` workflow builds it for linux/amd64 and
+  linux/arm64, scans it, publishes it by digest to a private package and
+  attests its provenance. Nothing uses the image: no worker pulls it until an
+  operator pins a published digest, and the worker setting that reads such a
+  pin is not part of this entry. See "Sandbox template with Playwright's
+  Chromium" in `docs/operations.md`.
 - `scripts/mcp_redaction_scan.py` scans MCP validation evidence for the
   shaped items of the redaction checklist (tokens, keys, OAuth parameters,
   session identifiers, cookies, email addresses, account paths, URLs with

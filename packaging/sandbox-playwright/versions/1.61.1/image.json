@@ -1,0 +1,5 @@
+{
+  "playwright_version": "1.61.1",
+  "chromium_revision_dir": "chromium-1228",
+  "base_os": "ubuntu26.04"
+}

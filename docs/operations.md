@@ -237,6 +237,119 @@ exits non-zero. Local interactive telemetry is colorized; set
 `NO_COLOR=1` for plain logs or `RUSTGRID_AGENT_LOG=json` for newline-delimited
 structured lifecycle events collected by a service manager.
 
+## Sandbox template with Playwright's Chromium
+
+A Docker Sandbox created from Docker's template has no browser, so every new
+sandbox for a repository that locks Playwright downloads Chromium and its
+system packages. `packaging/sandbox-playwright/` builds a template that
+already holds them: Docker's sandbox template, pinned by digest and otherwise
+unchanged, plus one exact Playwright version's Chromium and the operating
+system packages it needs.
+
+Publishing an image enables nothing. No worker pulls it, and no release or
+default configuration refers to it. A worker uses it only when its operator
+pins the published digest in that worker's configuration, and only an exact
+match counts: the same 64-character digest, the same Playwright version as
+the repository's lockfile and the same platform. The platform is that of the
+sandbox's Linux guest and its actual architecture (`linux/arm64` or
+`linux/amd64`), never that of the worker's host: a macOS host on Apple
+silicon runs a `linux/arm64` guest, and that guest is what the worker
+compares against. Every other
+repository and worker keeps installing Chromium per sandbox as before. The
+worker setting that reads this mapping is not part of this version; until it
+is released, the image has no effect on any worker.
+
+What the image contains:
+
+- The base, `docker.io/docker/sandbox-templates@sha256:<digest>`. The build
+  refuses a base that is not pinned by a full digest, and refuses a base whose
+  operating system is not the one recorded for the Playwright version.
+- Chromium, the Chromium headless shell and FFmpeg for that Playwright
+  version, installed with `playwright install --with-deps chromium` by the
+  template's non-root `agent` user into `/opt/rustgrid/ms-playwright`. The
+  installer comes from the npm registry by the integrity hashes in
+  `packaging/sandbox-playwright/versions/<version>/package-lock.json` and is
+  removed once the browser has been shown to start.
+- `/opt/rustgrid/sandbox-playwright.json` and image labels
+  (`com.rustgrid.sandbox.playwright-version`, `.chromium-revision-dir`,
+  `.platform`, `.base-template`, `.base-os`, `.browsers-path`) that record
+  what was built. `.platform` is the guest platform of that one image; the
+  build fails if the base or the running Node disagrees with it.
+- No repository code, no credential and no `PLAYWRIGHT_BROWSERS_PATH`
+  setting: a sandbox started from the image behaves like one from the base
+  until something points Playwright at the browsers path.
+
+The build fails unless Chromium starts headless and renders a page with the
+network taken away, as the headless shell and as the full browser. Browsers
+other than Chromium are not installed.
+
+Supported today: Playwright 1.61.1 (`chromium-1228`) on the Ubuntu 26.04
+template that `sandbox.template` defaults to. To support another Playwright
+version, add `versions/<version>/` with its `package.json`,
+`package-lock.json` and `image.json` in a reviewed change. A base with a
+different operating system needs Playwright to support that system, and the
+build stops if `image.json` names another one.
+
+### Building and publishing
+
+The image is built only by the `Sandbox template image` workflow
+(`.github/workflows/sandbox-template.yml`), and only when a person starts it
+from `main` with two inputs: the Playwright version and the base template
+digest. No push, pull request, tag or schedule starts it. For linux/amd64 and
+linux/arm64, each on its own runner, it builds the image, reports all
+vulnerabilities, refuses to continue while a high-severity vulnerability with
+an available fix is present, and only then signs in to the registry, pushes
+and attests provenance. A last job joins both platforms under one digest,
+attests that digest and prints it, the digest and unpacked size of each guest
+platform's image, and the worker mapping, one line per guest platform:
+
+```text
+ghcr.io/<owner>/rustgrid-agent-sandbox-playwright@sha256:<64 hex digits>
+{"template":"ghcr.io/<owner>/rustgrid-agent-sandbox-playwright@sha256:<64 hex digits>","playwright_version":"1.61.1","platform":"linux/arm64","browsers_path":"/opt/rustgrid/ms-playwright"}
+```
+
+Before the first run, a repository administrator should create the
+`sandbox-template` environment that both jobs name, with required reviewers
+and deployments limited to `main`. Without it GitHub creates the environment
+unprotected on the first run, and anyone who can start workflows in the
+repository can publish an image. The scan covers Docker's base as well: if
+the pinned base has a fixable high-severity vulnerability, the workflow stops
+before anything is pushed, and the answer is a newer base digest, not a
+weaker scan.
+
+The size of the image is not known: it has not been built. Docker's pinned
+base alone is about 757 MiB compressed for linux/arm64 and 785 MiB for
+linux/amd64 (the sum of its layers in the registry); Chromium, the headless
+shell, FFmpeg and their system packages come on top, and the workflow run
+prints the unpacked size per platform. A sandbox host that already has the
+base pulls only the added layers, a new host pulls everything, so when
+comparing against a per-sandbox install, measure the template pull separately
+from the browser download it replaces.
+
+The package stays private: the workflow never changes its visibility, and a
+new package is private unless the organization's default says otherwise. A
+worker host therefore needs read access to the package before Docker
+Sandboxes can pull the template. Tags on the package only keep a run's images
+from being collected; never configure a tag.
+
+### Verifying before use
+
+On a machine with registry read access, check that the digest was built by
+this repository's workflow before pinning it:
+
+```sh
+gh attestation verify \
+  oci://ghcr.io/<owner>/rustgrid-agent-sandbox-playwright@sha256:<digest> \
+  --repo RustGrid/rustgrid-agent \
+  --signer-workflow RustGrid/rustgrid-agent/.github/workflows/sandbox-template.yml \
+  --source-ref refs/heads/main
+```
+
+Then compare the labels with what the workflow run printed
+(`docker buildx imagetools inspect` shows them per platform). Use the digest
+exactly as printed. A different digest, even of an image built from the same
+inputs, is a different image and is not matched.
+
 ## Workspace sizing
 
 `max_workspace_bytes` caps one run's workspace: the clone, installed
