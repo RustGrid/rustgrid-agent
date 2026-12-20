@@ -108,7 +108,8 @@ sandboxes, so every new sandbox downloads Chromium once.
   that does not finish in its budget ends the attempt as a retryable
   infrastructure failure (`cause: playwright_install_budget_exhausted`); the
   worker does not know whether a partial download remains. It is not tried
-  again within the attempt.
+  again within the attempt. The two launch checks are not part of the budget;
+  each may take up to 120 seconds.
 - **Retry.** An install that exits non-zero is tried again only when its output
   shows a failed download (a reset, refused or timed-out connection, a name
   lookup failure, an HTTP 5xx), at most three attempts in all, after pauses of
@@ -123,7 +124,10 @@ These rules are covered by tests against a stand-in for `sbx` and a synthetic
 installer. They have not yet been observed with a real Docker Sandbox, a real
 Playwright or a real download: in particular that a sandbox stopped by a
 timed-out install starts again on the next attempt, and that the launch check
-passes for a working Chromium.
+passes for a working Chromium. A launch check that times out stops a Docker
+Sandbox like any timed-out command; that the install after it starts the
+sandbox again is equally unobserved. Validate on a disposable worker before
+relying on this.
 
 The example systemd unit is in
 `packaging/systemd/rustgrid-agent.service`. Prefer logging in once as the

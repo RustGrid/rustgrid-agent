@@ -91,7 +91,8 @@ pub(crate) fn install_budget(configured: Option<u64>) -> Duration {
 /// Time as provisioning sees it, so a slow install can be simulated.
 pub(crate) trait Clock {
     fn now(&self) -> Duration;
-    /// Waits, unless the run is cancelled first: then it is an error.
+    /// Waits. A run that is cancelled before, during or by the end of the
+    /// wait makes it an error.
     fn sleep(&self, duration: Duration) -> Result<()>;
 }
 
@@ -117,6 +118,8 @@ impl Clock for SystemClock<'_> {
 
     fn sleep(&self, duration: Duration) -> Result<()> {
         let until = std::time::Instant::now() + duration;
+        // Cancellation is looked at before every slice of the wait and once
+        // more when the wait is over.
         loop {
             if !self.running.load(Ordering::SeqCst) || crate::shutdown::requested() {
                 return Err(crate::command::CommandFailure::Cancelled.into());
@@ -249,6 +252,10 @@ pub(crate) fn provision(
                     next_attempt: attempt + 1,
                     pause,
                 });
+                // Reporting takes time too: pause only if it still fits.
+                if pause >= deadline.saturating_sub(clock.now()) {
+                    break Unavailable::BudgetExhausted { attempts: attempt };
+                }
                 clock.sleep(pause)?;
             }
         }
@@ -395,11 +402,15 @@ mod tests {
 
     /// Time that only moves when something says it took time.
     #[derive(Default)]
-    struct FakeClock(Cell<Duration>);
+    struct FakeClock(Cell<Duration>, Cell<u32>);
 
     impl FakeClock {
         fn advance(&self, by: Duration) {
             self.0.set(self.0.get() + by);
+        }
+
+        fn pauses(&self) -> u32 {
+            self.1.get()
         }
     }
 
@@ -409,6 +420,7 @@ mod tests {
         }
 
         fn sleep(&self, duration: Duration) -> Result<()> {
+            self.1.set(self.1.get() + 1);
             self.advance(duration);
             Ok(())
         }
@@ -586,6 +598,44 @@ mod tests {
             Err(Unavailable::BudgetExhausted { attempts: 1 })
         );
         assert_eq!(executor.installs.get(), 0);
+
+        // Reporting a retry uses up what was left: no pause is taken and no
+        // further attempt is started.
+        let clock = FakeClock::default();
+        let executor = FakeExecutor::new(
+            &clock,
+            &[Attempt::Fails(10, "ECONNRESET"), Attempt::Succeeds(1)],
+        );
+        let provisioned = provision(&executor, Duration::from_secs(50), &clock, &|event| {
+            if matches!(event, Progress::Retrying { .. }) {
+                clock.advance(Duration::from_secs(39));
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            provisioned.result,
+            Err(Unavailable::BudgetExhausted { attempts: 1 })
+        );
+        assert_eq!(clock.pauses(), 0);
+        assert_eq!(clock.now(), Duration::from_secs(49));
+        assert_eq!(executor.installs.get(), 1);
+
+        // A slow report that still leaves room: the pause is taken and the
+        // next attempt gets what is left after report and pause.
+        let clock = FakeClock::default();
+        let executor = FakeExecutor::new(
+            &clock,
+            &[Attempt::Fails(10, "ECONNRESET"), Attempt::Succeeds(1)],
+        );
+        let provisioned = provision(&executor, Duration::from_secs(50), &clock, &|event| {
+            if matches!(event, Progress::Retrying { .. }) {
+                clock.advance(Duration::from_secs(30));
+            }
+        })
+        .unwrap();
+        assert_eq!(provisioned.result, Ok(Source::Installed { attempts: 2 }));
+        assert_eq!(clock.pauses(), 1);
+        assert_eq!(*executor.timeouts_given.borrow(), [50, 8]);
     }
 
     #[test]
@@ -625,6 +675,24 @@ mod tests {
         let error = SystemClock::start(&running)
             .sleep(Duration::from_secs(30))
             .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(matches!(
+            error.downcast_ref::<crate::command::CommandFailure>(),
+            Some(crate::command::CommandFailure::Cancelled)
+        ));
+        // Cancelled while it waits: it ends within a slice, as an error.
+        let running = AtomicBool::new(true);
+        let started = std::time::Instant::now();
+        let error = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                running.store(false, Ordering::SeqCst);
+            });
+            SystemClock::start(&running)
+                .sleep(Duration::from_secs(30))
+                .unwrap_err()
+        });
+        assert!(started.elapsed() >= Duration::from_millis(200));
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(matches!(
             error.downcast_ref::<crate::command::CommandFailure>(),
