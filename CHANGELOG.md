@@ -5,6 +5,8 @@ Semantic Versioning.
 
 ## Unreleased
 
+## 1.25.0 - 2026-12-20
+
 ### Added
 
 - A sandbox template image with Playwright's Chromium installed can be built
@@ -17,9 +19,9 @@ Semantic Versioning.
   `publish`, from `main`, after both platforms pass and through the protected
   `sandbox-template` environment, does it publish the scanned images by
   digest to a private package and attest and verify their provenance.
-  Nothing uses the image: no worker pulls it until an
-  operator pins a published digest, and the worker setting that reads such a
-  pin is not part of this entry. See "Sandbox template with Playwright's
+  The workflow is opt-in; this release does not build, publish or enable the
+  image. A worker uses it only after an operator verifies and configures a
+  published digest. See "Sandbox template with Playwright's
   Chromium" in `docs/operations.md`.
 - `scripts/mcp_redaction_scan.py` scans MCP validation evidence for the
   shaped items of the redaction checklist (tokens, keys, OAuth parameters,
@@ -30,14 +32,15 @@ Semantic Versioning.
   checklist.
 
 - `playwright_templates` and `sandbox_guest_platform` (AGENT-103), both
-  unset by default, which leaves every run as it was. An operator may list
+  unset by default, so template matching is off. An operator may list
   digest-pinned sandbox templates that, by the operator's statement, hold the
   browsers of an exact Playwright version. For a sandbox freshly created from
   a listed template, on the configured guest platform, the worker then skips
   its own Chromium install, but only
   after the guest reported that platform and Chromium launched through the
-  repository's own Playwright. Anything else falls back to the sandbox's own
-  install with a named reason in the `playwright_browser` step, and the agent
+  repository's own Playwright. Other cases follow the ordinary provisioning
+  path: reuse a launchable local install or install if needed. The
+  `playwright_browser` step names the template fallback reason, and the agent
   and the gates then get the ordinary browser environment. A retained
   sandbox is never reported as template reuse. The digest pin is the only
   statement about where the browsers come from; the launch is a
@@ -45,8 +48,7 @@ Semantic Versioning.
   only that the template matched, the launch passed and the worker's install
   was skipped; it does not say which Chromium launched or that nothing was
   downloaded. Tested against a stand-in for `sbx` only: no real
-  Docker Sandbox, template image or download has been exercised, and no
-  image is built, published or referenced by this change.
+  Docker Sandbox, template image or download has been exercised.
 
 ### Changed
 
@@ -104,12 +106,12 @@ Semantic Versioning.
   and 7200), instead of the run timeout capped at 900 seconds per attempt
   (AGENT-103). Running out of it is reported as a retryable infrastructure
   failure rather than a bare command timeout. A failed install is retried
-  only when the download failed. An executor whose Chromium already launches
-  downloads nothing, and an install whose Chromium does not launch afterwards
+  only for a transient download failure. If the ordinary launch check passes,
+  the worker skips its own install; an install whose Chromium does not launch afterwards
   is reported as unavailable instead of installed. A launch check that times
   out ends the attempt as an infrastructure failure unless the executor
-  answers a command afterwards. Each Docker Sandbox still downloads Chromium
-  once. Tested with a stand-in for `sbx` only; not observed with a real
+  answers a command afterwards. Fresh sandboxes without a launchable browser
+  still need an install. Tested with a stand-in for `sbx` only; not observed with a real
   Docker Sandbox. See
   [Playwright Chromium for runs](docs/operations.md#playwright-chromium-for-runs).
 
