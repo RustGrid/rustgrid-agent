@@ -808,7 +808,9 @@ fn retain_sandbox_for_recovery(
 struct Retention {
     /// The executor confirmed that the sandbox is stopped and kept.
     confirmed: bool,
-    /// The journal took the record of that answer.
+    /// The journal took the record of that answer and confirmed it. False
+    /// both when the record was not written and when it was written but the
+    /// host did not confirm that it is durable.
     journaled: bool,
     warnings: Vec<String>,
 }
@@ -847,13 +849,25 @@ fn retain_sandbox(
             match record(id, state) {
                 Ok(()) => true,
                 Err(error) => {
-                    warnings.push(if confirmed {
+                    // A write refused before the rename left the journal as
+                    // it was. One refused at the directory sync after it has
+                    // put the record in place without confirming it lasts.
+                    let record_visible = error
+                        .downcast_ref::<JournalError>()
+                        .and_then(JournalError::io_failure)
+                        .is_some_and(|io| io.journal_replaced());
+                    let subject = if confirmed {
+                        format!("sandbox {id} is stopped and kept")
+                    } else {
+                        format!("sandbox {id} was not stopped")
+                    };
+                    warnings.push(if record_visible {
                         format!(
-                            "sandbox {id} is stopped and kept, but the recovery journal could not record that: {error:#}. A later run cannot take it over from the journal as it is"
+                            "{subject}. The recovery journal holds the `{state}` record, but the host did not confirm it is durable: {error:#}. After a crash or power loss the journal may hold this record or the state before it"
                         )
                     } else {
                         format!(
-                            "the recovery journal could not record that sandbox {id} was not stopped: {error:#}"
+                            "{subject}, and the recovery journal could not record that: {error:#}. The journal holds the state before it"
                         )
                     });
                     false
@@ -3240,7 +3254,7 @@ mod tests {
         assert_eq!(journal_refused.warnings.len(), 1);
         assert!(
             journal_refused.warnings[0].starts_with(
-                "sandbox rustgrid-1 is stopped and kept, but the recovery journal could not record that: permission denied (os error 13)"
+                "sandbox rustgrid-1 is stopped and kept, and the recovery journal could not record that: permission denied (os error 13)"
             ),
             "{:?}",
             journal_refused.warnings
@@ -3259,7 +3273,7 @@ mod tests {
         );
         assert_eq!(
             both_refused.warnings[1],
-            "the recovery journal could not record that sandbox rustgrid-1 was not stopped: permission denied (os error 13)"
+            "sandbox rustgrid-1 was not stopped, and the recovery journal could not record that: permission denied (os error 13). The journal holds the state before it"
         );
         assert!(
             both_refused
@@ -3393,10 +3407,73 @@ mod tests {
         assert_eq!(retention.warnings.len(), 1);
         assert!(
             retention.warnings[0].contains(&format!(
-                "is stopped and kept, but the recovery journal could not record that: could not open the recovery journal's temporary file journal.json.tmp: permission denied (os error {})",
+                "is stopped and kept, and the recovery journal could not record that: could not open the recovery journal's temporary file journal.json.tmp: permission denied (os error {}). The journal holds the state before it",
                 libc::EACCES
             )),
             "{retention:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_retained_record_whose_directory_sync_failed_is_visible_but_not_promised() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("journal.json");
+        let mut journal = RunJournal::create_with_store(
+            &path,
+            "run-1",
+            "t-1",
+            crate::journal::test_support::unsynced_after(2),
+        )
+        .unwrap();
+        journal
+            .record_executor(
+                "docker_sandbox",
+                "rustgrid-0123456789abcdef0123456789abcdef",
+                "created",
+            )
+            .unwrap();
+        let api = RustGridClient::for_tests("http://127.0.0.1:9");
+        let reporter = Reporter::new(
+            &api,
+            "run-1",
+            Arc::new(AtomicI64::new(1)),
+            "t-1",
+            1,
+            journal,
+            root.path(),
+        );
+        let (executor, handle) = sandbox_executor("/usr/bin/true");
+
+        let retention = retain_sandbox_for_recovery(
+            &executor,
+            &handle,
+            root.path(),
+            &reporter,
+            "docker_sandbox",
+        );
+
+        assert!(retention.confirmed, "{retention:?}");
+        assert!(!retention.journaled, "{retention:?}");
+        // The rename happened, so the record is there to read.
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["executor"]["state"], "retained");
+        assert_eq!(retention.warnings.len(), 1);
+        let warning = &retention.warnings[0];
+        assert!(
+            warning.starts_with(
+                "sandbox rustgrid-0123456789abcdef0123456789abcdef is stopped and kept. The recovery journal holds the `retained` record, but the host did not confirm it is durable: could not sync the recovery journal's directory after journal.json was replaced"
+            ),
+            "{warning}"
+        );
+        assert!(
+            warning.ends_with("the journal may hold this record or the state before it"),
+            "{warning}"
+        );
+        assert!(!warning.contains("could not record that"), "{warning}");
+        assert!(
+            !warning.contains("The journal holds the state before it"),
+            "{warning}"
         );
     }
 

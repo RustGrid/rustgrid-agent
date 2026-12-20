@@ -562,14 +562,20 @@ sandbox and journals the answer. The journal says `retained` only after the
 executor confirmed the stop. The worker log tells the cases apart:
 
 - `could not stop sandbox <id>: … It is not confirmed stopped or kept; check
-  it on the worker`: the stop failed. The journal records `retain_failed`,
-  and the sandbox may still be running.
-- `sandbox <id> is stopped and kept, but the recovery journal could not
-  record that: …`: the sandbox is stopped, but the journal still holds the
-  state before it, so a later run cannot take the sandbox over from the
-  journal as it is.
-- `the recovery journal could not record that sandbox <id> was not stopped:
-  …`: both failed.
+  it on the worker`: the stop failed, and the sandbox may still be running.
+  The worker tries to journal `retain_failed`.
+- `sandbox <id> is stopped and kept, and the recovery journal could not
+  record that: … The journal holds the state before it`: the sandbox is
+  stopped, and the write of `retained` failed before the rename
+  (`checkpoint: previous_kept` above). The journal does not say `retained`,
+  so a later run cannot take the sandbox over from it as it is.
+- `sandbox <id> is stopped and kept. The recovery journal holds the
+  `retained` record, but the host did not confirm it is durable: …`: the
+  write failed at `sync_directory`, after the rename. The record is in the
+  file and a later run can read it, but after a crash or power loss the
+  journal may hold that record or the state before it.
+- The same two endings follow `sandbox <id> was not stopped` when the stop
+  failed and the write of `retain_failed` failed as well.
 
 None of these replaces the error the run ended with.
 

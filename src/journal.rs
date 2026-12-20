@@ -191,8 +191,10 @@ impl JournalError {
         };
         Self {
             operation,
-            message: message.clone(),
-            source: Some(JournalDiagnostic(message)),
+            // An I/O failure is its own whole message; repeating it as the
+            // source would print it twice in a `{:#}` chain.
+            source: io.is_none().then(|| JournalDiagnostic(message.clone())),
+            message,
             io,
             attempts,
         }
@@ -638,6 +640,45 @@ fn sync_directory(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(all(test, unix))]
+pub(crate) mod test_support {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    /// A filesystem store whose directory sync, after the rename, is refused
+    /// with `EIO` once `successes` writes went through.
+    #[derive(Debug)]
+    struct UnsyncedDirectoryStore {
+        successes: usize,
+        writes: AtomicUsize,
+    }
+
+    impl EventStore for UnsyncedDirectoryStore {
+        type Error = anyhow::Error;
+
+        fn load(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+            FilesystemEventStore.load(path)
+        }
+
+        fn persist_atomic(&self, path: &Path, contents: &[u8]) -> Result<()> {
+            if self.writes.fetch_add(1, Ordering::SeqCst) < self.successes {
+                return FilesystemEventStore.persist_atomic(path, contents);
+            }
+            replace_atomically(path, contents, &|_| {
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            })
+        }
+    }
+
+    pub(crate) fn unsynced_after(successes: usize) -> Arc<dyn EventStore<Error = anyhow::Error>> {
+        Arc::new(UnsyncedDirectoryStore {
+            successes,
+            writes: AtomicUsize::new(0),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -919,26 +960,6 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), saved);
     }
 
-    /// A filesystem store whose directory sync, after the rename, is refused.
-    #[cfg(unix)]
-    #[derive(Debug)]
-    struct UnsyncedDirectoryStore;
-
-    #[cfg(unix)]
-    impl EventStore for UnsyncedDirectoryStore {
-        type Error = anyhow::Error;
-
-        fn load(&self, path: &Path) -> Result<Option<Vec<u8>>> {
-            FilesystemEventStore.load(path)
-        }
-
-        fn persist_atomic(&self, path: &Path, contents: &[u8]) -> Result<()> {
-            replace_atomically(path, contents, &|_| {
-                Err(io::Error::from_raw_os_error(libc::EIO))
-            })
-        }
-    }
-
     #[cfg(unix)]
     #[test]
     fn a_directory_sync_refused_after_the_rename_reports_a_replaced_unconfirmed_checkpoint() {
@@ -946,7 +967,7 @@ mod tests {
         let path = directory.path().join("journal.json");
         let mut journal = RunJournal::create(&path, "run-1", "ticket-1").unwrap();
         journal.checkpoint(RunPhase::Preparing, 2).unwrap();
-        journal.store = Arc::new(UnsyncedDirectoryStore);
+        journal.store = test_support::unsynced_after(0);
 
         let error = journal.checkpoint(RunPhase::Executing, 4).unwrap_err();
 
