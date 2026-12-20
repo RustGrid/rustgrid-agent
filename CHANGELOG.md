@@ -45,9 +45,11 @@ Semantic Versioning.
   failure rather than a bare command timeout. A failed install is retried
   only when the download failed. An executor whose Chromium already launches
   downloads nothing, and an install whose Chromium does not launch afterwards
-  is reported as unavailable instead of installed. Each Docker Sandbox still
-  downloads Chromium once. Covered by tests with a stand-in for `sbx`; not
-  yet observed with a real Docker Sandbox. See
+  is reported as unavailable instead of installed. A launch check that times
+  out ends the attempt as an infrastructure failure unless the executor
+  answers a command afterwards. Each Docker Sandbox still downloads Chromium
+  once. Tested with a stand-in for `sbx` only; not observed with a real
+  Docker Sandbox. See
   [Playwright Chromium for runs](docs/operations.md#playwright-chromium-for-runs).
 
 ## 1.24.0 - 2026-12-18

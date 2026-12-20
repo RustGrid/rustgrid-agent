@@ -120,13 +120,18 @@ sandboxes, so every new sandbox downloads Chromium once.
   left. While an install runs, a "still installing" step follows at most once
   a minute.
 
-These rules are covered by tests against a stand-in for `sbx` and a synthetic
-installer. They have not yet been observed with a real Docker Sandbox, a real
-Playwright or a real download: in particular that a sandbox stopped by a
-timed-out install starts again on the next attempt, and that the launch check
-passes for a working Chromium. A launch check that times out stops a Docker
-Sandbox like any timed-out command; that the install after it starts the
-sandbox again is equally unobserved. Validate on a disposable worker before
+- **A launch check that times out.** A timed-out command stops a Docker
+  Sandbox. After a launch check times out the worker runs one command in the
+  executor. If it answers, the check counts as "does not launch". If it does
+  not, the attempt ends as a retryable infrastructure failure
+  (`cause: playwright_launch_check_timeout`) and nothing more is run in that
+  executor.
+
+These rules are tested against a stand-in for `sbx` and a synthetic installer
+only. Nothing here has been observed with a real Docker Sandbox, a real
+Playwright or a real download. Not established: whether a sandbox stopped by
+a timed-out install or launch check starts again, and whether the launch
+check passes for a working Chromium. Validate on a disposable worker before
 relying on this.
 
 The example systemd unit is in
