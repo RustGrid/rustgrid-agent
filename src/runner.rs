@@ -42,7 +42,7 @@ use crate::{
     },
     github::{CiFailureClass, GitHubClient},
     github_retry,
-    journal::{RecoveryPlan, RunJournal},
+    journal::{CheckpointState, JournalError, RecoveryPlan, RunJournal},
     lifecycle::{RunPhase, StepStatus, TicketStatus, WorkerStatus},
     manifest::ExecutionManifest,
     mission::{
@@ -357,7 +357,19 @@ fn execute_claimed(
         }
     };
     let retained_executor_id = journal.recoverable_executor_id().map(str::to_owned);
-    journal.resume_active_run()?;
+    if let Err(error) = journal.resume_active_run() {
+        let error = anyhow::Error::new(error);
+        report_preparation_failure(
+            api,
+            run,
+            ticket,
+            Arc::clone(&row_version),
+            &journal_path,
+            &context.workspace_root,
+            &error,
+        )?;
+        return Err(error);
+    }
     // The run's elastic time budget: its soft deadline is the run timeout,
     // extended in steps up to a hard ceiling.
     let time_budget = Arc::new(
@@ -717,27 +729,13 @@ fn execute_claimed(
             |item| item.repo.root.clone(),
         );
         if outcome.should_retain_sandbox() {
-            match executor.retain(handle, &cwd) {
-                Ok(()) => {
-                    if let Some(id) = handle.id() {
-                        let _ = reporter.record_executor(
-                            context.config.executor.kind(),
-                            id,
-                            "retained",
-                        );
-                    }
-                }
-                Err(error) => {
-                    eprintln!("[warning] could not stop retained sandbox: {error:#}");
-                    if let Some(id) = handle.id() {
-                        let _ = reporter.record_executor(
-                            context.config.executor.kind(),
-                            id,
-                            "retain_failed",
-                        );
-                    }
-                }
-            }
+            retain_sandbox_for_recovery(
+                &executor,
+                handle,
+                &cwd,
+                &reporter,
+                context.config.executor.kind(),
+            );
         }
     }
     let retain_sandbox = outcome.should_retain_sandbox();
@@ -759,11 +757,15 @@ fn execute_claimed(
                     || context.workspace_root.clone(),
                     |item| item.repo.root.clone(),
                 );
-                let _ = executor.retain(handle, &cwd);
-                if let Some(id) = handle.id() {
-                    let _ =
-                        reporter.record_executor(context.config.executor.kind(), id, "retained");
-                }
+                // The run's own error stays the one returned; what became of
+                // the sandbox is logged beside it.
+                retain_sandbox_for_recovery(
+                    &executor,
+                    handle,
+                    &cwd,
+                    &reporter,
+                    context.config.executor.kind(),
+                );
             }
             return Err(error);
         }
@@ -775,10 +777,13 @@ fn execute_claimed(
         );
         if let Err(error) = executor.destroy(handle, &cwd) {
             let cleanup_error = error.context("run completed but sandbox cleanup failed");
-            let _ = executor.retain(handle, &cwd);
-            if let Some(id) = handle.id() {
-                let _ = reporter.record_executor(context.config.executor.kind(), id, "retained");
-            }
+            retain_sandbox_for_recovery(
+                &executor,
+                handle,
+                &cwd,
+                &reporter,
+                context.config.executor.kind(),
+            );
             return Err(cleanup_error);
         }
         if let Some(id) = handle.id() {
@@ -789,6 +794,107 @@ fn execute_claimed(
         workspace.cleanup()?;
     }
     Ok(summary)
+}
+
+/// Stops the run's sandbox so a later run can recover it, journals what the
+/// executor answered and logs anything that went wrong. It never fails: the
+/// caller already holds the error the run ends with.
+fn retain_sandbox_for_recovery(
+    executor: &Executor,
+    handle: &ExecutionHandle,
+    cwd: &std::path::Path,
+    reporter: &Reporter<'_>,
+    kind: &str,
+) -> Retention {
+    let retention = retain_sandbox(
+        handle.id(),
+        || executor.retain(handle, cwd),
+        |id, state| reporter.record_executor(kind, id, state),
+    );
+    for warning in &retention.warnings {
+        eprintln!("[warning] {warning}");
+    }
+    retention
+}
+
+/// What became of a sandbox the run tried to keep.
+#[derive(Debug, Eq, PartialEq)]
+struct Retention {
+    /// The executor confirmed that the sandbox is stopped and kept.
+    confirmed: bool,
+    /// The journal took the record of that answer and confirmed it. False
+    /// both when the record was not written and when it was written but the
+    /// host did not confirm that it is durable.
+    journaled: bool,
+    warnings: Vec<String>,
+}
+
+/// Asks the executor to stop and keep the sandbox, then journals its answer:
+/// `retained` only once the executor confirmed it, `retain_failed` otherwise.
+/// A sandbox the executor could not stop is never called kept, and a refused
+/// stop is told apart from a refused journal write.
+fn retain_sandbox(
+    id: Option<&str>,
+    retain: impl FnOnce() -> Result<()>,
+    record: impl FnOnce(&str, &str) -> Result<()>,
+) -> Retention {
+    let name = id.map_or_else(
+        || "the run's sandbox".to_owned(),
+        |id| format!("sandbox {id}"),
+    );
+    let mut warnings = Vec::new();
+    let confirmed = match retain() {
+        Ok(()) => true,
+        Err(error) => {
+            warnings.push(format!(
+                "could not stop {name}: {error:#}. It is not confirmed stopped or kept; check it on the worker"
+            ));
+            false
+        }
+    };
+    let journaled = match id {
+        None => true,
+        Some(id) => {
+            let state = if confirmed {
+                "retained"
+            } else {
+                "retain_failed"
+            };
+            match record(id, state) {
+                Ok(()) => true,
+                Err(error) => {
+                    // What the journal holds follows from every attempt of
+                    // the write and the writes before it, not from the step
+                    // the last attempt stopped at.
+                    let checkpoint = error
+                        .downcast_ref::<JournalError>()
+                        .map(JournalError::checkpoint);
+                    let subject = if confirmed {
+                        format!("sandbox {id} is stopped and kept")
+                    } else {
+                        format!("sandbox {id} was not stopped")
+                    };
+                    warnings.push(match checkpoint {
+                        Some(CheckpointState::ReplacedUnconfirmed) => format!(
+                            "{subject}. The recovery journal holds the `{state}` record, but the host did not confirm it is durable: {error:#}. After a crash or power loss the journal may hold this record or the state before it"
+                        ),
+                        Some(CheckpointState::PreviousUnconfirmed) => format!(
+                            "{subject}, and the recovery journal could not record that: {error:#}. The journal holds an earlier write that the host did not confirm is durable"
+                        ),
+                        Some(CheckpointState::PreviousKept) | None => format!(
+                            "{subject}, and the recovery journal could not record that: {error:#}. The journal holds the state before it"
+                        ),
+                    });
+                    false
+                }
+            }
+        }
+    };
+    Retention {
+        confirmed,
+        journaled,
+        warnings,
+    }
 }
 
 /// Checkpoints a run its time budget wound down and returns the message the
@@ -1057,7 +1163,24 @@ fn report_preparation_failure(
     if classify(error) == RunErrorKind::LeaseLost {
         return Err(anyhow::anyhow!("{error:#}").context("skipped stale terminal updates"));
     }
-    let journal = RunJournal::create(journal_path, &run.id, &ticket.id)?;
+    // The journal itself may be what failed. The terminal update is still
+    // attempted then, through a journal that writes nothing, so the files on
+    // disk stay as they are. Nothing of it is kept locally: it reaches
+    // RustGrid only while the run holds its lease and RustGrid answers, and
+    // otherwise the run ends when its lease expires, as it did before.
+    let journal_failure = error
+        .downcast_ref::<JournalError>()
+        .filter(|failure| failure.io_failure().is_some())
+        .map(crate::error::ExecutionFailure::from_journal);
+    let journal = match &journal_failure {
+        Some(_) => RunJournal::report_only(&run.id, &ticket.id),
+        None => RunJournal::create(journal_path, &run.id, &ticket.id).unwrap_or_else(|failure| {
+            eprintln!(
+                "[warning] could not open the recovery journal to report the failure: {failure}"
+            );
+            RunJournal::report_only(&run.id, &ticket.id)
+        }),
+    };
     let reporter = Reporter::new(
         api,
         &run.id,
@@ -1068,6 +1191,15 @@ fn report_preparation_failure(
         workspace_root,
     )
     .with_initial_ticket_status(ticket.status.clone());
+    if let Some(failure) = journal_failure {
+        let retryable = failure.retryable();
+        let failure = anyhow::Error::new(failure);
+        return if retryable {
+            reporter.fail_retryable(&failure)
+        } else {
+            reporter.fail(&failure)
+        };
+    }
     match classify(error) {
         RunErrorKind::Transient | RunErrorKind::Invariant => reporter.fail_retryable(error),
         _ => reporter.fail(error),
@@ -3034,6 +3166,572 @@ fn model_gateway_hosts(uses_model_gateway: bool, api_url: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reports a preparation failure against a fake RustGrid and returns the
+    /// requests it received.
+    #[cfg(unix)]
+    fn reported_preparation_failure(
+        journal_path: &std::path::Path,
+        error: &anyhow::Error,
+    ) -> Vec<String> {
+        use crate::api::test_support::run_server;
+
+        let (api, requests) = run_server(vec![
+            ("201 Created", r#"{"sequence":1,"data":{}}"#.into()),
+            ("201 Created", "{}".into()),
+            ("201 Created", "{}".into()),
+            ("404 Not Found", r#"{"code":"not_found"}"#.into()),
+            (
+                "200 OK",
+                r#"{"id":"run-1","ticket_id":"t-1","row_version":2}"#.into(),
+            ),
+        ]);
+        let ticket: Ticket =
+            serde_json::from_value(json!({"id": "t-1", "key": "T-1", "title": "Ticket"})).unwrap();
+        report_preparation_failure(
+            &api,
+            &AgentRun {
+                id: "run-1".into(),
+                ticket_id: "t-1".into(),
+                row_version: 1,
+            },
+            &ticket,
+            Arc::new(AtomicI64::new(1)),
+            journal_path,
+            journal_path.parent().unwrap(),
+            error,
+        )
+        .unwrap();
+        requests.try_iter().collect()
+    }
+
+    #[test]
+    fn a_sandbox_is_recorded_as_kept_only_after_the_executor_confirms_it() {
+        let recorded = RefCell::new(Vec::new());
+        let record = |id: &str, state: &str| {
+            recorded.borrow_mut().push(format!("{id}={state}"));
+            Ok(())
+        };
+
+        let kept = retain_sandbox(Some("rustgrid-1"), || Ok(()), record);
+
+        assert_eq!(
+            kept,
+            Retention {
+                confirmed: true,
+                journaled: true,
+                warnings: Vec::new(),
+            }
+        );
+        assert_eq!(*recorded.borrow(), ["rustgrid-1=retained"]);
+    }
+
+    #[test]
+    fn a_sandbox_the_executor_could_not_stop_is_never_recorded_or_called_kept() {
+        let recorded = RefCell::new(Vec::new());
+        let record = |id: &str, state: &str| {
+            recorded.borrow_mut().push(format!("{id}={state}"));
+            Ok(())
+        };
+
+        let failed = retain_sandbox(
+            Some("rustgrid-1"),
+            || bail!("docker sandbox stop exited with exit status: 1"),
+            record,
+        );
+
+        assert!(!failed.confirmed);
+        assert!(failed.journaled);
+        assert_eq!(*recorded.borrow(), ["rustgrid-1=retain_failed"]);
+        assert_eq!(
+            failed.warnings,
+            [
+                "could not stop sandbox rustgrid-1: docker sandbox stop exited with exit status: 1. It is not confirmed stopped or kept; check it on the worker"
+            ]
+        );
+        assert!(
+            failed
+                .warnings
+                .iter()
+                .all(|warning| !warning.contains("is stopped and kept"))
+        );
+    }
+
+    #[test]
+    fn a_refused_journal_write_is_told_apart_from_a_refused_stop() {
+        let journal_refused = retain_sandbox(
+            Some("rustgrid-1"),
+            || Ok(()),
+            |_, _| bail!("permission denied (os error 13)"),
+        );
+        assert!(journal_refused.confirmed);
+        assert!(!journal_refused.journaled);
+        assert_eq!(journal_refused.warnings.len(), 1);
+        assert!(
+            journal_refused.warnings[0].starts_with(
+                "sandbox rustgrid-1 is stopped and kept, and the recovery journal could not record that: permission denied (os error 13)"
+            ),
+            "{:?}",
+            journal_refused.warnings
+        );
+
+        let both_refused = retain_sandbox(
+            Some("rustgrid-1"),
+            || bail!("stop failed"),
+            |_, _| bail!("permission denied (os error 13)"),
+        );
+        assert!(!both_refused.confirmed);
+        assert!(!both_refused.journaled);
+        assert_eq!(both_refused.warnings.len(), 2);
+        assert!(
+            both_refused.warnings[0].starts_with("could not stop sandbox rustgrid-1: stop failed")
+        );
+        assert_eq!(
+            both_refused.warnings[1],
+            "sandbox rustgrid-1 was not stopped, and the recovery journal could not record that: permission denied (os error 13). The journal holds the state before it"
+        );
+        assert!(
+            both_refused
+                .warnings
+                .iter()
+                .all(|warning| !warning.contains("is stopped and kept"))
+        );
+    }
+
+    #[test]
+    fn an_executor_without_a_sandbox_id_records_nothing() {
+        let kept = retain_sandbox(None, || Ok(()), |_, _| panic!("there is nothing to record"));
+        assert!(kept.confirmed && kept.journaled && kept.warnings.is_empty());
+
+        let failed = retain_sandbox(None, || bail!("stop failed"), |_, _| panic!("no id"));
+        assert!(!failed.confirmed);
+        assert!(failed.warnings[0].starts_with("could not stop the run's sandbox: stop failed"));
+    }
+
+    /// A Docker Sandbox executor whose every command is `program`, so a
+    /// stop succeeds with `/usr/bin/true` and fails with `/usr/bin/false`.
+    #[cfg(unix)]
+    fn sandbox_executor(program: &str) -> (Executor, ExecutionHandle) {
+        (
+            Executor::DockerSandbox {
+                command: program.into(),
+                template: "default".into(),
+                codex_version: "0.144.4".into(),
+                claude_template: None,
+                claude_version: None,
+                gemini_template: None,
+                gemini_version: None,
+                cpus: 1,
+                memory: "1g".into(),
+            },
+            ExecutionHandle::DockerSandbox {
+                name: "rustgrid-0123456789abcdef0123456789abcdef".into(),
+            },
+        )
+    }
+
+    /// Runs the retention step against a real journal file with the given
+    /// stop program and returns its answer with the journaled executor state.
+    #[cfg(unix)]
+    fn retention_with(program: &str, journal_writable: bool) -> (Retention, String) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("journal.json");
+        let mut journal = RunJournal::create(&path, "run-1", "t-1").unwrap();
+        journal
+            .record_executor(
+                "docker_sandbox",
+                "rustgrid-0123456789abcdef0123456789abcdef",
+                "created",
+            )
+            .unwrap();
+        // Nothing is sent: journaling the executor state makes no request.
+        let api = RustGridClient::for_tests("http://127.0.0.1:9");
+        let reporter = Reporter::new(
+            &api,
+            "run-1",
+            Arc::new(AtomicI64::new(1)),
+            "t-1",
+            1,
+            journal,
+            root.path(),
+        );
+        let (executor, handle) = sandbox_executor(program);
+        if !journal_writable {
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        }
+
+        let retention = retain_sandbox_for_recovery(
+            &executor,
+            &handle,
+            root.path(),
+            &reporter,
+            "docker_sandbox",
+        );
+
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        (
+            retention,
+            saved["executor"]["state"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_sandbox_is_journaled_as_retained() {
+        let (retention, state) = retention_with("/usr/bin/true", true);
+
+        assert!(retention.confirmed && retention.journaled, "{retention:?}");
+        assert!(retention.warnings.is_empty(), "{retention:?}");
+        assert_eq!(state, "retained");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sandbox_whose_stop_failed_is_journaled_as_retain_failed_not_retained() {
+        let (retention, state) = retention_with("/usr/bin/false", true);
+
+        assert!(!retention.confirmed, "{retention:?}");
+        assert!(retention.journaled, "{retention:?}");
+        assert_eq!(state, "retain_failed");
+        assert_eq!(retention.warnings.len(), 1);
+        assert!(
+            retention.warnings[0].starts_with(
+                "could not stop sandbox rustgrid-0123456789abcdef0123456789abcdef: could not stop Docker Sandbox"
+            ),
+            "{retention:?}"
+        );
+        assert!(!retention.warnings[0].contains("is stopped and kept"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_sandbox_the_journal_refuses_to_record_keeps_the_earlier_state_and_says_so() {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            // Root ignores directory permissions, so nothing would be refused.
+            return;
+        }
+        let (retention, state) = retention_with("/usr/bin/true", false);
+
+        assert!(retention.confirmed, "{retention:?}");
+        assert!(!retention.journaled, "{retention:?}");
+        assert_eq!(state, "created");
+        assert_eq!(retention.warnings.len(), 1);
+        assert!(
+            retention.warnings[0].contains(&format!(
+                "is stopped and kept, and the recovery journal could not record that: could not open the recovery journal's temporary file journal.json.tmp: permission denied (os error {}). The journal holds the state before it",
+                libc::EACCES
+            )),
+            "{retention:?}"
+        );
+    }
+
+    /// Retention through the real executor on a journal whose writes after
+    /// its creation and its `created` record follow `script`. Returns the
+    /// answer and the executor state the file holds.
+    #[cfg(unix)]
+    fn scripted_retention(
+        script: &[crate::journal::test_support::Write],
+        earlier_failures: usize,
+    ) -> (Retention, String) {
+        use crate::journal::test_support::{Write, scripted};
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("journal.json");
+        let mut all = vec![Write::Complete, Write::Complete];
+        all.extend_from_slice(script);
+        let mut journal =
+            RunJournal::create_with_store(&path, "run-1", "t-1", scripted(&all)).unwrap();
+        journal
+            .record_executor(
+                "docker_sandbox",
+                "rustgrid-0123456789abcdef0123456789abcdef",
+                "created",
+            )
+            .unwrap();
+        for _ in 0..earlier_failures {
+            journal.record_branch("agent/rg-1").unwrap_err();
+        }
+        let api = RustGridClient::for_tests("http://127.0.0.1:9");
+        let reporter = Reporter::new(
+            &api,
+            "run-1",
+            Arc::new(AtomicI64::new(1)),
+            "t-1",
+            1,
+            journal,
+            root.path(),
+        );
+        let (executor, handle) = sandbox_executor("/usr/bin/true");
+        let retention = retain_sandbox_for_recovery(
+            &executor,
+            &handle,
+            root.path(),
+            &reporter,
+            "docker_sandbox",
+        );
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        (
+            retention,
+            saved["executor"]["state"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_retention_warning_follows_every_attempt_of_the_record_not_the_last_step() {
+        use crate::journal::test_support::Write;
+
+        // The record was renamed into place in attempt 1; attempt 2 stopped
+        // before the rename. The record is there, unconfirmed.
+        let (retention, state) = scripted_retention(
+            &[
+                Write::SyncRefused(libc::EINTR),
+                Write::OpenRefused(libc::EACCES),
+            ],
+            0,
+        );
+        assert_eq!(state, "retained");
+        assert!(!retention.journaled);
+        let warning = &retention.warnings[0];
+        assert!(warning.contains("The recovery journal holds the `retained` record, but the host did not confirm it is durable"), "{warning}");
+        assert!(
+            warning.contains("could not open the recovery journal's temporary file"),
+            "{warning}"
+        );
+        assert!(
+            !warning.contains("The journal holds the state before it"),
+            "{warning}"
+        );
+        assert!(!warning.contains("could not record that"), "{warning}");
+
+        // The reverse order.
+        let (retention, state) = scripted_retention(
+            &[
+                Write::OpenRefused(libc::EAGAIN),
+                Write::SyncRefused(libc::EIO),
+            ],
+            0,
+        );
+        assert_eq!(state, "retained");
+        assert!(
+            retention.warnings[0].contains("holds the `retained` record"),
+            "{retention:?}"
+        );
+
+        // An earlier write is in the file unconfirmed and the record itself
+        // was never written: neither "holds the record" nor "the state
+        // before it" as if that were confirmed.
+        let (retention, state) = scripted_retention(
+            &[
+                Write::SyncRefused(libc::EIO),
+                Write::OpenRefused(libc::EACCES),
+            ],
+            1,
+        );
+        assert_eq!(state, "created");
+        let warning = &retention.warnings[0];
+        assert!(warning.contains("could not record that"), "{warning}");
+        assert!(
+            warning.ends_with(
+                "The journal holds an earlier write that the host did not confirm is durable"
+            ),
+            "{warning}"
+        );
+        assert!(
+            !warning.contains("holds the `retained` record"),
+            "{warning}"
+        );
+
+        // After a write that completed, a refused record is the plain case.
+        let (retention, state) = scripted_retention(
+            &[
+                Write::SyncRefused(libc::EINTR),
+                Write::Complete,
+                Write::OpenRefused(libc::EACCES),
+            ],
+            0,
+        );
+        // The retained record itself completed on its second attempt.
+        assert_eq!(state, "retained");
+        assert!(
+            retention.journaled && retention.warnings.is_empty(),
+            "{retention:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_retained_record_whose_directory_sync_failed_is_visible_but_not_promised() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("journal.json");
+        let mut journal = RunJournal::create_with_store(
+            &path,
+            "run-1",
+            "t-1",
+            crate::journal::test_support::unsynced_after(2),
+        )
+        .unwrap();
+        journal
+            .record_executor(
+                "docker_sandbox",
+                "rustgrid-0123456789abcdef0123456789abcdef",
+                "created",
+            )
+            .unwrap();
+        let api = RustGridClient::for_tests("http://127.0.0.1:9");
+        let reporter = Reporter::new(
+            &api,
+            "run-1",
+            Arc::new(AtomicI64::new(1)),
+            "t-1",
+            1,
+            journal,
+            root.path(),
+        );
+        let (executor, handle) = sandbox_executor("/usr/bin/true");
+
+        let retention = retain_sandbox_for_recovery(
+            &executor,
+            &handle,
+            root.path(),
+            &reporter,
+            "docker_sandbox",
+        );
+
+        assert!(retention.confirmed, "{retention:?}");
+        assert!(!retention.journaled, "{retention:?}");
+        // The rename happened, so the record is there to read.
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["executor"]["state"], "retained");
+        assert_eq!(retention.warnings.len(), 1);
+        let warning = &retention.warnings[0];
+        assert!(
+            warning.starts_with(
+                "sandbox rustgrid-0123456789abcdef0123456789abcdef is stopped and kept. The recovery journal holds the `retained` record, but the host did not confirm it is durable: could not sync the recovery journal's directory after journal.json was replaced"
+            ),
+            "{warning}"
+        );
+        assert!(
+            warning.ends_with("the journal may hold this record or the state before it"),
+            "{warning}"
+        );
+        assert!(!warning.contains("could not record that"), "{warning}");
+        assert!(
+            !warning.contains("The journal holds the state before it"),
+            "{warning}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_report_only_terminal_update_that_rustgrid_never_receives_still_returns_and_writes_nothing()
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let journal_path = root.path().join("run-1").join("journal.json");
+        let error =
+            anyhow::Error::new(RunJournal::create(&journal_path, "run-1", "t-1").unwrap_err());
+        // Every request is refused: RustGrid is told nothing.
+        let (api, requests) = crate::api::test_support::run_server(
+            (0..5)
+                .map(|_| ("403 Forbidden", r#"{"code":"forbidden"}"#.to_owned()))
+                .collect(),
+        );
+        let ticket: Ticket =
+            serde_json::from_value(json!({"id": "t-1", "key": "T-1", "title": "Ticket"})).unwrap();
+
+        let reported = report_preparation_failure(
+            &api,
+            &AgentRun {
+                id: "run-1".into(),
+                ticket_id: "t-1".into(),
+                row_version: 1,
+            },
+            &ticket,
+            Arc::new(AtomicI64::new(1)),
+            &journal_path,
+            root.path(),
+            &error,
+        );
+
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        // The attempt is made and its refusal does not replace the journal
+        // error the caller returns; no local record of the update exists.
+        reported.unwrap();
+        let sent: Vec<String> = requests.try_iter().collect();
+        assert!(!sent.is_empty());
+        assert!(
+            sent.iter()
+                .any(|request| request.starts_with("PATCH /agent-runs/run-1 ")),
+            "{sent:#?}"
+        );
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+        assert!(error.downcast_ref::<JournalError>().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_journal_that_cannot_be_created_still_ends_the_run_as_an_infrastructure_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            // Root ignores directory permissions, so nothing would be refused.
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let journal_path = root.path().join("run-1").join("journal.json");
+        let error =
+            anyhow::Error::new(RunJournal::create(&journal_path, "run-1", "t-1").unwrap_err());
+
+        let sent = reported_preparation_failure(&journal_path, &error);
+
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+        assert_eq!(sent.len(), 5, "{sent:#?}");
+        assert!(
+            sent[1].starts_with("POST /agent-runs/run-1/steps "),
+            "{}",
+            sent[1]
+        );
+        let step: serde_json::Value =
+            serde_json::from_str(sent[1].lines().last().unwrap()).unwrap();
+        assert_eq!(step["status"], "failed");
+        let details = step.to_string();
+        for field in [
+            r#""classification":"infrastructure""#.to_owned(),
+            r#""cause":"recovery_journal_io""#.to_owned(),
+            r#""step":"create_directory""#.to_owned(),
+            r#""io_error_kind":"PermissionDenied""#.to_owned(),
+            format!(r#""os_error_code":{}"#, libc::EACCES),
+        ] {
+            assert!(
+                details.contains(&field),
+                "{field} is missing from {details}"
+            );
+        }
+        // Persistent: the ticket is blocked for a person, not returned to todo.
+        assert!(sent[2].contains("RustGrid Agent blocked"), "{}", sent[2]);
+        assert!(sent[2].contains("not a code failure"), "{}", sent[2]);
+        assert!(sent[4].starts_with("PATCH /agent-runs/run-1 "));
+        let run: serde_json::Value = serde_json::from_str(sent[4].lines().last().unwrap()).unwrap();
+        assert_eq!(run["status"], "failed");
+        assert!(
+            sent.iter()
+                .all(|request| !request.contains(root.path().to_str().unwrap()))
+        );
+    }
 
     #[test]
     fn a_new_sandbox_is_registered_for_cleanup_before_the_first_step_that_can_fail() {
