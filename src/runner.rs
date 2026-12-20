@@ -42,7 +42,7 @@ use crate::{
     },
     github::{CiFailureClass, GitHubClient},
     github_retry,
-    journal::{JournalError, RecoveryPlan, RunJournal},
+    journal::{CheckpointState, JournalError, RecoveryPlan, RunJournal},
     lifecycle::{RunPhase, StepStatus, TicketStatus, WorkerStatus},
     manifest::ExecutionManifest,
     mission::{
@@ -849,26 +849,27 @@ fn retain_sandbox(
             match record(id, state) {
                 Ok(()) => true,
                 Err(error) => {
-                    // A write refused before the rename left the journal as
-                    // it was. One refused at the directory sync after it has
-                    // put the record in place without confirming it lasts.
-                    let record_visible = error
+                    // What the journal holds follows from every attempt of
+                    // the write and the writes before it, not from the step
+                    // the last attempt stopped at.
+                    let checkpoint = error
                         .downcast_ref::<JournalError>()
-                        .and_then(JournalError::io_failure)
-                        .is_some_and(|io| io.journal_replaced());
+                        .map(JournalError::checkpoint);
                     let subject = if confirmed {
                         format!("sandbox {id} is stopped and kept")
                     } else {
                         format!("sandbox {id} was not stopped")
                     };
-                    warnings.push(if record_visible {
-                        format!(
+                    warnings.push(match checkpoint {
+                        Some(CheckpointState::ReplacedUnconfirmed) => format!(
                             "{subject}. The recovery journal holds the `{state}` record, but the host did not confirm it is durable: {error:#}. After a crash or power loss the journal may hold this record or the state before it"
-                        )
-                    } else {
-                        format!(
+                        ),
+                        Some(CheckpointState::PreviousUnconfirmed) => format!(
+                            "{subject}, and the recovery journal could not record that: {error:#}. The journal holds an earlier write that the host did not confirm is durable"
+                        ),
+                        Some(CheckpointState::PreviousKept) | None => format!(
                             "{subject}, and the recovery journal could not record that: {error:#}. The journal holds the state before it"
-                        )
+                        ),
                     });
                     false
                 }
@@ -3410,6 +3411,140 @@ mod tests {
                 "is stopped and kept, and the recovery journal could not record that: could not open the recovery journal's temporary file journal.json.tmp: permission denied (os error {}). The journal holds the state before it",
                 libc::EACCES
             )),
+            "{retention:?}"
+        );
+    }
+
+    /// Retention through the real executor on a journal whose writes after
+    /// its creation and its `created` record follow `script`. Returns the
+    /// answer and the executor state the file holds.
+    #[cfg(unix)]
+    fn scripted_retention(
+        script: &[crate::journal::test_support::Write],
+        earlier_failures: usize,
+    ) -> (Retention, String) {
+        use crate::journal::test_support::{Write, scripted};
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("journal.json");
+        let mut all = vec![Write::Complete, Write::Complete];
+        all.extend_from_slice(script);
+        let mut journal =
+            RunJournal::create_with_store(&path, "run-1", "t-1", scripted(&all)).unwrap();
+        journal
+            .record_executor(
+                "docker_sandbox",
+                "rustgrid-0123456789abcdef0123456789abcdef",
+                "created",
+            )
+            .unwrap();
+        for _ in 0..earlier_failures {
+            journal.record_branch("agent/rg-1").unwrap_err();
+        }
+        let api = RustGridClient::for_tests("http://127.0.0.1:9");
+        let reporter = Reporter::new(
+            &api,
+            "run-1",
+            Arc::new(AtomicI64::new(1)),
+            "t-1",
+            1,
+            journal,
+            root.path(),
+        );
+        let (executor, handle) = sandbox_executor("/usr/bin/true");
+        let retention = retain_sandbox_for_recovery(
+            &executor,
+            &handle,
+            root.path(),
+            &reporter,
+            "docker_sandbox",
+        );
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        (
+            retention,
+            saved["executor"]["state"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_retention_warning_follows_every_attempt_of_the_record_not_the_last_step() {
+        use crate::journal::test_support::Write;
+
+        // The record was renamed into place in attempt 1; attempt 2 stopped
+        // before the rename. The record is there, unconfirmed.
+        let (retention, state) = scripted_retention(
+            &[
+                Write::SyncRefused(libc::EINTR),
+                Write::OpenRefused(libc::EACCES),
+            ],
+            0,
+        );
+        assert_eq!(state, "retained");
+        assert!(!retention.journaled);
+        let warning = &retention.warnings[0];
+        assert!(warning.contains("The recovery journal holds the `retained` record, but the host did not confirm it is durable"), "{warning}");
+        assert!(
+            warning.contains("could not open the recovery journal's temporary file"),
+            "{warning}"
+        );
+        assert!(
+            !warning.contains("The journal holds the state before it"),
+            "{warning}"
+        );
+        assert!(!warning.contains("could not record that"), "{warning}");
+
+        // The reverse order.
+        let (retention, state) = scripted_retention(
+            &[
+                Write::OpenRefused(libc::EAGAIN),
+                Write::SyncRefused(libc::EIO),
+            ],
+            0,
+        );
+        assert_eq!(state, "retained");
+        assert!(
+            retention.warnings[0].contains("holds the `retained` record"),
+            "{retention:?}"
+        );
+
+        // An earlier write is in the file unconfirmed and the record itself
+        // was never written: neither "holds the record" nor "the state
+        // before it" as if that were confirmed.
+        let (retention, state) = scripted_retention(
+            &[
+                Write::SyncRefused(libc::EIO),
+                Write::OpenRefused(libc::EACCES),
+            ],
+            1,
+        );
+        assert_eq!(state, "created");
+        let warning = &retention.warnings[0];
+        assert!(warning.contains("could not record that"), "{warning}");
+        assert!(
+            warning.ends_with(
+                "The journal holds an earlier write that the host did not confirm is durable"
+            ),
+            "{warning}"
+        );
+        assert!(
+            !warning.contains("holds the `retained` record"),
+            "{warning}"
+        );
+
+        // After a write that completed, a refused record is the plain case.
+        let (retention, state) = scripted_retention(
+            &[
+                Write::SyncRefused(libc::EINTR),
+                Write::Complete,
+                Write::OpenRefused(libc::EACCES),
+            ],
+            0,
+        );
+        // The retained record itself completed on its second attempt.
+        assert_eq!(state, "retained");
+        assert!(
+            retention.journaled && retention.warnings.is_empty(),
             "{retention:?}"
         );
     }

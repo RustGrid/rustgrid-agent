@@ -48,7 +48,9 @@ Semantic Versioning.
   an infrastructure failure instead of returning the ticket to todo to fail
   the same way again. A write that fails before the rename leaves the last
   saved checkpoint as it was; one that fails at the directory sync after it
-  is reported as a replaced checkpoint whose durability is unconfirmed. A
+  is reported as a replaced checkpoint whose durability is unconfirmed, also
+  when a later attempt of the same write, or a later write, stops before the
+  rename. A
   symbolic link in place of `journal.json.tmp` is refused rather than
   followed. A run whose journal cannot be opened has its terminal update
   attempted without one, which still depends on its lease and on RustGrid

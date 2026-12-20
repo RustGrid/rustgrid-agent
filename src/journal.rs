@@ -3,7 +3,10 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -144,6 +147,34 @@ impl fmt::Display for JournalIoFailure {
 
 impl std::error::Error for JournalIoFailure {}
 
+/// What `journal.json` holds after a journal operation failed. It is decided
+/// by every attempt of the write and by the writes before it, not by the
+/// step the last attempt stopped at.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CheckpointState {
+    /// No attempt got past the rename, and no earlier write is unconfirmed:
+    /// the file holds the last checkpoint that was saved.
+    PreviousKept,
+    /// At least one attempt of this write renamed its contents over the
+    /// file, and none after it was confirmed: the file holds this write, but
+    /// the host did not confirm that it is durable.
+    ReplacedUnconfirmed,
+    /// No attempt of this write got past the rename, but an earlier write
+    /// did without ever being confirmed: the file holds that earlier write,
+    /// and the host did not confirm that it is durable.
+    PreviousUnconfirmed,
+}
+
+impl CheckpointState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PreviousKept => "previous_kept",
+            Self::ReplacedUnconfirmed => "replaced_unconfirmed",
+            Self::PreviousUnconfirmed => "previous_unconfirmed",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct JournalError {
     pub operation: JournalOperation,
@@ -151,6 +182,7 @@ pub struct JournalError {
     source: Option<JournalDiagnostic>,
     io: Option<JournalIoFailure>,
     attempts: u32,
+    checkpoint: CheckpointState,
 }
 
 #[derive(Debug)]
@@ -172,6 +204,7 @@ impl JournalError {
             source: None,
             io: None,
             attempts: 1,
+            checkpoint: CheckpointState::PreviousKept,
         }
     }
 
@@ -197,7 +230,21 @@ impl JournalError {
             message,
             io,
             attempts,
+            // One attempt: the step it stopped at decides. A write of
+            // several attempts sets this from all of them.
+            checkpoint: if io.is_some_and(|io| io.journal_replaced()) {
+                CheckpointState::ReplacedUnconfirmed
+            } else {
+                CheckpointState::PreviousKept
+            },
         }
+    }
+
+    /// What `journal.json` holds after this failure. Unlike
+    /// [`Self::io_failure`], which is the last attempt's, this accounts for
+    /// every attempt of the write and for earlier unconfirmed writes.
+    pub const fn checkpoint(&self) -> CheckpointState {
+        self.checkpoint
     }
 
     /// The filesystem failure behind this error, when the operating system
@@ -372,6 +419,12 @@ pub struct RunJournal {
     path: PathBuf,
     #[serde(skip, default = "filesystem_event_store")]
     store: Arc<dyn EventStore<Error = anyhow::Error>>,
+    /// Set once a write renamed its contents over the file without the host
+    /// confirming it, and cleared only by a write that completes. While it
+    /// is set, no failure may be reported as having kept the last saved
+    /// checkpoint.
+    #[serde(skip)]
+    unconfirmed: AtomicBool,
 }
 
 impl RunJournal {
@@ -421,6 +474,7 @@ impl RunJournal {
             dependency_state: None,
             path: PathBuf::new(),
             store: Arc::new(DiscardingEventStore),
+            unconfirmed: AtomicBool::new(false),
         }
     }
 
@@ -475,6 +529,7 @@ impl RunJournal {
             dependency_state: None,
             path,
             store,
+            unconfirmed: AtomicBool::new(false),
         };
         journal.persist()?;
         Ok(journal)
@@ -605,23 +660,39 @@ impl RunJournal {
     /// Replaces the journal atomically. A transient filesystem failure is
     /// tried again, at most [`PERSIST_ATTEMPTS`] times in all; any other
     /// failure is returned at once. Every try writes the whole temporary file
-    /// again and only a completed one is renamed over `journal.json`, so a
-    /// write that fails before the rename leaves the last saved checkpoint as
-    /// it was. One that fails after it has replaced the checkpoint without
-    /// confirming it: see [`JournalIoFailure::journal_replaced`].
+    /// again and only a completed one is renamed over `journal.json`.
+    ///
+    /// The error returned is the last attempt's, but what it says of the
+    /// checkpoint is not: once any attempt got past the rename, the file no
+    /// longer holds the last saved checkpoint, whatever step a later attempt
+    /// stopped at. That fact is kept across attempts and across writes until
+    /// a write completes. See [`CheckpointState`].
     fn persist(&self) -> JournalResult<()> {
         let contents = serde_json::to_vec_pretty(self)
             .map_err(|error| JournalError::from_anyhow(JournalOperation::Persist, error.into()))?;
+        let mut replaced = false;
         let mut attempt = 1;
         loop {
-            let error = match self.store.persist_atomic(&self.path, &contents) {
-                Ok(()) => return Ok(()),
+            let mut error = match self.store.persist_atomic(&self.path, &contents) {
+                Ok(()) => {
+                    self.unconfirmed.store(false, Ordering::SeqCst);
+                    return Ok(());
+                }
                 Err(error) => {
                     JournalError::after_attempts(JournalOperation::Persist, error, attempt)
                 }
             };
+            replaced |= error.checkpoint == CheckpointState::ReplacedUnconfirmed;
             let transient = error.io_failure().is_some_and(JournalIoFailure::transient);
             if !transient || attempt >= PERSIST_ATTEMPTS {
+                error.checkpoint = if replaced {
+                    self.unconfirmed.store(true, Ordering::SeqCst);
+                    CheckpointState::ReplacedUnconfirmed
+                } else if self.unconfirmed.load(Ordering::SeqCst) {
+                    CheckpointState::PreviousUnconfirmed
+                } else {
+                    CheckpointState::PreviousKept
+                };
                 return Err(error);
             }
             std::thread::sleep(PERSIST_RETRY_DELAYS[(attempt - 1) as usize]);
@@ -669,6 +740,55 @@ pub(crate) mod test_support {
                 Err(io::Error::from_raw_os_error(libc::EIO))
             })
         }
+    }
+
+    /// What one scripted write does.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Write {
+        /// Completes: renamed and confirmed.
+        Complete,
+        /// Renames the contents over the file, then the directory sync is
+        /// refused with this OS error.
+        SyncRefused(i32),
+        /// Refused with this OS error before anything is written.
+        OpenRefused(i32),
+    }
+
+    /// A real filesystem store whose writes follow a script, one entry per
+    /// attempt; attempts past the script complete.
+    #[derive(Debug)]
+    struct ScriptedStore {
+        script: Vec<Write>,
+        writes: AtomicUsize,
+    }
+
+    impl EventStore for ScriptedStore {
+        type Error = anyhow::Error;
+
+        fn load(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+            FilesystemEventStore.load(path)
+        }
+
+        fn persist_atomic(&self, path: &Path, contents: &[u8]) -> Result<()> {
+            let attempt = self.writes.fetch_add(1, Ordering::SeqCst);
+            match self.script.get(attempt).copied().unwrap_or(Write::Complete) {
+                Write::Complete => FilesystemEventStore.persist_atomic(path, contents),
+                Write::SyncRefused(code) => {
+                    replace_atomically(path, contents, &|_| Err(io::Error::from_raw_os_error(code)))
+                }
+                Write::OpenRefused(code) => Err(io_failure(
+                    JournalStep::OpenTemporary,
+                    &io::Error::from_raw_os_error(code),
+                )),
+            }
+        }
+    }
+
+    pub(crate) fn scripted(script: &[Write]) -> Arc<dyn EventStore<Error = anyhow::Error>> {
+        Arc::new(ScriptedStore {
+            script: script.to_vec(),
+            writes: AtomicUsize::new(0),
+        })
     }
 
     pub(crate) fn unsynced_after(successes: usize) -> Arc<dyn EventStore<Error = anyhow::Error>> {
@@ -975,6 +1095,7 @@ mod tests {
         assert_eq!(io.step, JournalStep::SyncDirectory);
         assert_eq!(io.os_error_code, Some(libc::EIO));
         assert!(io.journal_replaced());
+        assert_eq!(error.checkpoint(), CheckpointState::ReplacedUnconfirmed);
         assert_eq!(error.attempts(), 1);
         assert_eq!(
             error.to_string(),
@@ -990,6 +1111,162 @@ mod tests {
         assert_eq!(visible.phase, RunPhase::Executing);
         assert_eq!(visible.last_sequence, 4);
         assert!(!directory.path().join("journal.json.tmp").exists());
+    }
+
+    /// A journal created through a completed write, then moved onto a
+    /// scripted store. Returns it with its path and directory.
+    #[cfg(unix)]
+    fn scripted_journal(
+        script: &[test_support::Write],
+    ) -> (RunJournal, PathBuf, tempfile::TempDir) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("journal.json");
+        let mut journal = RunJournal::create(&path, "run-1", "ticket-1").unwrap();
+        journal.checkpoint(RunPhase::Preparing, 2).unwrap();
+        journal.store = test_support::scripted(script);
+        (journal, path, directory)
+    }
+
+    #[cfg(unix)]
+    fn on_disk(path: &Path) -> RunJournal {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_in_an_earlier_attempt_is_not_forgotten_when_a_later_attempt_stops_before_it() {
+        use test_support::Write;
+
+        // Attempt 1 replaces the file and its directory sync fails
+        // transiently; attempt 2 is refused before anything is written.
+        let (mut journal, path, _directory) = scripted_journal(&[
+            Write::SyncRefused(libc::EINTR),
+            Write::OpenRefused(libc::EACCES),
+        ]);
+
+        let error = journal.checkpoint(RunPhase::Executing, 4).unwrap_err();
+
+        // The last operation and code are the second attempt's.
+        assert_eq!(error.attempts(), 2);
+        let io = error.io_failure().unwrap();
+        assert_eq!(io.step, JournalStep::OpenTemporary);
+        assert_eq!(io.os_error_code, Some(libc::EACCES));
+        assert!(!io.journal_replaced());
+        // The checkpoint is not: the first attempt already replaced it.
+        assert_eq!(error.checkpoint(), CheckpointState::ReplacedUnconfirmed);
+        assert_eq!(on_disk(&path).phase, RunPhase::Executing);
+        assert_eq!(on_disk(&path).last_sequence, 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_in_a_later_attempt_is_reported_after_an_earlier_attempt_stopped_before_it() {
+        use test_support::Write;
+
+        let (mut journal, path, _directory) = scripted_journal(&[
+            Write::OpenRefused(libc::EAGAIN),
+            Write::SyncRefused(libc::EIO),
+        ]);
+
+        let error = journal.checkpoint(RunPhase::Executing, 4).unwrap_err();
+
+        assert_eq!(error.attempts(), 2);
+        assert_eq!(error.io_failure().unwrap().step, JournalStep::SyncDirectory);
+        assert_eq!(error.checkpoint(), CheckpointState::ReplacedUnconfirmed);
+        assert_eq!(on_disk(&path).phase, RunPhase::Executing);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_between_two_refused_attempts_is_still_reported() {
+        use test_support::Write;
+
+        let (mut journal, path, _directory) = scripted_journal(&[
+            Write::OpenRefused(libc::EAGAIN),
+            Write::SyncRefused(libc::EINTR),
+            Write::OpenRefused(libc::EAGAIN),
+        ]);
+
+        let error = journal.checkpoint(RunPhase::Executing, 4).unwrap_err();
+
+        assert_eq!(error.attempts(), 3);
+        assert_eq!(error.io_failure().unwrap().step, JournalStep::OpenTemporary);
+        assert_eq!(error.checkpoint(), CheckpointState::ReplacedUnconfirmed);
+        assert_eq!(on_disk(&path).phase, RunPhase::Executing);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attempts_that_all_stop_before_the_rename_keep_the_previous_checkpoint() {
+        use test_support::Write;
+
+        let (mut journal, path, _directory) = scripted_journal(&[
+            Write::OpenRefused(libc::EAGAIN),
+            Write::OpenRefused(libc::EACCES),
+        ]);
+
+        let error = journal.checkpoint(RunPhase::Executing, 4).unwrap_err();
+
+        assert_eq!(error.attempts(), 2);
+        assert_eq!(error.checkpoint(), CheckpointState::PreviousKept);
+        assert_eq!(on_disk(&path).phase, RunPhase::Preparing);
+        assert_eq!(on_disk(&path).last_sequence, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unconfirmed_replacement_stays_known_to_later_writes_until_one_completes() {
+        use test_support::Write;
+
+        // Write 1: replaced, unconfirmed. Write 2: refused before the rename.
+        // Write 3: completes. Write 4: refused before the rename.
+        let (mut journal, path, _directory) = scripted_journal(&[
+            Write::SyncRefused(libc::EIO),
+            Write::OpenRefused(libc::EACCES),
+            Write::Complete,
+            Write::OpenRefused(libc::EACCES),
+        ]);
+
+        let first = journal.checkpoint(RunPhase::Executing, 4).unwrap_err();
+        assert_eq!(first.checkpoint(), CheckpointState::ReplacedUnconfirmed);
+
+        // The file holds write 1, not this one, and write 1 was never
+        // confirmed: this is not "the previous checkpoint was kept".
+        let second = journal.record_commit("abc123").unwrap_err();
+        assert_eq!(
+            second.io_failure().unwrap().step,
+            JournalStep::OpenTemporary
+        );
+        assert_eq!(second.checkpoint(), CheckpointState::PreviousUnconfirmed);
+        assert_eq!(on_disk(&path).phase, RunPhase::Executing);
+        assert_eq!(on_disk(&path).commit, None);
+
+        // A write that completes confirms everything up to it.
+        journal.record_branch("agent/rg-1").unwrap();
+        assert_eq!(on_disk(&path).commit.as_deref(), Some("abc123"));
+
+        let fourth = journal.checkpoint(RunPhase::Verifying, 9).unwrap_err();
+        assert_eq!(fourth.checkpoint(), CheckpointState::PreviousKept);
+        assert_eq!(on_disk(&path).phase, RunPhase::Executing);
+        assert_eq!(on_disk(&path).branch.as_deref(), Some("agent/rg-1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_transient_sync_failure_followed_by_a_completed_attempt_leaves_nothing_unconfirmed() {
+        use test_support::Write;
+
+        let (mut journal, path, _directory) = scripted_journal(&[
+            Write::SyncRefused(libc::EINTR),
+            Write::Complete,
+            Write::OpenRefused(libc::EACCES),
+        ]);
+
+        journal.checkpoint(RunPhase::Executing, 4).unwrap();
+        assert_eq!(on_disk(&path).phase, RunPhase::Executing);
+
+        let later = journal.checkpoint(RunPhase::Verifying, 9).unwrap_err();
+        assert_eq!(later.checkpoint(), CheckpointState::PreviousKept);
     }
 
     #[cfg(unix)]

@@ -643,8 +643,9 @@ impl ExecutionFailure {
     /// or a write, the run stops as a failure of the worker host, not of the
     /// code: retryable when the refusal was transient and outlasted the
     /// journal's own retries, and otherwise blocked until a person repairs
-    /// the host. The details keep the operation, the step, the I/O error kind
-    /// and the OS error code.
+    /// the host. The details keep the operation and the last attempt's step,
+    /// I/O error kind and OS error code, and separately what `journal.json`
+    /// holds after all attempts.
     pub fn from_journal(failure: &crate::journal::JournalError) -> Self {
         use crate::journal::JournalOperation;
 
@@ -656,18 +657,19 @@ impl ExecutionFailure {
         };
         if let Some(io) = failure.io_failure() {
             let transient = io.transient();
-            // Before the rename the saved checkpoint is untouched; after it
-            // the new one is in place but the host did not confirm it lasts.
-            let (checkpoint, checkpoint_note) = if io.journal_replaced() {
-                (
-                    "replaced_unconfirmed",
-                    "journal.json already holds the new checkpoint, but the host did not confirm it is durable: after a crash or power loss it may hold this checkpoint or the one before it.",
-                )
-            } else {
-                (
-                    "previous_kept",
-                    "journal.json still holds the last checkpoint that was saved before this.",
-                )
+            // Decided by every attempt of the write and the writes before
+            // it, not by the step the last attempt stopped at.
+            let checkpoint = failure.checkpoint();
+            let checkpoint_note = match checkpoint {
+                crate::journal::CheckpointState::PreviousKept => {
+                    "journal.json still holds the last checkpoint that was saved before this."
+                }
+                crate::journal::CheckpointState::ReplacedUnconfirmed => {
+                    "journal.json already holds the new checkpoint, but the host did not confirm it is durable: after a crash or power loss it may hold this checkpoint or the one before it."
+                }
+                crate::journal::CheckpointState::PreviousUnconfirmed => {
+                    "This checkpoint was not written. journal.json holds an earlier one that the host did not confirm is durable: after a crash or power loss it may hold that one or the one before it."
+                }
             };
             let remedy = if transient {
                 "The worker host kept refusing the operation; the run can be retried."
@@ -685,7 +687,7 @@ impl ExecutionFailure {
                         "os_error_code": io.os_error_code,
                         "transient": transient,
                         "attempts": failure.attempts(),
-                        "checkpoint": checkpoint,
+                        "checkpoint": checkpoint.as_str(),
                     })),
                     ..FailureExtras::default()
                 })),
@@ -1423,6 +1425,117 @@ mod tests {
     #[cfg(unix)]
     #[derive(Debug)]
     struct RefusingJournalStore(i32, crate::journal::JournalStep);
+
+    /// The failure of one write whose attempts follow `script`, after a
+    /// journal was created and `earlier` writes were made on the same store.
+    #[cfg(unix)]
+    fn scripted_journal_failure(
+        script: &[crate::journal::test_support::Write],
+        earlier_failures: usize,
+    ) -> ExecutionFailure {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("journal.json");
+        let mut all = vec![crate::journal::test_support::Write::Complete];
+        all.extend_from_slice(script);
+        let mut journal = crate::journal::RunJournal::create_with_store(
+            &path,
+            "run-1",
+            "ticket-1",
+            crate::journal::test_support::scripted(&all),
+        )
+        .unwrap();
+        for _ in 0..earlier_failures {
+            journal.record_branch("agent/rg-1").unwrap_err();
+        }
+        ExecutionFailure::from_anyhow(anyhow::Error::new(
+            journal.record_commit("abc123").unwrap_err(),
+        ))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_checkpoint_reported_follows_every_attempt_not_the_last_step() {
+        use crate::journal::test_support::Write;
+
+        // Replaced in attempt 1, refused before the rename in attempt 2.
+        let failure = scripted_journal_failure(
+            &[
+                Write::SyncRefused(libc::EINTR),
+                Write::OpenRefused(libc::EACCES),
+            ],
+            0,
+        );
+        let details = failure.diagnostic_details().unwrap();
+        assert_eq!(details["step"], "open_temporary");
+        assert_eq!(details["os_error_code"], libc::EACCES);
+        assert_eq!(details["attempts"], 2);
+        assert_eq!(details["checkpoint"], "replaced_unconfirmed");
+        let message = failure.to_string();
+        assert!(
+            message.contains("already holds the new checkpoint"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("still holds the last checkpoint"),
+            "{message}"
+        );
+
+        // The reverse order.
+        let failure = scripted_journal_failure(
+            &[
+                Write::OpenRefused(libc::EAGAIN),
+                Write::SyncRefused(libc::EIO),
+            ],
+            0,
+        );
+        let details = failure.diagnostic_details().unwrap();
+        assert_eq!(details["step"], "sync_directory");
+        assert_eq!(details["checkpoint"], "replaced_unconfirmed");
+
+        // An earlier write was left unconfirmed; this one never got written.
+        let failure = scripted_journal_failure(
+            &[
+                Write::SyncRefused(libc::EIO),
+                Write::OpenRefused(libc::EACCES),
+            ],
+            1,
+        );
+        let details = failure.diagnostic_details().unwrap();
+        assert_eq!(details["step"], "open_temporary");
+        assert_eq!(details["attempts"], 1);
+        assert_eq!(details["checkpoint"], "previous_unconfirmed");
+        let message = failure.to_string();
+        assert!(
+            message.contains("This checkpoint was not written"),
+            "{message}"
+        );
+        assert!(
+            message.contains("an earlier one that the host did not confirm"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("still holds the last checkpoint"),
+            "{message}"
+        );
+
+        // Nothing got past the rename in any attempt.
+        let failure = scripted_journal_failure(
+            &[
+                Write::OpenRefused(libc::EAGAIN),
+                Write::OpenRefused(libc::EACCES),
+            ],
+            0,
+        );
+        assert_eq!(
+            failure.diagnostic_details().unwrap()["checkpoint"],
+            "previous_kept"
+        );
+        assert!(
+            failure
+                .to_string()
+                .contains("still holds the last checkpoint")
+        );
+    }
 
     #[cfg(unix)]
     impl crate::journal::EventStore for RefusingJournalStore {

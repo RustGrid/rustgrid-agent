@@ -531,15 +531,27 @@ and the `run_failed` step carries them as `operation`, `step`,
 with `classification: infrastructure`. No path and none of the operating
 system's own message text is reported.
 
-What `journal.json` holds after a failed write depends on the step:
+What `journal.json` holds after a failed write is reported as `checkpoint`.
+It follows from every attempt of that write and from the writes before it,
+not from the step the last attempt stopped at; `step`, `io_error_kind` and
+`os_error_code` are the last attempt's.
 
-- Up to and including the rename (`create_directory`, `open_temporary`,
-  `write_temporary`, `sync_temporary`, `replace`), it still holds the last
-  checkpoint that was saved: `checkpoint: previous_kept`.
-- At `sync_directory`, the rename already happened. The file holds the new
-  checkpoint, but the host did not confirm that it is durable, so after a
-  crash or power loss it may hold the new checkpoint or the one before it:
-  `checkpoint: replaced_unconfirmed`.
+- `previous_kept`: no attempt got past the rename (each stopped at
+  `create_directory`, `open_temporary`, `write_temporary`, `sync_temporary`
+  or `replace`), and no earlier write is unconfirmed. The file holds the last
+  checkpoint that was saved.
+- `replaced_unconfirmed`: at least one attempt renamed the new checkpoint
+  over the file and failed at `sync_directory`, and no later attempt
+  completed. The file holds the new checkpoint, but the host did not confirm
+  that it is durable, so after a crash or power loss it may hold the new
+  checkpoint or the one before it. This is reported even when the last
+  attempt stopped before the rename.
+- `previous_unconfirmed`: no attempt of this write got past the rename, but
+  an earlier write of the same run was left `replaced_unconfirmed` and no
+  write completed since. The file holds that earlier write, unconfirmed.
+
+A write that completes confirms the file and clears this. The worker keeps
+the fact in memory for the life of the run's process, not across a restart.
 
 Whether the write is tried again depends on the error:
 
@@ -566,16 +578,23 @@ executor confirmed the stop. The worker log tells the cases apart:
   The worker tries to journal `retain_failed`.
 - `sandbox <id> is stopped and kept, and the recovery journal could not
   record that: … The journal holds the state before it`: the sandbox is
-  stopped, and the write of `retained` failed before the rename
+  stopped, and no attempt to write `retained` got past the rename
   (`checkpoint: previous_kept` above). The journal does not say `retained`,
   so a later run cannot take the sandbox over from it as it is.
 - `sandbox <id> is stopped and kept. The recovery journal holds the
-  `retained` record, but the host did not confirm it is durable: …`: the
-  write failed at `sync_directory`, after the rename. The record is in the
+  `retained` record, but the host did not confirm it is durable: …`: an
+  attempt renamed the record into place and failed at `sync_directory`
+  (`replaced_unconfirmed`). The record is in the
   file and a later run can read it, but after a crash or power loss the
   journal may hold that record or the state before it.
-- The same two endings follow `sandbox <id> was not stopped` when the stop
+- `… could not record that: … The journal holds an earlier write that the
+  host did not confirm is durable`: the write of `retained` was not made,
+  and the file holds an earlier unconfirmed write (`previous_unconfirmed`).
+- The same endings follow `sandbox <id> was not stopped` when the stop
   failed and the write of `retain_failed` failed as well.
+
+Which ending is logged follows the `checkpoint` rules above, across every
+attempt of the record.
 
 None of these replaces the error the run ended with.
 
