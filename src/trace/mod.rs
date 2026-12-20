@@ -382,7 +382,8 @@ fn git(cwd: &Path, args: &[&str]) -> Option<String> {
 
 /// `PreToolUse`: blocks an edit to a protected path of the linked session's
 /// architecture contract, and, while an L1 cycle's turn is carried out, a
-/// write outside the class the cycle declared. It reads only local files,
+/// write outside the class the cycle declared or a ticket comment other than
+/// the one its instruction quotes ([`cycle::gate`]). It reads only local files,
 /// takes no session lock and records nothing. Outside an L1 cycle's turn any
 /// problem lets the call through, because tracing never holds up work;
 /// during one, a session file that cannot be read holds every call.
@@ -415,6 +416,10 @@ fn guard_tool_use(dir: &Path, input: &HookInput) -> HookOutcome {
         let tree = |path: &str| repository_path(cwd?, Path::new(path));
         cycle::gate(
             &session.cycles,
+            session.ticket.as_ref().map(|ticket| cycle::Ticket {
+                id: ticket.id.as_deref(),
+                key: &ticket.key,
+            }),
             input.tool_name.as_deref().unwrap_or_default(),
             input.tool_input.as_ref(),
             &tree,
@@ -3597,6 +3602,175 @@ mod tests {
         );
     }
 
+    /// AGENT-101, end to end: a person opens a `ticket_comment` cycle whose
+    /// instruction quotes the comment, RustGrid holds it for confirmation,
+    /// and once confirmed the turn posts exactly that comment on the
+    /// session's ticket with one call and no file. Nothing else passes the
+    /// gate, before the confirmation or after it, and the result names the
+    /// declared action only.
+    #[test]
+    fn a_confirmed_ticket_comment_cycle_posts_its_quoted_comment_and_nothing_else() {
+        use std::sync::{Arc, Mutex};
+        const QUOTING: &str =
+            "Post this comment on the ticket: \"Renamed --fast to --quick; the gate is green.\"";
+        const COMMENT: &str = r#"rustgrid-agent api POST /tickets/ADD-610/comments --json '{"body":"Renamed --fast to --quick; the gate is green."}'"#;
+        let comment_cycle = |state: &str, reason: Option<&str>| {
+            let mut cycle = l1_cycle(state, reason);
+            cycle["instruction"] = json!(QUOTING);
+            cycle["chosen_action_kind"] = json!("ticket_comment");
+            cycle["action_class"] = json!("write_ticket");
+            cycle
+        };
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_path_buf();
+        let repo = repo_on("main");
+        let state = Arc::new(Mutex::new("awaiting_confirmation"));
+        let current = state.clone();
+        let (client, requests) = l1_rustgrid(
+            "l1",
+            move || vec![comment_cycle("instructed", None)],
+            move |line| {
+                let state = *current.lock().unwrap();
+                match line {
+                    "POST /agent-runs/run-1/l1-cycles/cycle-1/action" => Some((
+                        200,
+                        comment_cycle("awaiting_confirmation", None).to_string(),
+                    )),
+                    "GET /agent-runs/run-1/l1-cycles/cycle-1" => {
+                        Some((200, comment_cycle(state, None).to_string()))
+                    }
+                    "POST /agent-runs/run-1/l1-cycles/cycle-1/result" => Some((
+                        200,
+                        comment_cycle("reported", Some("completed")).to_string(),
+                    )),
+                    "POST /agent-runs/run-1/l1-cycles/cycle-1/close" => Some((
+                        200,
+                        comment_cycle("returned", Some("completed")).to_string(),
+                    )),
+                    _ => None,
+                }
+            },
+        );
+        let session = l1_session(&dir, repo.path());
+        let transcript = session.transcript_path.clone().unwrap();
+        let bash = |command: &str| pre_tool(&dir, "Bash", json!({"command": command}));
+        let held = |outcome: HookOutcome, why: &str| {
+            let HookOutcome::Block(reason) = outcome else {
+                panic!("held: {why}");
+            };
+            assert!(reason.contains(why), "{reason}");
+        };
+
+        // Declared as the kind the person chose, and held for a person.
+        assert!(matches!(
+            l1_prompt(&client, &dir),
+            Some(HookOutcome::Block(_))
+        ));
+        let received: Vec<Received> = requests.try_iter().collect();
+        assert_eq!(
+            l1_calls(&received)[1].1.body,
+            json!({
+                "action_kind": "ticket_comment",
+                "action_class": "write_ticket",
+                "action_summary": QUOTING,
+            })
+        );
+        // Not confirmed yet: the comment does not run.
+        held(bash(COMMENT), "for a person's confirmation");
+
+        // A person confirmed in RustGrid: the turn is told the one call.
+        *state.lock().unwrap() = "executing";
+        let Some(HookOutcome::Context(text)) = l1_prompt(&client, &dir) else {
+            panic!("a confirmed action runs");
+        };
+        assert!(text.contains("a person confirmed it"), "{text}");
+        assert!(text.contains("as `ticket_comment`"), "{text}");
+        assert!(text.contains("--json '{\"body\":\"<text>\"}'"), "{text}");
+        requests.try_iter().count();
+
+        // What the ticket reported: no file can be written for the body.
+        held(
+            pre_tool(&dir, "Write", json!({"file_path": "body.json"})),
+            "`write_code` write",
+        );
+        held(
+            pre_tool(
+                &dir,
+                "Write",
+                json!({"file_path": "/private/tmp/x/body.json"}),
+            ),
+            "cannot be told from the call",
+        );
+        held(
+            bash("rustgrid-agent api POST /tickets/ADD-610/comments --input body.json"),
+            "not that one call written literally",
+        );
+        // Another text, another ticket, another write to the ticket.
+        held(
+            bash(
+                r#"rustgrid-agent api POST /tickets/ADD-610/comments --json '{"body":"The gate is green."}'"#,
+            ),
+            "not one the cycle's instruction quotes",
+        );
+        held(
+            bash(&COMMENT.replace("ADD-610", "ADD-611")),
+            "not the comments of this session's ticket ADD-610",
+        );
+        held(
+            bash(r#"rustgrid-agent api PATCH /tickets/ADD-610 --json '{"status":"done"}'"#),
+            "`objective_changing` write",
+        );
+        // The confirmed comment, by the ticket's key or its id.
+        assert_eq!(bash(COMMENT), HookOutcome::Continue);
+        assert_eq!(
+            bash(&COMMENT.replace("ADD-610", "ticket-1")),
+            HookOutcome::Continue
+        );
+
+        // The turn posts it; the result is the declared action's.
+        append(
+            &transcript,
+            &[
+                json!({"type": "user", "uuid": "u-1", "message": {"role": "user", "content": "Go ahead with the L1 cycle"}}),
+                json!({"type": "assistant", "uuid": "a-1", "message": {"id": "m-1", "content": [
+                    {"type": "tool_use", "id": "toolu_comment", "name": "Bash", "input": {"command": COMMENT}}
+                ]}}),
+                json!({"type": "user", "uuid": "u-2", "toolUseResult": {}, "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_comment", "content": "{\"id\": \"c-1\"}"}
+                ]}}),
+                json!({"type": "assistant", "uuid": "a-2", "message": {"id": "m-2", "content": [
+                    {"type": "text", "text": "Posted.\nRUSTGRID_AGENT_STATUS: COMPLETED\nRUSTGRID_RESULT: Posted the comment."}
+                ]}}),
+            ],
+        );
+        stop(&dir);
+        flush_pass(&client, &dir, "s-1").unwrap();
+        let received: Vec<Received> = requests.try_iter().collect();
+        let calls = l1_calls(&received);
+        let result = &calls
+            .iter()
+            .find(|(line, _)| line == "POST l1-cycles/cycle-1/result")
+            .expect("the result is reported")
+            .1
+            .body;
+        cycle::contract::assert_conforms("ReportL1ResultRequest", result);
+        assert_eq!(result["termination_reason"], "completed");
+        assert!(result.get("action_kind").is_none(), "{result}");
+        assert!(result.get("action_class").is_none(), "{result}");
+        assert!(
+            result["evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["kind"] == "command"
+                    && item["ref"] == event_key("run-1", "toolu_comment")),
+            "{result}"
+        );
+        assert_worker_calls(&received);
+        // The turn is over: the session is no longer gated.
+        assert_eq!(bash("git status"), HookOutcome::Continue);
+    }
+
     #[test]
     fn a_held_action_a_person_declined_is_handed_back_without_running() {
         let root = tempfile::tempdir().unwrap();
@@ -3968,7 +4142,7 @@ mod tests {
             HookOutcome::Continue
         );
 
-        // Once the turn ended, or the cycle is held, nothing is gated.
+        // Once the turn ended, nothing is gated.
         let mut session = Session::load(&dir, "s-1").unwrap();
         session.cycles[0].turn_ended = true;
         session.save(&dir).unwrap();

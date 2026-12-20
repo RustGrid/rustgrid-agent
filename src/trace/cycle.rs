@@ -406,21 +406,55 @@ fn running(cycles: &[Cycle]) -> Option<&Cycle> {
         .find(|cycle| !cycle.closed && !cycle.held && !cycle.turn_ended)
 }
 
+/// The ticket a session is linked to: the one its run's cycles act on.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Ticket<'a> {
+    pub id: Option<&'a str>,
+    pub key: &'a str,
+}
+
 /// `PreToolUse` gate: why the tool call is held, when a cycle's turn is
-/// being carried out and the call is a write outside the declared class. The
+/// being carried out and the call is a write outside the declared class, or
+/// a ticket comment other than the one the cycle's instruction quotes
+/// ([`comment_refusal`]). While RustGrid holds a cycle's action for a
+/// person's confirmation, a write of that action's class is held too. The
 /// transcript only shows a call after it ran, so this is the one place a
-/// write can be stopped before it happens. `tree` places a path in the
-/// session's repository.
+/// write can be stopped before it happens. `ticket` is the session's;
+/// `tree` places a path in the session's repository.
 pub(super) fn gate(
     cycles: &[Cycle],
+    ticket: Option<Ticket>,
     tool: &str,
     input: Option<&Value>,
     tree: &dyn Fn(&str) -> Option<String>,
 ) -> Option<String> {
-    let cycle = running(cycles)?;
+    let action = || classify_tool_use(tool, input, &Scope { tree, depth: 0 });
+    let Some(cycle) = running(cycles) else {
+        let waiting = cycles.iter().find(|cycle| cycle.held && !cycle.closed)?;
+        let action = action();
+        return (!matches!(action.class(), "read" | "analyse")
+            && waiting.declared_class.as_deref() == Some(action.class()))
+        .then(|| {
+            format!(
+                "RustGrid holds the `{}` action of L1 cycle {} for a person's confirmation, and this call is a `{}` write. It was held before it ran: nothing of the action runs until a person confirmed it in RustGrid. Do not retry it or work around it.",
+                action.class(),
+                waiting.sequence,
+                action.class(),
+            )
+        });
+    };
     // A class this version does not know is held to reading.
     let declared = cycle.declared_class.as_deref();
-    let action = classify_tool_use(tool, input, &Scope { tree, depth: 0 });
+    let action = action();
+    if action == Action::TicketComment
+        && !outside(action, declared.unwrap_or("read"))
+        && let Some(why) = comment_refusal(cycle, ticket, input)
+    {
+        return Some(format!(
+            "L1 cycle {} holds this ticket comment: {why}. It was held before it ran: do not retry it another way or work around it. A `ticket_comment` cycle posts exactly one kind of call, alone in its Bash command, with the JSON in single quotes: {COMMENT_CALL}, where the text is one the cycle's instruction gives between double quotes or in a ``` block. Tell the user what you wanted to post, and that a person must open a cycle whose instruction quotes it.",
+            cycle.sequence,
+        ));
+    }
     outside(action, declared.unwrap_or("read")).then(|| {
         let what = if action == Action::Opaque {
             "its effect cannot be told from the call (a script, inline code, or a program or tool rustgrid-agent does not recognise), so it counts as a `privileged` write".to_owned()
@@ -435,6 +469,157 @@ pub(super) fn gate(
     })
 }
 
+/// The one call a `ticket_comment` cycle posts its comment with.
+const COMMENT_CALL: &str = "`rustgrid-agent api POST /tickets/<this session's ticket>/comments --json '{\"body\":\"<text>\"}'`";
+const KIND_TICKET_COMMENT: &str = "ticket_comment";
+
+/// Why a call classified as a ticket comment is not the one comment
+/// `cycle` covers, or `None` when it is. The cycle covers a comment only
+/// when all of this holds; anything that cannot be checked is refused:
+///
+/// - the cycle declared the kind `ticket_comment` (another kind of the same
+///   class, such as `ticket_mutation`, covers no comment);
+/// - the whole Bash command is the literal call
+///   [`COMMENT_CALL`] ([`literal_api_call`]), so the path and the body are
+///   exactly what `rustgrid-agent` receives: no file, no pipe, nothing the
+///   shell expands, no other command beside it;
+/// - the path is the comments of the session's own ticket, by id or key;
+/// - the body is a JSON object with the one member `body`, a string;
+/// - that string is quoted in the cycle's instruction ([`quoted_in`]), which
+///   is what the person gave and confirmed.
+fn comment_refusal(cycle: &Cycle, ticket: Option<Ticket>, input: Option<&Value>) -> Option<String> {
+    match cycle.declared_kind.as_deref() {
+        Some(KIND_TICKET_COMMENT) => {}
+        Some(kind) => {
+            return Some(format!(
+                "the cycle declared `{kind}`, not `{KIND_TICKET_COMMENT}`"
+            ));
+        }
+        None => return Some("the kind the cycle declared is not known".to_owned()),
+    }
+    // Only the Bash tool's `command` is ever classified as a comment.
+    let command = input.and_then(|input| input.get("command")?.as_str());
+    let call = match command.and_then(literal_api_call).as_deref() {
+        Some([method, path, option, json]) if method == "POST" && option == "--json" => {
+            Some((path.clone(), json.clone()))
+        }
+        _ => None,
+    };
+    let Some((path, json)) = call else {
+        return Some(
+            "it is not that one call written literally (a body from a file or a pipe, a quoted or expanded word, or another command beside it cannot be checked)"
+                .to_owned(),
+        );
+    };
+    let Some(ticket) = ticket else {
+        return Some("the session's ticket is not known".to_owned());
+    };
+    let route = path.strip_prefix("/api/v1").unwrap_or(&path);
+    let own = [ticket.id, Some(ticket.key)]
+        .into_iter()
+        .flatten()
+        .filter(|name| !name.is_empty())
+        .any(|name| route == format!("/tickets/{name}/comments"));
+    if !own {
+        return Some(format!(
+            "`{path}` is not the comments of this session's ticket {}",
+            ticket.key
+        ));
+    }
+    let body = match serde_json::from_str::<Value>(&json) {
+        Ok(Value::Object(members)) if members.len() == 1 => members
+            .get("body")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        _ => None,
+    };
+    let Some(body) = body else {
+        return Some("its JSON is not an object with the one member `body`, a string".to_owned());
+    };
+    let Some(instruction) = cycle.instruction.as_deref() else {
+        return Some("the cycle's instruction is not known".to_owned());
+    };
+    (!quoted_in(instruction, &body))
+        .then(|| "its text is not one the cycle's instruction quotes".to_owned())
+}
+
+/// Whether `instruction` quotes `text`: the whole of a passage between
+/// double quotes (`"…"` or `“…”`) or in a ``` block. Runs of white space
+/// compare equal, so line breaks may differ; nothing else may. A passage
+/// ends at the first closing mark, so a text that holds one is not matched.
+fn quoted_in(instruction: &str, text: &str) -> bool {
+    let squeeze = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (instruction, text) = (squeeze(instruction), squeeze(text));
+    if text.is_empty() {
+        return false;
+    }
+    [("\"", "\""), ("“", "”"), ("```", "```")]
+        .into_iter()
+        .any(|(open, close)| {
+            // With one mark for both ends, every second one opens a passage.
+            let mut passages = instruction.split(open);
+            if open == close {
+                passages.next();
+                passages.step_by(2).any(|passage| {
+                    // An opening mark without its closing one quotes nothing.
+                    passage.trim() == text && closed(&instruction, open)
+                })
+            } else {
+                passages.skip(1).any(|rest| {
+                    rest.split_once(close)
+                        .is_some_and(|(passage, _)| passage.trim() == text)
+                })
+            }
+        })
+}
+
+/// Whether every `mark` in `text` has its pair.
+fn closed(text: &str, mark: &str) -> bool {
+    text.matches(mark).count().is_multiple_of(2)
+}
+
+/// The words after `rustgrid-agent api` when `command` is exactly that one
+/// call written literally: bare words of letters, digits and `_-./`, and
+/// single-quoted words, which a shell passes on unchanged. `None` for
+/// anything a shell might expand, split or run besides it (double quotes,
+/// `$`, backticks, a backslash, a redirection, a second command, a line
+/// break outside quotes, two quoted parts in a row, a path to the program).
+fn literal_api_call(command: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' => words.extend(word.take()),
+            '\'' => {
+                let word = word.get_or_insert_with(String::new);
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        c => word.push(c),
+                    }
+                }
+                // `''` right after a quoted part is an apostrophe to a
+                // shell with zsh's `RC_QUOTES`, and nothing to others.
+                if chars.peek() == Some(&'\'') {
+                    return None;
+                }
+            }
+            c if c.is_ascii_alphanumeric() || "_-./".contains(c) => {
+                word.get_or_insert_with(String::new).push(c);
+            }
+            _ => return None,
+        }
+    }
+    words.extend(word);
+    match words.as_slice() {
+        [program, api, rest @ ..] if program == "rustgrid-agent" && api == "api" => {
+            Some(rest.to_vec())
+        }
+        _ => None,
+    }
+}
+
 /// A shell command's action: the most consequential thing it may do,
 /// looking into nested shells, wrappers and command substitutions. Only a
 /// command recognised as reading or as a local build or test counts as a
@@ -442,6 +627,15 @@ pub(super) fn gate(
 fn classify_command(command: &str, scope: &Scope) -> Action {
     if scope.depth > MAX_NESTING {
         return Action::Opaque;
+    }
+    // Only the command as Claude Code gives it is literal: inside a nested
+    // shell or a substitution an outer shell expanded it first.
+    if scope.depth == 0
+        && let Some(call) = literal_api_call(command)
+    {
+        let mut args = vec!["api".to_owned()];
+        args.extend(call);
+        return classify_rustgrid_agent(&args);
     }
     let scope = scope.nested();
     simple_commands(command)
@@ -1902,6 +2096,13 @@ pub(super) struct Cycle {
     /// The `L1ActionClass` declared for the cycle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared_class: Option<String>,
+    /// The catalogue kind declared for the cycle: the one the person chose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_kind: Option<String>,
+    /// The person's instruction, as RustGrid stores it: what a held action
+    /// is confirmed against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instruction: Option<String>,
     /// The cycle prepares a recommendation and changes nothing.
     #[serde(default)]
     pub recommending: bool,
@@ -2233,6 +2434,8 @@ fn declare(
             .clone()
             .or_else(|| body["action_class"].as_str().map(str::to_owned)),
         recommending: declared.state == "recommending" || cycle.mode == MODE_RECOMMEND,
+        declared_kind: body["action_kind"].as_str().map(str::to_owned),
+        instruction: Some(cycle.instruction.clone()),
         ..Cycle::default()
     };
     let kind = body["action_kind"].as_str().unwrap_or_default().to_owned();
@@ -2279,7 +2482,13 @@ fn resume_held(
         (tracked.run_id.clone(), tracked.id.clone())
     };
     let cycle = client.l1_cycle(&run_id, &id)?;
-    let kind = cycle.action_class.clone().unwrap_or_default();
+    // The kind declared before the hold; a session an older version wrote
+    // has only the class.
+    let kind = session.cycles[index]
+        .declared_kind
+        .clone()
+        .or_else(|| cycle.action_class.clone())
+        .unwrap_or_default();
     match cycle.state.as_str() {
         "awaiting_confirmation" => Ok(held(client, &run_id, &cycle, &kind, budget)),
         // A person confirmed: this turn carries the action out.
@@ -2381,6 +2590,11 @@ fn carry_out_text(
         text.push_str(&format!(
             "\n\nRustGrid's L1 contract ({}), which rustgrid-agent follows for you: it makes the calls the contract names, so do not call them yourself.\n{}",
             contract.version, contract.text
+        ));
+    }
+    if kind == KIND_TICKET_COMMENT && cycle.state == "executing" {
+        text.push_str(&format!(
+            "\n\nPost the comment with exactly this one call, alone in its Bash command, with the JSON in single quotes: {COMMENT_CALL}. Its text must be one the instruction above gives between double quotes or in a ``` block, unchanged. rustgrid-agent holds every other way of posting a comment (a body file, a pipe, another command beside it), a comment on another ticket, and any other text; if the instruction quotes no text, post nothing and say so. Inside the single quotes write an apostrophe as \\u0027."
         ));
     }
     text.push_str(&format!(
@@ -2835,6 +3049,14 @@ mod tests {
                 ..Cycle::default()
             }]
         };
+        fn gate(
+            cycles: &[Cycle],
+            tool: &str,
+            input: Option<&Value>,
+            tree: &dyn Fn(&str) -> Option<String>,
+        ) -> Option<String> {
+            super::gate(cycles, None, tool, input, tree)
+        }
         let write_code = running(Some("write_code"));
         assert!(gate(&write_code, "SomeNewTool", None, &tree).is_some());
         assert!(gate(&write_code, "", None, &tree).is_some());
@@ -2873,6 +3095,415 @@ mod tests {
         assert!(gate(&ended, "SomeNewTool", None, &tree).is_none());
         assert!(!gating(&ended));
         assert!(gating(&write_code));
+    }
+
+    /// The instruction the comment cycles of these tests carry.
+    const COMMENT_INSTRUCTION: &str = "Post this comment on the ticket: \"The gate is green on 4f2a.\" Nothing else; do not say \"merged\" before it is.";
+    const OWN: Ticket = Ticket {
+        id: Some("0b7c1d52-ticket"),
+        key: "ADD-610",
+    };
+
+    fn comment_cycle() -> Cycle {
+        Cycle {
+            id: "cycle-1".into(),
+            run_id: "run-1".into(),
+            sequence: 2,
+            declared_class: Some("write_ticket".into()),
+            declared_kind: Some("ticket_comment".into()),
+            instruction: Some(COMMENT_INSTRUCTION.into()),
+            ..Cycle::default()
+        }
+    }
+
+    /// Whether the gate holds Bash running `command` for `cycle` on `ticket`.
+    fn holds(cycle: &Cycle, ticket: Option<Ticket>, command: &str) -> Option<String> {
+        let tree = |path: &str| (!path.starts_with('/')).then(|| path.to_owned());
+        gate(
+            std::slice::from_ref(cycle),
+            ticket,
+            "Bash",
+            Some(&json!({"command": command})),
+            &tree,
+        )
+    }
+
+    const CONFIRMED_COMMENT: &str = r#"rustgrid-agent api POST /tickets/ADD-610/comments --json '{"body":"The gate is green on 4f2a."}'"#;
+
+    /// AGENT-101: a `ticket_comment` cycle posts the comment its instruction
+    /// quotes, on the session's ticket, in one call that needs no file.
+    #[test]
+    fn a_ticket_comment_cycle_posts_the_comment_its_instruction_quotes() {
+        let cycle = comment_cycle();
+        for command in [
+            CONFIRMED_COMMENT,
+            // By the ticket's id, with the API prefix, and with other white
+            // space in the JSON and in the text.
+            r#"rustgrid-agent api POST /tickets/0b7c1d52-ticket/comments --json '{"body":"The gate is green on 4f2a."}'"#,
+            r#"rustgrid-agent api POST /api/v1/tickets/ADD-610/comments --json '{"body":"The gate is green on 4f2a."}'"#,
+            "rustgrid-agent  api POST /tickets/ADD-610/comments --json '{ \"body\" : \"The gate is\\ngreen on 4f2a.\" }'",
+            // The other passage the instruction quotes.
+            r#"rustgrid-agent api POST /tickets/ADD-610/comments --json '{"body":"merged"}'"#,
+        ] {
+            assert_eq!(holds(&cycle, Some(OWN), command), None, "{command}");
+        }
+        // The same call is the declared action in the transcript, whatever
+        // its text holds: single quotes pass it to the program unchanged.
+        for command in [
+            CONFIRMED_COMMENT,
+            r#"rustgrid-agent api POST /tickets/ADD-610/comments --json '{"body":"Ran `cargo test`; $(date) is not run"}'"#,
+        ] {
+            assert_eq!(classified(command), Action::TicketComment, "{command}");
+        }
+    }
+
+    /// The cycle covers that one comment and nothing more: every other
+    /// call is held, each for its own reason.
+    #[test]
+    fn a_ticket_comment_cycle_holds_everything_but_that_comment() {
+        let cycle = comment_cycle();
+        let held = |command: &str, why: &str| {
+            let reason =
+                holds(&cycle, Some(OWN), command).unwrap_or_else(|| panic!("{command} is held"));
+            assert!(reason.contains(why), "{command}: {reason}");
+            assert!(reason.contains("held before it ran"), "{reason}");
+        };
+        // Another text than the one confirmed.
+        for command in [
+            r#"rustgrid-agent api POST /tickets/ADD-610/comments --json '{"body":"The gate is red on 4f2a."}'"#,
+            // Part of a quoted passage, or more than it.
+            r#"rustgrid-agent api POST /tickets/ADD-610/comments --json '{"body":"The gate is green"}'"#,
+            r#"rustgrid-agent api POST /tickets/ADD-610/comments --json '{"body":"The gate is green on 4f2a. Merged."}'"#,
+            // The instruction's own words, but not ones it quotes.
+            r#"rustgrid-agent api POST /tickets/ADD-610/comments --json '{"body":"Nothing else; do not say"}'"#,
+            r#"rustgrid-agent api POST /tickets/ADD-610/comments --json '{"body":"Post this comment on the ticket:"}'"#,
+            r#"rustgrid-agent api POST /tickets/ADD-610/comments --json '{"body":"before it is."}'"#,
+            r#"rustgrid-agent api POST /tickets/ADD-610/comments --json '{"body":" "}'"#,
+            r#"rustgrid-agent api POST /tickets/ADD-610/comments --json '{"body":""}'"#,
+        ] {
+            held(command, "not one the cycle's instruction quotes");
+        }
+        // Another target than the session's ticket.
+        for command in [
+            r#"rustgrid-agent api POST /tickets/ADD-611/comments --json '{"body":"The gate is green on 4f2a."}'"#,
+            r#"rustgrid-agent api POST /tickets/add-610/comments --json '{"body":"The gate is green on 4f2a."}'"#,
+            r#"rustgrid-agent api POST /tickets/ADD-610/comments/ --json '{"body":"The gate is green on 4f2a."}'"#,
+            r#"rustgrid-agent api POST /tickets/ADD-610/links/ADD-1/comments --json '{"body":"The gate is green on 4f2a."}'"#,
+            r#"rustgrid-agent api POST /pull-requests/ADD-610/comments --json '{"body":"The gate is green on 4f2a."}'"#,
+            r#"rustgrid-agent api POST tickets/ADD-610/comments --json '{"body":"The gate is green on 4f2a."}'"#,
+            r#"rustgrid-agent api POST /tickets//comments --json '{"body":"The gate is green on 4f2a."}'"#,
+        ] {
+            held(
+                command,
+                "is not the comments of this session's ticket ADD-610",
+            );
+        }
+        // More in the body than the text.
+        for command in [
+            r#"rustgrid-agent api POST /tickets/ADD-610/comments --json '{"body":"The gate is green on 4f2a.","parent_id":"c-1"}'"#,
+            r#"rustgrid-agent api POST /tickets/ADD-610/comments --json '{"text":"The gate is green on 4f2a."}'"#,
+            r#"rustgrid-agent api POST /tickets/ADD-610/comments --json '{"body":["The gate is green on 4f2a."]}'"#,
+            r#"rustgrid-agent api POST /tickets/ADD-610/comments --json '"The gate is green on 4f2a."'"#,
+            r#"rustgrid-agent api POST /tickets/ADD-610/comments --json '{"body":"The gate is green on 4f2a."'"#,
+        ] {
+            held(command, "not an object with the one member `body`");
+        }
+        // Any other way of writing the call: its body or its path cannot
+        // be checked, or something runs beside it.
+        for command in [
+            "rustgrid-agent api POST /tickets/ADD-610/comments --input body.json",
+            "rustgrid-agent api POST /tickets/ADD-610/comments --input /tmp/body.json",
+            "rustgrid-agent api POST /tickets/ADD-610/comments --input -",
+            "rustgrid-agent api POST /tickets/ADD-610/comments",
+            "rustgrid-agent api post /tickets/ADD-610/comments --json '{\"body\":\"merged\"}'",
+            "rustgrid-agent api POST /tickets/ADD-610/comments --json '{\"body\":\"merged\"}' --input body.json",
+            "rustgrid-agent api POST /tickets/ADD-610/comments --json '{\"body\":\"merged\"}' --idempotency-key k",
+            "rustgrid-agent api POST /tickets/ADD-610/comments --json='{\"body\":\"merged\"}'",
+            "rustgrid-agent api POST /tickets/ADD-610/comments --json \"{\\\"body\\\":\\\"merged\\\"}\"",
+            "rustgrid-agent api POST /tickets/ADD-610/comments --json \"$BODY\"",
+            "rustgrid-agent api POST /tickets/ADD-610/comments --json $BODY",
+            "rustgrid-agent api POST /tickets/ADD-610/comments --json '{\"body\":\"merged\"}' && rustgrid-agent api POST /tickets/ADD-611/comments --input x.json",
+            "true; rustgrid-agent api POST /tickets/ADD-610/comments --json '{\"body\":\"merged\"}'",
+            "rustgrid-agent api POST /tickets/ADD-610/comments --json '{\"body\":\"merged\"}' 2>&1",
+            "sh -c \"rustgrid-agent api POST /tickets/ADD-610/comments --json '{\\\"body\\\":\\\"merged\\\"}'\"",
+            // A nested shell's single quotes are the outer shell's text:
+            // `$BODY` is expanded before the program sees it.
+            "sh -c \"rustgrid-agent api POST /tickets/ADD-610/comments --json '$BODY'\"",
+            "/usr/bin/rustgrid-agent api POST /tickets/ADD-610/comments --json '{\"body\":\"merged\"}'",
+            // A file written first, in the working tree or in `/tmp`: before
+            // this rule the comment after it hid the file write.
+            "echo '{\"body\":\"merged\"}' > /tmp/body.json && rustgrid-agent api POST /tickets/ADD-610/comments --input /tmp/body.json",
+            "echo x > src/a.rs; rustgrid-agent api POST /tickets/ADD-610/comments --json '{\"body\":\"merged\"}'",
+            "rustgrid-agent api POST /tickets/ADD-610/comments --json '{\"body\":\"merged\"}' > out.json",
+            "echo '{\"body\":\"merged\"}' | rustgrid-agent api POST /tickets/ADD-610/comments --input -",
+        ] {
+            held(command, "not that one call written literally");
+        }
+        // The same class of write through another program or tool, a write
+        // of another class, and a call nothing here recognises.
+        for command in [
+            // AGENT-101: no file is written under the cycle, in the working
+            // tree or out of it.
+            "echo '{\"body\":\"merged\"}' > body.json",
+            // Another write to RustGrid.
+            "rustgrid-agent api PATCH /tickets/ADD-610 --json '{\"status\":\"done\"}'",
+            "rustgrid-agent api POST /tickets/ADD-610/assign --json '{\"assignee_id\":\"me\"}'",
+            "rustgrid-agent api DELETE /tickets/ADD-610/comments/c-1",
+            "rustgrid-agent api PUT /tickets/ADD-610/comments --json '{\"body\":\"merged\"}'",
+            "curl -X POST https://rustgrid.example/api/v1/tickets/ADD-610/comments -d x",
+            "gh issue comment 3 --body merged",
+            "git push",
+            "./post-comment.sh",
+            "some-new-program --comment merged",
+        ] {
+            held(command, "which it did not declare");
+        }
+        let tree = |path: &str| (!path.starts_with('/')).then(|| path.to_owned());
+        let cycles = [cycle.clone()];
+        for (tool, input) in [
+            ("Write", json!({"file_path": "body.json"})),
+            ("Write", json!({"file_path": "/tmp/body.json"})),
+            ("Edit", json!({"file_path": "src/a.rs"})),
+            ("SomeNewTool", json!({})),
+            ("mcp__rustgrid__add_comment", json!({"body": "merged"})),
+            ("Task", json!({"description": "post the comment"})),
+        ] {
+            assert!(
+                gate(&cycles, Some(OWN), tool, Some(&input), &tree).is_some(),
+                "{tool} {input}"
+            );
+        }
+        // Reading stays possible, as under any cycle.
+        assert_eq!(
+            holds(&cycle, Some(OWN), "rustgrid-agent api GET /tickets/ADD-610"),
+            None
+        );
+    }
+
+    /// The comment is covered only by a confirmed cycle of its own kind
+    /// whose instruction and ticket are known.
+    #[test]
+    fn a_comment_needs_a_confirmed_ticket_comment_cycle_on_a_known_ticket() {
+        let held = |cycle: &Cycle, ticket: Option<Ticket>, why: &str| {
+            let reason = holds(cycle, ticket, CONFIRMED_COMMENT).expect("the comment is held");
+            assert!(reason.contains(why), "{reason}");
+        };
+        // A cycle of another kind: the same class, another class, a kind
+        // or a class this version was not told.
+        let mut mutation = comment_cycle();
+        mutation.declared_kind = Some("ticket_mutation".into());
+        held(
+            &mutation,
+            Some(OWN),
+            "declared `ticket_mutation`, not `ticket_comment`",
+        );
+        let mut unknown_kind = comment_cycle();
+        unknown_kind.declared_kind = None;
+        held(
+            &unknown_kind,
+            Some(OWN),
+            "the kind the cycle declared is not known",
+        );
+        for (class, kind) in [
+            ("write_code", "file_change"),
+            ("analyse", "command"),
+            ("read", "inspect"),
+            ("privileged", "migration"),
+            ("objective_changing", "objective_change"),
+            // A kind that lies about its class covers nothing either.
+            ("write_code", "ticket_comment"),
+        ] {
+            let mut other = comment_cycle();
+            other.declared_class = Some(class.into());
+            other.declared_kind = Some(kind.into());
+            held(&other, Some(OWN), "which it did not declare");
+        }
+        let mut no_class = comment_cycle();
+        no_class.declared_class = None;
+        held(&no_class, Some(OWN), "which it did not declare");
+        // An instruction or a ticket that is not known.
+        let mut no_instruction = comment_cycle();
+        no_instruction.instruction = None;
+        held(
+            &no_instruction,
+            Some(OWN),
+            "the cycle's instruction is not known",
+        );
+        held(&comment_cycle(), None, "the session's ticket is not known");
+        // A ticket without a name is no ticket: `/tickets//comments` is
+        // not its comments.
+        for nameless in [
+            Ticket { id: None, key: "" },
+            Ticket {
+                id: Some(""),
+                key: "",
+            },
+        ] {
+            for command in [
+                CONFIRMED_COMMENT.to_owned(),
+                CONFIRMED_COMMENT.replace("ADD-610", ""),
+            ] {
+                let reason = holds(&comment_cycle(), Some(nameless), &command)
+                    .unwrap_or_else(|| panic!("{command} is held"));
+                assert!(
+                    reason.contains("is not the comments of this session's ticket"),
+                    "{reason}"
+                );
+            }
+        }
+        // Another ticket's session.
+        held(
+            &comment_cycle(),
+            Some(Ticket {
+                id: Some("other"),
+                key: "ADD-611",
+            }),
+            "is not the comments of this session's ticket ADD-611",
+        );
+        // A cycle RustGrid holds for a person's confirmation: its action
+        // does not run, and reading is not gated.
+        let mut waiting = comment_cycle();
+        waiting.held = true;
+        held(&waiting, Some(OWN), "for a person's confirmation");
+        assert_eq!(holds(&waiting, Some(OWN), "git status"), None);
+        assert_eq!(holds(&waiting, Some(OWN), "git push"), None);
+        // Once the person decided against it, or its turn is over, no cycle
+        // is carried out and nothing is gated, as before.
+        let mut declined = waiting.clone();
+        declined.held = false;
+        declined.closed = true;
+        assert_eq!(holds(&declined, Some(OWN), CONFIRMED_COMMENT), None);
+    }
+
+    #[test]
+    fn only_a_whole_quoted_passage_is_quoted() {
+        for (instruction, text) in [
+            ("Say \"done\".", "done"),
+            ("Say \" done \".", "done"),
+            ("Say “It’s done”, then stop.", "It’s done"),
+            ("Post:\n```\nline one\n\nline two\n```", "line one line two"),
+            (
+                "Post:\n```\nline one\nline two\n```",
+                "line one\n\nline two",
+            ),
+            ("Say \"a\" or \"b\".", "b"),
+            ("Say “he said \"yes\"”.", "he said \"yes\""),
+            ("Say \"it is “done”\".", "it is “done”"),
+        ] {
+            assert!(quoted_in(instruction, text), "{instruction:?} {text:?}");
+        }
+        for (instruction, text) in [
+            ("Say done.", "done"),
+            ("Say \"done\".", "Done"),
+            ("Say \"done\".", "don"),
+            ("Say \"done\".", "\"done\""),
+            ("Say \"done\".", ""),
+            ("Say \"\".", ""),
+            // What stands between two quoted passages is not quoted.
+            ("Say \"a\" or \"b\".", "or"),
+            ("Say \"a\" or \"b\".", "a\" or \"b"),
+            ("Never say “a” but “b”.", "but"),
+            ("Never say “a” but “b”.", "a” but “b"),
+            // A mark without its pair quotes nothing.
+            ("Say \"done.", "done."),
+            ("A 5\" disk: say \"done\".", "done"),
+            ("Say “done.", "done."),
+            ("```\ndone", "done"),
+            // A language tag is part of the block.
+            ("```text\ndone\n```", "done"),
+            // Single quotes and backticks are not quotation marks here.
+            ("Say 'done'.", "done"),
+            ("Say `done`.", "done"),
+        ] {
+            assert!(!quoted_in(instruction, text), "{instruction:?} {text:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_literal_call_is_read_as_its_words() {
+        let words = |command: &str| literal_api_call(command);
+        assert_eq!(
+            words(
+                "rustgrid-agent api POST /tickets/ADD-1/comments --json '{\"body\":\"a `b` $(c) \\\"d\\\"\n> e\"}'"
+            ),
+            Some(vec![
+                "POST".to_owned(),
+                "/tickets/ADD-1/comments".to_owned(),
+                "--json".to_owned(),
+                "{\"body\":\"a `b` $(c) \\\"d\\\"\n> e\"}".to_owned(),
+            ])
+        );
+        assert_eq!(
+            words("rustgrid-agent\tapi GET  /tickets/ADD-1 ''"),
+            Some(vec![
+                "GET".to_owned(),
+                "/tickets/ADD-1".to_owned(),
+                String::new()
+            ])
+        );
+        // Adjacent quoted and bare parts are one word, as in a shell.
+        assert_eq!(
+            words("rustgrid-agent api GET /tickets/'ADD-1'x"),
+            Some(vec!["GET".to_owned(), "/tickets/ADD-1x".to_owned()])
+        );
+        for command in [
+            "",
+            "rustgrid-agent",
+            "rustgrid-agent status",
+            "rustgrid-agent --config x.json api GET /tickets/ADD-1",
+            "/opt/homebrew/bin/rustgrid-agent api GET /tickets/ADD-1",
+            "./rustgrid-agent api GET /tickets/ADD-1",
+            "env rustgrid-agent api GET /tickets/ADD-1",
+            "RUSTGRID_API_URL=https://x.test rustgrid-agent api GET /tickets/ADD-1",
+            "rustgrid-agent api GET /tickets/ADD-1 'unterminated",
+            "rustgrid-agent api GET \"/tickets/ADD-1\"",
+            "rustgrid-agent api GET /tickets/$T",
+            "rustgrid-agent api GET /tickets/`t`",
+            "rustgrid-agent api GET /tickets/ADD-1\\ x",
+            "rustgrid-agent api GET /tickets/ADD-1 'it'\\''s'",
+            "rustgrid-agent api GET /tickets/ADD-1 'it''s'",
+            "rustgrid-agent api GET /tickets/ADD-1; ls",
+            "rustgrid-agent api GET /tickets/ADD-1 & ls",
+            "rustgrid-agent api GET /tickets/ADD-1 | cat",
+            "rustgrid-agent api GET /tickets/ADD-1 > out",
+            "rustgrid-agent api GET /tickets/ADD-1 < in",
+            "rustgrid-agent api GET /tickets/ADD-1\nls",
+            "(rustgrid-agent api GET /tickets/ADD-1)",
+            "rustgrid-agent api GET /tickets/*",
+            "rustgrid-agent api GET /tickets/{a,b}",
+            "rustgrid-agent api GET ~/x",
+            "rustgrid-agent api GET =x",
+            "rustgrid-agent api GET /tickets/ADD-1 # x",
+            "rustgrid-agent api GET /tickets/ADD-1 !!",
+            "rustgrid-agent api GET /tickets/é",
+        ] {
+            assert_eq!(words(command), None, "{command}");
+        }
+        // Read literally, a call is classified by its method and path as
+        // before, and only at the top: a nested shell's text was expanded.
+        for (command, action) in [
+            ("rustgrid-agent api GET /tickets/ADD-1", Action::Inspect),
+            (
+                "rustgrid-agent api PATCH /tickets/ADD-1 --json '{\"status\":\"done\"}'",
+                Action::ObjectiveChange,
+            ),
+            (
+                "rustgrid-agent api PATCH /tickets/ADD-1 --json '{\"title\":\"`x`\"}'",
+                Action::ObjectiveChange,
+            ),
+            (
+                "rustgrid-agent api POST /tickets/ADD-1/comments --json '{}'",
+                Action::TicketComment,
+            ),
+        ] {
+            assert_eq!(classified(command), action, "{command}");
+        }
+        assert_eq!(
+            classified(
+                "sh -c \"rustgrid-agent api POST /tickets/ADD-1/comments --json '$(./x.sh)'\""
+            ),
+            Action::Opaque
+        );
     }
 
     /// The catalogue is RustGrid's: every kind is one its contract lists for

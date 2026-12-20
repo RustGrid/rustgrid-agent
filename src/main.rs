@@ -129,6 +129,10 @@ enum Commands {
     ///
     ///   rustgrid-agent api PATCH /tickets/ADD-1 --input status.json --if-match-from /tickets/ADD-1
     ///
+    /// A small body can be given on the command line instead of in a file:
+    ///
+    ///   rustgrid-agent api POST /tickets/ADD-1/comments --json '{"body":"Done."}'
+    ///
     /// If the resource changed since it was read, RustGrid answers 412 and the
     /// command exits non-zero without retrying: re-read it and decide again.
     #[command(verbatim_doc_comment)]
@@ -141,6 +145,11 @@ enum Commands {
         /// JSON request body file, or `-` to read it from stdin.
         #[arg(long, value_name = "PATH")]
         input: Option<PathBuf>,
+        /// JSON request body given on the command line, such as
+        /// --json '{"body":"Done."}'. Single-quote it so the shell passes it
+        /// unchanged.
+        #[arg(long, value_name = "JSON", conflicts_with = "input")]
+        json: Option<String>,
         /// Idempotency key for a retried mutation; a fresh one by default.
         #[arg(long, value_name = "KEY")]
         idempotency_key: Option<String>,
@@ -415,6 +424,7 @@ fn run(cli: Cli) -> Result<()> {
             method,
             path,
             input,
+            json,
             idempotency_key,
             if_match,
             if_match_from,
@@ -430,6 +440,7 @@ fn run(cli: Cli) -> Result<()> {
                     method: &method,
                     path: &path,
                     input: input.as_deref(),
+                    json: json.as_deref(),
                     idempotency_key: idempotency_key.as_deref(),
                     if_match: if_match.as_deref(),
                     if_match_from: if_match_from.as_deref(),
