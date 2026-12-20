@@ -639,6 +639,66 @@ impl ExecutionFailure {
         }
     }
 
+    /// A recovery journal failure. When the operating system refused a read
+    /// or a write, the run stops as a failure of the worker host, not of the
+    /// code: retryable when the refusal was transient and outlasted the
+    /// journal's own retries, and otherwise blocked until a person repairs
+    /// the host. The details keep the operation, the step, the I/O error kind
+    /// and the OS error code.
+    pub fn from_journal(failure: &crate::journal::JournalError) -> Self {
+        use crate::journal::JournalOperation;
+
+        let operation = match failure.operation {
+            JournalOperation::Load => "load",
+            JournalOperation::Persist => "persist",
+            JournalOperation::Validate => "validate",
+            JournalOperation::AdoptRecovery => "adopt_recovery",
+        };
+        if let Some(io) = failure.io_failure() {
+            let transient = io.transient();
+            let remedy = if transient {
+                "The worker host kept refusing the operation; the run can be retried."
+            } else {
+                "Retrying will not help until the worker's workspace directory is repaired (its permissions, free space and mount)."
+            };
+            return Self {
+                extra: Some(Box::new(FailureExtras {
+                    details: Some(serde_json::json!({
+                        "classification": "infrastructure",
+                        "cause": "recovery_journal_io",
+                        "operation": operation,
+                        "step": io.step.as_str(),
+                        "io_error_kind": format!("{:?}", io.kind),
+                        "os_error_code": io.os_error_code,
+                        "transient": transient,
+                        "attempts": failure.attempts(),
+                    })),
+                    ..FailureExtras::default()
+                })),
+                ..Self::with_safe_source(
+                    ExecutionFailureKind::Infrastructure(InfrastructureError {
+                        component: "recovery_journal".into(),
+                        retryable: transient,
+                    }),
+                    format!(
+                        "{failure}. This is an infrastructure failure on the worker host, not a code failure. {remedy} The last saved checkpoint in journal.json and any sandbox the run created are kept."
+                    ),
+                    "the worker host refused a recovery journal read or write",
+                )
+            };
+        }
+        let kind = match failure.operation {
+            JournalOperation::Load | JournalOperation::AdoptRecovery => RecoveryError::JournalRead,
+            JournalOperation::Persist => RecoveryError::JournalWrite,
+            JournalOperation::Validate => RecoveryError::InvalidCheckpoint,
+        };
+        Self::with_safe_source(
+            ExecutionFailureKind::Recovery(kind),
+            failure.to_string(),
+            "the recovery journal boundary rejected the operation",
+        )
+    }
+
     /// Like [`Self::from_anyhow`], on a RustGrid-hosted VM: a workspace limit
     /// names the RustGrid setting that sizes it, since neither the VM's
     /// `agent.json` nor a worker restart is in anyone's reach there.
@@ -919,17 +979,7 @@ impl ExecutionFailure {
             );
         }
         if let Some(failure) = error.downcast_ref::<crate::journal::JournalError>() {
-            let kind = match failure.operation {
-                crate::journal::JournalOperation::Load => RecoveryError::JournalRead,
-                crate::journal::JournalOperation::Persist => RecoveryError::JournalWrite,
-                crate::journal::JournalOperation::Validate => RecoveryError::InvalidCheckpoint,
-                crate::journal::JournalOperation::AdoptRecovery => RecoveryError::JournalRead,
-            };
-            return Self::with_safe_source(
-                ExecutionFailureKind::Recovery(kind),
-                failure.to_string(),
-                "the recovery journal boundary rejected the operation",
-            );
+            return Self::from_journal(failure);
         }
         if let Some(failure) = error.downcast_ref::<crate::mission::MissionContractError>() {
             return Self::with_safe_source(
@@ -1352,6 +1402,146 @@ mod tests {
                 TelemetryErrorCode::InternalInvariantFailed,
             ),
         ]
+    }
+
+    /// Refuses every journal write with one OS error.
+    #[cfg(unix)]
+    #[derive(Debug)]
+    struct RefusingJournalStore(i32);
+
+    #[cfg(unix)]
+    impl crate::journal::EventStore for RefusingJournalStore {
+        type Error = anyhow::Error;
+
+        fn load(&self, _path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+
+        fn persist_atomic(&self, _path: &Path, _contents: &[u8]) -> anyhow::Result<()> {
+            Err(anyhow::Error::new(crate::journal::JournalIoFailure::new(
+                crate::journal::JournalStep::OpenTemporary,
+                &std::io::Error::from_raw_os_error(self.0),
+            )))
+        }
+    }
+
+    #[cfg(unix)]
+    fn refused_journal_write(os_error: i32) -> ExecutionFailure {
+        let error = crate::journal::RunJournal::create_with_store(
+            Path::new("memory/journal.json"),
+            "run-1",
+            "ticket-1",
+            std::sync::Arc::new(RefusingJournalStore(os_error)),
+        )
+        .unwrap_err();
+        // The runner sees it under whatever context the caller added.
+        ExecutionFailure::from_anyhow(
+            anyhow::Error::new(error).context("could not record the commit"),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_persistent_journal_failure_blocks_the_run_as_infrastructure_with_its_cause() {
+        let failure = refused_journal_write(libc::EACCES);
+
+        assert_eq!(
+            failure.kind(),
+            &ExecutionFailureKind::Infrastructure(InfrastructureError {
+                component: "recovery_journal".into(),
+                retryable: false,
+            })
+        );
+        assert!(!failure.retryable());
+        assert_eq!(failure.terminal_outcome(), TerminalOutcome::Blocked);
+        assert_eq!(
+            failure.telemetry_code(),
+            TelemetryErrorCode::LocalInfrastructureFailed
+        );
+        assert_eq!(
+            failure.diagnostic_details().unwrap(),
+            serde_json::json!({
+                "error_code": "local_infrastructure_failed",
+                "classification": "infrastructure",
+                "cause": "recovery_journal_io",
+                "operation": "persist",
+                "step": "open_temporary",
+                "io_error_kind": "PermissionDenied",
+                "os_error_code": libc::EACCES,
+                "transient": false,
+                "attempts": 1,
+            })
+        );
+        let message = failure.to_string();
+        assert!(message.contains(&format!("permission denied (os error {})", libc::EACCES)));
+        assert!(message.contains("not a code failure"));
+        assert!(message.contains("Retrying will not help"));
+        assert!(message.contains("kept"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_transient_journal_failure_that_outlasted_its_retries_is_a_retryable_infrastructure_failure()
+     {
+        let failure = refused_journal_write(libc::EAGAIN);
+
+        assert_eq!(
+            failure.kind(),
+            &ExecutionFailureKind::Infrastructure(InfrastructureError {
+                component: "recovery_journal".into(),
+                retryable: true,
+            })
+        );
+        assert_eq!(failure.terminal_outcome(), TerminalOutcome::Failed);
+        let details = failure.diagnostic_details().unwrap();
+        assert_eq!(details["transient"], true);
+        assert_eq!(details["attempts"], 3);
+        assert_eq!(details["os_error_code"], libc::EAGAIN);
+        assert!(failure.to_string().contains("can be retried"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_journal_failure_never_resolves_as_success_and_keeps_the_sandbox() {
+        use crate::outcome::RunOutcome;
+
+        let blocked = RunOutcome::resolve(
+            Err(refused_journal_write(libc::ENOSPC)),
+            false,
+            false,
+            true,
+            false,
+            30,
+        );
+        assert!(matches!(blocked, RunOutcome::Blocked(_)), "{blocked:?}");
+        assert!(blocked.should_retain_sandbox());
+        let failed = RunOutcome::resolve(
+            Err(refused_journal_write(libc::EBUSY)),
+            false,
+            false,
+            true,
+            false,
+            30,
+        );
+        assert!(matches!(failed, RunOutcome::Failed(_)), "{failed:?}");
+        assert!(failed.should_retain_sandbox());
+    }
+
+    #[test]
+    fn a_journal_that_fails_validation_is_still_an_invalid_checkpoint() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("journal.json");
+        std::fs::write(&path, br#"{"schema_version":1,"run_id":"run-1""#).unwrap();
+        let error = crate::journal::RunJournal::create(&path, "run-1", "ticket-1").unwrap_err();
+
+        let failure = ExecutionFailure::from_anyhow(anyhow::Error::new(error));
+
+        assert_eq!(
+            failure.kind(),
+            &ExecutionFailureKind::Recovery(RecoveryError::InvalidCheckpoint)
+        );
+        assert_eq!(failure.terminal_outcome(), TerminalOutcome::Blocked);
+        assert!(failure.diagnostic_details().is_none());
     }
 
     #[test]

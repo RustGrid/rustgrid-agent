@@ -1,9 +1,10 @@
 use std::{
     fmt,
     fs::{self, OpenOptions},
-    io::Write,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
@@ -23,11 +24,122 @@ pub enum JournalOperation {
     AdoptRecovery,
 }
 
+/// The filesystem step of a journal read or atomic replacement that failed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JournalStep {
+    Read,
+    CreateDirectory,
+    OpenTemporary,
+    WriteTemporary,
+    SyncTemporary,
+    Replace,
+    SyncDirectory,
+}
+
+impl JournalStep {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::CreateDirectory => "create_directory",
+            Self::OpenTemporary => "open_temporary",
+            Self::WriteTemporary => "write_temporary",
+            Self::SyncTemporary => "sync_temporary",
+            Self::Replace => "replace",
+            Self::SyncDirectory => "sync_directory",
+        }
+    }
+
+    const fn describe(self) -> &'static str {
+        match self {
+            Self::Read => "read the recovery journal journal.json",
+            Self::CreateDirectory => "create the recovery journal's directory",
+            Self::OpenTemporary => "open the recovery journal's temporary file journal.json.tmp",
+            Self::WriteTemporary => "write the recovery journal's temporary file journal.json.tmp",
+            Self::SyncTemporary => "sync the recovery journal's temporary file journal.json.tmp",
+            Self::Replace => "replace journal.json with its temporary file journal.json.tmp",
+            Self::SyncDirectory => "sync the recovery journal's directory",
+        }
+    }
+}
+
+/// What the operating system answered to one journal filesystem step.
+///
+/// It keeps the step, the I/O error kind and the OS error code, and nothing
+/// else: no path and none of the operating system's message text, so it is
+/// safe to report to RustGrid.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct JournalIoFailure {
+    pub step: JournalStep,
+    pub kind: io::ErrorKind,
+    pub os_error_code: Option<i32>,
+}
+
+impl JournalIoFailure {
+    pub fn new(step: JournalStep, error: &io::Error) -> Self {
+        Self {
+            step,
+            kind: error.kind(),
+            os_error_code: error.raw_os_error(),
+        }
+    }
+
+    /// Whether repeating the step may succeed without anyone changing the
+    /// host: an interrupted or timed-out call, a busy resource, or a
+    /// momentary lack of file descriptors. Everything else, including every
+    /// error this list does not name, is persistent.
+    pub fn transient(&self) -> bool {
+        matches!(
+            self.kind,
+            io::ErrorKind::Interrupted
+                | io::ErrorKind::WouldBlock
+                | io::ErrorKind::TimedOut
+                | io::ErrorKind::ResourceBusy
+        ) || self.os_error_code.is_some_and(transient_os_error)
+    }
+}
+
+#[cfg(unix)]
+fn transient_os_error(code: i32) -> bool {
+    [
+        libc::EINTR,
+        libc::EAGAIN,
+        libc::EBUSY,
+        libc::ETIMEDOUT,
+        libc::ENFILE,
+        libc::EMFILE,
+    ]
+    .contains(&code)
+}
+
+#[cfg(not(unix))]
+fn transient_os_error(_code: i32) -> bool {
+    false
+}
+
+impl fmt::Display for JournalIoFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "could not {}: {}",
+            self.step.describe(),
+            self.kind
+        )?;
+        match self.os_error_code {
+            Some(code) => write!(formatter, " (os error {code})"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl std::error::Error for JournalIoFailure {}
+
 #[derive(Debug)]
 pub struct JournalError {
     pub operation: JournalOperation,
     message: String,
     source: Option<JournalDiagnostic>,
+    io: Option<JournalIoFailure>,
+    attempts: u32,
 }
 
 #[derive(Debug)]
@@ -47,16 +159,43 @@ impl JournalError {
             operation: JournalOperation::Validate,
             message: message.into(),
             source: None,
+            io: None,
+            attempts: 1,
         }
     }
 
     fn from_anyhow(operation: JournalOperation, error: anyhow::Error) -> Self {
-        let message = error.to_string();
+        Self::after_attempts(operation, error, 1)
+    }
+
+    fn after_attempts(operation: JournalOperation, error: anyhow::Error, attempts: u32) -> Self {
+        let io = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<JournalIoFailure>())
+            .copied();
+        let message = match io {
+            Some(io) if attempts > 1 => format!("{io}, after {attempts} attempts"),
+            Some(io) => io.to_string(),
+            None => error.to_string(),
+        };
         Self {
             operation,
             message: message.clone(),
             source: Some(JournalDiagnostic(message)),
+            io,
+            attempts,
         }
+    }
+
+    /// The filesystem failure behind this error, when the operating system
+    /// refused a journal read or write.
+    pub const fn io_failure(&self) -> Option<&JournalIoFailure> {
+        self.io.as_ref()
+    }
+
+    /// How many times the operation was tried before it was given up.
+    pub const fn attempts(&self) -> u32 {
+        self.attempts
     }
 }
 
@@ -96,7 +235,7 @@ impl EventStore for FilesystemEventStore {
 
     fn load(&self, path: &Path) -> Result<Option<Vec<u8>>> {
         path.is_file()
-            .then(|| fs::read(path).with_context(|| format!("could not read {}", path.display())))
+            .then(|| fs::read(path).map_err(|error| io_failure(JournalStep::Read, &error)))
             .transpose()
     }
 
@@ -105,21 +244,55 @@ impl EventStore for FilesystemEventStore {
             .parent()
             .context("recovery journal path has no parent")?;
         fs::create_dir_all(parent)
-            .with_context(|| format!("could not create {}", parent.display()))?;
+            .map_err(|error| io_failure(JournalStep::CreateDirectory, &error))?;
         let temporary = path.with_extension("json.tmp");
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
+        let mut file = temporary_options()
             .open(&temporary)
-            .with_context(|| format!("could not open {}", temporary.display()))?;
+            .map_err(|error| io_failure(JournalStep::OpenTemporary, &error))?;
         file.write_all(contents)
-            .with_context(|| format!("could not write {}", temporary.display()))?;
+            .map_err(|error| io_failure(JournalStep::WriteTemporary, &error))?;
         file.sync_all()
-            .with_context(|| format!("could not sync {}", temporary.display()))?;
-        fs::rename(&temporary, path)
-            .with_context(|| format!("could not replace {}", path.display()))?;
+            .map_err(|error| io_failure(JournalStep::SyncTemporary, &error))?;
+        fs::rename(&temporary, path).map_err(|error| io_failure(JournalStep::Replace, &error))?;
         sync_directory(parent)
+    }
+}
+
+fn io_failure(step: JournalStep, error: &io::Error) -> anyhow::Error {
+    anyhow::Error::new(JournalIoFailure::new(step, error))
+}
+
+/// The temporary file is created or truncated, never followed: a symbolic
+/// link in its place is refused instead of truncating whatever it points at.
+fn temporary_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options
+}
+
+/// How often one journal write is tried when the failure is transient.
+const PERSIST_ATTEMPTS: u32 = 3;
+/// The pause before the second and the third try.
+const PERSIST_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(25), Duration::from_millis(100)];
+
+/// Keeps nothing. It backs [`RunJournal::report_only`].
+#[derive(Debug)]
+struct DiscardingEventStore;
+
+impl EventStore for DiscardingEventStore {
+    type Error = anyhow::Error;
+
+    fn load(&self, _path: &Path) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    fn persist_atomic(&self, _path: &Path, _contents: &[u8]) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -199,6 +372,31 @@ impl RunJournal {
         }
     }
 
+    /// A journal that is never written to disk, for reporting to RustGrid
+    /// that a run stopped because its real journal could not be opened or
+    /// written. It touches no file, so whatever `journal.json` holds stays.
+    pub fn report_only(run_id: &str, ticket_id: &str) -> Self {
+        Self {
+            schema_version: 1,
+            run_id: run_id.to_owned(),
+            ticket_id: ticket_id.to_owned(),
+            phase: RunPhase::Claimed,
+            last_sequence: 0,
+            branch: None,
+            commit: None,
+            pull_request_url: None,
+            pull_request_number: None,
+            progress_sequence: 0,
+            last_error: None,
+            executor: None,
+            recovery_source_run_id: None,
+            token_consumption: TokenConsumption::default(),
+            dependency_state: None,
+            path: PathBuf::new(),
+            store: Arc::new(DiscardingEventStore),
+        }
+    }
+
     pub fn create(path: &Path, run_id: &str, ticket_id: &str) -> JournalResult<Self> {
         Self::create_with_store(path, run_id, ticket_id, filesystem_event_store())
     }
@@ -258,7 +456,7 @@ impl RunJournal {
     pub fn checkpoint(&mut self, phase: RunPhase, sequence: u64) -> JournalResult<()> {
         self.phase = phase;
         self.last_sequence = sequence;
-        self.persist().map_err(Into::into)
+        self.persist()
     }
 
     pub fn resume_active_run(&mut self) -> JournalResult<()> {
@@ -277,7 +475,7 @@ impl RunJournal {
         source_run_id: &str,
     ) -> JournalResult<Self> {
         let bytes = fs::read(path)
-            .with_context(|| format!("could not read recovery journal {}", path.display()))
+            .map_err(|error| io_failure(JournalStep::Read, &error))
             .map_err(|error| JournalError::from_anyhow(JournalOperation::AdoptRecovery, error))?;
         let mut journal: Self = serde_json::from_slice(&bytes)
             .with_context(|| format!("invalid recovery journal {}", path.display()))
@@ -334,38 +532,38 @@ impl RunJournal {
 
     pub fn record_branch(&mut self, branch: &str) -> JournalResult<()> {
         self.branch = Some(branch.to_owned());
-        self.persist().map_err(Into::into)
+        self.persist()
     }
 
     pub fn record_commit(&mut self, commit: &str) -> JournalResult<()> {
         self.commit = Some(commit.to_owned());
-        self.persist().map_err(Into::into)
+        self.persist()
     }
 
     pub fn record_pull_request(&mut self, url: &str, number: u64) -> JournalResult<()> {
         self.pull_request_url = Some(url.to_owned());
         self.pull_request_number = Some(number);
-        self.persist().map_err(Into::into)
+        self.persist()
     }
 
     pub fn record_progress_sequence(&mut self, sequence: u64) -> JournalResult<()> {
         self.progress_sequence = sequence;
-        self.persist().map_err(Into::into)
+        self.persist()
     }
 
     pub fn record_error(&mut self, error: &str) -> JournalResult<()> {
         self.last_error = Some(error.to_owned());
-        self.persist().map_err(Into::into)
+        self.persist()
     }
 
     pub fn record_token_consumption(&mut self, consumption: TokenConsumption) -> JournalResult<()> {
         self.token_consumption = consumption;
-        self.persist().map_err(Into::into)
+        self.persist()
     }
 
     pub fn record_dependency_state(&mut self, state: DependencyState) -> JournalResult<()> {
         self.dependency_state = Some(state);
-        self.persist().map_err(Into::into)
+        self.persist()
     }
 
     pub fn record_executor(&mut self, kind: &str, id: &str, state: &str) -> JournalResult<()> {
@@ -374,21 +572,40 @@ impl RunJournal {
             id: id.into(),
             state: state.into(),
         });
-        self.persist().map_err(Into::into)
+        self.persist()
     }
 
-    fn persist(&self) -> Result<()> {
-        let contents = serde_json::to_vec_pretty(self)?;
-        self.store.persist_atomic(&self.path, &contents)
+    /// Replaces the journal atomically. A transient filesystem failure is
+    /// tried again, at most [`PERSIST_ATTEMPTS`] times in all; any other
+    /// failure is returned at once. Every try writes the whole temporary file
+    /// again and only a completed one replaces `journal.json`, so a failed
+    /// write leaves the last saved checkpoint as it was.
+    fn persist(&self) -> JournalResult<()> {
+        let contents = serde_json::to_vec_pretty(self)
+            .map_err(|error| JournalError::from_anyhow(JournalOperation::Persist, error.into()))?;
+        let mut attempt = 1;
+        loop {
+            let error = match self.store.persist_atomic(&self.path, &contents) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    JournalError::after_attempts(JournalOperation::Persist, error, attempt)
+                }
+            };
+            let transient = error.io_failure().is_some_and(JournalIoFailure::transient);
+            if !transient || attempt >= PERSIST_ATTEMPTS {
+                return Err(error);
+            }
+            std::thread::sleep(PERSIST_RETRY_DELAYS[(attempt - 1) as usize]);
+            attempt += 1;
+        }
     }
 }
 
 #[cfg(unix)]
 fn sync_directory(path: &Path) -> Result<()> {
     fs::File::open(path)
-        .with_context(|| format!("could not open {} for sync", path.display()))?
-        .sync_all()
-        .with_context(|| format!("could not sync {}", path.display()))
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| io_failure(JournalStep::SyncDirectory, &error))
 }
 
 #[cfg(not(unix))]
@@ -444,6 +661,270 @@ mod tests {
         assert_eq!(persisted.run_id, journal.run_id);
         assert_eq!(persisted.phase, RunPhase::Executing);
         assert_eq!(persisted.last_sequence, 4);
+    }
+
+    /// Fails the first `failures` writes after the journal was created with
+    /// the given OS error, then stores.
+    #[derive(Debug)]
+    struct RefusingEventStore {
+        os_error: i32,
+        failures: usize,
+        writes: AtomicUsize,
+        contents: std::sync::Mutex<Option<Vec<u8>>>,
+    }
+
+    impl RefusingEventStore {
+        fn new(os_error: i32, failures: usize) -> Arc<Self> {
+            Arc::new(Self {
+                os_error,
+                failures,
+                writes: AtomicUsize::new(0),
+                contents: std::sync::Mutex::new(None),
+            })
+        }
+
+        fn stored(&self) -> RunJournal {
+            serde_json::from_slice(self.contents.lock().unwrap().as_deref().unwrap()).unwrap()
+        }
+    }
+
+    impl EventStore for RefusingEventStore {
+        type Error = anyhow::Error;
+
+        fn load(&self, _path: &Path) -> Result<Option<Vec<u8>>> {
+            Ok(self.contents.lock().unwrap().clone())
+        }
+
+        fn persist_atomic(&self, _path: &Path, contents: &[u8]) -> Result<()> {
+            let attempt = self.writes.fetch_add(1, Ordering::SeqCst);
+            if (1..=self.failures).contains(&attempt) {
+                return Err(io_failure(
+                    JournalStep::OpenTemporary,
+                    &io::Error::from_raw_os_error(self.os_error),
+                ));
+            }
+            *self.contents.lock().unwrap() = Some(contents.to_vec());
+            Ok(())
+        }
+    }
+
+    fn journal_on(store: Arc<RefusingEventStore>) -> RunJournal {
+        RunJournal::create_with_store(Path::new("memory/journal.json"), "run-1", "ticket-1", store)
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_transient_write_failure_is_retried_within_the_bound_and_then_saved() {
+        let store = RefusingEventStore::new(libc::EAGAIN, 2);
+        let mut journal = journal_on(store.clone());
+
+        journal.checkpoint(RunPhase::Executing, 4).unwrap();
+
+        // One write created the journal; the checkpoint took three tries.
+        assert_eq!(store.writes.load(Ordering::SeqCst), 4);
+        assert_eq!(store.stored().phase, RunPhase::Executing);
+        assert_eq!(store.stored().last_sequence, 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_transient_write_failure_that_outlasts_the_bound_stops_and_keeps_the_last_checkpoint() {
+        let store = RefusingEventStore::new(libc::EAGAIN, usize::MAX);
+        let mut journal = journal_on(store.clone());
+
+        let error = journal.checkpoint(RunPhase::Executing, 4).unwrap_err();
+
+        assert_eq!(
+            store.writes.load(Ordering::SeqCst),
+            1 + PERSIST_ATTEMPTS as usize
+        );
+        assert_eq!(error.operation, JournalOperation::Persist);
+        assert_eq!(error.attempts(), PERSIST_ATTEMPTS);
+        let io = error.io_failure().unwrap();
+        assert!(io.transient());
+        assert_eq!(io.step, JournalStep::OpenTemporary);
+        assert_eq!(io.os_error_code, Some(libc::EAGAIN));
+        assert!(error.to_string().ends_with("after 3 attempts"), "{error}");
+        // What was saved before the failure is what is still saved.
+        assert_eq!(store.stored().phase, RunPhase::Claimed);
+        assert_eq!(store.stored().last_sequence, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_persistent_write_failure_is_not_retried() {
+        for code in [
+            libc::EACCES,
+            libc::ENOSPC,
+            libc::EROFS,
+            libc::EIO,
+            libc::ELOOP,
+        ] {
+            let store = RefusingEventStore::new(code, usize::MAX);
+            let mut journal = journal_on(store.clone());
+
+            let error = journal.checkpoint(RunPhase::Executing, 4).unwrap_err();
+
+            assert_eq!(store.writes.load(Ordering::SeqCst), 2, "os error {code}");
+            assert_eq!(error.attempts(), 1);
+            let io = error.io_failure().unwrap();
+            assert!(!io.transient(), "os error {code}");
+            assert_eq!(io.os_error_code, Some(code));
+            assert_eq!(store.stored().phase, RunPhase::Claimed);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_named_errors_are_transient() {
+        let failure = |error: io::Error| JournalIoFailure::new(JournalStep::Replace, &error);
+        for code in [
+            libc::EINTR,
+            libc::EAGAIN,
+            libc::EBUSY,
+            libc::ETIMEDOUT,
+            libc::ENFILE,
+            libc::EMFILE,
+        ] {
+            assert!(
+                failure(io::Error::from_raw_os_error(code)).transient(),
+                "{code}"
+            );
+        }
+        for code in [
+            libc::EACCES,
+            libc::EPERM,
+            libc::ENOENT,
+            libc::ENOSPC,
+            libc::EDQUOT,
+            libc::EROFS,
+            libc::EIO,
+            libc::ELOOP,
+            libc::ENOTDIR,
+            libc::ENAMETOOLONG,
+        ] {
+            assert!(
+                !failure(io::Error::from_raw_os_error(code)).transient(),
+                "{code}"
+            );
+        }
+        // An error with no OS code is judged by its kind alone.
+        assert!(failure(io::ErrorKind::Interrupted.into()).transient());
+        assert!(!failure(io::ErrorKind::Other.into()).transient());
+        assert!(!failure(io::ErrorKind::UnexpectedEof.into()).transient());
+    }
+
+    #[cfg(unix)]
+    fn running_as_root() -> bool {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_write_reports_the_step_the_error_kind_and_the_os_error_code() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if running_as_root() {
+            // Root ignores directory permissions, so nothing would be refused.
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("journal.json");
+        let mut journal = RunJournal::create(&path, "run-1", "ticket-1").unwrap();
+        journal.checkpoint(RunPhase::Preparing, 2).unwrap();
+        let saved = fs::read(&path).unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o555)).unwrap();
+
+        let error = journal.checkpoint(RunPhase::Executing, 4).unwrap_err();
+
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(error.operation, JournalOperation::Persist);
+        assert_eq!(error.attempts(), 1);
+        assert_eq!(
+            error.io_failure(),
+            Some(&JournalIoFailure {
+                step: JournalStep::OpenTemporary,
+                kind: io::ErrorKind::PermissionDenied,
+                os_error_code: Some(libc::EACCES),
+            })
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "could not open the recovery journal's temporary file journal.json.tmp: permission denied (os error {})",
+                libc::EACCES
+            )
+        );
+        assert!(
+            !error
+                .to_string()
+                .contains(directory.path().to_str().unwrap())
+        );
+        // The last saved checkpoint is untouched, and once the directory is
+        // writable again the next write carries everything.
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        journal.record_commit("abc123").unwrap();
+        let restored = RunJournal::create(&path, "run-1", "ticket-1").unwrap();
+        assert_eq!(restored.phase, RunPhase::Executing);
+        assert_eq!(restored.last_sequence, 4);
+        assert_eq!(restored.commit.as_deref(), Some("abc123"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_link_in_place_of_the_temporary_file_is_refused_not_followed() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("journal.json");
+        let mut journal = RunJournal::create(&path, "run-1", "ticket-1").unwrap();
+        let saved = fs::read(&path).unwrap();
+        let elsewhere = directory.path().join("elsewhere");
+        fs::write(&elsewhere, b"not the journal").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, directory.path().join("journal.json.tmp")).unwrap();
+
+        let error = journal.checkpoint(RunPhase::Executing, 4).unwrap_err();
+
+        let io = error.io_failure().unwrap();
+        assert_eq!(io.step, JournalStep::OpenTemporary);
+        assert_eq!(io.os_error_code, Some(libc::ELOOP));
+        assert!(!io.transient());
+        assert_eq!(error.attempts(), 1);
+        assert_eq!(fs::read(&elsewhere).unwrap(), b"not the journal");
+        assert_eq!(fs::read(&path).unwrap(), saved);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_recovery_source_reports_the_read_that_failed() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("journal.json");
+
+        let error = RunJournal::adopt_recovery(&path, "run-2", "ticket-1", "run-1").unwrap_err();
+
+        assert_eq!(error.operation, JournalOperation::AdoptRecovery);
+        assert_eq!(
+            error.io_failure(),
+            Some(&JournalIoFailure {
+                step: JournalStep::Read,
+                kind: io::ErrorKind::NotFound,
+                os_error_code: Some(libc::ENOENT),
+            })
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_report_only_journal_accepts_records_and_claims_no_checkpoint() {
+        let mut journal = RunJournal::report_only("run-1", "ticket-1");
+
+        journal
+            .record_error("the real journal could not be written")
+            .unwrap();
+        journal.checkpoint(RunPhase::Blocked, 1).unwrap();
+
+        assert_eq!(journal.recovery_plan().unwrap(), RecoveryPlan::Fresh);
+        assert_eq!(journal.recoverable_executor_id(), None);
     }
 
     #[test]

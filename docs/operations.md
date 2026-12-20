@@ -521,6 +521,36 @@ claim for the same run, the agent restores client/server event sequences and
 reconciles the existing branch, commit, push, and open pull request. Never edit
 the journal manually while the worker is running.
 
+The journal is replaced atomically: the worker writes `journal.json.tmp`,
+syncs it and renames it over `journal.json`, so a failed write leaves the last
+saved checkpoint as it was. When the host refuses a journal read or write, the
+failure names the step, the I/O error kind and the OS error code, for example
+`could not open the recovery journal's temporary file journal.json.tmp:
+permission denied (os error 13)`, and the `run_failed` step carries them as
+`operation`, `step`, `io_error_kind`, `os_error_code`, `transient` and
+`attempts` with `classification: infrastructure`. No path and none of the
+operating system's own message text is reported.
+
+- A transient refusal (an interrupted or timed-out call, a busy resource, no
+  free file descriptor: `EINTR`, `EAGAIN`, `EBUSY`, `ETIMEDOUT`, `ENFILE`,
+  `EMFILE`) is tried again, three times in all with pauses of 25 ms and
+  100 ms. If it outlasts them the run ends as a retryable infrastructure
+  failure and the ticket returns to todo.
+- Every other refusal (`EACCES`, `ENOSPC`, `EROFS`, `EIO`, a symbolic link in
+  place of `journal.json.tmp`, and any error not listed above) is not tried
+  again. The run ends blocked as an infrastructure failure: repair the
+  worker's workspace directory (permissions, free space, mount), then run the
+  ticket again.
+
+Neither is counted as a code failure or spent as a coding agent attempt, and
+neither is reported as success. The run's sandbox is stopped and kept as for
+any other unsuccessful run. If the journal also refuses the record that the
+sandbox is kept, the worker logs `sandbox <id> is stopped and kept, but the
+recovery journal could not record it` and the journal still holds the state
+before it. A run whose journal cannot be opened at all is still ended in
+RustGrid at once, with the same details, instead of waiting for its lease to
+run out.
+
 Publication also reconciles concurrent updates to the generated remote branch.
 If the remote is ahead of the agent commit, the local branch fast-forwards. If
 the histories diverge, the coordinator rebases the runner-owned commit onto the

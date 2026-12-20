@@ -42,7 +42,7 @@ use crate::{
     },
     github::{CiFailureClass, GitHubClient},
     github_retry,
-    journal::{RecoveryPlan, RunJournal},
+    journal::{JournalError, RecoveryPlan, RunJournal},
     lifecycle::{RunPhase, StepStatus, TicketStatus, WorkerStatus},
     manifest::ExecutionManifest,
     mission::{
@@ -345,7 +345,19 @@ fn execute_claimed(
         }
     };
     let retained_executor_id = journal.recoverable_executor_id().map(str::to_owned);
-    journal.resume_active_run()?;
+    if let Err(error) = journal.resume_active_run() {
+        let error = anyhow::Error::new(error);
+        report_preparation_failure(
+            api,
+            run,
+            ticket,
+            Arc::clone(&row_version),
+            &journal_path,
+            &context.workspace_root,
+            &error,
+        )?;
+        return Err(error);
+    }
     // The run's elastic time budget: its soft deadline is the run timeout,
     // extended in steps up to a hard ceiling.
     let time_budget = Arc::new(
@@ -706,11 +718,7 @@ fn execute_claimed(
             match executor.retain(handle, &cwd) {
                 Ok(()) => {
                     if let Some(id) = handle.id() {
-                        let _ = reporter.record_executor(
-                            context.config.executor.kind(),
-                            id,
-                            "retained",
-                        );
+                        record_retained(&reporter, context.config.executor.kind(), id);
                     }
                 }
                 Err(error) => {
@@ -747,8 +755,7 @@ fn execute_claimed(
                 );
                 let _ = executor.retain(handle, &cwd);
                 if let Some(id) = handle.id() {
-                    let _ =
-                        reporter.record_executor(context.config.executor.kind(), id, "retained");
+                    record_retained(&reporter, context.config.executor.kind(), id);
                 }
             }
             return Err(error);
@@ -763,7 +770,7 @@ fn execute_claimed(
             let cleanup_error = error.context("run completed but sandbox cleanup failed");
             let _ = executor.retain(handle, &cwd);
             if let Some(id) = handle.id() {
-                let _ = reporter.record_executor(context.config.executor.kind(), id, "retained");
+                record_retained(&reporter, context.config.executor.kind(), id);
             }
             return Err(cleanup_error);
         }
@@ -775,6 +782,17 @@ fn execute_claimed(
         workspace.cleanup()?;
     }
     Ok(summary)
+}
+
+/// Journals that a stopped sandbox is kept. The sandbox stays whether or not
+/// the journal takes the record, so a refused write is named with the sandbox
+/// rather than dropped: the journal then still holds the state before it.
+fn record_retained(reporter: &Reporter<'_>, kind: &str, id: &str) {
+    if let Err(error) = reporter.record_executor(kind, id, "retained") {
+        eprintln!(
+            "[warning] sandbox {id} is stopped and kept, but the recovery journal could not record it: {error:#}"
+        );
+    }
 }
 
 /// Checkpoints a run its time budget wound down and returns the message the
@@ -1043,7 +1061,22 @@ fn report_preparation_failure(
     if classify(error) == RunErrorKind::LeaseLost {
         return Err(anyhow::anyhow!("{error:#}").context("skipped stale terminal updates"));
     }
-    let journal = RunJournal::create(journal_path, &run.id, &ticket.id)?;
+    // The journal itself may be what failed. The run is still reported to
+    // RustGrid then, through a journal that writes nothing, so the files on
+    // disk stay as they are and the run does not wait for its lease to end.
+    let journal_failure = error
+        .downcast_ref::<JournalError>()
+        .filter(|failure| failure.io_failure().is_some())
+        .map(crate::error::ExecutionFailure::from_journal);
+    let journal = match &journal_failure {
+        Some(_) => RunJournal::report_only(&run.id, &ticket.id),
+        None => RunJournal::create(journal_path, &run.id, &ticket.id).unwrap_or_else(|failure| {
+            eprintln!(
+                "[warning] could not open the recovery journal to report the failure: {failure}"
+            );
+            RunJournal::report_only(&run.id, &ticket.id)
+        }),
+    };
     let reporter = Reporter::new(
         api,
         &run.id,
@@ -1054,6 +1087,15 @@ fn report_preparation_failure(
         workspace_root,
     )
     .with_initial_ticket_status(ticket.status.clone());
+    if let Some(failure) = journal_failure {
+        let retryable = failure.retryable();
+        let failure = anyhow::Error::new(failure);
+        return if retryable {
+            reporter.fail_retryable(&failure)
+        } else {
+            reporter.fail(&failure)
+        };
+    }
     match classify(error) {
         RunErrorKind::Transient | RunErrorKind::Invariant => reporter.fail_retryable(error),
         _ => reporter.fail(error),
@@ -3020,6 +3062,98 @@ fn model_gateway_hosts(uses_model_gateway: bool, api_url: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reports a preparation failure against a fake RustGrid and returns the
+    /// requests it received.
+    #[cfg(unix)]
+    fn reported_preparation_failure(
+        journal_path: &std::path::Path,
+        error: &anyhow::Error,
+    ) -> Vec<String> {
+        use crate::api::test_support::run_server;
+
+        let (api, requests) = run_server(vec![
+            ("201 Created", r#"{"sequence":1,"data":{}}"#.into()),
+            ("201 Created", "{}".into()),
+            ("201 Created", "{}".into()),
+            ("404 Not Found", r#"{"code":"not_found"}"#.into()),
+            (
+                "200 OK",
+                r#"{"id":"run-1","ticket_id":"t-1","row_version":2}"#.into(),
+            ),
+        ]);
+        let ticket: Ticket =
+            serde_json::from_value(json!({"id": "t-1", "key": "T-1", "title": "Ticket"})).unwrap();
+        report_preparation_failure(
+            &api,
+            &AgentRun {
+                id: "run-1".into(),
+                ticket_id: "t-1".into(),
+                row_version: 1,
+            },
+            &ticket,
+            Arc::new(AtomicI64::new(1)),
+            journal_path,
+            journal_path.parent().unwrap(),
+            error,
+        )
+        .unwrap();
+        requests.try_iter().collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_journal_that_cannot_be_created_still_ends_the_run_as_an_infrastructure_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            // Root ignores directory permissions, so nothing would be refused.
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let journal_path = root.path().join("run-1").join("journal.json");
+        let error =
+            anyhow::Error::new(RunJournal::create(&journal_path, "run-1", "t-1").unwrap_err());
+
+        let sent = reported_preparation_failure(&journal_path, &error);
+
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+        assert_eq!(sent.len(), 5, "{sent:#?}");
+        assert!(
+            sent[1].starts_with("POST /agent-runs/run-1/steps "),
+            "{}",
+            sent[1]
+        );
+        let step: serde_json::Value =
+            serde_json::from_str(sent[1].lines().last().unwrap()).unwrap();
+        assert_eq!(step["status"], "failed");
+        let details = step.to_string();
+        for field in [
+            r#""classification":"infrastructure""#.to_owned(),
+            r#""cause":"recovery_journal_io""#.to_owned(),
+            r#""step":"create_directory""#.to_owned(),
+            r#""io_error_kind":"PermissionDenied""#.to_owned(),
+            format!(r#""os_error_code":{}"#, libc::EACCES),
+        ] {
+            assert!(
+                details.contains(&field),
+                "{field} is missing from {details}"
+            );
+        }
+        // Persistent: the ticket is blocked for a person, not returned to todo.
+        assert!(sent[2].contains("RustGrid Agent blocked"), "{}", sent[2]);
+        assert!(sent[2].contains("not a code failure"), "{}", sent[2]);
+        assert!(sent[4].starts_with("PATCH /agent-runs/run-1 "));
+        let run: serde_json::Value = serde_json::from_str(sent[4].lines().last().unwrap()).unwrap();
+        assert_eq!(run["status"], "failed");
+        assert!(
+            sent.iter()
+                .all(|request| !request.contains(root.path().to_str().unwrap()))
+        );
+    }
 
     #[test]
     fn gate_stops_for_a_person_link_the_pull_request() {
