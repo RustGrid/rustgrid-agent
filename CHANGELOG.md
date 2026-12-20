@@ -5,6 +5,17 @@ Semantic Versioning.
 
 ## Unreleased
 
+### Security
+
+- The sandbox template image (AGENT-103) moves to Playwright 1.66.1
+  (`chromium-1260`, Chromium 161.0.8219.4) and to the
+  `docker.io/docker/sandbox-templates` `codex-docker-0.11.0` base
+  (`sha256:982f4518e7e5544e92a23e7fb7eaca9cd5ce9c7178782155a628c92ed723d9de`),
+  and upgrades the base's installed apt packages before the Chromium smoke
+  test. Validation of Playwright 1.61.1 on the earlier base failed the
+  high-severity scan, chiefly on its Chromium 149. Playwright 1.61.1 is no
+  longer a supported version of the image. The scan itself is unchanged.
+
 ## 1.25.0 - 2026-12-20
 
 ### Added

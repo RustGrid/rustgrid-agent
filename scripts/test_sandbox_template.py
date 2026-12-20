@@ -326,13 +326,22 @@ class WorkflowTest(unittest.TestCase):
             self.assertIn(f"mapping linux/{arch}\n", printed)
         self.assertIn("platform: $platform", printed)
 
-    def test_the_default_base_is_the_worker_s_default_template(self):
+    def test_the_default_base_is_a_digest_of_the_worker_s_template_repository(self):
+        # The same repository as the worker's default template, at the digest
+        # docs/operations.md records; the digest itself may be newer than the
+        # worker's default so the image can take the base's security fixes.
         config = (ROOT / "src/config.rs").read_text()
         default = re.search(r'fn default_sandbox_template\(\) -> String \{\s*"([^"]+)"', config).group(1)
-        repository, digest = default.split("@")
-        self.assertRegex(digest, r"^sha256:[0-9a-f]{64}$")
+        repository = default.split("@")[0]
         self.assertIn(f"BASE_REPOSITORY: {repository}\n", self.text)
-        self.assertEqual(re.findall(r'default: "(sha256:[^"]*)"', self.text), [digest])
+        digests = re.findall(r'default: "(sha256:[^"]*)"', self.text)
+        self.assertEqual(len(digests), 1)
+        self.assertRegex(digests[0], r"^sha256:[0-9a-f]{64}$")
+        self.assertIn(f"`{repository}@{digests[0]}`", (ROOT / "docs/operations.md").read_text())
+
+    def test_the_default_version_is_the_supported_one(self):
+        versions = sorted(path.name for path in (CONTEXT / "versions").iterdir())
+        self.assertEqual(re.findall(r'default: "(\d+\.\d+\.\d+)"', self.text), versions)
 
     def build(self, version, digest):
         """Run the build step with a stand-in docker: (status, docker's arguments, stderr)."""
@@ -358,12 +367,12 @@ class WorkflowTest(unittest.TestCase):
                     done.stderr)
 
     def test_the_build_is_called_with_a_digest_pinned_base(self):
-        status, called, stderr = self.build("1.61.1", DIGEST)
+        status, called, stderr = self.build("1.66.1", DIGEST)
         self.assertEqual((status, stderr), (97, ""))
         self.assertEqual(called[:2], ["buildx", "build"])
         self.assertIn(f"SANDBOX_TEMPLATE=docker.io/docker/sandbox-templates@{DIGEST}", called)
-        self.assertIn("PLAYWRIGHT_VERSION=1.61.1", called)
-        self.assertIn("CHROMIUM_REVISION_DIR=chromium-1228", called)
+        self.assertIn("PLAYWRIGHT_VERSION=1.66.1", called)
+        self.assertIn("CHROMIUM_REVISION_DIR=chromium-1260", called)
         self.assertIn("BASE_OS=ubuntu26.04", called)
         self.assertIn("rustgrid-agent-sandbox-playwright:validated-arm64", called)
         self.assertEqual(called[-2], "packaging/sandbox-playwright")
@@ -372,13 +381,13 @@ class WorkflowTest(unittest.TestCase):
     def test_an_unpinned_base_or_an_unsupported_version_builds_nothing(self):
         base, exact, supported = "base_template_digest must be", "playwright_version must be", "not a supported version"
         for version, digest, reason in (
-                ("1.61.1", "latest", base), ("1.61.1", "", base), ("1.61.1", "sha256:" + "a" * 63, base),
-                ("1.61.1", "sha256:" + "A" * 64, base), ("1.61.1", DIGEST + "0", base),
-                ("1.61.1", "codex-docker@" + DIGEST, base), ("1.61.1", "md5:" + "a" * 64, base),
-                ("1.61.1", DIGEST + "\n" + DIGEST, base),
-                ("1.61.0", DIGEST, supported), ("1.65.0", DIGEST, supported),
-                ("latest", DIGEST, exact), ("", DIGEST, exact), ("^1.61.1", DIGEST, exact),
-                ("1.61", DIGEST, exact), ("../1.61.1", DIGEST, exact), ("1.61.1/..", DIGEST, exact)):
+                ("1.66.1", "latest", base), ("1.66.1", "", base), ("1.66.1", "sha256:" + "a" * 63, base),
+                ("1.66.1", "sha256:" + "A" * 64, base), ("1.66.1", DIGEST + "0", base),
+                ("1.66.1", "codex-docker@" + DIGEST, base), ("1.66.1", "md5:" + "a" * 64, base),
+                ("1.66.1", DIGEST + "\n" + DIGEST, base),
+                ("1.61.1", DIGEST, supported), ("1.66.0", DIGEST, supported),
+                ("latest", DIGEST, exact), ("", DIGEST, exact), ("^1.66.1", DIGEST, exact),
+                ("1.66", DIGEST, exact), ("../1.66.1", DIGEST, exact), ("1.66.1/..", DIGEST, exact)):
             with self.subTest(version=version, digest=digest):
                 status, called, stderr = self.build(version, digest)
                 self.assertEqual(status, 1)
@@ -629,6 +638,12 @@ class ImageTest(unittest.TestCase):
         self.assertLess(self.text.index("USER agent"), install)
         self.assertLess(self.text.index("npm ci --ignore-scripts"), install)
         self.assertLess(install, smoke)
+        # The base's packages get the fixes released since it was built, and
+        # Chromium is proven to start on the upgraded result.
+        upgrade = self.text.index("apt-get -y \\\n      -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade;")
+        self.assertLess(install, upgrade)
+        self.assertLess(upgrade, smoke)
+        self.assertNotIn("dist-upgrade", self.text)
         self.assertIn("node smoke.cjs", self.text[smoke:])
         self.assertNotIn("ENV ", self.text)
         self.assertNotIn("|| true", self.text)
@@ -650,7 +665,7 @@ class ImageTest(unittest.TestCase):
 
     def test_each_supported_version_pins_its_installer_by_integrity(self):
         versions = sorted(path.name for path in (CONTEXT / "versions").iterdir())
-        self.assertEqual(versions, ["1.61.1"])
+        self.assertEqual(versions, ["1.66.1"])
         for version in versions:
             folder = CONTEXT / "versions" / version
             self.assertEqual(sorted(path.name for path in folder.iterdir()),

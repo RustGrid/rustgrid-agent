@@ -1,9 +1,9 @@
 {
   "name": "rustgrid-sandbox-playwright-installer",
-  "version": "1.61.1",
+  "version": "1.66.1",
   "private": true,
   "description": "Pins the Playwright installer for the sandbox template image; see ../../README.md",
   "dependencies": {
-    "playwright": "1.61.1"
+    "playwright": "1.66.1"
   }
 }
