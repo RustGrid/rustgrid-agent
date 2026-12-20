@@ -3258,6 +3258,43 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_retention_record_leaves_a_provisioning_failure_as_the_runs_error() {
+        // What the Chromium install returns when its budget runs out.
+        let detail = "Installing Playwright 1.56.1 Chromium did not finish within its 1800s budget (playwright_install_timeout_seconds) after 1 attempt(s). This is an infrastructure failure, not a code failure. Whether a partial download remains is not known";
+        let provisioning: anyhow::Error = RunFailure::InfrastructureTransient {
+            detail: detail.into(),
+        }
+        .into();
+        let outcome = RunOutcome::resolve(
+            Err(crate::error::ExecutionFailure::from_anyhow(provisioning)),
+            false,
+            false,
+            true,
+            false,
+            30,
+        );
+        assert!(outcome.should_retain_sandbox());
+
+        // Keeping the sandbox: the stop is refused and so is the journal.
+        // Retention reports both and has no way to replace the outcome.
+        let retention = retain_sandbox(
+            Some("rustgrid-1"),
+            || bail!("stop failed"),
+            |_, _| bail!("permission denied (os error 13)"),
+        );
+        assert!(!retention.confirmed);
+        assert!(!retention.journaled);
+        assert_eq!(retention.warnings.len(), 2);
+
+        let RunOutcome::Failed(failure) = outcome else {
+            panic!("the run ends with its own failure");
+        };
+        assert!(failure.retryable());
+        assert!(failure.to_string().contains(detail), "{failure}");
+        assert!(!failure.to_string().contains("recovery journal"));
+    }
+
+    #[test]
     fn a_refused_journal_write_is_told_apart_from_a_refused_stop() {
         let journal_refused = retain_sandbox(
             Some("rustgrid-1"),

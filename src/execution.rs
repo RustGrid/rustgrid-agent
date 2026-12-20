@@ -642,18 +642,26 @@ fn provision_playwright(
             return Err(error);
         }
     };
-    reported.into_inner()?;
+    let reporting = reported.into_inner();
     let (status, message, mut metadata, outcome) = playwright_step(&version, budget, &provisioned);
     if let Some((_, path)) = environment.first() {
         metadata["browsers_path"] = json!(path);
     }
-    reporter.step("playwright_browser", status, &message, Some(metadata))?;
+    let step = reporter.step("playwright_browser", status, &message, Some(metadata));
+    if matches!(outcome, PlaywrightOutcome::BudgetExhausted) {
+        // The run ends with this failure. A step or journal write that was
+        // refused on the way does not replace it; it is logged beside it.
+        for error in [reporting.err(), step.err()].into_iter().flatten() {
+            eprintln!("[warning] could not report the Chromium install: {error:#}");
+        }
+        return Err(RunFailure::InfrastructureTransient { detail: message }.into());
+    }
+    reporting?;
+    step?;
     match outcome {
         PlaywrightOutcome::Available => Ok(None),
         PlaywrightOutcome::Unavailable(note) => Ok(Some(note)),
-        PlaywrightOutcome::BudgetExhausted => {
-            Err(RunFailure::InfrastructureTransient { detail: message }.into())
-        }
+        PlaywrightOutcome::BudgetExhausted => unreachable!("returned above"),
     }
 }
 
@@ -7182,7 +7190,11 @@ done
 "#;
 
     #[derive(Default)]
-    struct Steps(RefCell<Vec<(String, String, serde_json::Value)>>);
+    struct Steps(
+        RefCell<Vec<(String, String, serde_json::Value)>>,
+        /// Refuses every step, as a journal that cannot be written does.
+        std::cell::Cell<bool>,
+    );
 
     impl PreparationLog for Steps {
         fn step(
@@ -7197,6 +7209,9 @@ done
                 message.to_owned(),
                 metadata.unwrap_or_default(),
             ));
+            if self.1.get() {
+                anyhow::bail!("the recovery journal refused the step");
+            }
             Ok(())
         }
     }
@@ -7324,7 +7339,15 @@ done
             app: &AppContext,
             budget: Duration,
         ) -> (Result<Option<&'static str>>, Steps) {
-            let steps = Steps::default();
+            self.provision_reporting_to(app, budget, Steps::default())
+        }
+
+        fn provision_reporting_to(
+            &self,
+            app: &AppContext,
+            budget: Duration,
+            steps: Steps,
+        ) -> (Result<Option<&'static str>>, Steps) {
             let allowlist = Vec::new();
             let result = provision_playwright(
                 app,
@@ -7652,6 +7675,48 @@ done
                 )
             );
         }
+    }
+
+    #[test]
+    fn a_refused_step_does_not_replace_the_budget_failure_and_is_not_hidden_otherwise() {
+        let workspaces = tempfile::tempdir().unwrap();
+        let app = app(workspaces.path());
+        let refusing = || {
+            let steps = Steps::default();
+            steps.1.set(true);
+            steps
+        };
+
+        // The budget runs out while no step can be recorded: the run still
+        // ends with the infrastructure failure of the install.
+        let mut slow = Run::new(workspaces.path(), "run-slow");
+        slow.prepare();
+        slow.set("install-seconds", "30");
+        let (result, steps) = slow.provision_reporting_to(&app, Duration::from_secs(1), refusing());
+        let error = result.unwrap_err();
+        let Some(RunFailure::InfrastructureTransient { detail }) =
+            error.downcast_ref::<RunFailure>()
+        else {
+            panic!("the install's own failure is the one returned: {error:#}");
+        };
+        assert!(
+            detail.starts_with(
+                "Installing Playwright 1.56.1 Chromium did not finish within its 1s budget"
+            ),
+            "{detail}"
+        );
+        // The failed step was still attempted.
+        assert_eq!(steps.last().0, "failed");
+
+        // An install that works while no step can be recorded: the refusal
+        // is returned, not swallowed.
+        let mut fine = Run::new(workspaces.path(), "run-fine");
+        fine.prepare();
+        let (result, _) = fine.provision_reporting_to(&app, BUDGET, refusing());
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "the recovery journal refused the step"
+        );
     }
 
     #[test]
