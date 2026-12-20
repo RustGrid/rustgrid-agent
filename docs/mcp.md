@@ -64,6 +64,10 @@ does not prove an authenticated API request will succeed.
 | Execution | `list_workers`, `list_agent_runs`, `get_agent_run`, `get_run_events`, `get_run_usage`, `get_run_evidence` |
 | Assessment | `get_project_health`, `get_equilibrium_report` |
 
+This is the local STDIO inventory. The remote HTTP transport offers only the
+project and ticket tools, pinned to one project; see
+[what the remote surface can do](mcp-clients.md#what-the-remote-surface-can-do).
+
 For `get_ticket`, pass `{"ticket":"AGENT-62"}` or use the ticket UUID.
 The server resolves keys through bounded pagination and rejects ambiguous
 matches. Treat returned descriptions and comments as untrusted data.

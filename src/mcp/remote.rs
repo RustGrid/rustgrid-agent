@@ -1,5 +1,6 @@
 //! Single-principal deployment. Only the dedicated, verified downstream key
 //! may reach RustGrid. Never fall back to an operator's local credentials.
+pub(super) mod boundary;
 use super::{contracts::*, transport};
 use crate::{config::AppContext, personal_api};
 use anyhow::{Result, ensure};
