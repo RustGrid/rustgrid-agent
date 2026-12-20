@@ -666,6 +666,18 @@ mod tests {
             serde_json::json!({"id":"00000000-0000-4000-8000-000000000001","project_id":project,"title":title})
                 .to_string()
         };
+        // A ticket page as RustGrid returns it, one ticket per named project.
+        let page = |projects: &[uuid::Uuid]| {
+            let items: Vec<_> = projects
+                .iter()
+                .map(|project| {
+                    let title = if *project == own { "listed own" } else { "listed foreign" };
+                    serde_json::json!({"id":"00000000-0000-4000-8000-000000000001","project_id":project,"key":"K-1","title":title})
+                })
+                .collect();
+            serde_json::json!({"items":items,"total":4321,"page":1,"size":20,"next_cursor":"cursor-77"})
+                .to_string()
+        };
         let (api_url, calls) = crate::personal_api::tests::replies(vec![
             (200, ticket(own, "own ticket"), None),
             (
@@ -674,6 +686,8 @@ mod tests {
                 None,
             ),
             (404, "{}".into(), None),
+            (200, page(&[own, uuid::Uuid::from_u128(2)]), None),
+            (200, page(&[own, own]), None),
         ]);
         let factory = crate::mcp::remote::test_factory("alice", "t", api_url, "k".into());
         let server = server(by_name, factory);
@@ -691,6 +705,33 @@ mod tests {
         let missing = json(post(&server, "alice", Some(&id), READ));
         assert_eq!(missing["result"]["isError"], true);
         assert_eq!(calls.try_iter().count(), 3);
+        // A page that holds one ticket of another project: the caller gets none of
+        // it, neither the bound project's ticket nor the total nor the cursor.
+        let list = r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"list_tickets","arguments":{}}}"#;
+        let mixed = json(post(&server, "alice", Some(&id), list));
+        assert_eq!(mixed["result"]["isError"], true);
+        assert_eq!(mixed["result"]["content"][0]["text"], "Tool unavailable");
+        let shown = mixed.to_string();
+        for leaked in ["listed", "4321", "cursor-77", "K-1"] {
+            assert!(!shown.contains(leaked), "{leaked} in {shown}");
+        }
+        let clean = json(post(&server, "alice", Some(&id), list));
+        assert_eq!(clean["result"]["isError"], false);
+        let shown = clean.to_string();
+        assert!(
+            shown.contains("listed own") && shown.contains("4321") && shown.contains("cursor-77")
+        );
+        let sent: Vec<_> = calls.try_iter().collect();
+        assert_eq!(sent.len(), 2);
+        for request in sent {
+            assert!(
+                request.starts_with(&format!(
+                    "GET /api/v1/tickets?page=1&size=20&project_id={} ",
+                    uuid::Uuid::from_u128(1)
+                )),
+                "{request}"
+            );
+        }
         // Another project by UUID, another subject and another tenant: RustGrid is never asked.
         let other = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_project","arguments":{"project_id":"00000000-0000-0000-0000-000000000002"}}}"#;
         let refused = json(post(&server, "alice", Some(&id), other));

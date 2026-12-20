@@ -13,9 +13,12 @@ Semantic Versioning.
   `get_project`, `list_project_members`, `list_tickets`, `search_tickets`,
   `get_ticket`, `get_ticket_activity` and `list_comments`; refuses every
   write, approval and dispatch; and pins each RustGrid read to the project
-  the deployment is bound to. A ticket is returned only if RustGrid places it
-  in that project, listings always name that project, and any other path is
-  refused before RustGrid is asked. The worker, agent-run and health tools are
+  the deployment is bound to. Another project's route or filter and any other
+  path are refused before RustGrid is asked; a ticket UUID is read first and
+  returned only if RustGrid places it in that project. Answers are checked
+  too: a page is passed on only if every ticket, comment, activity record or
+  member in it names the bound project or ticket, and otherwise none of it,
+  totals and cursor included, reaches the caller. The worker, agent-run and health tools are
   no longer offered over HTTP; they stay available over local STDIO, which is
   unchanged.
 

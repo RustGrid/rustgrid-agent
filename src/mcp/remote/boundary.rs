@@ -36,18 +36,22 @@ impl<'a> Surface<'a> {
         (!project.is_nil()).then_some(Self { inner, project })
     }
 
-    // The ticket is read first and returned only if RustGrid places it in the
-    // bound project. A ticket of another project or tenant yields no data.
+    // The ticket is read first and returned only if RustGrid's answer is that
+    // ticket and places it in the bound project. A ticket of another project
+    // or tenant yields no data.
     fn ticket(&self, ticket: &str) -> Result<ReadResponse, ToolError> {
         let ticket = id(ticket).ok_or(Unavailable)?;
         let response = self.inner.get(&format!("/tickets/{ticket}"))?;
-        if response.body["project_id"].as_str().and_then(id) != Some(self.project) {
+        if field(&response.body, "id") != Some(ticket)
+            || field(&response.body, "project_id") != Some(self.project)
+        {
             return Err(Unavailable);
         }
         Ok(response)
     }
 
-    // A listing names the bound project and no other.
+    // A listing names the bound project and no other, and its answer is passed
+    // on only if every ticket in it is in that project.
     fn listing(&self, path: &str, query: Option<&str>) -> Result<ReadResponse, ToolError> {
         let url = reqwest::Url::parse(&format!("https://localhost/?{}", query.unwrap_or_default()))
             .map_err(|_| Unavailable)?;
@@ -60,13 +64,74 @@ impl<'a> Surface<'a> {
                 named = true;
             }
         }
-        if named {
-            return self.inner.get(path);
-        }
-        let join = if query.is_some() { '&' } else { '?' };
-        self.inner
-            .get(&format!("{path}{join}project_id={}", self.project))
+        let response = if named {
+            self.inner.get(path)?
+        } else {
+            let join = if query.is_some() { '&' } else { '?' };
+            self.inner
+                .get(&format!("{path}{join}project_id={}", self.project))?
+        };
+        page(response.body, |row| {
+            field(row, "id").is_some() && field(row, "project_id") == Some(self.project)
+        })
     }
+
+    // Activity and comments of a ticket: the ticket first, then a page whose
+    // every record names that ticket.
+    fn related(&self, path: &str, ticket: &str, kind: &str) -> Result<ReadResponse, ToolError> {
+        let ticket = id(ticket).ok_or(Unavailable)?;
+        self.ticket(&ticket.to_string())?;
+        let body = self.inner.get(path)?.body;
+        if kind == "comments" {
+            page(body, |row| field(row, "ticket_id") == Some(ticket))
+        } else {
+            page(body, |row| {
+                row["resource_kind"] == "ticket" && field(row, "resource_id") == Some(ticket)
+            })
+        }
+    }
+
+    // The bound project itself, or its members: every record names the project.
+    fn project(&self, path: &str, members: bool) -> Result<ReadResponse, ToolError> {
+        let body = self.inner.get(path)?.body;
+        let owned = if members {
+            body.as_array().is_some_and(|rows| {
+                rows.iter()
+                    .all(|row| row.is_object() && field(row, "project_id") == Some(self.project))
+            })
+        } else {
+            body.is_object() && field(&body, "id") == Some(self.project)
+        };
+        if !owned {
+            return Err(Unavailable);
+        }
+        Ok(ReadResponse { body, etag: None })
+    }
+}
+
+fn field(row: &Value, name: &str) -> Option<Uuid> {
+    row[name].as_str().and_then(id)
+}
+
+// A page is passed on whole or not at all. One record that is not an object,
+// lacks its owner or names another refuses the page, so neither the other
+// records nor the totals and cursor of an unproven answer reach the caller.
+// An empty page proves nothing about its totals, so only its emptiness is kept.
+fn page(body: Value, owned: impl Fn(&Value) -> bool) -> Result<ReadResponse, ToolError> {
+    let rows = body
+        .as_object()
+        .and_then(|page| page.get("items"))
+        .and_then(Value::as_array)
+        .ok_or(Unavailable)?;
+    if !rows.iter().all(|row| row.is_object() && owned(row)) {
+        return Err(Unavailable);
+    }
+    let body = if rows.is_empty() {
+        serde_json::json!({"items":[]})
+    } else {
+        body
+    };
+    Ok(ReadResponse { body, etag: None })
 }
 
 impl Client for Surface<'_> {
@@ -104,14 +169,16 @@ impl Client for Surface<'_> {
         match segments.as_slice() {
             ["tickets"] | ["tickets", "search"] => self.listing(path, query),
             ["tickets", ticket] if query.is_none() => self.ticket(ticket),
-            ["tickets", ticket, "activity" | "comments"] => {
-                self.ticket(ticket)?;
-                self.inner.get(path)
+            ["tickets", ticket, kind @ ("activity" | "comments")] => {
+                self.related(path, ticket, kind)
             }
-            ["projects", project] | ["projects", project, "memberships"]
+            ["projects", project] if query.is_none() && id(project) == Some(self.project) => {
+                self.project(path, false)
+            }
+            ["projects", project, "memberships"]
                 if query.is_none() && id(project) == Some(self.project) =>
             {
-                self.inner.get(path)
+                self.project(path, true)
             }
             _ => Err(Unavailable),
         }
@@ -150,6 +217,7 @@ mod tests {
     const OTHER: Uuid = Uuid::from_u128(0xB);
     const TICKET: Uuid = Uuid::from_u128(0x1);
     const FOREIGN: Uuid = Uuid::from_u128(0x2);
+    const ROW: Uuid = Uuid::from_u128(0x3);
     const SECRET: &str = "foreign ticket text";
 
     /// A client that would allow everything: every write is approved and
@@ -181,6 +249,16 @@ mod tests {
                 json!({"id":TICKET,"project_id":OWN,"title":"own"})
             } else if path == format!("/tickets/{FOREIGN}") {
                 json!({"id":FOREIGN,"project_id":OTHER,"title":SECRET})
+            } else if path.starts_with(&format!("/tickets/{TICKET}/comments")) {
+                json!({"items":[{"id":ROW,"ticket_id":TICKET,"body":"own comment"}],"total":1,"page":1,"size":20})
+            } else if path.starts_with(&format!("/tickets/{TICKET}/activity")) {
+                json!({"items":[{"id":ROW,"resource_kind":"ticket","resource_id":TICKET,"action":"updated"}],"total":1,"page":1,"size":20})
+            } else if path.starts_with("/tickets?") || path.starts_with("/tickets/search?") {
+                json!({"items":[{"id":TICKET,"project_id":OWN,"key":"OWN-1","title":"own"}],"total":1,"page":1,"size":20,"next_cursor":null})
+            } else if path == format!("/projects/{OWN}") {
+                json!({"id":OWN,"key":"OWN"})
+            } else if path == format!("/projects/{OWN}/memberships") {
+                json!([{"project_id":OWN,"user_id":ROW,"name":"member"}])
             } else {
                 json!({"items":[{"title":SECRET}],"total":1})
             };
@@ -427,5 +505,222 @@ mod tests {
             assert!(registry::call(&surface, &call).is_err(), "{}", tool.name);
         }
         assert!(client.reads.borrow().is_empty());
+    }
+
+    /// A RustGrid that answers every read with one fixed body, right or wrong.
+    struct Upstream(Value);
+    impl Client for Upstream {
+        fn has_credentials(&self) -> bool {
+            true
+        }
+        fn project_scope(&self) -> Result<Option<Uuid>, ToolError> {
+            Ok(Some(OWN))
+        }
+        fn get(&self, path: &str) -> Result<ReadResponse, ToolError> {
+            // The ownership read of a ticket's activity and comments passes.
+            let paged = !self.0.is_object() || self.0.get("items").is_some();
+            let body = if path == format!("/tickets/{TICKET}") && paged {
+                json!({"id":TICKET,"project_id":OWN})
+            } else {
+                self.0.clone()
+            };
+            Ok(ReadResponse {
+                body,
+                etag: Some("\"9\"".into()),
+            })
+        }
+    }
+    /// What the caller receives from `tool` when RustGrid answers `body`.
+    fn received(tool: &str, arguments: Value, body: Value) -> Result<Value, ToolError> {
+        let upstream = Upstream(body);
+        let surface = Surface::new(&upstream).unwrap();
+        call(&surface, tool, arguments).map(|text| serde_json::from_str(&text).unwrap())
+    }
+    fn refused(tool: &str, arguments: &Value, body: Value) {
+        let shown = body.to_string();
+        let result = received(tool, arguments.clone(), body);
+        assert!(
+            matches!(result, Err(Unavailable)),
+            "{tool} passed on {shown}"
+        );
+    }
+    fn row(project: Value) -> Value {
+        json!({"id":TICKET,"project_id":project,"key":"OWN-1","title":"own"})
+    }
+
+    #[test]
+    fn a_ticket_page_reaches_the_caller_only_if_every_ticket_is_in_the_bound_project() {
+        let foreign = json!({"id":FOREIGN,"project_id":OTHER,"key":"OTHER-1","title":SECRET});
+        for (tool, arguments) in [
+            ("list_tickets", json!({})),
+            ("list_tickets", json!({"project_id":OWN})),
+            ("search_tickets", json!({"q":"own"})),
+        ] {
+            let clean = json!({"items":[row(json!(OWN)), row(json!(OWN))],"total":41,"page":1,"size":20,"next_cursor":"c2"});
+            assert_eq!(
+                received(tool, arguments.clone(), clean.clone()).unwrap(),
+                clean
+            );
+            for items in [
+                json!([row(json!(OWN)), foreign]),
+                json!([foreign, row(json!(OWN))]),
+                json!([{"id":TICKET,"key":"OWN-1","title":"no owner"}]),
+                json!([row(Value::Null)]),
+                json!([row(json!("not-a-uuid"))]),
+                json!([row(json!(Uuid::nil()))]),
+                json!([row(json!(7))]),
+                json!([row(json!([OWN]))]),
+                json!([{"project_id":OWN,"title":"no id"}]),
+                json!([row(json!(OWN)), "row"]),
+                json!([row(json!(OWN)), null]),
+                json!([[row(json!(OWN))]]),
+                json!({"0":row(json!(OWN))}),
+                json!("rows"),
+                Value::Null,
+            ] {
+                refused(
+                    tool,
+                    &arguments,
+                    json!({"items":items,"total":41,"page":1,"size":20,"next_cursor":"c2"}),
+                );
+            }
+            for malformed in [
+                json!({"total":41,"page":1,"size":20,"next_cursor":"c2"}),
+                json!([row(json!(OWN))]),
+                json!({"data":[row(json!(OWN))],"total":1}),
+                json!("page"),
+                Value::Null,
+            ] {
+                refused(tool, &arguments, malformed);
+            }
+            // Nothing in an empty page vouches for its totals or cursor.
+            let empty = json!({"items":[],"total":41,"page":3,"size":20,"next_cursor":"c4"});
+            assert_eq!(
+                received(tool, arguments.clone(), empty).unwrap(),
+                json!({"items":[]})
+            );
+        }
+    }
+
+    #[test]
+    fn a_ticket_key_never_resolves_through_an_unproven_page() {
+        let other = json!({"items":[{"id":TICKET,"project_id":OTHER,"key":"OWN-1"}],"total":1});
+        refused("get_ticket", &json!({"ticket":"OWN-1"}), other);
+    }
+
+    #[test]
+    fn comments_and_activity_reach_the_caller_only_if_every_record_names_the_ticket() {
+        let arguments = json!({"ticket":TICKET});
+        let comment = |ticket: Value| json!({"id":ROW,"ticket_id":ticket,"body":"text"});
+        let event = |kind: &str, resource: Value| json!({"id":ROW,"resource_kind":kind,"resource_id":resource,"action":"updated"});
+        let page = |items: Value| json!({"items":items,"total":9,"page":1,"size":20});
+        let clean = page(json!([comment(json!(TICKET))]));
+        assert_eq!(
+            received("list_comments", arguments.clone(), clean.clone()).unwrap(),
+            clean
+        );
+        let clean = page(json!([event("ticket", json!(TICKET))]));
+        assert_eq!(
+            received("get_ticket_activity", arguments.clone(), clean.clone()).unwrap(),
+            clean
+        );
+        for items in [
+            json!([comment(json!(TICKET)), comment(json!(FOREIGN))]),
+            json!([{"id":ROW,"body":SECRET}]),
+            json!([comment(Value::Null)]),
+            json!([comment(json!("x"))]),
+            json!([comment(json!(TICKET)), "row"]),
+            json!("rows"),
+        ] {
+            refused("list_comments", &arguments, page(items));
+        }
+        for items in [
+            json!([
+                event("ticket", json!(TICKET)),
+                event("ticket", json!(FOREIGN))
+            ]),
+            json!([event("project", json!(TICKET))]),
+            json!([{"id":ROW,"resource_id":TICKET}]),
+            json!([{"id":ROW,"resource_kind":"ticket"}]),
+            json!([event("ticket", Value::Null)]),
+            json!([event("ticket", json!(TICKET)), 3]),
+            Value::Null,
+        ] {
+            refused("get_ticket_activity", &arguments, page(items));
+        }
+        for tool in ["list_comments", "get_ticket_activity"] {
+            refused(tool, &arguments, json!([comment(json!(TICKET))]));
+            refused(tool, &arguments, json!("page"));
+            let empty = json!({"items":[],"total":9,"page":2,"size":20});
+            assert_eq!(
+                received(tool, arguments.clone(), empty).unwrap(),
+                json!({"items":[]})
+            );
+        }
+    }
+
+    #[test]
+    fn a_ticket_or_project_answer_must_be_the_one_that_was_asked_for() {
+        let ticket = json!({"ticket":TICKET});
+        refused(
+            "get_ticket",
+            &ticket,
+            json!({"id":FOREIGN,"project_id":OWN,"title":SECRET}),
+        );
+        refused(
+            "get_ticket",
+            &ticket,
+            json!({"project_id":OWN,"title":SECRET}),
+        );
+        refused(
+            "get_ticket",
+            &ticket,
+            json!({"id":TICKET,"project_id":OTHER,"title":SECRET}),
+        );
+        refused(
+            "get_ticket",
+            &ticket,
+            json!({"id":TICKET,"project_id":null}),
+        );
+        refused(
+            "get_ticket",
+            &ticket,
+            json!({"id":TICKET,"project_id":[OWN]}),
+        );
+        let project = json!({"project_id":OWN});
+        let own = json!({"id":OWN,"key":"OWN","name":"own"});
+        assert_eq!(
+            received("get_project", project.clone(), own.clone()).unwrap(),
+            own
+        );
+        refused(
+            "get_project",
+            &project,
+            json!({"id":OTHER,"key":"OTHER","name":SECRET}),
+        );
+        refused("get_project", &project, json!({"key":"OWN","name":SECRET}));
+        refused("get_project", &project, json!([{"id":OWN}]));
+        refused("get_project", &project, Value::Null);
+        let member = |project: Value| json!({"project_id":project,"user_id":ROW,"email":"member@example.com"});
+        let members = json!([member(json!(OWN)), member(json!(OWN))]);
+        assert_eq!(
+            received("list_project_members", project.clone(), members.clone()).unwrap(),
+            members
+        );
+        assert_eq!(
+            received("list_project_members", project.clone(), json!([])).unwrap(),
+            json!([])
+        );
+        for body in [
+            json!([member(json!(OWN)), member(json!(OTHER))]),
+            json!([{"user_id":ROW,"email":"member@example.com"}]),
+            json!([member(Value::Null)]),
+            json!([member(json!(OWN)), "member"]),
+            json!({"items":[member(json!(OWN))]}),
+            json!({"project_id":OWN}),
+            Value::Null,
+        ] {
+            refused("list_project_members", &project, body);
+        }
     }
 }

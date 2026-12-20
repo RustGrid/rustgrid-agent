@@ -307,11 +307,27 @@ request; these limits hold in the agent as well.
 | Authentication | Every request to the resource path is introspected before anything else happens. A missing, malformed or inactive token gets 401 with the bearer challenge, a duplicated `Authorization` header 400, a token without `rustgrid:read` 403, and an unreachable issuer 503. None of them gets a session or a tool reply. Only the OAuth metadata document is served without a token. |
 | Identity | Only the configured `sub` and `tenant_id` are served. Any other subject or tenant gets 403, and cannot use a session another identity opened. |
 | Read-only | Discovery lists `rustgrid_status`, `get_project`, `list_project_members`, `list_tickets`, `search_tickets`, `get_ticket`, `get_ticket_activity` and `list_comments`. No write, dispatch or approval tool exists on this transport, and `--approve-once` does not apply to it. |
-| Project | Reads are pinned to `RUSTGRID_MCP_PROJECT_ID`. A ticket is returned only when RustGrid places it in that project; its activity and comments are read only after that check. Ticket listings and searches always name that project. Another project's UUID, a project key, and every other RustGrid path are refused with "Tool unavailable" before RustGrid is asked. |
+| Project, refused locally | Reads are pinned to `RUSTGRID_MCP_PROJECT_ID`. A request that names another project is refused before RustGrid is asked: another project's UUID in a project route or in the `project_id` filter, a project key, and every RustGrid path outside the short list this transport reads. Ticket listings and searches always carry that project as their filter. |
+| Project, checked after the read | A ticket UUID does not say which project it belongs to, so the agent has to read the ticket first. The answer is passed on only if it is that ticket and RustGrid places it in the bound project; a ticket of another project is read from RustGrid and then discarded. The ticket's activity and comments are read only after that check. |
+| Returned records | A page is passed on whole or not at all. Every ticket in a listing or search result must name the bound project, every comment and activity record must name the ticket that was asked for, every member record and the project record must name the bound project. One record that is missing that field, has a malformed value or names something else refuses the whole answer, including its totals and cursor. An empty page is passed on as an empty list without its totals. |
+
+Every refusal by this boundary reads "Tool unavailable" and says nothing
+about whether the object exists.
 
 The worker, agent-run, usage, evidence, project-health and equilibrium tools
 are local STDIO tools only. Pass the project UUID, not its key, to
 `get_project`, `list_project_members` and the `project_id` filter.
+
+### What has and has not been validated
+
+These limits are proved by the agent's own tests against a synthetic
+RustGrid. They are not evidence about a deployment. The remote transport has
+never been publicly deployed: the AGENT-92 pilot ran on an isolated VM over
+loopback, behind no public ingress, and its wrong-audience evidence is still
+outstanding. No MCP client has been validated against this transport; the
+[compatibility matrix](mcp-compatibility-matrix.md) holds the status of each
+row. Nothing here authorizes a public endpoint, a broader credential or a
+production rollout.
 
 ### Roll back the remote transport
 
