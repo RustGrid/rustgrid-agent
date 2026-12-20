@@ -808,7 +808,13 @@ mod tests {
         // A failure that leaves less than the pause: no attempt is started.
         let clock = FakeClock::default();
         let executor = FakeExecutor::new(&clock, &[Attempt::Fails(1799, "ETIMEDOUT")]);
-        let (provisioned, _) = provision_in(&executor, BUDGET);
+        let (provisioned, events) = provision_in(&executor, BUDGET);
+        // And no retry is announced that will not happen.
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Progress::Retrying { .. }))
+        );
         assert_eq!(
             provisioned.result,
             Err(Unavailable::BudgetExhausted { attempts: 1 })

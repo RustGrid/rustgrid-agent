@@ -801,23 +801,48 @@ impl ExecutorBrowserHost<'_> {
     fn check(&self, args: &[&str], environment: &[(String, String)]) -> Result<bool> {
         match self.run(args, environment, self.launch_check, None) {
             Ok(output) => Ok(output.status.success()),
-            Err(error) if command::is_timeout(&error) => {
-                let answered = self
-                    .run(&["true"], &[], EXECUTOR_USABLE_TIMEOUT, None)
-                    .is_ok_and(|output| output.status.success());
-                if answered {
-                    return Ok(false);
-                }
-                Err(RunFailure::InfrastructureTransient {
-                    detail: format!(
-                        "The Chromium launch check did not finish within {}s, and the executor did not answer a command afterwards. This is an infrastructure failure, not a code failure. Nothing more was run in the executor; whether Chromium is installed in it is not known",
-                        self.launch_check.as_secs()
-                    ),
-                }
-                .into())
-            }
+            Err(error) if command::is_timeout(&error) => after_launch_check_timeout(
+                self.run(&["true"], &[], EXECUTOR_USABLE_TIMEOUT, None),
+                self.launch_check,
+            ),
             Err(error) => Err(error),
         }
+    }
+}
+
+/// What a timed-out launch check becomes, given how the executor answered
+/// one command afterwards. An answer means the check counts as "does not
+/// launch". A workspace over its limit and a cancelled run keep their own
+/// errors, because they decide how the run ends. Anything else means the
+/// executor is not usable: a retryable infrastructure failure.
+fn after_launch_check_timeout(
+    answer: Result<command::CommandOutput>,
+    launch_check: Duration,
+) -> Result<bool> {
+    let unusable = |how: String| {
+        RunFailure::InfrastructureTransient {
+            detail: format!(
+                "The Chromium launch check did not finish within {}s, and the executor did not answer a command afterwards ({how}). This is an infrastructure failure, not a code failure. Nothing more was run in the executor; whether Chromium is installed in it is not known",
+                launch_check.as_secs()
+            ),
+        }
+        .into()
+    };
+    match answer {
+        Ok(output) if output.status.success() => Ok(false),
+        Ok(output) => Err(unusable(format!("it exited with {}", output.status))),
+        Err(error)
+            if error
+                .downcast_ref::<crate::workspace::WorkspaceLimitExceeded>()
+                .is_some()
+                || matches!(
+                    error.downcast_ref::<command::CommandFailure>(),
+                    Some(command::CommandFailure::Cancelled)
+                ) =>
+        {
+            Err(error)
+        }
+        Err(error) => Err(unusable(format!("{error:#}"))),
     }
 }
 
@@ -7526,7 +7551,7 @@ done
         };
         assert_eq!(
             detail,
-            "The Chromium launch check did not finish within 1s, and the executor did not answer a command afterwards. This is an infrastructure failure, not a code failure. Nothing more was run in the executor; whether Chromium is installed in it is not known"
+            "The Chromium launch check did not finish within 1s, and the executor did not answer a command afterwards (it exited with exit status: 1). This is an infrastructure failure, not a code failure. Nothing more was run in the executor; whether Chromium is installed in it is not known"
         );
         let (status, message, details) = steps.last();
         assert_eq!(status, "failed");
@@ -7564,6 +7589,69 @@ done
                 .lines()
                 .any(|call| call.starts_with("stop "))
         );
+    }
+
+    #[test]
+    fn only_an_executor_that_does_not_answer_becomes_a_retryable_infrastructure_failure() {
+        use std::os::unix::process::ExitStatusExt;
+        let exited = |code: i32| command::CommandOutput {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        let limit = Duration::from_secs(120);
+
+        // It answered: the launch check counts as "does not launch".
+        assert!(!after_launch_check_timeout(Ok(exited(0)), limit).unwrap());
+
+        // The workspace is over its limit: that error, unchanged, so the run
+        // is blocked on a resource limit and not retried as infrastructure.
+        let quota = crate::workspace::WorkspaceLimitExceeded {
+            limit_bytes: 10,
+            used_bytes: Some(11),
+        };
+        let error = after_launch_check_timeout(Err(quota.into()), limit).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<crate::workspace::WorkspaceLimitExceeded>(),
+            Some(&quota)
+        );
+        assert!(error.downcast_ref::<RunFailure>().is_none());
+
+        // The run was cancelled: the cancellation, unchanged.
+        let error =
+            after_launch_check_timeout(Err(command::CommandFailure::Cancelled.into()), limit)
+                .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<command::CommandFailure>(),
+            Some(command::CommandFailure::Cancelled)
+        ));
+        assert!(error.downcast_ref::<RunFailure>().is_none());
+
+        // Anything else: the executor is not usable.
+        for (answer, how) in [
+            (Ok(exited(1)), "it exited with exit status: 1"),
+            (
+                Err(command::CommandFailure::TimedOut { seconds: 60 }.into()),
+                "command timed out after 60 seconds",
+            ),
+            (
+                Err(anyhow::anyhow!("failed to start sbx")),
+                "failed to start sbx",
+            ),
+        ] {
+            let error = after_launch_check_timeout(answer, limit).unwrap_err();
+            let Some(RunFailure::InfrastructureTransient { detail }) =
+                error.downcast_ref::<RunFailure>()
+            else {
+                panic!("{error:#}");
+            };
+            assert_eq!(
+                detail,
+                &format!(
+                    "The Chromium launch check did not finish within 120s, and the executor did not answer a command afterwards ({how}). This is an infrastructure failure, not a code failure. Nothing more was run in the executor; whether Chromium is installed in it is not known"
+                )
+            );
+        }
     }
 
     #[test]
