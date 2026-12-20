@@ -521,6 +521,89 @@ claim for the same run, the agent restores client/server event sequences and
 reconciles the existing branch, commit, push, and open pull request. Never edit
 the journal manually while the worker is running.
 
+The journal is replaced atomically: the worker writes `journal.json.tmp`,
+syncs it, renames it over `journal.json` and syncs the directory. When the
+host refuses a journal read or write, the failure names the step, the I/O
+error kind and the OS error code, for example `could not open the recovery
+journal's temporary file journal.json.tmp: permission denied (os error 13)`,
+and the `run_failed` step carries them as `operation`, `step`,
+`io_error_kind`, `os_error_code`, `transient`, `attempts` and `checkpoint`
+with `classification: infrastructure`. No path and none of the operating
+system's own message text is reported.
+
+What `journal.json` holds after a failed write is reported as `checkpoint`.
+It follows from every attempt of that write and from the writes before it,
+not from the step the last attempt stopped at; `step`, `io_error_kind` and
+`os_error_code` are the last attempt's.
+
+- `previous_kept`: no attempt got past the rename (each stopped at
+  `create_directory`, `open_temporary`, `write_temporary`, `sync_temporary`
+  or `replace`), and no earlier write is unconfirmed. The file holds the last
+  checkpoint that was saved.
+- `replaced_unconfirmed`: at least one attempt renamed the new checkpoint
+  over the file and failed at `sync_directory`, and no later attempt
+  completed. The file holds the new checkpoint, but the host did not confirm
+  that it is durable, so after a crash or power loss it may hold the new
+  checkpoint or the one before it. This is reported even when the last
+  attempt stopped before the rename.
+- `previous_unconfirmed`: no attempt of this write got past the rename, but
+  an earlier write of the same run was left `replaced_unconfirmed` and no
+  write completed since. The file holds that earlier write, unconfirmed.
+
+A write that completes confirms the file and clears this. The worker keeps
+the fact in memory for the life of the run's process, not across a restart.
+
+Whether the write is tried again depends on the error:
+
+- A transient refusal (an interrupted or timed-out call, a busy resource, no
+  free file descriptor: `EINTR`, `EAGAIN`, `EBUSY`, `ETIMEDOUT`, `ENFILE`,
+  `EMFILE`) is tried again, three times in all with pauses of 25 ms and
+  100 ms. If it outlasts them the run ends as a retryable infrastructure
+  failure and the ticket returns to todo.
+- Every other refusal (`EACCES`, `ENOSPC`, `EROFS`, `EIO`, a symbolic link in
+  place of `journal.json.tmp`, and any error not listed above) is not tried
+  again. The run ends blocked as an infrastructure failure: repair the
+  worker's workspace directory (permissions, free space, mount), then run the
+  ticket again.
+
+Neither is counted as a code failure or spent as a coding agent attempt, and
+neither is reported as success.
+
+When a run ends unsuccessfully the worker asks the executor to stop its
+sandbox and journals the answer. The journal says `retained` only after the
+executor confirmed the stop. The worker log tells the cases apart:
+
+- `could not stop sandbox <id>: … It is not confirmed stopped or kept; check
+  it on the worker`: the stop failed, and the sandbox may still be running.
+  The worker tries to journal `retain_failed`.
+- `sandbox <id> is stopped and kept, and the recovery journal could not
+  record that: … The journal holds the state before it`: the sandbox is
+  stopped, and no attempt to write `retained` got past the rename
+  (`checkpoint: previous_kept` above). The journal does not say `retained`,
+  so a later run cannot take the sandbox over from it as it is.
+- `sandbox <id> is stopped and kept. The recovery journal holds the
+  `retained` record, but the host did not confirm it is durable: …`: an
+  attempt renamed the record into place and failed at `sync_directory`
+  (`replaced_unconfirmed`). The record is in the
+  file and a later run can read it, but after a crash or power loss the
+  journal may hold that record or the state before it.
+- `… could not record that: … The journal holds an earlier write that the
+  host did not confirm is durable`: the write of `retained` was not made,
+  and the file holds an earlier unconfirmed write (`previous_unconfirmed`).
+- The same endings follow `sandbox <id> was not stopped` when the stop
+  failed and the write of `retain_failed` failed as well.
+
+Which ending is logged follows the `checkpoint` rules above, across every
+attempt of the record.
+
+None of these replaces the error the run ended with.
+
+A run whose journal cannot be opened or written while it is being prepared
+has its terminal update attempted anyway, with the same details, without
+writing a journal. That update is kept nowhere locally: it reaches RustGrid
+only while the run still holds its lease and RustGrid answers. If it does
+not, the run ends when its lease expires.
+
 Publication also reconciles concurrent updates to the generated remote branch.
 If the remote is ahead of the agent commit, the local branch fast-forwards. If
 the histories diverge, the coordinator rebases the runner-owned commit onto the

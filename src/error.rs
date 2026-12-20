@@ -639,6 +639,82 @@ impl ExecutionFailure {
         }
     }
 
+    /// A recovery journal failure. When the operating system refused a read
+    /// or a write, the run stops as a failure of the worker host, not of the
+    /// code: retryable when the refusal was transient and outlasted the
+    /// journal's own retries, and otherwise blocked until a person repairs
+    /// the host. The details keep the operation and the last attempt's step,
+    /// I/O error kind and OS error code, and separately what `journal.json`
+    /// holds after all attempts.
+    pub fn from_journal(failure: &crate::journal::JournalError) -> Self {
+        use crate::journal::JournalOperation;
+
+        let operation = match failure.operation {
+            JournalOperation::Load => "load",
+            JournalOperation::Persist => "persist",
+            JournalOperation::Validate => "validate",
+            JournalOperation::AdoptRecovery => "adopt_recovery",
+        };
+        if let Some(io) = failure.io_failure() {
+            let transient = io.transient();
+            // Decided by every attempt of the write and the writes before
+            // it, not by the step the last attempt stopped at.
+            let checkpoint = failure.checkpoint();
+            let checkpoint_note = match checkpoint {
+                crate::journal::CheckpointState::PreviousKept => {
+                    "journal.json still holds the last checkpoint that was saved before this."
+                }
+                crate::journal::CheckpointState::ReplacedUnconfirmed => {
+                    "journal.json already holds the new checkpoint, but the host did not confirm it is durable: after a crash or power loss it may hold this checkpoint or the one before it."
+                }
+                crate::journal::CheckpointState::PreviousUnconfirmed => {
+                    "This checkpoint was not written. journal.json holds an earlier one that the host did not confirm is durable: after a crash or power loss it may hold that one or the one before it."
+                }
+            };
+            let remedy = if transient {
+                "The worker host kept refusing the operation; the run can be retried."
+            } else {
+                "Retrying will not help until the worker's workspace directory is repaired (its permissions, free space and mount)."
+            };
+            return Self {
+                extra: Some(Box::new(FailureExtras {
+                    details: Some(serde_json::json!({
+                        "classification": "infrastructure",
+                        "cause": "recovery_journal_io",
+                        "operation": operation,
+                        "step": io.step.as_str(),
+                        "io_error_kind": format!("{:?}", io.kind),
+                        "os_error_code": io.os_error_code,
+                        "transient": transient,
+                        "attempts": failure.attempts(),
+                        "checkpoint": checkpoint.as_str(),
+                    })),
+                    ..FailureExtras::default()
+                })),
+                ..Self::with_safe_source(
+                    ExecutionFailureKind::Infrastructure(InfrastructureError {
+                        component: "recovery_journal".into(),
+                        retryable: transient,
+                    }),
+                    format!(
+                        "{failure}. This is an infrastructure failure on the worker host, not a code failure. {remedy} {checkpoint_note} A sandbox the run created is stopped for recovery when the run ends; the worker log says whether that was confirmed."
+                    ),
+                    "the worker host refused a recovery journal read or write",
+                )
+            };
+        }
+        let kind = match failure.operation {
+            JournalOperation::Load | JournalOperation::AdoptRecovery => RecoveryError::JournalRead,
+            JournalOperation::Persist => RecoveryError::JournalWrite,
+            JournalOperation::Validate => RecoveryError::InvalidCheckpoint,
+        };
+        Self::with_safe_source(
+            ExecutionFailureKind::Recovery(kind),
+            failure.to_string(),
+            "the recovery journal boundary rejected the operation",
+        )
+    }
+
     /// Like [`Self::from_anyhow`], on a RustGrid-hosted VM: a workspace limit
     /// names the RustGrid setting that sizes it, since neither the VM's
     /// `agent.json` nor a worker restart is in anyone's reach there.
@@ -919,17 +995,7 @@ impl ExecutionFailure {
             );
         }
         if let Some(failure) = error.downcast_ref::<crate::journal::JournalError>() {
-            let kind = match failure.operation {
-                crate::journal::JournalOperation::Load => RecoveryError::JournalRead,
-                crate::journal::JournalOperation::Persist => RecoveryError::JournalWrite,
-                crate::journal::JournalOperation::Validate => RecoveryError::InvalidCheckpoint,
-                crate::journal::JournalOperation::AdoptRecovery => RecoveryError::JournalRead,
-            };
-            return Self::with_safe_source(
-                ExecutionFailureKind::Recovery(kind),
-                failure.to_string(),
-                "the recovery journal boundary rejected the operation",
-            );
+            return Self::from_journal(failure);
         }
         if let Some(failure) = error.downcast_ref::<crate::mission::MissionContractError>() {
             return Self::with_safe_source(
@@ -1352,6 +1418,292 @@ mod tests {
                 TelemetryErrorCode::InternalInvariantFailed,
             ),
         ]
+    }
+
+    /// Refuses every journal write with one OS error, at the first step or
+    /// at the directory sync that follows the rename.
+    #[cfg(unix)]
+    #[derive(Debug)]
+    struct RefusingJournalStore(i32, crate::journal::JournalStep);
+
+    /// The failure of one write whose attempts follow `script`, after a
+    /// journal was created and `earlier` writes were made on the same store.
+    #[cfg(unix)]
+    fn scripted_journal_failure(
+        script: &[crate::journal::test_support::Write],
+        earlier_failures: usize,
+    ) -> ExecutionFailure {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("journal.json");
+        let mut all = vec![crate::journal::test_support::Write::Complete];
+        all.extend_from_slice(script);
+        let mut journal = crate::journal::RunJournal::create_with_store(
+            &path,
+            "run-1",
+            "ticket-1",
+            crate::journal::test_support::scripted(&all),
+        )
+        .unwrap();
+        for _ in 0..earlier_failures {
+            journal.record_branch("agent/rg-1").unwrap_err();
+        }
+        ExecutionFailure::from_anyhow(anyhow::Error::new(
+            journal.record_commit("abc123").unwrap_err(),
+        ))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_checkpoint_reported_follows_every_attempt_not_the_last_step() {
+        use crate::journal::test_support::Write;
+
+        // Replaced in attempt 1, refused before the rename in attempt 2.
+        let failure = scripted_journal_failure(
+            &[
+                Write::SyncRefused(libc::EINTR),
+                Write::OpenRefused(libc::EACCES),
+            ],
+            0,
+        );
+        let details = failure.diagnostic_details().unwrap();
+        assert_eq!(details["step"], "open_temporary");
+        assert_eq!(details["os_error_code"], libc::EACCES);
+        assert_eq!(details["attempts"], 2);
+        assert_eq!(details["checkpoint"], "replaced_unconfirmed");
+        let message = failure.to_string();
+        assert!(
+            message.contains("already holds the new checkpoint"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("still holds the last checkpoint"),
+            "{message}"
+        );
+
+        // The reverse order.
+        let failure = scripted_journal_failure(
+            &[
+                Write::OpenRefused(libc::EAGAIN),
+                Write::SyncRefused(libc::EIO),
+            ],
+            0,
+        );
+        let details = failure.diagnostic_details().unwrap();
+        assert_eq!(details["step"], "sync_directory");
+        assert_eq!(details["checkpoint"], "replaced_unconfirmed");
+
+        // An earlier write was left unconfirmed; this one never got written.
+        let failure = scripted_journal_failure(
+            &[
+                Write::SyncRefused(libc::EIO),
+                Write::OpenRefused(libc::EACCES),
+            ],
+            1,
+        );
+        let details = failure.diagnostic_details().unwrap();
+        assert_eq!(details["step"], "open_temporary");
+        assert_eq!(details["attempts"], 1);
+        assert_eq!(details["checkpoint"], "previous_unconfirmed");
+        let message = failure.to_string();
+        assert!(
+            message.contains("This checkpoint was not written"),
+            "{message}"
+        );
+        assert!(
+            message.contains("an earlier one that the host did not confirm"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("still holds the last checkpoint"),
+            "{message}"
+        );
+
+        // Nothing got past the rename in any attempt.
+        let failure = scripted_journal_failure(
+            &[
+                Write::OpenRefused(libc::EAGAIN),
+                Write::OpenRefused(libc::EACCES),
+            ],
+            0,
+        );
+        assert_eq!(
+            failure.diagnostic_details().unwrap()["checkpoint"],
+            "previous_kept"
+        );
+        assert!(
+            failure
+                .to_string()
+                .contains("still holds the last checkpoint")
+        );
+    }
+
+    #[cfg(unix)]
+    impl crate::journal::EventStore for RefusingJournalStore {
+        type Error = anyhow::Error;
+
+        fn load(&self, _path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+
+        fn persist_atomic(&self, _path: &Path, _contents: &[u8]) -> anyhow::Result<()> {
+            Err(anyhow::Error::new(crate::journal::JournalIoFailure::new(
+                self.1,
+                &std::io::Error::from_raw_os_error(self.0),
+            )))
+        }
+    }
+
+    #[cfg(unix)]
+    fn refused_journal_write(os_error: i32) -> ExecutionFailure {
+        refused_journal_step(os_error, crate::journal::JournalStep::OpenTemporary)
+    }
+
+    #[cfg(unix)]
+    fn refused_journal_step(os_error: i32, step: crate::journal::JournalStep) -> ExecutionFailure {
+        let error = crate::journal::RunJournal::create_with_store(
+            Path::new("memory/journal.json"),
+            "run-1",
+            "ticket-1",
+            std::sync::Arc::new(RefusingJournalStore(os_error, step)),
+        )
+        .unwrap_err();
+        // The runner sees it under whatever context the caller added.
+        ExecutionFailure::from_anyhow(
+            anyhow::Error::new(error).context("could not record the commit"),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_persistent_journal_failure_blocks_the_run_as_infrastructure_with_its_cause() {
+        let failure = refused_journal_write(libc::EACCES);
+
+        assert_eq!(
+            failure.kind(),
+            &ExecutionFailureKind::Infrastructure(InfrastructureError {
+                component: "recovery_journal".into(),
+                retryable: false,
+            })
+        );
+        assert!(!failure.retryable());
+        assert_eq!(failure.terminal_outcome(), TerminalOutcome::Blocked);
+        assert_eq!(
+            failure.telemetry_code(),
+            TelemetryErrorCode::LocalInfrastructureFailed
+        );
+        assert_eq!(
+            failure.diagnostic_details().unwrap(),
+            serde_json::json!({
+                "error_code": "local_infrastructure_failed",
+                "classification": "infrastructure",
+                "cause": "recovery_journal_io",
+                "operation": "persist",
+                "step": "open_temporary",
+                "io_error_kind": "PermissionDenied",
+                "os_error_code": libc::EACCES,
+                "transient": false,
+                "attempts": 1,
+                "checkpoint": "previous_kept",
+            })
+        );
+        let message = failure.to_string();
+        assert!(message.contains(&format!("permission denied (os error {})", libc::EACCES)));
+        assert!(message.contains("not a code failure"));
+        assert!(message.contains("Retrying will not help"));
+        assert!(message.contains("still holds the last checkpoint that was saved"));
+        // Whether the sandbox was stopped is the executor's to confirm.
+        assert!(message.contains("the worker log says whether that was confirmed"));
+        assert!(!message.contains("are kept"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_transient_journal_failure_that_outlasted_its_retries_is_a_retryable_infrastructure_failure()
+     {
+        let failure = refused_journal_write(libc::EAGAIN);
+
+        assert_eq!(
+            failure.kind(),
+            &ExecutionFailureKind::Infrastructure(InfrastructureError {
+                component: "recovery_journal".into(),
+                retryable: true,
+            })
+        );
+        assert_eq!(failure.terminal_outcome(), TerminalOutcome::Failed);
+        let details = failure.diagnostic_details().unwrap();
+        assert_eq!(details["transient"], true);
+        assert_eq!(details["attempts"], 3);
+        assert_eq!(details["os_error_code"], libc::EAGAIN);
+        assert!(failure.to_string().contains("can be retried"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_journal_failure_never_resolves_as_success_and_keeps_the_sandbox() {
+        use crate::outcome::RunOutcome;
+
+        let blocked = RunOutcome::resolve(
+            Err(refused_journal_write(libc::ENOSPC)),
+            false,
+            false,
+            true,
+            false,
+            30,
+        );
+        assert!(matches!(blocked, RunOutcome::Blocked(_)), "{blocked:?}");
+        assert!(blocked.should_retain_sandbox());
+        let failed = RunOutcome::resolve(
+            Err(refused_journal_write(libc::EBUSY)),
+            false,
+            false,
+            true,
+            false,
+            30,
+        );
+        assert!(matches!(failed, RunOutcome::Failed(_)), "{failed:?}");
+        assert!(failed.should_retain_sandbox());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failure_after_the_rename_does_not_promise_the_previous_checkpoint() {
+        let failure = refused_journal_step(libc::EIO, crate::journal::JournalStep::SyncDirectory);
+
+        let details = failure.diagnostic_details().unwrap();
+        assert_eq!(details["step"], "sync_directory");
+        assert_eq!(details["checkpoint"], "replaced_unconfirmed");
+        assert_eq!(details["classification"], "infrastructure");
+        assert_eq!(failure.terminal_outcome(), TerminalOutcome::Blocked);
+        let message = failure.to_string();
+        assert!(
+            message.contains("already holds the new checkpoint"),
+            "{message}"
+        );
+        assert!(
+            message.contains("did not confirm it is durable"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("still holds the last checkpoint"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_journal_that_fails_validation_is_still_an_invalid_checkpoint() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("journal.json");
+        std::fs::write(&path, br#"{"schema_version":1,"run_id":"run-1""#).unwrap();
+        let error = crate::journal::RunJournal::create(&path, "run-1", "ticket-1").unwrap_err();
+
+        let failure = ExecutionFailure::from_anyhow(anyhow::Error::new(error));
+
+        assert_eq!(
+            failure.kind(),
+            &ExecutionFailureKind::Recovery(RecoveryError::InvalidCheckpoint)
+        );
+        assert_eq!(failure.terminal_outcome(), TerminalOutcome::Blocked);
+        assert!(failure.diagnostic_details().is_none());
     }
 
     #[test]
