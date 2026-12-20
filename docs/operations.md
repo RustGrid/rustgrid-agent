@@ -136,8 +136,8 @@ relying on this.
 
 ### Chromium from a digest-pinned sandbox template
 
-Off unless configured. `playwright_templates` lists sandbox templates that
-already hold the browsers of one Playwright version, and
+Off unless configured. `playwright_templates` lists sandbox templates that,
+by the operator's statement, hold the browsers of one Playwright version, and
 `sandbox_guest_platform` says what the sandboxes on this host are:
 
 ```json
@@ -170,15 +170,17 @@ already hold the browsers of one Playwright version, and
   a command that reports it.
 
 What is trusted is the digest pin, and only that: the operator names an
-immutable image. The checks below are compatibility checks. A browser that
-launches shows the image holds a Chromium this repository's Playwright can
-start; it does not show where that browser came from.
+immutable image. The checks below are compatibility checks. A launch that
+passes shows that a Chromium this repository's Playwright resolves can start
+in this sandbox; it does not show which Chromium that was, where it came
+from, or that nothing was downloaded before the check (the dependency
+bootstrap runs first).
 
 For a run in a Docker Sandbox on a repository that locks Playwright, the
-worker uses the template's browsers only when all of this holds, in this
+worker skips its own Chromium install only when all of this holds, in this
 order. Otherwise the sandbox installs its own Chromium as described above,
 and the final `playwright_browser` step carries
-`template: {"used": false, "reason": ...}`:
+`template: {"install_skipped": false, "reason": ...}`:
 
 | Reason | Meaning |
 | --- | --- |
@@ -193,10 +195,16 @@ and the final `playwright_browser` step carries
 | `guest_platform_mismatch` | The sandbox reported another platform than the entry's. The sandbox's answer can only withdraw a match; it is never the source of the platform. |
 | `template_browser_not_launchable` | Chromium did not launch through the repository's own Playwright, with `PLAYWRIGHT_BROWSERS_PATH` set to `browsers_path` when one is given. |
 
-When every check passes, nothing is installed, the step says
-`source: template` with the template's digest, the entry's platform and the
-platform the guest reported, and the agent and the quality gates get
-`PLAYWRIGHT_BROWSERS_PATH` set to `browsers_path` when the entry has one.
+When every check passes, the worker does not run its Chromium install, and
+the step says `source: template_matched`, `launch_check: passed`,
+`worker_install: skipped` and `template: {"install_skipped": true, ...}` with
+the template's digest, the entry's platform and the platform the guest
+reported. That receipt means exactly this: a listed template matched, the
+launch passed, and the worker-managed install was skipped. It is not
+evidence of where the browser came from or that nothing was downloaded;
+that is for release validation with a real sandbox. The agent and the
+quality gates get `PLAYWRIGHT_BROWSERS_PATH` set to `browsers_path` when the
+entry has one.
 In every other case the agent and the gates get the ordinary environment,
 the one the sandbox's own install used; the template's `browsers_path` is
 not set for them.

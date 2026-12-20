@@ -95,12 +95,13 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playwright_install_timeout_seconds: Option<u64>,
     /// The platform of the sandboxes on this host, `linux/amd64` or
-    /// `linux/arm64`. Unset: not known, and no template's browsers are used.
-    /// It is never taken from the worker's own operating system.
+    /// `linux/arm64`. Unset: not known, and no install is skipped for a
+    /// template. It is never taken from the worker's own operating system.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_guest_platform: Option<String>,
-    /// Digest-pinned sandbox templates that already hold the browsers of a
-    /// Playwright version. Empty: every sandbox installs its own.
+    /// Digest-pinned sandbox templates that, by the operator's statement,
+    /// hold the browsers of a Playwright version. Empty: every sandbox
+    /// installs its own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub playwright_templates: Vec<crate::playwright_template::PlaywrightTemplate>,
     /// Extension step of a run's elastic time budget. Unset: 15 minutes.

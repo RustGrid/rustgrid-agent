@@ -558,12 +558,23 @@ fn provision_playwright(
             entry,
             guest_platform,
         } => {
+            // What this receipt establishes, and no more: the template
+            // matched a listed entry, the guest did not contradict the
+            // platform, a launch through the repository's own Playwright
+            // passed, and the worker skipped its own Chromium install. It
+            // does not establish which executable the launch used, nor that
+            // nothing was downloaded earlier (the dependency bootstrap runs
+            // before this check). Hence `template_matched`, not a word that
+            // names where the browser came from. Image origin and the
+            // absence of downloads are for release validation with a real
+            // sandbox.
             let mut metadata = json!({
                 "version": version,
-                "source": "template",
-                "install_seconds": 0,
+                "source": "template_matched",
+                "launch_check": "passed",
+                "worker_install": "skipped",
                 "template": {
-                    "used": true,
+                    "install_skipped": true,
                     "digest": playwright_template::digest(&entry.template),
                     "platform": entry.platform,
                     "guest_platform": guest_platform,
@@ -576,7 +587,7 @@ fn provision_playwright(
                 "playwright_browser",
                 StepStatus::Completed,
                 &format!(
-                    "Playwright {version} Chromium from the sandbox template launches; nothing was downloaded"
+                    "Playwright {version}: the sandbox template matches a listed entry and Chromium launched; the worker-managed Chromium install was skipped"
                 ),
                 Some(metadata),
             )?;
@@ -717,7 +728,7 @@ fn provision_playwright(
         metadata["browsers_path"] = json!(path);
     }
     if let Some(reason) = template_fallback {
-        metadata["template"] = json!({"used": false, "reason": reason.as_str()});
+        metadata["template"] = json!({"install_skipped": false, "reason": reason.as_str()});
     }
     let step = reporter.step("playwright_browser", status, &message, Some(metadata));
     if matches!(outcome, PlaywrightOutcome::BudgetExhausted) {
@@ -757,7 +768,8 @@ fn report_unusable_executor(reporter: &dyn PreparationLog, version: &str, error:
     }
 }
 
-/// Whether this run's Chromium comes from its sandbox template.
+/// Whether the worker skips its own Chromium install because the sandbox's
+/// template matched and a launch passed.
 enum TemplateBrowsersUse<'a> {
     /// The executor is not a Docker Sandbox; templates do not apply.
     NotASandbox,
@@ -771,7 +783,8 @@ enum TemplateBrowsersUse<'a> {
     },
 }
 
-/// Decides whether the sandbox's template supplies Chromium.
+/// Decides whether the worker may skip its Chromium install for the
+/// sandbox's template.
 ///
 /// Only a sandbox this handle created from a listed, digest-pinned template
 /// qualifies. A sandbox retained from an earlier attempt has its own reuse
@@ -7661,7 +7674,7 @@ done
         // sandbox as for a new one.
         assert_eq!(
             details["template"],
-            json!({"used": false, "reason": "feature_off"})
+            json!({"install_skipped": false, "reason": "feature_off"})
         );
         assert_eq!(steps.0.borrow().len(), 1);
         assert_eq!(run.installs(), 1);
@@ -8066,7 +8079,7 @@ done
     }
 
     #[test]
-    fn a_fresh_sandbox_from_a_listed_template_uses_its_browsers_and_downloads_nothing() {
+    fn a_fresh_sandbox_from_a_listed_template_skips_the_worker_install() {
         let workspaces = tempfile::tempdir().unwrap();
         for id in ["run-one", "run-two"] {
             let held = image_browsers(workspaces.path(), id);
@@ -8079,16 +8092,21 @@ done
             assert_eq!(steps.0.borrow().len(), 1);
             let (status, message, details) = steps.last();
             assert_eq!(status, "completed");
+            // The receipt claims a match, a passed launch and a skipped
+            // worker install; it never claims that nothing was downloaded.
             assert_eq!(
                 message,
-                "Playwright 1.56.1 Chromium from the sandbox template launches; nothing was downloaded"
+                "Playwright 1.56.1: the sandbox template matches a listed entry and Chromium launched; the worker-managed Chromium install was skipped"
             );
-            assert_eq!(details["source"], "template");
-            assert_eq!(details["install_seconds"], 0);
+            assert!(!message.contains("download"));
+            assert_eq!(details["source"], "template_matched");
+            assert_eq!(details["launch_check"], "passed");
+            assert_eq!(details["worker_install"], "skipped");
+            assert!(details.get("install_seconds").is_none());
             assert_eq!(
                 details["template"],
                 json!({
-                    "used": true,
+                    "install_skipped": true,
                     "digest": "a".repeat(64),
                     "platform": guest().0,
                     "guest_platform": guest().0,
@@ -8121,7 +8139,7 @@ done
         let (result, steps) = run.provision(&app, BUDGET);
         assert_eq!(result.unwrap(), None);
         let (_, _, details) = steps.last();
-        assert_eq!(details["source"], "template");
+        assert_eq!(details["source"], "template_matched");
         assert!(details.get("browsers_path").is_none());
         assert_eq!(run.installs(), 0);
         assert!(environment_for_agent_and_gates(&app, &run).is_empty());
@@ -8135,7 +8153,7 @@ done
         let mut run = run_from_template(workspaces.path(), "run-one", Some(&held));
         run.prepare();
         let (_, steps) = run.provision(&app, BUDGET);
-        assert_eq!(steps.last().2["source"], "template");
+        assert_eq!(steps.last().2["source"], "template_matched");
         let before = sandbox_commands(&run).len();
 
         // A later attempt reuses the sandbox. What it was created from is
@@ -8150,7 +8168,7 @@ done
         assert_eq!(details["source"], "installed");
         assert_eq!(
             details["template"],
-            json!({"used": false, "reason": "retained_sandbox"})
+            json!({"install_skipped": false, "reason": "retained_sandbox"})
         );
         assert_eq!(run.installs(), 1);
         assert_eq!(run.read("install-browsers-path").trim(), "unset");
@@ -8174,7 +8192,7 @@ done
         assert_eq!(steps.last().2["source"], "already_installed");
         assert_eq!(
             steps.last().2["template"],
-            json!({"used": false, "reason": "retained_sandbox"})
+            json!({"install_skipped": false, "reason": "retained_sandbox"})
         );
         assert_eq!(run.installs(), 1);
     }
@@ -8199,7 +8217,7 @@ done
         assert_eq!(details["source"], "installed");
         assert_eq!(
             details["template"],
-            json!({"used": false, "reason": "template_browser_not_launchable"})
+            json!({"install_skipped": false, "reason": "template_browser_not_launchable"})
         );
         assert!(details.get("browsers_path").is_none());
         // The install ran without the template's directory, the launch after
@@ -8228,7 +8246,7 @@ done
         let mut run = run_from_template(workspaces.path(), "run-one", Some(&held));
         run.prepare();
         let (_, steps) = run.provision(&app, BUDGET);
-        assert_eq!(steps.last().2["source"], "template");
+        assert_eq!(steps.last().2["source"], "template_matched");
         assert_eq!(environment_for_agent_and_gates(&app, &run).len(), 1);
 
         // The same handle is provisioned again and now nothing launches.
@@ -8237,7 +8255,7 @@ done
         assert_eq!(result.unwrap(), Some(playwright::UNVERIFIED_NOTE));
         assert_eq!(
             steps.last().2["template"],
-            json!({"used": false, "reason": "template_browser_not_launchable"})
+            json!({"install_skipped": false, "reason": "template_browser_not_launchable"})
         );
         assert_eq!(run.read("install-browsers-path").trim(), "unset");
         assert!(environment_for_agent_and_gates(&app, &run).is_empty());
@@ -8288,7 +8306,7 @@ done
         });
         assert_eq!(
             template,
-            json!({"used": false, "reason": "guest_platform_mismatch"})
+            json!({"install_skipped": false, "reason": "guest_platform_mismatch"})
         );
 
         // The guest's command fails (even with the right line printed), or
@@ -8300,7 +8318,7 @@ done
             let (template, _) = reason_for(id, configured(id), arrange);
             assert_eq!(
                 template,
-                json!({"used": false, "reason": "guest_platform_unverified"}),
+                json!({"install_skipped": false, "reason": "guest_platform_unverified"}),
                 "{id}"
             );
         }
@@ -8311,7 +8329,7 @@ done
             reason_for("unknown", listed("unknown", None, guest().0), &|_| {});
         assert_eq!(
             template,
-            json!({"used": false, "reason": "guest_platform_unknown"})
+            json!({"install_skipped": false, "reason": "guest_platform_unknown"})
         );
         assert!(commands.iter().all(|call| !call.contains("uname")));
 
@@ -8323,7 +8341,10 @@ done
         };
         let (template, commands) =
             reason_for("wrong", listed("wrong", Some(guest().0), other), &|_| {});
-        assert_eq!(template, json!({"used": false, "reason": "wrong_platform"}));
+        assert_eq!(
+            template,
+            json!({"install_skipped": false, "reason": "wrong_platform"})
+        );
         assert!(commands.iter().all(|call| !call.contains("uname")));
     }
 
@@ -8356,7 +8377,7 @@ done
             assert_eq!(details["source"], "installed", "{id}");
             assert_eq!(
                 details["template"],
-                json!({"used": false, "reason": reason}),
+                json!({"install_skipped": false, "reason": reason}),
                 "{id}"
             );
             assert_eq!(run.installs(), 1, "{id}");
@@ -8410,7 +8431,7 @@ done
         assert_eq!(result.unwrap(), None);
         assert_eq!(
             steps.last().2["template"],
-            json!({"used": false, "reason": "guest_platform_unverified"})
+            json!({"install_skipped": false, "reason": "guest_platform_unverified"})
         );
         assert_eq!(back.installs(), 1);
         assert!(environment_for_agent_and_gates(&app, &back).is_empty());

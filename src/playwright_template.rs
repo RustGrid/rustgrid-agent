@@ -1,16 +1,18 @@
-//! Playwright browsers that a digest-pinned sandbox template already holds.
+//! Playwright browsers that, by the operator's statement, a digest-pinned
+//! sandbox template holds.
 //!
 //! An operator may list which pinned templates carry the browsers of which
-//! Playwright version. A fresh sandbox created from such a template can then
-//! skip the Chromium download. The list is empty by default, which turns
-//! this off.
+//! Playwright version. For a fresh sandbox created from such a template the
+//! worker can then skip its own Chromium install. The list is empty by
+//! default, which turns this off.
 //!
 //! What is trusted here is the digest pin and nothing else: the operator
 //! names an immutable image, and the worker only creates sandboxes from the
 //! template it is configured with. Launching the browser afterwards is a
-//! compatibility check. It shows that the image holds a Chromium this
-//! repository's Playwright can start; it says nothing about where the
-//! browser came from.
+//! compatibility check. It shows that a Chromium this repository's
+//! Playwright resolves can start in the sandbox; it says nothing about which
+//! Chromium that was, where it came from, or whether anything was
+//! downloaded before the check.
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
