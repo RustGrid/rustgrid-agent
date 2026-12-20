@@ -94,6 +94,16 @@ pub struct Config {
     /// this never extends the coding agent's time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playwright_install_timeout_seconds: Option<u64>,
+    /// The platform of the sandboxes on this host, `linux/amd64` or
+    /// `linux/arm64`. Unset: not known, and no install is skipped for a
+    /// template. It is never taken from the worker's own operating system.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_guest_platform: Option<String>,
+    /// Digest-pinned sandbox templates that, by the operator's statement,
+    /// hold the browsers of a Playwright version. Empty: every sandbox
+    /// installs its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub playwright_templates: Vec<crate::playwright_template::PlaywrightTemplate>,
     /// Extension step of a run's elastic time budget. Unset: 15 minutes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_extension_step_seconds: Option<u64>,
@@ -930,6 +940,10 @@ fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
 
 impl Config {
     pub(crate) fn validate(&self) -> Result<()> {
+        crate::playwright_template::validate(
+            &self.playwright_templates,
+            self.sandbox_guest_platform.as_deref(),
+        )?;
         if let Some(instance_url) = self.instance_url.as_deref() {
             normalize_instance_url(instance_url)?;
         }
@@ -1080,12 +1094,60 @@ mod tests {
             provision_gate_tools: true,
             run_ceiling_seconds: None,
             playwright_install_timeout_seconds: None,
+            sandbox_guest_platform: None,
+            playwright_templates: Vec::new(),
             run_extension_step_seconds: None,
             run_sample_interval_seconds: None,
             max_continuations: None,
             hosted_run_id: None,
         };
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn playwright_templates_are_off_by_default_and_checked_when_loaded() {
+        let config: Config = serde_json::from_str("{}").unwrap();
+        assert!(config.playwright_templates.is_empty());
+        assert_eq!(config.sandbox_guest_platform, None);
+        config.validate().unwrap();
+
+        let digest = "a".repeat(64);
+        let listed = |template: &str, guest: &str| -> Config {
+            serde_json::from_value(serde_json::json!({
+                "sandbox_guest_platform": guest,
+                "playwright_templates": [{
+                    "template": template,
+                    "playwright_version": "1.61.1",
+                    "platform": "linux/arm64",
+                    "browsers_path": "/opt/rustgrid/ms-playwright",
+                }],
+            }))
+            .unwrap()
+        };
+        let pinned = format!("registry.example/template@sha256:{digest}");
+        listed(&pinned, "linux/arm64").validate().unwrap();
+        let error = listed("registry.example/template:latest", "linux/arm64")
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("64-character @sha256: digest"), "{error}");
+        let error = listed(&pinned, "darwin/arm64")
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("sandbox_guest_platform"), "{error}");
+        // An entry field this worker does not know is refused, not ignored.
+        assert!(
+            serde_json::from_value::<Config>(serde_json::json!({
+                "playwright_templates": [{
+                    "template": pinned,
+                    "playwright_version": "1.61.1",
+                    "platform": "linux/arm64",
+                    "tag": "latest",
+                }],
+            }))
+            .is_err()
+        );
     }
 
     #[test]
