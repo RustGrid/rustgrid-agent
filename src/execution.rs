@@ -6013,7 +6013,23 @@ AGENT_EVENTS
             let mode = |path: &std::path::Path| {
                 std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
             };
-            assert_eq!(mode(&shared), 0o2775);
+            // Some temporary filesystems drop the setgid bit when a mode
+            // is set. Ask this one, on a directory the code under test never
+            // touched, and expect the bit only where it can be kept.
+            let probe = directory.path().join("setgid-probe");
+            std::fs::create_dir(&probe).unwrap();
+            std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o2775)).unwrap();
+            if mode(&probe) == 0o2775 {
+                assert_eq!(mode(&shared), 0o2775);
+            } else {
+                println!(
+                    "setgid not checked: {} keeps mode {:o} when 2775 is set; checking the other bits only",
+                    directory.path().display(),
+                    mode(&probe)
+                );
+                assert_eq!(mode(&shared), mode(&probe));
+                assert_eq!(mode(&shared) & 0o777, 0o775);
+            }
             assert_eq!(mode(&private), 0o700);
         }
     }
