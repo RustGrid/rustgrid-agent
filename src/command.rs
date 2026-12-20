@@ -165,6 +165,35 @@ pub fn capture_cancellable_with_environment(
         limits,
         None,
         &mut |_| {},
+        None,
+    )
+}
+
+/// Like [`capture_cancellable_with_environment`], calling `on_tick` about
+/// four times a second while the command runs. Time spent in `on_tick`
+/// counts against `timeout`.
+#[allow(clippy::too_many_arguments)]
+pub fn capture_cancellable_with_tick(
+    command: &str,
+    cwd: &Path,
+    running: &AtomicBool,
+    timeout: Duration,
+    max_output_bytes: usize,
+    environment_allowlist: Option<&[String]>,
+    limits: Option<ChildLimits>,
+    on_tick: Option<&dyn Fn()>,
+) -> Result<CommandOutput> {
+    capture_cancellable_observed(
+        command,
+        cwd,
+        running,
+        timeout,
+        max_output_bytes,
+        environment_allowlist,
+        limits,
+        None,
+        &mut |_| {},
+        on_tick,
     )
 }
 
@@ -179,6 +208,7 @@ fn capture_cancellable_observed(
     limits: Option<ChildLimits>,
     inactivity_timeout: Option<Duration>,
     on_activity: &mut dyn FnMut(CommandActivity),
+    on_tick: Option<&dyn Fn()>,
 ) -> Result<CommandOutput> {
     let parts = parse(command)?;
     println!("  $ {}", display_command(&parts));
@@ -287,6 +317,9 @@ fn capture_cancellable_observed(
                 last_output_age,
                 bytes_emitted: current_bytes,
             });
+        }
+        if let Some(on_tick) = on_tick {
+            on_tick();
         }
         thread::sleep(Duration::from_millis(250));
     };
@@ -1260,6 +1293,7 @@ mod tests {
             None,
             None,
             &mut |observation| activity.push(observation),
+            None,
         )
         .unwrap();
         assert!(output.status.success());

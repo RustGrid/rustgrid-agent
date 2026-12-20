@@ -273,6 +273,18 @@ fn run_ticket_with_worker(
     )
 }
 
+/// Registers a prepared executor with the outcome handler, then runs the
+/// first steps that can fail. The registration comes first so that a
+/// failure in `then` still leaves the sandbox to be retained or removed.
+fn adopt_executor_then(
+    slot: &RefCell<Option<ExecutionHandle>>,
+    handle: &ExecutionHandle,
+    then: impl FnOnce(&ExecutionHandle) -> Result<()>,
+) -> Result<()> {
+    slot.replace(Some(handle.clone()));
+    then(handle)
+}
+
 fn execute_claimed(
     context: &AppContext,
     api: &RustGridClient,
@@ -500,19 +512,21 @@ fn execute_claimed(
             retained_executor_id.as_deref(),
             &running,
         )?;
-        // Adopt the executor immediately after it is prepared. Everything below this
-        // point may fail (including local journaling and remote step reporting), and
-        // the outcome handler must still be able to retain the sandbox for recovery.
-        executor_handle.replace(Some(handle.clone()));
-        if let Some(id) = handle.id() {
-            reporter.record_executor(context.config.executor.kind(), id, "created")?;
-            reporter.step(
-                "sandbox_created",
-                StepStatus::Completed,
-                &format!("Created Docker Sandbox {id}"),
-                Some(json!({"executor": context.config.executor.kind(), "sandbox_id": id})),
-            )?;
-        }
+        // Everything after preparation may fail (including local journaling
+        // and remote step reporting), and the outcome handler must still be
+        // able to retain the sandbox for recovery.
+        adopt_executor_then(&executor_handle, &handle, |handle| {
+            if let Some(id) = handle.id() {
+                reporter.record_executor(context.config.executor.kind(), id, "created")?;
+                reporter.step(
+                    "sandbox_created",
+                    StepStatus::Completed,
+                    &format!("Created Docker Sandbox {id}"),
+                    Some(json!({"executor": context.config.executor.kind(), "sandbox_id": id})),
+                )?;
+            }
+            Ok(())
+        })?;
         reporter.step(
             "sandbox_prepare",
             StepStatus::Completed,
@@ -3244,6 +3258,43 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_retention_record_leaves_a_provisioning_failure_as_the_runs_error() {
+        // What the Chromium install returns when its budget runs out.
+        let detail = "Installing Playwright 1.56.1 Chromium did not finish within its 1800s budget (playwright_install_timeout_seconds) after 1 attempt(s). This is an infrastructure failure, not a code failure. Whether a partial download remains is not known";
+        let provisioning: anyhow::Error = RunFailure::InfrastructureTransient {
+            detail: detail.into(),
+        }
+        .into();
+        let outcome = RunOutcome::resolve(
+            Err(crate::error::ExecutionFailure::from_anyhow(provisioning)),
+            false,
+            false,
+            true,
+            false,
+            30,
+        );
+        assert!(outcome.should_retain_sandbox());
+
+        // Keeping the sandbox: the stop is refused and so is the journal.
+        // Retention reports both and has no way to replace the outcome.
+        let retention = retain_sandbox(
+            Some("rustgrid-1"),
+            || bail!("stop failed"),
+            |_, _| bail!("permission denied (os error 13)"),
+        );
+        assert!(!retention.confirmed);
+        assert!(!retention.journaled);
+        assert_eq!(retention.warnings.len(), 2);
+
+        let RunOutcome::Failed(failure) = outcome else {
+            panic!("the run ends with its own failure");
+        };
+        assert!(failure.retryable());
+        assert!(failure.to_string().contains(detail), "{failure}");
+        assert!(!failure.to_string().contains("recovery journal"));
+    }
+
+    #[test]
     fn a_refused_journal_write_is_told_apart_from_a_refused_stop() {
         let journal_refused = retain_sandbox(
             Some("rustgrid-1"),
@@ -3716,6 +3767,39 @@ mod tests {
         assert!(
             sent.iter()
                 .all(|request| !request.contains(root.path().to_str().unwrap()))
+        );
+    }
+
+    #[test]
+    fn a_new_sandbox_is_registered_for_cleanup_before_the_first_step_that_can_fail() {
+        let slot = RefCell::new(None::<ExecutionHandle>);
+        let handle = ExecutionHandle::DockerSandbox {
+            name: "rustgrid-new".into(),
+        };
+
+        let seen_when_the_step_ran = RefCell::new(None);
+        let error = adopt_executor_then(&slot, &handle, |_| {
+            seen_when_the_step_ran.replace(
+                slot.borrow()
+                    .as_ref()
+                    .and_then(|h| h.id().map(str::to_owned)),
+            );
+            anyhow::bail!("the journal could not record the sandbox")
+        })
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "the journal could not record the sandbox"
+        );
+        // Registered before the failing step ran, and still registered after.
+        assert_eq!(
+            seen_when_the_step_ran.into_inner().as_deref(),
+            Some("rustgrid-new")
+        );
+        assert_eq!(
+            slot.borrow().as_ref().and_then(ExecutionHandle::id),
+            Some("rustgrid-new")
         );
     }
 
