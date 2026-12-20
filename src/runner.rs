@@ -31,8 +31,8 @@ use crate::{
     execution::{
         AgentContext, CiRepairOutcome, ImplementationContext, PreparationPolicy,
         QualityGateContext, UnvalidatedChange, bootstrap_dependencies, bootstrap_playwright,
-        implement_and_commit, prepare_rust_toolchain, run_ci_repair_prompt, run_gates_with_repairs,
-        short_sha,
+        implement_and_commit, prepare_executor_with_browser_cache, prepare_rust_toolchain,
+        run_ci_repair_prompt, run_gates_with_repairs, short_sha,
     },
     executor::{ExecutionHandle, Executor, SANDBOX_PREPARE_TIMEOUT_SECONDS},
     finalization::finalize,
@@ -479,7 +479,9 @@ fn execute_claimed(
             "Creating and validating the isolated execution sandbox",
             Some(json!({"timeout_seconds": SANDBOX_PREPARE_TIMEOUT_SECONDS})),
         )?;
-        let handle = executor.prepare(
+        let handle = prepare_executor_with_browser_cache(
+            context,
+            &executor,
             execution_policy.agent.provider,
             &model_gateway_hosts(execution_policy.uses_model_gateway(), &context.api_url),
             &run.id,
@@ -487,6 +489,8 @@ fn execute_claimed(
             execution_policy.requires_npm_registry() || repo.root.join("package.json").is_file(),
             retained_executor_id.as_deref(),
             &running,
+            &manifest.repository,
+            workspace_resumed,
         )?;
         // Adopt the executor immediately after it is prepared. Everything below this
         // point may fail (including local journaling and remote step reporting), and

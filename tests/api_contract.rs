@@ -214,6 +214,7 @@ fn context(base_url: String) -> AppContext {
             max_child_open_files: 1024,
             provision_gate_tools: true,
             run_ceiling_seconds: None,
+            playwright_install_timeout_seconds: None,
             run_extension_step_seconds: None,
             run_sample_interval_seconds: None,
             max_continuations: None,

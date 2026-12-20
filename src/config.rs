@@ -88,6 +88,12 @@ pub struct Config {
     /// run timeout, capped at 4 hours.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_ceiling_seconds: Option<u64>,
+    /// The time one run may spend installing Playwright's Chromium when it
+    /// is not there yet, over all attempts. Unset: 1800 seconds. Values are
+    /// held between 60 and 7200. The run's own deadline still applies, and
+    /// this never extends the coding agent's time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playwright_install_timeout_seconds: Option<u64>,
     /// Extension step of a run's elastic time budget. Unset: 15 minutes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_extension_step_seconds: Option<u64>,
@@ -1073,6 +1079,7 @@ mod tests {
             max_child_open_files: 1024,
             provision_gate_tools: true,
             run_ceiling_seconds: None,
+            playwright_install_timeout_seconds: None,
             run_extension_step_seconds: None,
             run_sample_interval_seconds: None,
             max_continuations: None,

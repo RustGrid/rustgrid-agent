@@ -451,9 +451,12 @@ pub(crate) fn playwright_environment(
     playwright::environment(&app.workspace_root, executor.runs_on_host(), root)
 }
 
-/// Installs the repository's Playwright Chromium after the dependency
-/// bootstrap. Returns a note for the agent, summary, and pull request when the
-/// browser could not be installed; the run continues either way.
+/// Makes the repository's Playwright Chromium available after the
+/// dependency bootstrap: from the worker's verified cache, from what the
+/// sandbox already has, or by installing it within its own time budget.
+/// Returns a note for the agent, summary, and pull request when the install
+/// failed and the run continues without a browser. A budget that ran out
+/// ends the run as an infrastructure failure instead.
 pub(crate) fn bootstrap_playwright(
     app: &AppContext,
     reporter: &dyn PreparationLog,
@@ -463,9 +466,110 @@ pub(crate) fn bootstrap_playwright(
     executor: &Executor,
     executor_handle: &ExecutionHandle,
 ) -> Result<Option<&'static str>> {
+    let budget = playwright::install_budget(app.config.playwright_install_timeout_seconds);
+    provision_playwright(
+        app,
+        reporter,
+        repo,
+        running,
+        policy,
+        executor,
+        executor_handle,
+        budget,
+    )
+}
+
+/// Creates or reuses the run's executor. For a Docker Sandbox on a
+/// repository that locks Playwright, the complete browser cache entry for
+/// this repository and sandbox template, if there is one, is mounted
+/// read-only into a sandbox this call creates, and the decision is recorded
+/// beside the clone for [`bootstrap_playwright`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_executor_with_browser_cache(
+    app: &AppContext,
+    executor: &Executor,
+    provider: crate::agent::AgentProvider,
+    allowed_hosts: &[String],
+    run_id: &str,
+    repo_root: &std::path::Path,
+    probe_npm_registry: bool,
+    retained_sandbox_name: Option<&str>,
+    running: &AtomicBool,
+    repository: &str,
+    workspace_resumed: bool,
+) -> Result<ExecutionHandle> {
+    let key = executor.sandbox_template(provider).and_then(|template| {
+        Some(crate::browser_cache::CacheKey {
+            playwright: playwright::locked_version(repo_root)?,
+            os: "linux".to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+            image: template.to_owned(),
+            scope: repository.to_owned(),
+        })
+    });
+    let mounts = key
+        .as_ref()
+        .and_then(|key| {
+            crate::browser_cache::BrowserCache::new(&app.workspace_root)
+                .lookup(key)
+                .ok()
+        })
+        .map(|entry| vec![entry.mount])
+        .unwrap_or_default();
+    let (handle, created) = executor.prepare_with_mounts(
+        provider,
+        allowed_hosts,
+        run_id,
+        repo_root,
+        probe_npm_registry,
+        retained_sandbox_name,
+        running,
+        &mounts,
+    )?;
+    match key {
+        Some(key) => playwright::SandboxPlan {
+            key,
+            run_id: run_id.to_owned(),
+            // Only a sandbox created for this run, on a clone no earlier
+            // attempt worked in, has run nothing but the worker's own
+            // preparation when its browsers are copied out.
+            may_store: created && !workspace_resumed,
+            browsers_path: None,
+        }
+        .write(repo_root)
+        .context("could not record the Playwright browser cache plan")?,
+        None => playwright::SandboxPlan::clear(repo_root),
+    }
+    Ok(handle)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn provision_playwright(
+    app: &AppContext,
+    reporter: &dyn PreparationLog,
+    repo: &Repo,
+    running: &AtomicBool,
+    policy: PreparationPolicy<'_>,
+    executor: &Executor,
+    executor_handle: &ExecutionHandle,
+    budget: Duration,
+) -> Result<Option<&'static str>> {
     let Some(version) = playwright::locked_version(&repo.root) else {
         return Ok(None);
     };
+    let plan = (!executor.runs_on_host())
+        .then(|| playwright::SandboxPlan::read(&repo.root))
+        .flatten();
+    // Until this run verified the mounted entry, nothing points at it.
+    if let Some(plan) = &plan
+        && plan.browsers_path.is_some()
+    {
+        let _ = playwright::SandboxPlan {
+            browsers_path: None,
+            ..plan.clone()
+        }
+        .write(&repo.root);
+    }
     let environment = playwright_environment(app, executor, &repo.root);
     if let Some((_, path)) = environment.first() {
         let created = std::fs::create_dir_all(path);
@@ -485,67 +589,358 @@ pub(crate) fn bootstrap_playwright(
             return Ok(Some(playwright::UNAVAILABLE_NOTE));
         }
     }
-    reporter.step(
-        "playwright_browser",
-        StepStatus::Running,
-        &format!("Installing Playwright {version} Chromium before agent execution"),
-        Some(json!({"version": version, "command": playwright::INSTALL_COMMAND})),
-    )?;
-    let started = Instant::now();
-    let mut last_output = String::new();
-    for attempt in 1..=DEPENDENCY_INSTALL_ATTEMPTS {
-        let install = executor.captured(
-            executor_handle,
-            playwright::INSTALL_COMMAND,
-            RunCommand {
-                args: &[],
-                cwd: &repo.root,
-                stdin_text: None,
-                running,
-                timeout: Duration::from_secs(policy.timeout_seconds.min(900)),
-                idle_timeout: None,
-                output_is_activity: None,
-                max_output_bytes: app.config.max_command_output_bytes as usize,
-                environment_allowlist: policy.environment_allowlist,
-                extra_environment: &environment,
-                limits: Some(child_limits(
-                    app,
-                    Duration::from_secs(policy.timeout_seconds.min(900)),
-                )),
-                max_workspace_bytes: app.config.max_workspace_bytes,
-                on_quiet: None,
-            },
-        )?;
-        if install.status.success() {
-            reporter.step(
+    let host = ExecutorBrowserHost {
+        app,
+        repo,
+        running,
+        policy,
+        executor,
+        handle: executor_handle,
+        environment: &environment,
+    };
+    let cache = crate::browser_cache::BrowserCache::new(&app.workspace_root);
+    let reported = std::cell::RefCell::new(Ok(()));
+    let last_progress = std::cell::Cell::new(None::<Instant>);
+    let progress = |event: playwright::Progress| {
+        let step = match event {
+            playwright::Progress::Attempt {
+                attempt,
+                remaining,
+                miss,
+            } => {
+                last_progress.set(Some(Instant::now()));
+                Some((
+                    format!(
+                        "Installing Playwright {version} Chromium before agent execution (attempt {attempt} of {}, at most {}s)",
+                        playwright::INSTALL_ATTEMPTS,
+                        remaining.as_secs()
+                    ),
+                    json!({
+                        "version": version,
+                        "command": playwright::INSTALL_COMMAND,
+                        "attempt": attempt,
+                        "budget_seconds": budget.as_secs(),
+                        "remaining_seconds": remaining.as_secs(),
+                        "cache_miss_reason": miss,
+                    }),
+                ))
+            }
+            playwright::Progress::StillInstalling {
+                attempt,
+                elapsed,
+                budget,
+            } => {
+                // At most one line a minute while the download is quiet.
+                let due = last_progress
+                    .get()
+                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(60));
+                due.then(|| {
+                    last_progress.set(Some(Instant::now()));
+                    (
+                        format!(
+                            "Still installing Playwright {version} Chromium: {}s of its {}s budget used",
+                            elapsed.as_secs(),
+                            budget.as_secs()
+                        ),
+                        json!({
+                            "version": version,
+                            "attempt": attempt,
+                            "elapsed_seconds": elapsed.as_secs(),
+                            "budget_seconds": budget.as_secs(),
+                        }),
+                    )
+                })
+            }
+            playwright::Progress::Retrying {
+                next_attempt,
+                pause,
+            } => Some((
+                format!(
+                    "The Chromium download failed transiently; retrying attempt {next_attempt} of {} in {}s",
+                    playwright::INSTALL_ATTEMPTS,
+                    pause.as_secs()
+                ),
+                json!({"version": version, "attempt": next_attempt}),
+            )),
+        };
+        if let Some((message, metadata)) = step {
+            let result = reporter.step(
                 "playwright_browser",
-                StepStatus::Completed,
-                &format!("Installed Playwright {version} Chromium"),
-                Some(json!({
-                    "version": version,
-                    "attempt": attempt,
-                    "browsers_path": environment.first().map(|(_, path)| path),
-                    "duration_ms": started.elapsed().as_millis()
-                })),
-            )?;
-            return Ok(None);
+                StepStatus::Running,
+                &message,
+                Some(metadata),
+            );
+            let mut first = reported.borrow_mut();
+            if first.is_ok() {
+                *first = result;
+            }
         }
-        last_output = combine_output(&install.stdout, &install.stderr);
-        if attempt < DEPENDENCY_INSTALL_ATTEMPTS {
-            thread::sleep(Duration::from_secs(u64::from(attempt) * 2));
+    };
+    let provisioned = playwright::provision(
+        &host,
+        plan.as_ref().map(|plan| playwright::CacheUse {
+            cache: &cache,
+            plan,
+        }),
+        budget,
+        &playwright::SystemClock::start(),
+        &progress,
+    )?;
+    reported.into_inner()?;
+    let (status, message, mut metadata, outcome) = playwright_step(&version, budget, &provisioned);
+    if let Some(plan) = &plan {
+        metadata["cache_key"] = json!(plan.key.id());
+        let browsers_path = match &provisioned.result {
+            Ok(playwright::Source::CacheHit { browsers }) => Some(browsers.display().to_string()),
+            _ => None,
+        };
+        playwright::SandboxPlan {
+            browsers_path,
+            ..plan.clone()
+        }
+        .write(&repo.root)
+        .context("could not record the Playwright browser cache decision")?;
+    } else if let Some((_, path)) = environment.first() {
+        metadata["browsers_path"] = json!(path);
+    }
+    reporter.step("playwright_browser", status, &message, Some(metadata))?;
+    match outcome {
+        PlaywrightOutcome::Available => Ok(None),
+        PlaywrightOutcome::Unavailable => Ok(Some(playwright::UNAVAILABLE_NOTE)),
+        PlaywrightOutcome::BudgetExhausted => {
+            Err(RunFailure::InfrastructureTransient { detail: message }.into())
         }
     }
-    reporter.step(
-        "playwright_browser",
-        StepStatus::Failed,
-        playwright::UNAVAILABLE_NOTE,
-        Some(json!({
-            "version": version,
-            "attempts": DEPENDENCY_INSTALL_ATTEMPTS,
-            "output": truncate_text(&last_output, 8_000)
-        })),
-    )?;
-    Ok(Some(playwright::UNAVAILABLE_NOTE))
+}
+
+enum PlaywrightOutcome {
+    Available,
+    /// The run continues and the agent is told browser tests cannot run.
+    Unavailable,
+    /// The run ends as an infrastructure failure.
+    BudgetExhausted,
+}
+
+/// The final `playwright_browser` step for a provisioning result: what is
+/// known, and nothing that was not established.
+fn playwright_step(
+    version: &str,
+    budget: Duration,
+    provisioned: &playwright::Provisioned,
+) -> (StepStatus, String, serde_json::Value, PlaywrightOutcome) {
+    let cache = match provisioned.cache_miss {
+        None => "not_used",
+        Some(None) => "hit",
+        Some(Some(_)) => "miss",
+    };
+    let (cache_store, cache_store_reason) = match &provisioned.store {
+        None => (None, None),
+        Some(playwright::StoreOutcome::Stored) => (Some("stored"), None),
+        Some(playwright::StoreOutcome::AlreadyPresent) => (Some("already_present"), None),
+        Some(playwright::StoreOutcome::NotStored(reason)) => {
+            (Some("not_stored"), Some(reason.as_str()))
+        }
+    };
+    let mut metadata = json!({
+        "version": version,
+        "cache": cache,
+        "cache_miss_reason": provisioned.cache_miss.flatten(),
+        "launch_verified": provisioned.launch_verified,
+        "cache_store": cache_store,
+        "cache_store_reason": cache_store_reason,
+        "install_seconds": provisioned.install_time.as_secs(),
+        "budget_seconds": budget.as_secs(),
+    });
+    match &provisioned.result {
+        Ok(playwright::Source::CacheHit { browsers }) => {
+            metadata["source"] = json!("cache");
+            metadata["browsers_path"] = json!(browsers);
+            (
+                StepStatus::Completed,
+                format!(
+                    "Reused the worker's cached Playwright {version} Chromium; launching it was verified and nothing was downloaded"
+                ),
+                metadata,
+                PlaywrightOutcome::Available,
+            )
+        }
+        Ok(playwright::Source::AlreadyInstalled) => {
+            metadata["source"] = json!("already_installed");
+            (
+                StepStatus::Completed,
+                format!(
+                    "Playwright {version} Chromium is already installed in the sandbox; launching it was verified and nothing was downloaded"
+                ),
+                metadata,
+                PlaywrightOutcome::Available,
+            )
+        }
+        Ok(playwright::Source::Installed { attempts }) => {
+            metadata["source"] = json!("installed");
+            metadata["attempt"] = json!(attempts);
+            let verified = match provisioned.launch_verified {
+                Some(true) => "; launching it was verified",
+                Some(false) => "; launching it could not be verified",
+                None => "",
+            };
+            (
+                StepStatus::Completed,
+                format!("Installed Playwright {version} Chromium{verified}"),
+                metadata,
+                PlaywrightOutcome::Available,
+            )
+        }
+        Err(playwright::Unavailable::Failed {
+            attempts,
+            transient,
+            output,
+        }) => {
+            metadata["attempts"] = json!(attempts);
+            metadata["transient"] = json!(transient);
+            metadata["output"] = json!(truncate_text(output, 8_000));
+            (
+                StepStatus::Failed,
+                playwright::UNAVAILABLE_NOTE.to_owned(),
+                metadata,
+                PlaywrightOutcome::Unavailable,
+            )
+        }
+        Err(playwright::Unavailable::BudgetExhausted { attempts }) => {
+            metadata["attempts"] = json!(attempts);
+            metadata["classification"] = json!("infrastructure");
+            metadata["cause"] = json!("playwright_install_budget_exhausted");
+            (
+                StepStatus::Failed,
+                format!(
+                    "Installing Playwright {version} Chromium did not finish within its {}s budget (playwright_install_timeout_seconds) after {attempts} attempt(s). This is an infrastructure failure, not a code failure. Whether a partial download remains is not known; nothing was added to the browser cache",
+                    budget.as_secs()
+                ),
+                metadata,
+                PlaywrightOutcome::BudgetExhausted,
+            )
+        }
+    }
+}
+
+/// How long a check inside the sandbox may take before it counts as failed.
+const BROWSER_PROBE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Launches Chromium with the repository's own Playwright and closes it.
+const LAUNCH_PROBE: &str = "const m=(()=>{for(const n of['@playwright/test','playwright']){try{return require(n)}catch(e){}}})();if(!m||!m.chromium){process.exit(3)}m.chromium.launch().then(b=>b.close()).then(()=>process.exit(0),e=>{console.error(String(e).slice(0,2000));process.exit(4)})";
+
+/// Runs the browser checks and the install through the run's executor.
+struct ExecutorBrowserHost<'a> {
+    app: &'a AppContext,
+    repo: &'a Repo,
+    running: &'a AtomicBool,
+    policy: PreparationPolicy<'a>,
+    executor: &'a Executor,
+    handle: &'a ExecutionHandle,
+    environment: &'a [(String, String)],
+}
+
+impl ExecutorBrowserHost<'_> {
+    fn run(
+        &self,
+        args: &[&str],
+        environment: &[(String, String)],
+        timeout: Duration,
+        on_quiet: Option<&dyn Fn()>,
+    ) -> Result<command::CommandOutput> {
+        let command_text =
+            shlex::try_join(args.iter().copied()).context("could not encode a browser command")?;
+        self.executor.captured(
+            self.handle,
+            &command_text,
+            RunCommand {
+                args: &[],
+                cwd: &self.repo.root,
+                stdin_text: None,
+                running: self.running,
+                timeout,
+                idle_timeout: None,
+                output_is_activity: None,
+                max_output_bytes: self.app.config.max_command_output_bytes as usize,
+                environment_allowlist: self.policy.environment_allowlist,
+                extra_environment: environment,
+                limits: Some(child_limits(self.app, timeout)),
+                max_workspace_bytes: self.app.config.max_workspace_bytes,
+                on_quiet,
+            },
+        )
+    }
+
+    /// A check: a timeout or a failing exit is "no", anything else ends the
+    /// run.
+    fn check(&self, args: &[&str], environment: &[(String, String)]) -> Result<Option<String>> {
+        match self.run(args, environment, BROWSER_PROBE_TIMEOUT, None) {
+            Ok(output) => Ok(output.status.success().then_some(output.stdout)),
+            Err(error) if command::is_timeout(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl playwright::BrowserHost for ExecutorBrowserHost<'_> {
+    fn sees(&self, entry: &std::path::Path) -> Result<bool> {
+        let manifest = entry.join("manifest.json").display().to_string();
+        Ok(self.check(&["test", "-f", &manifest], &[])?.is_some())
+    }
+
+    fn identity(&self) -> Result<String> {
+        let identity = self.check(
+            &[
+                "sh",
+                "-c",
+                ". /etc/os-release && printf '%s %s %s' \"$ID\" \"$VERSION_ID\" \"$(uname -m)\"",
+            ],
+            &[],
+        )?;
+        Ok(identity.unwrap_or_default().trim().to_owned())
+    }
+
+    fn launches(&self, browsers: Option<&std::path::Path>) -> Result<bool> {
+        let environment = browsers
+            .map(|path| {
+                vec![(
+                    playwright::BROWSERS_PATH_ENV.to_owned(),
+                    path.display().to_string(),
+                )]
+            })
+            .unwrap_or_else(|| self.environment.to_vec());
+        Ok(self
+            .check(&["node", "-e", LAUNCH_PROBE], &environment)?
+            .is_some())
+    }
+
+    fn install(
+        &self,
+        timeout: Duration,
+        progress: &dyn Fn(),
+    ) -> Result<playwright::InstallAttempt> {
+        let args = command::parse(playwright::INSTALL_COMMAND)?;
+        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+        match self.run(&args, self.environment, timeout, Some(progress)) {
+            Ok(output) if output.status.success() => Ok(playwright::InstallAttempt::Installed),
+            Ok(output) => Ok(playwright::InstallAttempt::Failed {
+                output: combine_output(&output.stdout, &output.stderr),
+            }),
+            Err(error) if command::is_timeout(&error) => Ok(playwright::InstallAttempt::TimedOut),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn export(&self, to: &std::path::Path) -> Result<()> {
+        let from = self
+            .check(
+                &["sh", "-c", "printf '%s' \"$HOME/.cache/ms-playwright\""],
+                &[],
+            )?
+            .filter(|path| path.starts_with('/'))
+            .context("the sandbox did not say where its browsers are")?;
+        self.executor
+            .copy_out(self.handle, from.trim(), to, &self.repo.root, self.running)
+    }
 }
 
 /// What [`prepare_ci_gate`] set up for one run of `cargo xtask ci-gate`.
@@ -6757,5 +7152,500 @@ AGENT_EVENTS
             source_tree_hash(first.path()).unwrap(),
             source_tree_hash(second.path()).unwrap()
         );
+    }
+}
+
+/// Chromium provisioning through the Docker Sandbox executor path, against a
+/// stand-in for `sbx` and a synthetic installer. No real Docker Sandbox and
+/// no real download is involved: these show what the worker asks the sandbox
+/// to do and how it reads the answers, not how `sbx` behaves.
+#[cfg(all(test, unix))]
+mod playwright_sandbox_tests {
+    use std::{cell::RefCell, path::Path, path::PathBuf};
+
+    use super::*;
+    use crate::{
+        agent::AgentProvider,
+        browser_cache::BrowserCache,
+        credentials::{CredentialSource, CredentialStore},
+    };
+
+    /// Stands in for `sbx`. Each run has its own sandbox: a state directory
+    /// beside its clone with its own home, mounts and status. A sandbox sees
+    /// a host directory only if it was given as a mount when it was created.
+    const FAKE_SBX: &str = r#"#!/bin/sh
+state="$PWD/../fake-sandbox"
+mkdir -p "$state"
+printf '%s\n' "$0 $*" >> "$state/calls"
+case "$0" in
+    ls)
+        if [ -f "$state/name" ]; then
+            printf '{"sandboxes":[{"name":"%s"}]}\n' "$(cat "$state/name")"
+        else
+            printf '{"sandboxes":[]}\n'
+        fi ;;
+    rm) rm -rf "$state/name" "$state/mounts" "$state/home" ;;
+    policy) exit 0 ;;
+    stop) echo stopped > "$state/status" ;;
+    create)
+        : > "$state/mounts"
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --name) echo "$2" > "$state/name"; shift ;;
+                *:ro) echo "${1%:ro}" >> "$state/mounts" ;;
+            esac
+            shift
+        done
+        mkdir -p "$state/home"
+        echo created > "$state/status" ;;
+    cp)
+        # NAME:/absolute/path DEST
+        cp -R "${1#*:}" "$2" ;;
+    exec)
+        [ "$1" = "-i" ] && shift
+        dir="$PWD"
+        if [ "$1" = "-w" ]; then dir="$2"; shift 2; fi
+        shift
+        # A stopped sandbox starts again when a command is run in it.
+        echo running > "$state/status"
+        HOME="$state/home"; export HOME
+        if [ "$1" = sh ] && [ "$4" = rustgrid-env ]; then
+            set -a; . "$5"; set +a
+            shift 5
+        fi
+        case "$1" in
+            codex) echo "codex-cli 1.2.3" ;;
+            test)
+                # Only the workspace and the mounts exist in the sandbox.
+                while read -r mount; do
+                    case "$3" in "$mount"/*) test -f "$3"; exit $? ;; esac
+                done < "$state/mounts"
+                exit 1 ;;
+            node)
+                # The launch probe: Chromium starts if it is fully installed
+                # where Playwright looks, and that place is in the sandbox.
+                browsers="${PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-playwright}"
+                if [ -n "$PLAYWRIGHT_BROWSERS_PATH" ]; then
+                    visible=no
+                    while read -r mount; do
+                        case "$browsers" in "$mount"/*) visible=yes ;; esac
+                    done < "$state/mounts"
+                    [ "$visible" = yes ] || exit 4
+                fi
+                [ -f "$state/launch-fails" ] && exit 4
+                ls "$browsers"/chromium-*/INSTALLATION_COMPLETE >/dev/null 2>&1 || exit 4 ;;
+            sh)
+                case "$3" in
+                    ". /etc/os-release"*) cat "$state/identity" ;;
+                    *) exec "$@" ;;
+                esac ;;
+            *)
+                cd "$dir" || exit 97
+                program="$1"; shift
+                exec sh "$program" "$@" ;;
+        esac ;;
+esac
+"#;
+
+    /// Stands in for `node_modules/.bin/playwright install chromium`. It
+    /// leaves a half-written Chromium first, takes as long as
+    /// `install-seconds` says, and only then completes the install.
+    const SYNTHETIC_INSTALLER: &str = r#"state="$PWD/../fake-sandbox"
+echo "$*" >> "$state/installs"
+browsers="${PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-playwright}"
+mkdir -p "$browsers/chromium-1228/chrome-linux"
+echo partial > "$browsers/chromium-1228/chrome-linux/chrome"
+if [ -f "$state/install-output" ]; then cat "$state/install-output" >&2; exit 1; fi
+sleep "$(cat "$state/install-seconds" 2>/dev/null || echo 0)"
+for name in chromium-1228 chromium_headless_shell-1228 ffmpeg-1011; do
+    mkdir -p "$browsers/$name/chrome-linux"
+    echo "$name" > "$browsers/$name/chrome-linux/chrome"
+    : > "$browsers/$name/INSTALLATION_COMPLETE"
+done
+"#;
+
+    #[derive(Default)]
+    struct Steps(RefCell<Vec<(String, String, serde_json::Value)>>);
+
+    impl PreparationLog for Steps {
+        fn step(
+            &self,
+            _name: &str,
+            status: StepStatus,
+            message: &str,
+            metadata: Option<serde_json::Value>,
+        ) -> Result<()> {
+            self.0.borrow_mut().push((
+                status.as_str().to_owned(),
+                message.to_owned(),
+                metadata.unwrap_or_default(),
+            ));
+            Ok(())
+        }
+    }
+
+    impl Steps {
+        fn last(&self) -> (String, String, serde_json::Value) {
+            self.0.borrow().last().cloned().unwrap()
+        }
+    }
+
+    fn app(workspace_root: &Path) -> AppContext {
+        let local = "http://127.0.0.1:9".to_owned();
+        AppContext {
+            config: serde_json::from_value(json!({})).unwrap(),
+            config_path: workspace_root.join("config.json"),
+            instance_url: local.clone(),
+            api_url: local.clone(),
+            api_key: None,
+            worker_id: None,
+            tenant_id: None,
+            worker_name: None,
+            installation_id: "fixture".into(),
+            credential_source: CredentialSource::Missing,
+            credential_expires_at_unix: None,
+            credential_store: CredentialStore::new(&local, "fixture").unwrap(),
+            credentials_path: workspace_root.join("no-credentials"),
+            workspace_root: workspace_root.to_path_buf(),
+        }
+    }
+
+    fn executor() -> Executor {
+        Executor::DockerSandbox {
+            command: "/bin/sh".into(),
+            template: "pinned-template@sha256:aaaa".into(),
+            codex_version: "1.2.3".into(),
+            claude_template: None,
+            claude_version: None,
+            gemini_template: None,
+            gemini_version: None,
+            cpus: 1,
+            memory: "1g".into(),
+        }
+    }
+
+    /// One run: its own clone and its own sandbox.
+    struct Run {
+        id: String,
+        repo: Repo,
+        state: PathBuf,
+        handle: Option<ExecutionHandle>,
+    }
+
+    impl Run {
+        /// A clone that locks Playwright, with the stand-in `sbx` and the
+        /// synthetic installer in it.
+        fn new(workspace_root: &Path, id: &str) -> Self {
+            let root = workspace_root.join(id).join("repo");
+            std::fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
+            std::fs::create_dir(root.join(".git")).unwrap();
+            std::fs::write(root.join("package.json"), "{}").unwrap();
+            std::fs::write(
+                root.join("package-lock.json"),
+                r#"{"packages":{"node_modules/@playwright/test":{"version":"1.56.1"}}}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("node_modules/.bin/playwright"),
+                SYNTHETIC_INSTALLER,
+            )
+            .unwrap();
+            // Read through the installed shell, never executed directly.
+            for subcommand in ["rm", "create", "ls", "policy", "exec", "stop", "cp"] {
+                std::fs::write(root.join(subcommand), FAKE_SBX).unwrap();
+            }
+            let state = workspace_root.join(id).join("fake-sandbox");
+            std::fs::create_dir_all(&state).unwrap();
+            std::fs::write(state.join("identity"), "ubuntu 26.04 aarch64").unwrap();
+            Self {
+                id: id.to_owned(),
+                repo: Repo { root },
+                state,
+                handle: None,
+            }
+        }
+
+        fn set(&self, name: &str, value: &str) {
+            std::fs::write(self.state.join(name), value).unwrap();
+        }
+
+        fn read(&self, name: &str) -> String {
+            std::fs::read_to_string(self.state.join(name)).unwrap_or_default()
+        }
+
+        fn installs(&self) -> usize {
+            self.read("installs").lines().count()
+        }
+
+        /// Creates or reuses the run's sandbox the way the runner does.
+        fn prepare(&mut self, app: &AppContext, repository: &str, resumed: bool) {
+            let retained = self.read("name");
+            let handle = prepare_executor_with_browser_cache(
+                app,
+                &executor(),
+                AgentProvider::Codex,
+                &[],
+                &self.id,
+                &self.repo.root,
+                false,
+                (!retained.is_empty()).then(|| retained.trim()),
+                &AtomicBool::new(true),
+                repository,
+                resumed,
+            )
+            .unwrap();
+            self.handle = Some(handle);
+        }
+
+        fn provision(
+            &self,
+            app: &AppContext,
+            budget: Duration,
+        ) -> (Result<Option<&'static str>>, Steps) {
+            let steps = Steps::default();
+            let allowlist = Vec::new();
+            let result = provision_playwright(
+                app,
+                &steps,
+                &self.repo,
+                &AtomicBool::new(true),
+                PreparationPolicy {
+                    bootstrap_rust: false,
+                    timeout_seconds: 60,
+                    environment_allowlist: &allowlist,
+                },
+                &executor(),
+                self.handle.as_ref().unwrap(),
+                budget,
+            );
+            (result, steps)
+        }
+
+        /// `PLAYWRIGHT_BROWSERS_PATH` as the agent and the gates get it.
+        fn browsers_path(&self, app: &AppContext) -> Option<String> {
+            playwright_environment(app, &executor(), &self.repo.root)
+                .into_iter()
+                .map(|(_, path)| path)
+                .next()
+        }
+    }
+
+    const REPOSITORY: &str = "RustGrid/rustgrid";
+    const BUDGET: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn a_cold_sandbox_installs_and_a_second_fresh_sandbox_reuses_the_stored_browsers() {
+        let workspaces = tempfile::tempdir().unwrap();
+        let app = app(workspaces.path());
+
+        // Cold: nothing is cached, nothing is mounted, the sandbox installs.
+        let mut cold = Run::new(workspaces.path(), "run-cold");
+        cold.prepare(&app, REPOSITORY, false);
+        assert_eq!(cold.read("mounts"), "");
+        let (result, steps) = cold.provision(&app, BUDGET);
+        assert_eq!(result.unwrap(), None);
+        let (status, message, details) = steps.last();
+        assert_eq!(status, "completed");
+        assert_eq!(
+            message,
+            "Installed Playwright 1.56.1 Chromium; launching it was verified"
+        );
+        assert_eq!(details["cache"], "miss");
+        assert_eq!(details["cache_miss_reason"], "absent");
+        assert_eq!(details["source"], "installed");
+        assert_eq!(details["cache_store"], "stored");
+        assert_eq!(cold.installs(), 1);
+        // The cold sandbox keeps using its own copy.
+        assert_eq!(cold.browsers_path(&app), None);
+
+        // Warm: another run, another clone, another sandbox. The only thing
+        // the two have in common is the worker's cache directory.
+        let mut warm = Run::new(workspaces.path(), "run-warm");
+        warm.prepare(&app, REPOSITORY, false);
+        let cache = BrowserCache::new(workspaces.path());
+        let entry = cache
+            .lookup(&playwright::SandboxPlan::read(&warm.repo.root).unwrap().key)
+            .unwrap();
+        assert_eq!(warm.read("mounts").trim(), entry.mount.to_str().unwrap());
+        let (result, steps) = warm.provision(&app, BUDGET);
+        assert_eq!(result.unwrap(), None);
+        let (status, message, details) = steps.last();
+        assert_eq!(status, "completed");
+        assert_eq!(
+            message,
+            "Reused the worker's cached Playwright 1.56.1 Chromium; launching it was verified and nothing was downloaded"
+        );
+        assert_eq!(details["cache"], "hit");
+        assert_eq!(details["source"], "cache");
+        assert_eq!(details["install_seconds"], 0);
+        assert_eq!(warm.installs(), 0);
+        assert!(!warm.state.join("home/.cache").exists());
+        // The agent and the gates are pointed at the mounted entry.
+        assert_eq!(warm.browsers_path(&app).as_deref(), entry.browsers.to_str());
+        // The entry holds browsers and a manifest, nothing of either clone.
+        let mut stored: Vec<_> = std::fs::read_dir(&entry.mount)
+            .unwrap()
+            .map(|item| item.unwrap().file_name().into_string().unwrap())
+            .collect();
+        stored.sort();
+        assert_eq!(stored, ["browsers", "manifest.json"]);
+        assert!(!cold.read("calls").contains("run-warm"));
+    }
+
+    #[test]
+    fn another_repository_or_an_incompatible_sandbox_does_not_get_the_entry() {
+        let workspaces = tempfile::tempdir().unwrap();
+        let app = app(workspaces.path());
+        let mut cold = Run::new(workspaces.path(), "run-cold");
+        cold.prepare(&app, REPOSITORY, false);
+        cold.provision(&app, BUDGET).0.unwrap();
+
+        // Another repository: no mount, its own install, its own entry.
+        let mut other = Run::new(workspaces.path(), "run-other");
+        other.prepare(&app, "RustGrid/rustgrid-agent", false);
+        assert_eq!(other.read("mounts"), "");
+        let (_, steps) = other.provision(&app, BUDGET);
+        assert_eq!(steps.last().2["cache_miss_reason"], "absent");
+        assert_eq!(other.installs(), 1);
+
+        // The same template name, but the sandbox is another system.
+        let mut changed = Run::new(workspaces.path(), "run-changed");
+        changed.set("identity", "ubuntu 24.04 aarch64");
+        changed.prepare(&app, REPOSITORY, false);
+        assert_ne!(changed.read("mounts"), "");
+        let (result, steps) = changed.provision(&app, BUDGET);
+        assert_eq!(result.unwrap(), None);
+        let (_, _, details) = steps.last();
+        assert_eq!(details["cache"], "miss");
+        assert_eq!(details["cache_miss_reason"], "incompatible_sandbox");
+        assert_eq!(details["cache_store"], "not_stored");
+        assert_eq!(changed.installs(), 1);
+        assert_eq!(changed.browsers_path(&app), None);
+
+        // Mounted and compatible, but Chromium does not start from it.
+        let mut broken = Run::new(workspaces.path(), "run-broken");
+        broken.set("launch-fails", "");
+        broken.prepare(&app, REPOSITORY, false);
+        let (_, steps) = broken.provision(&app, BUDGET);
+        let (_, message, details) = steps.last();
+        assert_eq!(details["cache_miss_reason"], "not_ready");
+        assert_eq!(details["launch_verified"], false);
+        assert_eq!(
+            message,
+            "Installed Playwright 1.56.1 Chromium; launching it could not be verified"
+        );
+        assert_eq!(broken.browsers_path(&app), None);
+    }
+
+    #[test]
+    fn an_install_that_outlasts_its_budget_is_a_real_timeout_reported_as_infrastructure() {
+        let workspaces = tempfile::tempdir().unwrap();
+        let app = app(workspaces.path());
+        let mut run = Run::new(workspaces.path(), "run-slow");
+        run.prepare(&app, REPOSITORY, false);
+        // The installer needs 30 s; it is given one. The wall clock decides.
+        run.set("install-seconds", "30");
+        let started = Instant::now();
+
+        let (result, steps) = run.provision(&app, Duration::from_secs(1));
+
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            started.elapsed()
+        );
+        let error = result.unwrap_err();
+        let Some(RunFailure::InfrastructureTransient { detail }) =
+            error.downcast_ref::<RunFailure>()
+        else {
+            panic!("a budget that ran out is an infrastructure failure: {error:#}");
+        };
+        assert_eq!(
+            detail,
+            "Installing Playwright 1.56.1 Chromium did not finish within its 1s budget (playwright_install_timeout_seconds) after 1 attempt(s). This is an infrastructure failure, not a code failure. Whether a partial download remains is not known; nothing was added to the browser cache"
+        );
+        let (status, _, details) = steps.last();
+        assert_eq!(status, "failed");
+        assert_eq!(details["classification"], "infrastructure");
+        assert_eq!(details["cause"], "playwright_install_budget_exhausted");
+        assert_eq!(details["attempts"], 1);
+        assert_eq!(details["cache_store"], serde_json::Value::Null);
+        // It was not tried again, the executor was stopped on the timeout,
+        // and the half-written Chromium was not stored or pointed at.
+        assert_eq!(run.installs(), 1);
+        assert_eq!(run.read("status").trim(), "stopped");
+        assert!(
+            run.state
+                .join("home/.cache/ms-playwright/chromium-1228")
+                .is_dir()
+        );
+        let plan = playwright::SandboxPlan::read(&run.repo.root).unwrap();
+        assert!(
+            BrowserCache::new(workspaces.path())
+                .lookup(&plan.key)
+                .is_err()
+        );
+        assert_eq!(run.browsers_path(&app), None);
+
+        // The next attempt reuses the stopped sandbox. The partial Chromium
+        // does not pass the launch check, so it is installed again, and a
+        // sandbox an earlier attempt worked in does not feed the cache.
+        run.set("install-seconds", "0");
+        run.prepare(&app, REPOSITORY, true);
+        let creations = |run: &Run| {
+            run.read("calls")
+                .lines()
+                .filter(|call| call.starts_with("create "))
+                .count()
+        };
+        assert_eq!(creations(&run), 1);
+        let (result, steps) = run.provision(&app, BUDGET);
+        assert_eq!(result.unwrap(), None);
+        assert_eq!(run.read("status").trim(), "running");
+        let (status, message, details) = steps.last();
+        assert_eq!(status, "completed");
+        assert_eq!(
+            message,
+            "Installed Playwright 1.56.1 Chromium; launching it was verified"
+        );
+        assert_eq!(details["cache_store"], "not_stored");
+        assert_eq!(
+            details["cache_store_reason"],
+            "the sandbox was not created for this run"
+        );
+        assert_eq!(run.installs(), 2);
+        assert!(
+            BrowserCache::new(workspaces.path())
+                .lookup(&plan.key)
+                .is_err()
+        );
+
+        // A third attempt finds the complete Chromium and downloads nothing.
+        run.prepare(&app, REPOSITORY, true);
+        let (_, steps) = run.provision(&app, BUDGET);
+        assert_eq!(steps.last().2["source"], "already_installed");
+        assert_eq!(run.installs(), 2);
+    }
+
+    #[test]
+    fn a_failing_install_is_retried_only_when_the_download_failed_and_is_reported_either_way() {
+        let workspaces = tempfile::tempdir().unwrap();
+        let app = app(workspaces.path());
+
+        let mut unsupported = Run::new(workspaces.path(), "run-unsupported");
+        unsupported.prepare(&app, REPOSITORY, false);
+        unsupported.set(
+            "install-output",
+            "Playwright does not support chromium on ubuntu26.04",
+        );
+        let (result, steps) = unsupported.provision(&app, BUDGET);
+        assert_eq!(result.unwrap(), Some(playwright::UNAVAILABLE_NOTE));
+        let (status, message, details) = steps.last();
+        assert_eq!(status, "failed");
+        assert_eq!(message, playwright::UNAVAILABLE_NOTE);
+        assert_eq!(details["attempts"], 1);
+        assert_eq!(details["transient"], false);
+        assert_eq!(unsupported.installs(), 1);
+        assert_eq!(unsupported.browsers_path(&app), None);
     }
 }

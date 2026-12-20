@@ -272,8 +272,77 @@ impl Executor {
         retained_sandbox_name: Option<&str>,
         running: &AtomicBool,
     ) -> Result<ExecutionHandle> {
+        self.prepare_with_mounts(
+            provider,
+            allowed_hosts,
+            run_id,
+            workspace,
+            probe_npm_registry,
+            retained_sandbox_name,
+            running,
+            &[],
+        )
+        .map(|(handle, _created)| handle)
+    }
+
+    /// The sandbox template the worker creates this provider's sandboxes
+    /// from, when it is configured. `None` for executors without a sandbox.
+    pub(crate) fn sandbox_template(&self, provider: AgentProvider) -> Option<&str> {
+        let Self::DockerSandbox {
+            template,
+            claude_template,
+            gemini_template,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        match provider {
+            AgentProvider::Codex => Some(template.as_str()),
+            AgentProvider::Claude => claude_template.as_deref(),
+            AgentProvider::Gemini => gemini_template.as_deref(),
+        }
+    }
+
+    /// Copies a directory out of the sandbox to `to` on the worker.
+    pub(crate) fn copy_out(
+        &self,
+        handle: &ExecutionHandle,
+        from: &str,
+        to: &Path,
+        cwd: &Path,
+        running: &AtomicBool,
+    ) -> Result<()> {
+        let (Self::DockerSandbox { command, .. }, ExecutionHandle::DockerSandbox { name }) =
+            (self, handle)
+        else {
+            bail!("only a Docker Sandbox has files to copy out");
+        };
+        let output =
+            capture_sandbox_prepare_command(command, &copy_out_args(name, from, to), cwd, running)?;
+        if !output.status.success() {
+            bail!("sbx cp exited with {}", output.status);
+        }
+        Ok(())
+    }
+
+    /// Like [`Self::prepare`], with host directories mounted read-only into
+    /// a sandbox this call creates. A sandbox that already exists keeps the
+    /// mounts it was created with. Returns whether the sandbox was created.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_with_mounts(
+        &self,
+        provider: AgentProvider,
+        allowed_hosts: &[String],
+        run_id: &str,
+        workspace: &Path,
+        probe_npm_registry: bool,
+        retained_sandbox_name: Option<&str>,
+        running: &AtomicBool,
+        read_only_mounts: &[PathBuf],
+    ) -> Result<(ExecutionHandle, bool)> {
         match self {
-            Self::Local | Self::DisposableVm { .. } => Ok(ExecutionHandle::Local),
+            Self::Local | Self::DisposableVm { .. } => Ok((ExecutionHandle::Local, false)),
             Self::DockerSandbox {
                 command,
                 template,
@@ -352,7 +421,7 @@ impl Executor {
                                         "Retained Docker Sandbox npm registry network preflight passed",
                                         "32",
                                     );
-                                    return Ok(ExecutionHandle::DockerSandbox { name });
+                                    return Ok((ExecutionHandle::DockerSandbox { name }, false));
                                 }
                                 Err(error) => last_failure = format!("{error:#}"),
                             }
@@ -376,12 +445,12 @@ impl Executor {
                         }
                         .into());
                     }
-                    return Ok(ExecutionHandle::DockerSandbox { name });
+                    return Ok((ExecutionHandle::DockerSandbox { name }, false));
                 }
                 // No output flag: `--quiet` is gone from sbx 0.55 ("unknown
                 // flag") and `--no-progress` is newer than the oldest sbx this
                 // supports. The output is captured and only read on failure.
-                let args = vec![
+                let mut args = vec![
                     "create".into(),
                     "--name".into(),
                     name.clone(),
@@ -394,6 +463,7 @@ impl Executor {
                     provider.sandbox_agent().into(),
                     workspace.display().to_string(),
                 ];
+                args.extend(read_only_mount_args(read_only_mounts));
                 let mut last_failure = String::new();
                 let attempts = SANDBOX_NETWORK_ATTEMPTS;
                 for attempt in 1..=attempts {
@@ -443,7 +513,7 @@ impl Executor {
                                 });
                         match verified {
                             Ok(()) if !probe_npm_registry => {
-                                return Ok(ExecutionHandle::DockerSandbox { name });
+                                return Ok((ExecutionHandle::DockerSandbox { name }, true));
                             }
                             Ok(()) => match probe_sandbox_network(command, &name, workspace) {
                                 Ok(()) => {
@@ -452,7 +522,7 @@ impl Executor {
                                         "Docker Sandbox npm registry network preflight passed",
                                         "32",
                                     );
-                                    return Ok(ExecutionHandle::DockerSandbox { name });
+                                    return Ok((ExecutionHandle::DockerSandbox { name }, true));
                                 }
                                 Err(error) => last_failure = format!("{error:#}"),
                             },
@@ -792,6 +862,25 @@ fn is_run_user_identity(name: &str) -> bool {
         normalized.as_str(),
         "HOME" | "USER" | "LOGNAME" | "SHELL" | "MAIL" | "TMPDIR"
     ) || normalized.starts_with("XDG_")
+}
+
+/// `PATH:ro` for each extra workspace of `sbx create`. A path with a colon
+/// could not be told from its suffix, so it is left out.
+fn read_only_mount_args(mounts: &[PathBuf]) -> Vec<String> {
+    mounts
+        .iter()
+        .filter_map(|mount| mount.to_str())
+        .filter(|mount| mount.starts_with('/') && !mount.contains(':'))
+        .map(|mount| format!("{mount}:ro"))
+        .collect()
+}
+
+fn copy_out_args(name: &str, from: &str, to: &Path) -> Vec<String> {
+    vec![
+        "cp".into(),
+        format!("{name}:{from}"),
+        to.display().to_string(),
+    ]
 }
 
 fn capture_sandbox_prepare_command(
@@ -1917,6 +2006,28 @@ esac
         assert!(!path.exists());
         // SAFETY: this removes the same test-unique environment name.
         unsafe { std::env::remove_var(key) };
+    }
+
+    #[test]
+    fn extra_workspaces_are_read_only_and_only_plain_absolute_paths() {
+        assert_eq!(
+            read_only_mount_args(&[
+                PathBuf::from("/worker/.cache/playwright-sandbox/ready/key"),
+                PathBuf::from("/worker/odd:name"),
+                PathBuf::from("relative/path"),
+            ]),
+            ["/worker/.cache/playwright-sandbox/ready/key:ro"]
+        );
+        assert!(read_only_mount_args(&[]).is_empty());
+        assert_eq!(
+            copy_out_args(
+                "box",
+                "/home/agent/.cache/ms-playwright",
+                Path::new("/w/staging")
+            ),
+            ["cp", "box:/home/agent/.cache/ms-playwright", "/w/staging"]
+        );
+        assert_eq!(Executor::Local.sandbox_template(AgentProvider::Codex), None);
     }
 
     #[test]
