@@ -38,16 +38,16 @@ Semantic Versioning.
   recovery observation without copying the server response (ADD-669). A
   manifest 404 does not diagnose a missing branch or repository binding.
   Existing retry and lease rules are unchanged.
-- A new Docker Sandbox no longer downloads Playwright's Chromium when an
-  earlier sandbox for the same repository, Playwright version, architecture
-  and sandbox template already did (AGENT-103). The worker keeps verified
-  browser files in `<workspace_root>/.cache/playwright-sandbox`, mounts the
-  matching entry read-only into a new sandbox, and skips the download only
-  after Chromium launched from it. The install has its own budget,
+- Installing Playwright's Chromium before a run has its own time budget,
   `playwright_install_timeout_seconds` (1800 seconds unless set, between 60
-  and 7200), instead of the run timeout capped at 900 seconds; running out of
-  it is reported as a retryable infrastructure failure. A failed install is
-  retried only when the download failed. See
+  and 7200), instead of the run timeout capped at 900 seconds per attempt
+  (AGENT-103). Running out of it is reported as a retryable infrastructure
+  failure rather than a bare command timeout. A failed install is retried
+  only when the download failed. An executor whose Chromium already launches
+  downloads nothing, and an install whose Chromium does not launch afterwards
+  is reported as unavailable instead of installed. Each Docker Sandbox still
+  downloads Chromium once. Covered by tests with a stand-in for `sbx`; not
+  yet observed with a real Docker Sandbox. See
   [Playwright Chromium for runs](docs/operations.md#playwright-chromium-for-runs).
 
 ## 1.24.0 - 2026-12-18

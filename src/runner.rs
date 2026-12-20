@@ -31,8 +31,8 @@ use crate::{
     execution::{
         AgentContext, CiRepairOutcome, ImplementationContext, PreparationPolicy,
         QualityGateContext, UnvalidatedChange, bootstrap_dependencies, bootstrap_playwright,
-        implement_and_commit, prepare_executor_with_browser_cache, prepare_rust_toolchain,
-        run_ci_repair_prompt, run_gates_with_repairs, short_sha,
+        implement_and_commit, prepare_rust_toolchain, run_ci_repair_prompt, run_gates_with_repairs,
+        short_sha,
     },
     executor::{ExecutionHandle, Executor, SANDBOX_PREPARE_TIMEOUT_SECONDS},
     finalization::finalize,
@@ -273,6 +273,18 @@ fn run_ticket_with_worker(
     )
 }
 
+/// Registers a prepared executor with the outcome handler, then runs the
+/// first steps that can fail. The registration comes first so that a
+/// failure in `then` still leaves the sandbox to be retained or removed.
+fn adopt_executor_then(
+    slot: &RefCell<Option<ExecutionHandle>>,
+    handle: &ExecutionHandle,
+    then: impl FnOnce(&ExecutionHandle) -> Result<()>,
+) -> Result<()> {
+    slot.replace(Some(handle.clone()));
+    then(handle)
+}
+
 fn execute_claimed(
     context: &AppContext,
     api: &RustGridClient,
@@ -479,9 +491,7 @@ fn execute_claimed(
             "Creating and validating the isolated execution sandbox",
             Some(json!({"timeout_seconds": SANDBOX_PREPARE_TIMEOUT_SECONDS})),
         )?;
-        let handle = prepare_executor_with_browser_cache(
-            context,
-            &executor,
+        let handle = executor.prepare(
             execution_policy.agent.provider,
             &model_gateway_hosts(execution_policy.uses_model_gateway(), &context.api_url),
             &run.id,
@@ -489,22 +499,22 @@ fn execute_claimed(
             execution_policy.requires_npm_registry() || repo.root.join("package.json").is_file(),
             retained_executor_id.as_deref(),
             &running,
-            &manifest.repository,
-            workspace_resumed,
         )?;
-        // Adopt the executor immediately after it is prepared. Everything below this
-        // point may fail (including local journaling and remote step reporting), and
-        // the outcome handler must still be able to retain the sandbox for recovery.
-        executor_handle.replace(Some(handle.clone()));
-        if let Some(id) = handle.id() {
-            reporter.record_executor(context.config.executor.kind(), id, "created")?;
-            reporter.step(
-                "sandbox_created",
-                StepStatus::Completed,
-                &format!("Created Docker Sandbox {id}"),
-                Some(json!({"executor": context.config.executor.kind(), "sandbox_id": id})),
-            )?;
-        }
+        // Everything after preparation may fail (including local journaling
+        // and remote step reporting), and the outcome handler must still be
+        // able to retain the sandbox for recovery.
+        adopt_executor_then(&executor_handle, &handle, |handle| {
+            if let Some(id) = handle.id() {
+                reporter.record_executor(context.config.executor.kind(), id, "created")?;
+                reporter.step(
+                    "sandbox_created",
+                    StepStatus::Completed,
+                    &format!("Created Docker Sandbox {id}"),
+                    Some(json!({"executor": context.config.executor.kind(), "sandbox_id": id})),
+                )?;
+            }
+            Ok(())
+        })?;
         reporter.step(
             "sandbox_prepare",
             StepStatus::Completed,
@@ -3024,6 +3034,39 @@ fn model_gateway_hosts(uses_model_gateway: bool, api_url: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_sandbox_is_registered_for_cleanup_before_the_first_step_that_can_fail() {
+        let slot = RefCell::new(None::<ExecutionHandle>);
+        let handle = ExecutionHandle::DockerSandbox {
+            name: "rustgrid-new".into(),
+        };
+
+        let seen_when_the_step_ran = RefCell::new(None);
+        let error = adopt_executor_then(&slot, &handle, |_| {
+            seen_when_the_step_ran.replace(
+                slot.borrow()
+                    .as_ref()
+                    .and_then(|h| h.id().map(str::to_owned)),
+            );
+            anyhow::bail!("the journal could not record the sandbox")
+        })
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "the journal could not record the sandbox"
+        );
+        // Registered before the failing step ran, and still registered after.
+        assert_eq!(
+            seen_when_the_step_ran.into_inner().as_deref(),
+            Some("rustgrid-new")
+        );
+        assert_eq!(
+            slot.borrow().as_ref().and_then(ExecutionHandle::id),
+            Some("rustgrid-new")
+        );
+    }
 
     #[test]
     fn gate_stops_for_a_person_link_the_pull_request() {

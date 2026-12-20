@@ -88,8 +88,8 @@ pub struct Config {
     /// run timeout, capped at 4 hours.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_ceiling_seconds: Option<u64>,
-    /// The time one run may spend installing Playwright's Chromium when it
-    /// is not there yet, over all attempts. Unset: 1800 seconds. Values are
+    /// The time one attempt at a run may spend installing Playwright's
+    /// Chromium when it is not there yet, over all install attempts. Unset: 1800 seconds. Values are
     /// held between 60 and 7200. The run's own deadline still applies, and
     /// this never extends the coding agent's time.
     #[serde(default, skip_serializing_if = "Option::is_none")]

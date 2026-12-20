@@ -83,62 +83,47 @@ is allowlisted.
 When a repository's lockfile resolves `@playwright/test` or `playwright`, the
 worker makes that version's Chromium available before the coding agent starts
 and reports it as the `playwright_browser` step. Host-run executors install
-into `<workspace_root>/.cache/ms-playwright/<version>`. Docker Sandboxes use a
-worker-owned cache so that a new sandbox does not download what an earlier one
-already had:
+into `<workspace_root>/.cache/ms-playwright/<version>`. A Docker Sandbox
+installs into its own `~/.cache/ms-playwright`; nothing is shared between
+sandboxes, so every new sandbox downloads Chromium once.
 
-- **Where.** `<workspace_root>/.cache/playwright-sandbox/ready/<key>/` holds
-  one entry: `manifest.json` and `browsers/`. Only the worker writes there. An
-  entry is never changed after it appears; to replace one, delete its
-  directory while no run is using it.
-- **Key.** The locked Playwright version (which fixes the browser revisions),
-  `linux`, the worker's CPU architecture, the configured sandbox template
-  string, and the repository. Entries are per repository because the
-  repository's own install scripts have run in the sandbox by the time its
-  browsers are copied out. The manifest also records what the producing
-  sandbox reported as `ID VERSION_ID` from `/etc/os-release` and `uname -m`;
-  a sandbox that reports anything else, or nothing, does not use the entry.
-- **Reuse.** When a complete entry exists at the moment a sandbox is created,
-  its directory is given to `sbx create` as an extra read-only workspace.
-  Nothing else is shared: no source tree and no credentials. Before any
-  download is skipped the worker launches Chromium in the sandbox from the
-  entry through the repository's own Playwright. Only then are the agent and
-  the gates given `PLAYWRIGHT_BROWSERS_PATH` for it. A sandbox that existed
-  before the entry did keeps the mounts it was created with.
-- **Miss.** The step's `cache_miss_reason` says why an entry was not used:
-  `absent`, `manifest_unreadable`, `manifest_mismatch`, `incomplete`,
-  `not_mounted`, `incompatible_sandbox` or `not_ready`. If Chromium already
-  launches from the sandbox's own `~/.cache/ms-playwright`, nothing is
-  downloaded. Otherwise the sandbox runs
-  `node_modules/.bin/playwright install chromium`.
-- **Store.** After an install the worker launches Chromium again. It copies
-  the sandbox's browser directory out with `sbx cp` only when no entry exists
-  for the key, the sandbox was created for this attempt on a fresh clone, and
-  that launch succeeded. The copy is checked (every browser directory
-  complete, a Chromium among them, nothing but regular files, directories and
-  links that stay inside) and becomes the entry by one directory rename, so a
-  half-written entry is never visible. Two cold runs at once both download;
-  the first to finish provides the entry and the other's copy is discarded.
-  `cache_store` is `stored`, `already_present` or `not_stored` with
-  `cache_store_reason`. A run whose install was not stored still has its
-  browser.
+- **Reuse within a sandbox.** The worker first launches Chromium through the
+  repository's own Playwright. If it launches, nothing is downloaded
+  (`source: already_installed`). That is how a later attempt in a retained
+  sandbox avoids a second download. A partial download does not launch and is
+  installed again.
+- **Install.** Otherwise the executor runs
+  `node_modules/.bin/playwright install chromium`. After a successful exit the
+  worker launches Chromium again. Only if that launch succeeds is the browser
+  reported as installed (`source: installed`). If it fails, the step fails
+  with `cause: playwright_launch_unverified`, the run continues, and the
+  agent, the summary and the pull request are told that browser tests could
+  not run because the installed browser could not be launched. A gate that
+  needs the browser is still run, not skipped.
 - **Budget.** `playwright_install_timeout_seconds` bounds the install over all
-  its attempts: 1800 seconds unless set, held between 60 and 7200. It is
-  separate from the run timeout and never extends the coding agent's time. The
-  run's own deadline and cancellation still stop an install. An install that
-  does not finish in its budget ends the attempt as a retryable infrastructure
-  failure (`cause: playwright_install_budget_exhausted`); the worker does not
-  know whether a partial download remains, and adds nothing to the cache.
+  its attempts, their pauses and the time spent reporting them: 1800 seconds
+  unless set, held between 60 and 7200. It is separate from the run timeout
+  and never extends the coding agent's time. The run's own deadline and
+  cancellation still stop an install, including during a pause. An install
+  that does not finish in its budget ends the attempt as a retryable
+  infrastructure failure (`cause: playwright_install_budget_exhausted`); the
+  worker does not know whether a partial download remains. It is not tried
+  again within the attempt.
 - **Retry.** An install that exits non-zero is tried again only when its output
   shows a failed download (a reset, refused or timed-out connection, a name
   lookup failure, an HTTP 5xx), at most three attempts in all, after pauses of
   2 and 4 seconds, and never past the budget. Any other failure, or a third
-  failed download, is reported with `transient` and its output; the run then
-  continues, the agent is told browser tests cannot run, and a gate that needs
-  the browser is still run, not skipped.
+  failed download, fails the step with `transient` and the output; the run
+  then continues and the agent is told browser tests cannot run.
 - **Progress.** Each attempt is a step with the attempt number and the budget
-  left; while an install is quiet a "still installing" step follows at most
-  once a minute.
+  left. While an install runs, a "still installing" step follows at most once
+  a minute.
+
+These rules are covered by tests against a stand-in for `sbx` and a synthetic
+installer. They have not yet been observed with a real Docker Sandbox, a real
+Playwright or a real download: in particular that a sandbox stopped by a
+timed-out install starts again on the next attempt, and that the launch check
+passes for a working Chromium.
 
 The example systemd unit is in
 `packaging/systemd/rustgrid-agent.service`. Prefer logging in once as the

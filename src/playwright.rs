@@ -6,18 +6,18 @@
 
 use std::{
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
-
-use crate::browser_cache::{BrowserCache, CacheKey, Stored};
 
 pub(crate) const BROWSERS_PATH_ENV: &str = "PLAYWRIGHT_BROWSERS_PATH";
 /// No `--with-deps`: system libraries come from the VM image.
 pub(crate) const INSTALL_COMMAND: &str = "node_modules/.bin/playwright install chromium";
 pub(crate) const UNAVAILABLE_NOTE: &str = "Playwright browser tests could not run: the worker could not install the repository's Playwright Chromium browser.";
+/// The installer reported success and Chromium then did not launch.
+pub(crate) const UNVERIFIED_NOTE: &str = "Playwright browser tests could not run: the worker installed the repository's Playwright Chromium browser but could not launch it, so it is not known to work.";
 
 const PACKAGES: [&str; 2] = ["@playwright/test", "playwright"];
 
@@ -48,21 +48,16 @@ pub(crate) fn browsers_path(workspace_root: &Path, version: &str) -> PathBuf {
         .join(version)
 }
 
-/// `PLAYWRIGHT_BROWSERS_PATH` when the repository locks Playwright. A
-/// host-run executor uses the worker's cache directory for that version. A
-/// Docker Sandbox uses the cache entry mounted into it, and only once this
-/// run's preparation verified that entry inside the sandbox; otherwise it
-/// keeps its own default location.
+/// `PLAYWRIGHT_BROWSERS_PATH` for host-run executors when the repository
+/// locks Playwright. Docker Sandboxes keep their own default cache because
+/// only the run clone crosses into the sandbox.
 pub(crate) fn environment(
     workspace_root: &Path,
     runs_on_host: bool,
     root: &Path,
 ) -> Vec<(String, String)> {
     if !runs_on_host {
-        return SandboxPlan::read(root)
-            .and_then(|plan| plan.verified_browsers(workspace_root))
-            .map(|path| vec![(BROWSERS_PATH_ENV.to_owned(), path)])
-            .unwrap_or_default();
+        return Vec::new();
     }
     locked_version(root)
         .map(|version| {
@@ -76,9 +71,10 @@ pub(crate) fn environment(
         .unwrap_or_default()
 }
 
-/// The time one run may spend installing Chromium when it is not there yet,
-/// over all attempts. It is separate from the run timeout and from the coding
-/// agent's time, and the run's own deadline still ends the run first.
+/// The time one attempt at a run may spend installing Chromium when it is
+/// not there yet, over all install attempts. It is separate from the run
+/// timeout and from the coding agent's time, and the run's own deadline
+/// still ends the run first.
 pub(crate) const DEFAULT_INSTALL_BUDGET_SECONDS: u64 = 1800;
 pub(crate) const MIN_INSTALL_BUDGET_SECONDS: u64 = 60;
 pub(crate) const MAX_INSTALL_BUDGET_SECONDS: u64 = 7200;
@@ -92,73 +88,45 @@ pub(crate) fn install_budget(configured: Option<u64>) -> Duration {
     )
 }
 
-/// What the runner decided about the browser cache when it prepared the
-/// run's Docker Sandbox, kept beside the clone for the preparation steps.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(crate) struct SandboxPlan {
-    pub key: CacheKey,
-    pub run_id: String,
-    /// The sandbox was created for this run and nothing but the worker's
-    /// own preparation has run in it, so its browsers may be stored.
-    pub may_store: bool,
-    /// The mounted entry's browsers, once verified inside the sandbox.
-    #[serde(default)]
-    pub browsers_path: Option<String>,
-}
-
-const SANDBOX_PLAN_FILE: &str = "playwright-cache.json";
-
-impl SandboxPlan {
-    fn path(repo_root: &Path) -> Option<PathBuf> {
-        Some(repo_root.parent()?.join(SANDBOX_PLAN_FILE))
-    }
-
-    pub(crate) fn read(repo_root: &Path) -> Option<Self> {
-        let bytes = std::fs::read(Self::path(repo_root)?).ok()?;
-        serde_json::from_slice(&bytes).ok()
-    }
-
-    pub(crate) fn write(&self, repo_root: &Path) -> std::io::Result<()> {
-        let path = Self::path(repo_root)
-            .ok_or_else(|| std::io::Error::other("the run clone has no parent directory"))?;
-        std::fs::write(path, serde_json::to_vec_pretty(self)?)
-    }
-
-    pub(crate) fn clear(repo_root: &Path) {
-        if let Some(path) = Self::path(repo_root) {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-
-    /// The verified browsers path, if it is still this plan's cache entry.
-    fn verified_browsers(&self, workspace_root: &Path) -> Option<String> {
-        let path = self.browsers_path.as_ref()?;
-        let entry = BrowserCache::new(workspace_root).lookup(&self.key).ok()?;
-        (entry.browsers == Path::new(path)).then(|| path.clone())
-    }
-}
-
 /// Time as provisioning sees it, so a slow install can be simulated.
 pub(crate) trait Clock {
     fn now(&self) -> Duration;
-    fn sleep(&self, duration: Duration);
+    /// Waits, unless the run is cancelled first: then it is an error.
+    fn sleep(&self, duration: Duration) -> Result<()>;
 }
 
-pub(crate) struct SystemClock(std::time::Instant);
+/// The wall clock, with waits that end when the run is cancelled.
+pub(crate) struct SystemClock<'a> {
+    started: std::time::Instant,
+    running: &'a AtomicBool,
+}
 
-impl SystemClock {
-    pub(crate) fn start() -> Self {
-        Self(std::time::Instant::now())
+impl<'a> SystemClock<'a> {
+    pub(crate) fn start(running: &'a AtomicBool) -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            running,
+        }
     }
 }
 
-impl Clock for SystemClock {
+impl Clock for SystemClock<'_> {
     fn now(&self) -> Duration {
-        self.0.elapsed()
+        self.started.elapsed()
     }
 
-    fn sleep(&self, duration: Duration) {
-        std::thread::sleep(duration);
+    fn sleep(&self, duration: Duration) -> Result<()> {
+        let until = std::time::Instant::now() + duration;
+        loop {
+            if !self.running.load(Ordering::SeqCst) || crate::shutdown::requested() {
+                return Err(crate::command::CommandFailure::Cancelled.into());
+            }
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(left.min(Duration::from_millis(100)));
+        }
     }
 }
 
@@ -171,40 +139,34 @@ pub(crate) enum InstallAttempt {
     TimedOut,
 }
 
-/// Where the browser runs: a Docker Sandbox or the worker host. An `Err`
-/// from any of these ends the run (it was cancelled or lost its executor).
+/// The executor a run's browser is provisioned in.
 pub(crate) trait BrowserHost {
-    /// Whether the cache entry's directory is visible there.
-    fn sees(&self, entry: &Path) -> Result<bool>;
-    /// `ID VERSION_ID machine` of the environment.
-    fn identity(&self) -> Result<String>;
-    /// Whether the repository's Playwright can launch Chromium from
-    /// `browsers`, or from the default location when `None`.
-    fn launches(&self, browsers: Option<&Path>) -> Result<bool>;
+    /// Whether Chromium starts through the repository's own Playwright from
+    /// where this executor keeps its browsers.
+    fn launches(&self) -> Result<bool>;
     fn install(&self, timeout: Duration, progress: &dyn Fn()) -> Result<InstallAttempt>;
-    /// Copies the installed browsers to `to` on the worker.
-    fn export(&self, to: &Path) -> Result<()>;
 }
 
-/// Where the run's Chromium came from.
+/// Where the run's Chromium came from. Either way it was launched.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Source {
-    /// The mounted cache entry, verified by launching from it.
-    CacheHit { browsers: PathBuf },
-    /// Already in the environment and verified by launching; nothing was
-    /// downloaded.
+    /// This executor already had a Chromium that launches, for example
+    /// from an earlier attempt in the same sandbox. Nothing was downloaded.
     AlreadyInstalled,
-    /// Installed by this run after `attempts` tries.
-    Installed { attempts: u32 },
+    Installed {
+        attempts: u32,
+    },
 }
 
-/// Why no Chromium is available after provisioning.
+/// Why the run has no browser.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Unavailable {
-    /// The budget ran out. `attempts` tries were started.
+    /// The install did not finish within its budget.
     BudgetExhausted { attempts: u32 },
+    /// The installer reported success, and Chromium then did not launch.
+    LaunchFailed { attempts: u32 },
     /// The install failed. `transient` says whether the last failure was a
-    /// download failure that was retried until the attempts ran out.
+    /// download failure, which is the only kind that is tried again.
     Failed {
         attempts: u32,
         transient: bool,
@@ -212,85 +174,28 @@ pub(crate) enum Unavailable {
     },
 }
 
-/// What happened to the cache entry after an install.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum StoreOutcome {
-    Stored,
-    /// Another run stored the entry first.
-    AlreadyPresent,
-    /// Nothing was stored, for this reason.
-    NotStored(String),
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Provisioned {
-    pub result: std::result::Result<Source, Unavailable>,
-    /// `None` when no cache applies; otherwise why the cache was not used,
-    /// or `None` inside for a hit.
-    pub cache_miss: Option<Option<&'static str>>,
-    /// Whether launching Chromium was verified after an install. `None`
-    /// when it was not checked.
-    pub launch_verified: Option<bool>,
-    pub store: Option<StoreOutcome>,
-    /// Time spent in install attempts and the pauses between them.
+    pub result: Result<Source, Unavailable>,
+    /// Time spent installing, pauses included.
     pub install_time: Duration,
 }
 
-/// The cache as one run uses it.
-pub(crate) struct CacheUse<'a> {
-    pub cache: &'a BrowserCache,
-    pub plan: &'a SandboxPlan,
-}
-
-/// Makes Chromium available: from the verified cache entry, from what the
-/// environment already has, or by installing it within `budget`.
-///
-/// A download is skipped only after Chromium was launched from where it will
-/// be used. Only a failure that looks like a download failure is tried
-/// again, at most [`INSTALL_ATTEMPTS`] times and never past the budget. The
-/// outcome reports what was established and nothing more: an install whose
-/// launch could not be verified is not stored and says so.
+/// Makes Chromium available in one executor. An executor whose Chromium
+/// already launches downloads nothing. A fresh install counts only once
+/// Chromium launched from it. The install gets `budget` in total: every
+/// attempt, every pause and the time spent reporting count against it.
 pub(crate) fn provision(
     host: &dyn BrowserHost,
-    cache: Option<CacheUse<'_>>,
     budget: Duration,
     clock: &dyn Clock,
     progress: &dyn Fn(Progress),
 ) -> Result<Provisioned> {
-    let mut cache_miss = None;
-    if let Some(cache) = &cache {
-        let miss = match cache.cache.lookup(&cache.plan.key) {
-            Err(miss) => miss.as_str(),
-            Ok(entry) => {
-                if !host.sees(&entry.mount)? {
-                    "not_mounted"
-                } else if !same_environment(&host.identity()?, &entry.manifest.sandbox_identity) {
-                    "incompatible_sandbox"
-                } else if !host.launches(Some(&entry.browsers))? {
-                    "not_ready"
-                } else {
-                    return Ok(Provisioned {
-                        result: Ok(Source::CacheHit {
-                            browsers: entry.browsers,
-                        }),
-                        cache_miss: Some(None),
-                        launch_verified: Some(true),
-                        store: None,
-                        install_time: Duration::ZERO,
-                    });
-                }
-            }
-        };
-        cache_miss = Some(Some(miss));
-        if host.launches(None)? {
-            return Ok(Provisioned {
-                result: Ok(Source::AlreadyInstalled),
-                cache_miss,
-                launch_verified: Some(true),
-                store: None,
-                install_time: Duration::ZERO,
-            });
-        }
+    if host.launches()? {
+        return Ok(Provisioned {
+            result: Ok(Source::AlreadyInstalled),
+            install_time: Duration::ZERO,
+        });
     }
     let started = clock.now();
     let deadline = started + budget;
@@ -301,11 +206,12 @@ pub(crate) fn provision(
             break Unavailable::BudgetExhausted { attempts: attempt };
         }
         attempt += 1;
-        progress(Progress::Attempt {
-            attempt,
-            remaining,
-            miss: cache_miss.flatten(),
-        });
+        progress(Progress::Attempt { attempt, remaining });
+        // Reporting takes time too: the attempt gets what is left after it.
+        let remaining = deadline.saturating_sub(clock.now());
+        if remaining.is_zero() {
+            break Unavailable::BudgetExhausted { attempts: attempt };
+        }
         let quiet = || {
             progress(Progress::StillInstalling {
                 attempt,
@@ -315,22 +221,16 @@ pub(crate) fn provision(
         };
         match host.install(remaining, &quiet)? {
             InstallAttempt::Installed => {
-                let install_time = clock.now().saturating_sub(started);
-                let launch_verified = match &cache {
-                    Some(_) => Some(host.launches(None)?),
-                    None => None,
-                };
-                let store = cache
-                    .as_ref()
-                    .map(|cache| store(host, cache, cache_miss.flatten(), launch_verified));
+                if !host.launches()? {
+                    break Unavailable::LaunchFailed { attempts: attempt };
+                }
                 return Ok(Provisioned {
                     result: Ok(Source::Installed { attempts: attempt }),
-                    cache_miss,
-                    launch_verified,
-                    store,
-                    install_time,
+                    install_time: clock.now().saturating_sub(started),
                 });
             }
+            // Not tried again here: the time is used up, and a Docker
+            // Sandbox executor is stopped when a command times out.
             InstallAttempt::TimedOut => break Unavailable::BudgetExhausted { attempts: attempt },
             InstallAttempt::Failed { output } => {
                 let transient = is_transient_download_failure(&output);
@@ -349,76 +249,14 @@ pub(crate) fn provision(
                     next_attempt: attempt + 1,
                     pause,
                 });
-                clock.sleep(pause);
+                clock.sleep(pause)?;
             }
         }
     };
     Ok(Provisioned {
         result: Err(unavailable),
-        cache_miss,
-        launch_verified: None,
-        store: None,
         install_time: clock.now().saturating_sub(started),
     })
-}
-
-/// Whether a sandbox is the environment an entry was made in. An identity
-/// that could not be read matches nothing.
-fn same_environment(sandbox: &str, entry: &str) -> bool {
-    !sandbox.trim().is_empty() && sandbox == entry
-}
-
-/// Stores this run's install as the cache entry, when that is safe: there
-/// is no entry yet, the sandbox was created for this run, and Chromium was
-/// launched from the install.
-fn store(
-    host: &dyn BrowserHost,
-    cache: &CacheUse<'_>,
-    miss: Option<&'static str>,
-    launch_verified: Option<bool>,
-) -> StoreOutcome {
-    let not = |reason: &str| StoreOutcome::NotStored(reason.to_owned());
-    if miss != Some("absent") {
-        return not(
-            "an entry already exists for this environment and was not usable; remove its directory to replace it",
-        );
-    }
-    if !cache.plan.may_store {
-        return not("the sandbox was not created for this run");
-    }
-    if launch_verified != Some(true) {
-        return not("launching Chromium from the install could not be verified");
-    }
-    let staging = match cache.cache.stage(&cache.plan.key, &cache.plan.run_id) {
-        Ok(staging) => staging,
-        Err(error) => {
-            return not(&format!(
-                "the worker could not prepare the copy: {}",
-                error.kind()
-            ));
-        }
-    };
-    let copied = host
-        .export(&BrowserCache::staged_browsers(&staging))
-        .and_then(|()| host.identity());
-    let identity = match copied {
-        Ok(identity) if identity.trim().is_empty() => {
-            let _ = std::fs::remove_dir_all(&staging);
-            return not("the sandbox did not say which system it runs");
-        }
-        Ok(identity) => identity,
-        Err(error) => {
-            let _ = std::fs::remove_dir_all(&staging);
-            return not(&format!(
-                "the browsers could not be copied out of the sandbox: {error:#}"
-            ));
-        }
-    };
-    match cache.cache.store(&cache.plan.key, &staging, &identity) {
-        Ok(Stored::Stored) => StoreOutcome::Stored,
-        Ok(Stored::AlreadyPresent) => StoreOutcome::AlreadyPresent,
-        Err(error) => StoreOutcome::NotStored(error.to_string()),
-    }
 }
 
 /// What provisioning reports while it works.
@@ -427,7 +265,6 @@ pub(crate) enum Progress {
     Attempt {
         attempt: u32,
         remaining: Duration,
-        miss: Option<&'static str>,
     },
     StillInstalling {
         attempt: u32,
@@ -556,10 +393,6 @@ mod tests {
 
     use std::cell::{Cell, RefCell};
 
-    use crate::browser_cache::test_support::{install_into, key};
-
-    const IDENTITY: &str = "ubuntu 26.04 aarch64";
-
     /// Time that only moves when something says it took time.
     #[derive(Default)]
     struct FakeClock(Cell<Duration>);
@@ -575,8 +408,9 @@ mod tests {
             self.0.get()
         }
 
-        fn sleep(&self, duration: Duration) {
+        fn sleep(&self, duration: Duration) -> Result<()> {
             self.advance(duration);
+            Ok(())
         }
     }
 
@@ -589,61 +423,39 @@ mod tests {
         Fails(u64, &'static str),
     }
 
-    /// A sandbox whose installs follow a script on a fake clock. An attempt
-    /// that needs more time than it is given times out after exactly that
-    /// time, without installing anything.
-    struct FakeSandbox<'a> {
+    /// An executor whose installs follow a script on a fake clock. An
+    /// attempt that needs more time than it is given times out after exactly
+    /// that time, without installing anything.
+    struct FakeExecutor<'a> {
         clock: &'a FakeClock,
         script: RefCell<Vec<Attempt>>,
-        /// Cache entries visible inside the sandbox.
-        mounted: bool,
-        identity: &'static str,
-        /// Whether Chromium launches from a mounted entry.
-        entry_launches: bool,
-        /// Whether Chromium is in the sandbox's own location and launches.
+        /// Whether Chromium is installed here.
         installed: Cell<bool>,
-        export_fails: bool,
+        /// Whether an installed Chromium starts.
+        launchable: bool,
         installs: Cell<u32>,
         timeouts_given: RefCell<Vec<u64>>,
-        exports: Cell<u32>,
-        probes: RefCell<Vec<Option<PathBuf>>>,
+        probes: Cell<u32>,
     }
 
-    impl<'a> FakeSandbox<'a> {
+    impl<'a> FakeExecutor<'a> {
         fn new(clock: &'a FakeClock, script: &[Attempt]) -> Self {
             Self {
                 clock,
                 script: RefCell::new(script.to_vec()),
-                mounted: false,
-                identity: IDENTITY,
-                entry_launches: true,
                 installed: Cell::new(false),
-                export_fails: false,
+                launchable: true,
                 installs: Cell::new(0),
                 timeouts_given: RefCell::new(Vec::new()),
-                exports: Cell::new(0),
-                probes: RefCell::new(Vec::new()),
+                probes: Cell::new(0),
             }
         }
     }
 
-    impl BrowserHost for FakeSandbox<'_> {
-        fn sees(&self, _entry: &Path) -> Result<bool> {
-            Ok(self.mounted)
-        }
-
-        fn identity(&self) -> Result<String> {
-            Ok(self.identity.to_owned())
-        }
-
-        fn launches(&self, browsers: Option<&Path>) -> Result<bool> {
-            self.probes
-                .borrow_mut()
-                .push(browsers.map(Path::to_path_buf));
-            Ok(match browsers {
-                Some(_) => self.mounted && self.entry_launches,
-                None => self.installed.get(),
-            })
+    impl BrowserHost for FakeExecutor<'_> {
+        fn launches(&self) -> Result<bool> {
+            self.probes.set(self.probes.get() + 1);
+            Ok(self.installed.get() && self.launchable)
         }
 
         fn install(&self, timeout: Duration, progress: &dyn Fn()) -> Result<InstallAttempt> {
@@ -671,200 +483,168 @@ mod tests {
                 }
             }
         }
-
-        fn export(&self, to: &Path) -> Result<()> {
-            self.exports.set(self.exports.get() + 1);
-            if self.export_fails {
-                anyhow::bail!("sbx cp exited with exit status: 1");
-            }
-            install_into(to);
-            Ok(())
-        }
     }
 
-    fn plan(run: &str, may_store: bool) -> SandboxPlan {
-        SandboxPlan {
-            key: key("1.56.1"),
-            run_id: run.to_owned(),
-            may_store,
-            browsers_path: None,
-        }
-    }
+    const BUDGET: u64 = DEFAULT_INSTALL_BUDGET_SECONDS;
 
-    fn provision_with(
-        sandbox: &FakeSandbox<'_>,
-        cache: &BrowserCache,
-        plan: &SandboxPlan,
-        budget: u64,
-    ) -> (Provisioned, Vec<Progress>) {
+    fn provision_in(executor: &FakeExecutor<'_>, budget: u64) -> (Provisioned, Vec<Progress>) {
         let events = RefCell::new(Vec::new());
         let provisioned = provision(
-            sandbox,
-            Some(CacheUse { cache, plan }),
+            executor,
             Duration::from_secs(budget),
-            sandbox.clock,
+            executor.clock,
             &|event| events.borrow_mut().push(event),
         )
         .unwrap();
         (provisioned, events.into_inner())
     }
 
-    const BUDGET: u64 = DEFAULT_INSTALL_BUDGET_SECONDS;
-
     #[test]
-    fn a_cold_install_slower_than_the_old_cap_finishes_within_its_own_budget_and_is_stored() {
-        let directory = tempfile::tempdir().unwrap();
-        let cache = BrowserCache::new(directory.path());
+    fn a_cold_install_slower_than_the_old_cap_finishes_within_its_own_budget() {
         let clock = FakeClock::default();
         // 1200 s: past the 900 s cap that failed ADD-697's first run.
-        let sandbox = FakeSandbox::new(&clock, &[Attempt::Succeeds(1200)]);
-        let plan = plan("run-1", true);
+        let executor = FakeExecutor::new(&clock, &[Attempt::Succeeds(1200)]);
 
-        let (provisioned, events) = provision_with(&sandbox, &cache, &plan, BUDGET);
+        let (provisioned, events) = provision_in(&executor, BUDGET);
 
         assert_eq!(provisioned.result, Ok(Source::Installed { attempts: 1 }));
-        assert_eq!(provisioned.cache_miss, Some(Some("absent")));
-        assert_eq!(provisioned.launch_verified, Some(true));
-        assert_eq!(provisioned.store, Some(StoreOutcome::Stored));
         assert_eq!(provisioned.install_time, Duration::from_secs(1200));
-        assert_eq!(*sandbox.timeouts_given.borrow(), [1800]);
+        assert_eq!(*executor.timeouts_given.borrow(), [1800]);
         assert_eq!(
-            events[0],
-            Progress::Attempt {
-                attempt: 1,
-                remaining: Duration::from_secs(1800),
-                miss: Some("absent"),
-            }
+            events,
+            [
+                Progress::Attempt {
+                    attempt: 1,
+                    remaining: Duration::from_secs(1800),
+                },
+                Progress::StillInstalling {
+                    attempt: 1,
+                    elapsed: Duration::from_secs(1200),
+                    budget: Duration::from_secs(1800),
+                },
+            ]
         );
-        assert!(events.contains(&Progress::StillInstalling {
-            attempt: 1,
-            elapsed: Duration::from_secs(1200),
-            budget: Duration::from_secs(1800),
-        }));
-        let entry = cache.lookup(&plan.key).unwrap();
-        assert_eq!(entry.manifest.sandbox_identity, IDENTITY);
     }
 
     #[test]
-    fn a_warm_sandbox_reuses_the_verified_entry_without_installing() {
-        let directory = tempfile::tempdir().unwrap();
-        let cache = BrowserCache::new(directory.path());
+    fn an_executor_whose_chromium_already_launches_downloads_nothing() {
         let clock = FakeClock::default();
-        let first = FakeSandbox::new(&clock, &[Attempt::Succeeds(1200)]);
-        provision_with(&first, &cache, &plan("run-1", true), BUDGET);
-        let entry = cache.lookup(&key("1.56.1")).unwrap();
+        let executor = FakeExecutor::new(&clock, &[]);
+        executor.installed.set(true);
 
-        let mut second = FakeSandbox::new(&clock, &[]);
-        second.mounted = true;
-        let before = clock.now();
-        let (provisioned, events) = provision_with(&second, &cache, &plan("run-2", true), BUDGET);
+        let (provisioned, events) = provision_in(&executor, BUDGET);
+
+        assert_eq!(provisioned.result, Ok(Source::AlreadyInstalled));
+        assert_eq!(provisioned.install_time, Duration::ZERO);
+        assert_eq!(executor.installs.get(), 0);
+        assert!(events.is_empty());
+        assert_eq!(clock.now(), Duration::ZERO);
+    }
+
+    #[test]
+    fn an_install_that_exits_successfully_but_does_not_launch_is_not_available() {
+        let clock = FakeClock::default();
+        let mut executor = FakeExecutor::new(&clock, &[Attempt::Succeeds(10)]);
+        executor.launchable = false;
+
+        let (provisioned, _) = provision_in(&executor, BUDGET);
 
         assert_eq!(
             provisioned.result,
-            Ok(Source::CacheHit {
-                browsers: entry.browsers.clone()
-            })
+            Err(Unavailable::LaunchFailed { attempts: 1 })
         );
-        assert_eq!(provisioned.cache_miss, Some(None));
-        assert_eq!(provisioned.launch_verified, Some(true));
-        assert_eq!(provisioned.store, None);
-        assert_eq!(provisioned.install_time, Duration::ZERO);
-        assert_eq!(second.installs.get(), 0);
-        assert_eq!(second.exports.get(), 0);
-        assert_eq!(clock.now(), before);
-        assert!(events.is_empty());
-        // The download was skipped only after launching from the entry.
-        assert_eq!(*second.probes.borrow(), [Some(entry.browsers)]);
+        // Not installed again: the installer already said it was done.
+        assert_eq!(executor.installs.get(), 1);
+        assert_eq!(executor.probes.get(), 2);
     }
 
     #[test]
-    fn an_entry_is_not_used_unless_it_is_mounted_compatible_and_launches() {
-        let directory = tempfile::tempdir().unwrap();
-        let cache = BrowserCache::new(directory.path());
+    fn time_spent_reporting_is_taken_from_the_attempt() {
         let clock = FakeClock::default();
-        provision_with(
-            &FakeSandbox::new(&clock, &[Attempt::Succeeds(10)]),
-            &cache,
-            &plan("run-1", true),
-            BUDGET,
-        );
+        let executor = FakeExecutor::new(&clock, &[Attempt::Succeeds(100)]);
 
-        // A sandbox created before the entry existed does not have it.
-        let unmounted = FakeSandbox::new(&clock, &[Attempt::Succeeds(10)]);
-        let (provisioned, _) = provision_with(&unmounted, &cache, &plan("run-2", true), BUDGET);
-        assert_eq!(provisioned.cache_miss, Some(Some("not_mounted")));
+        // Reporting the attempt takes 40 s of a 300 s budget.
+        let provisioned = provision(&executor, Duration::from_secs(300), &clock, &|event| {
+            if matches!(event, Progress::Attempt { .. }) {
+                clock.advance(Duration::from_secs(40));
+            }
+        })
+        .unwrap();
+        assert_eq!(*executor.timeouts_given.borrow(), [260]);
         assert_eq!(provisioned.result, Ok(Source::Installed { attempts: 1 }));
+        assert_eq!(provisioned.install_time, Duration::from_secs(140));
 
-        // The same template name now gives another system.
-        let mut other_system = FakeSandbox::new(&clock, &[Attempt::Succeeds(10)]);
-        other_system.mounted = true;
-        other_system.identity = "ubuntu 24.04 aarch64";
-        let (provisioned, _) = provision_with(&other_system, &cache, &plan("run-3", true), BUDGET);
-        assert_eq!(provisioned.cache_miss, Some(Some("incompatible_sandbox")));
-        assert_eq!(provisioned.result, Ok(Source::Installed { attempts: 1 }));
-        assert!(other_system.probes.borrow().iter().all(Option::is_none));
-
-        // Mounted and compatible, but Chromium does not start from it.
-        let mut broken = FakeSandbox::new(&clock, &[Attempt::Succeeds(10)]);
-        broken.mounted = true;
-        broken.entry_launches = false;
-        let (provisioned, _) = provision_with(&broken, &cache, &plan("run-4", true), BUDGET);
-        assert_eq!(provisioned.cache_miss, Some(Some("not_ready")));
-        assert_eq!(provisioned.result, Ok(Source::Installed { attempts: 1 }));
-        assert_eq!(broken.installs.get(), 1);
-
-        // None of them replaced the entry that exists.
-        for sandbox in [&unmounted, &other_system, &broken] {
-            assert_eq!(sandbox.exports.get(), 0);
-        }
-        assert!(matches!(
-            provision_with(
-                &unmounted_again(&clock),
-                &cache,
-                &plan("run-5", true),
-                BUDGET
-            )
-            .0
-            .store,
-            Some(StoreOutcome::NotStored(_))
-        ));
-        cache.lookup(&key("1.56.1")).unwrap();
-    }
-
-    fn unmounted_again(clock: &FakeClock) -> FakeSandbox<'_> {
-        FakeSandbox::new(clock, &[Attempt::Succeeds(10)])
-    }
-
-    #[test]
-    fn a_sandbox_that_already_has_a_launching_chromium_downloads_nothing() {
-        let directory = tempfile::tempdir().unwrap();
-        let cache = BrowserCache::new(directory.path());
+        // Reporting that uses the whole budget leaves no attempt to start.
         let clock = FakeClock::default();
-        let sandbox = FakeSandbox::new(&clock, &[]);
-        sandbox.installed.set(true);
-
-        let (provisioned, events) = provision_with(&sandbox, &cache, &plan("run-1", false), BUDGET);
-
-        assert_eq!(provisioned.result, Ok(Source::AlreadyInstalled));
-        assert_eq!(provisioned.cache_miss, Some(Some("absent")));
-        assert_eq!(provisioned.store, None);
-        assert_eq!(sandbox.installs.get(), 0);
-        assert!(events.is_empty());
+        let executor = FakeExecutor::new(&clock, &[Attempt::Succeeds(1)]);
+        let provisioned = provision(&executor, Duration::from_secs(60), &clock, &|_| {
+            clock.advance(Duration::from_secs(60));
+        })
+        .unwrap();
         assert_eq!(
-            cache.lookup(&key("1.56.1")),
-            Err(crate::browser_cache::Miss::Absent)
+            provisioned.result,
+            Err(Unavailable::BudgetExhausted { attempts: 1 })
         );
+        assert_eq!(executor.installs.get(), 0);
+    }
+
+    #[test]
+    fn a_cancelled_run_does_not_sit_out_the_pause_before_a_retry() {
+        // The fake clock: a cancelled pause ends provisioning with its error.
+        struct Cancelled<'a>(&'a FakeClock);
+        impl Clock for Cancelled<'_> {
+            fn now(&self) -> Duration {
+                self.0.now()
+            }
+            fn sleep(&self, _duration: Duration) -> Result<()> {
+                Err(crate::command::CommandFailure::Cancelled.into())
+            }
+        }
+        let clock = FakeClock::default();
+        let executor = FakeExecutor::new(
+            &clock,
+            &[Attempt::Fails(1, "ECONNRESET"), Attempt::Succeeds(1)],
+        );
+        let error = provision(
+            &executor,
+            Duration::from_secs(BUDGET),
+            &Cancelled(&clock),
+            &|_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<crate::command::CommandFailure>(),
+            Some(crate::command::CommandFailure::Cancelled)
+        ));
+        assert_eq!(executor.installs.get(), 1);
+
+        // The real clock: a run that is no longer running ends a long pause
+        // at once, and a running one waits it out.
+        let running = AtomicBool::new(false);
+        let started = std::time::Instant::now();
+        let error = SystemClock::start(&running)
+            .sleep(Duration::from_secs(30))
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(matches!(
+            error.downcast_ref::<crate::command::CommandFailure>(),
+            Some(crate::command::CommandFailure::Cancelled)
+        ));
+        let running = AtomicBool::new(true);
+        let started = std::time::Instant::now();
+        SystemClock::start(&running)
+            .sleep(Duration::from_millis(150))
+            .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(150));
     }
 
     #[test]
     fn only_a_transient_download_failure_is_tried_again_and_at_most_three_times() {
-        let directory = tempfile::tempdir().unwrap();
-        let cache = BrowserCache::new(directory.path());
         const RESET: &str = "Error: read ECONNRESET";
 
         // Two transient failures, then success.
         let clock = FakeClock::default();
-        let sandbox = FakeSandbox::new(
+        let executor = FakeExecutor::new(
             &clock,
             &[
                 Attempt::Fails(30, RESET),
@@ -872,19 +652,23 @@ mod tests {
                 Attempt::Succeeds(100),
             ],
         );
-        let (provisioned, events) = provision_with(&sandbox, &cache, &plan("run-1", false), BUDGET);
+        let (provisioned, events) = provision_in(&executor, BUDGET);
         assert_eq!(provisioned.result, Ok(Source::Installed { attempts: 3 }));
         // 30 + 2 + 30 + 4 + 100: the pauses count against the budget.
         assert_eq!(provisioned.install_time, Duration::from_secs(166));
-        assert_eq!(*sandbox.timeouts_given.borrow(), [1800, 1768, 1734]);
+        assert_eq!(*executor.timeouts_given.borrow(), [1800, 1768, 1734]);
         assert!(events.contains(&Progress::Retrying {
             next_attempt: 2,
             pause: Duration::from_secs(2)
         }));
+        assert!(events.contains(&Progress::Retrying {
+            next_attempt: 3,
+            pause: Duration::from_secs(4)
+        }));
 
         // Three transient failures: given up, and said to be transient.
         let clock = FakeClock::default();
-        let sandbox = FakeSandbox::new(
+        let executor = FakeExecutor::new(
             &clock,
             &[
                 Attempt::Fails(1, RESET),
@@ -892,7 +676,7 @@ mod tests {
                 Attempt::Fails(1, RESET),
             ],
         );
-        let (provisioned, _) = provision_with(&sandbox, &cache, &plan("run-2", false), BUDGET);
+        let (provisioned, _) = provision_in(&executor, BUDGET);
         assert_eq!(
             provisioned.result,
             Err(Unavailable::Failed {
@@ -901,19 +685,18 @@ mod tests {
                 output: RESET.to_owned()
             })
         );
-        assert_eq!(sandbox.installs.get(), 3);
-        assert_eq!(provisioned.store, None);
+        assert_eq!(executor.installs.get(), 3);
 
         // A failure that is not a download failure is not tried again.
         let clock = FakeClock::default();
-        let sandbox = FakeSandbox::new(
+        let executor = FakeExecutor::new(
             &clock,
             &[Attempt::Fails(
                 1,
                 "Playwright does not support chromium on ubuntu26.04",
             )],
         );
-        let (provisioned, _) = provision_with(&sandbox, &cache, &plan("run-3", false), BUDGET);
+        let (provisioned, _) = provision_in(&executor, BUDGET);
         assert!(matches!(
             provisioned.result,
             Err(Unavailable::Failed {
@@ -922,40 +705,32 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(sandbox.installs.get(), 1);
-        assert_eq!(
-            cache.lookup(&key("1.56.1")),
-            Err(crate::browser_cache::Miss::Absent)
-        );
+        assert_eq!(executor.installs.get(), 1);
     }
 
     #[test]
-    fn the_budget_bounds_all_attempts_together_and_running_out_installs_nothing() {
-        let directory = tempfile::tempdir().unwrap();
-        let cache = BrowserCache::new(directory.path());
-
+    fn the_budget_bounds_all_attempts_together() {
         // One attempt that would need longer than the whole budget.
         let clock = FakeClock::default();
-        let sandbox = FakeSandbox::new(&clock, &[Attempt::Succeeds(4000)]);
-        let (provisioned, _) = provision_with(&sandbox, &cache, &plan("run-1", true), BUDGET);
+        let executor = FakeExecutor::new(&clock, &[Attempt::Succeeds(4000)]);
+        let (provisioned, _) = provision_in(&executor, BUDGET);
         assert_eq!(
             provisioned.result,
             Err(Unavailable::BudgetExhausted { attempts: 1 })
         );
         assert_eq!(provisioned.install_time, Duration::from_secs(1800));
-        assert_eq!(provisioned.launch_verified, None);
-        assert_eq!(provisioned.store, None);
-        assert_eq!(sandbox.exports.get(), 0);
+        // A timeout is not tried again.
+        assert_eq!(executor.installs.get(), 1);
 
         // A transient failure late in the budget: the second attempt only
-        // gets what is left, and when that runs out nothing is tried again.
+        // gets what is left.
         let clock = FakeClock::default();
-        let sandbox = FakeSandbox::new(
+        let executor = FakeExecutor::new(
             &clock,
             &[Attempt::Fails(1500, "ETIMEDOUT"), Attempt::Succeeds(1200)],
         );
-        let (provisioned, _) = provision_with(&sandbox, &cache, &plan("run-2", true), BUDGET);
-        assert_eq!(*sandbox.timeouts_given.borrow(), [1800, 298]);
+        let (provisioned, _) = provision_in(&executor, BUDGET);
+        assert_eq!(*executor.timeouts_given.borrow(), [1800, 298]);
         assert_eq!(
             provisioned.result,
             Err(Unavailable::BudgetExhausted { attempts: 2 })
@@ -964,150 +739,14 @@ mod tests {
 
         // A failure that leaves less than the pause: no attempt is started.
         let clock = FakeClock::default();
-        let sandbox = FakeSandbox::new(&clock, &[Attempt::Fails(1799, "ETIMEDOUT")]);
-        let (provisioned, _) = provision_with(&sandbox, &cache, &plan("run-3", true), BUDGET);
+        let executor = FakeExecutor::new(&clock, &[Attempt::Fails(1799, "ETIMEDOUT")]);
+        let (provisioned, _) = provision_in(&executor, BUDGET);
         assert_eq!(
             provisioned.result,
             Err(Unavailable::BudgetExhausted { attempts: 1 })
         );
-        assert_eq!(sandbox.installs.get(), 1);
-        assert_eq!(
-            cache.lookup(&key("1.56.1")),
-            Err(crate::browser_cache::Miss::Absent)
-        );
-    }
-
-    #[test]
-    fn an_install_is_stored_only_from_a_fresh_sandbox_with_a_verified_launch_and_a_good_copy() {
-        let directory = tempfile::tempdir().unwrap();
-        let cache = BrowserCache::new(directory.path());
-        let clock = FakeClock::default();
-        let absent = || {
-            assert_eq!(
-                cache.lookup(&key("1.56.1")),
-                Err(crate::browser_cache::Miss::Absent)
-            )
-        };
-
-        // A sandbox an earlier attempt worked in.
-        let reused = FakeSandbox::new(&clock, &[Attempt::Succeeds(10)]);
-        let (provisioned, _) = provision_with(&reused, &cache, &plan("run-1", false), BUDGET);
-        assert_eq!(provisioned.result, Ok(Source::Installed { attempts: 1 }));
-        assert_eq!(
-            provisioned.store,
-            Some(StoreOutcome::NotStored(
-                "the sandbox was not created for this run".into()
-            ))
-        );
-        assert_eq!(reused.exports.get(), 0);
-        absent();
-
-        // The copy out of the sandbox fails.
-        let mut uncopyable = FakeSandbox::new(&clock, &[Attempt::Succeeds(10)]);
-        uncopyable.export_fails = true;
-        let (provisioned, _) = provision_with(&uncopyable, &cache, &plan("run-2", true), BUDGET);
-        assert_eq!(provisioned.result, Ok(Source::Installed { attempts: 1 }));
-        let Some(StoreOutcome::NotStored(reason)) = &provisioned.store else {
-            panic!("{:?}", provisioned.store);
-        };
-        assert!(
-            reason.starts_with("the browsers could not be copied out of the sandbox"),
-            "{reason}"
-        );
-        absent();
-        assert_eq!(
-            std::fs::read_dir(cache.root().join("staging"))
-                .unwrap()
-                .count(),
-            0
-        );
-
-        // The install reports success but Chromium does not launch: the run
-        // keeps its install, says the launch is unverified, stores nothing.
-        struct NeverLaunches<'a>(FakeSandbox<'a>);
-        impl BrowserHost for NeverLaunches<'_> {
-            fn sees(&self, entry: &Path) -> Result<bool> {
-                self.0.sees(entry)
-            }
-            fn identity(&self) -> Result<String> {
-                self.0.identity()
-            }
-            fn launches(&self, _browsers: Option<&Path>) -> Result<bool> {
-                Ok(false)
-            }
-            fn install(&self, timeout: Duration, progress: &dyn Fn()) -> Result<InstallAttempt> {
-                self.0.install(timeout, progress)
-            }
-            fn export(&self, to: &Path) -> Result<()> {
-                self.0.export(to)
-            }
-        }
-        let unverified = NeverLaunches(FakeSandbox::new(&clock, &[Attempt::Succeeds(10)]));
-        let provisioned = provision(
-            &unverified,
-            Some(CacheUse {
-                cache: &cache,
-                plan: &plan("run-3", true),
-            }),
-            Duration::from_secs(BUDGET),
-            &clock,
-            &|_| {},
-        )
-        .unwrap();
-        assert_eq!(provisioned.result, Ok(Source::Installed { attempts: 1 }));
-        assert_eq!(provisioned.launch_verified, Some(false));
-        assert_eq!(
-            provisioned.store,
-            Some(StoreOutcome::NotStored(
-                "launching Chromium from the install could not be verified".into()
-            ))
-        );
-        assert_eq!(unverified.0.exports.get(), 0);
-        absent();
-    }
-
-    #[test]
-    fn two_cold_runs_at_once_both_get_a_browser_and_leave_one_entry() {
-        let directory = tempfile::tempdir().unwrap();
-        let cache = BrowserCache::new(directory.path());
-        let outcomes: Vec<_> = ["run-1", "run-2"]
-            .map(|run| {
-                let cache = cache.clone();
-                std::thread::spawn(move || {
-                    let clock = FakeClock::default();
-                    let sandbox = FakeSandbox::new(&clock, &[Attempt::Succeeds(600)]);
-                    provision_with(&sandbox, &cache, &plan(run, true), BUDGET).0
-                })
-            })
-            .into_iter()
-            .map(|thread| thread.join().unwrap())
-            .collect();
-
-        for provisioned in &outcomes {
-            assert_eq!(provisioned.result, Ok(Source::Installed { attempts: 1 }));
-        }
-        let mut stores: Vec<_> = outcomes
-            .iter()
-            .map(|outcome| outcome.store.clone().unwrap())
-            .collect();
-        stores.sort_by_key(|store| *store != StoreOutcome::Stored);
-        assert_eq!(stores, [StoreOutcome::Stored, StoreOutcome::AlreadyPresent]);
-        cache.lookup(&key("1.56.1")).unwrap();
-    }
-
-    #[test]
-    fn without_a_cache_the_host_install_keeps_its_budget_and_claims_no_verification() {
-        let clock = FakeClock::default();
-        let sandbox = FakeSandbox::new(&clock, &[Attempt::Succeeds(1200)]);
-
-        let provisioned =
-            provision(&sandbox, None, Duration::from_secs(BUDGET), &clock, &|_| {}).unwrap();
-
-        assert_eq!(provisioned.result, Ok(Source::Installed { attempts: 1 }));
-        assert_eq!(provisioned.cache_miss, None);
-        assert_eq!(provisioned.launch_verified, None);
-        assert_eq!(provisioned.store, None);
-        assert!(sandbox.probes.borrow().is_empty());
+        assert_eq!(executor.installs.get(), 1);
+        assert!(clock.now() <= Duration::from_secs(1800));
     }
 
     #[test]
@@ -1117,51 +756,6 @@ mod tests {
         assert_eq!(install_budget(Some(1)), Duration::from_secs(60));
         assert_eq!(install_budget(Some(u64::MAX)), Duration::from_secs(7200));
         assert!(install_budget(None) > Duration::from_secs(900));
-    }
-
-    #[test]
-    fn a_sandbox_gets_the_browsers_path_only_for_an_entry_this_run_verified() {
-        let workspaces = tempfile::tempdir().unwrap();
-        let cache = BrowserCache::new(workspaces.path());
-        let root = workspaces.path().join("run-1").join("repo");
-        std::fs::create_dir_all(&root).unwrap();
-        let sandbox = |root: &Path| environment(workspaces.path(), false, root);
-
-        // No plan, and a plan with nothing verified: the sandbox's default.
-        assert!(sandbox(&root).is_empty());
-        let mut plan = plan("run-1", true);
-        plan.write(&root).unwrap();
-        assert!(sandbox(&root).is_empty());
-
-        // A path that is not the plan's entry is not handed on.
-        plan.browsers_path = Some("/somewhere/else".into());
-        plan.write(&root).unwrap();
-        assert!(sandbox(&root).is_empty());
-
-        // The verified entry.
-        let clock = FakeClock::default();
-        provision_with(
-            &FakeSandbox::new(&clock, &[Attempt::Succeeds(1)]),
-            &cache,
-            &plan,
-            BUDGET,
-        );
-        let entry = cache.lookup(&plan.key).unwrap();
-        plan.browsers_path = Some(entry.browsers.display().to_string());
-        plan.write(&root).unwrap();
-        assert_eq!(
-            sandbox(&root),
-            [(
-                BROWSERS_PATH_ENV.to_owned(),
-                entry.browsers.display().to_string()
-            )]
-        );
-
-        // The entry disappears: the path is no longer handed on.
-        std::fs::remove_dir_all(&entry.mount).unwrap();
-        assert!(sandbox(&root).is_empty());
-        SandboxPlan::clear(&root);
-        assert_eq!(SandboxPlan::read(&root), None);
     }
 
     #[test]

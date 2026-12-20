@@ -5,7 +5,6 @@ pub mod api;
 pub mod architecture;
 pub mod attachments;
 pub mod auth;
-mod browser_cache;
 mod codex_usage;
 pub mod command;
 pub mod config;
