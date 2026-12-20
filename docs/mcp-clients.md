@@ -8,7 +8,7 @@ process only. No live client sign-in or hosted deployment is implied.
 | --- | --- | --- | --- |
 | Codex | STDIO | Local executable and a dedicated read-only key config | Verified 2026-12-18 with Codex 0.178.0 and rustgrid-agent 1.23.0 (AGENT-79) |
 | Claude Code | STDIO | Local executable and a dedicated read-only key config | Verified 2026-12-18 with Claude Code 2.1.347 and rustgrid-agent 1.23.0 (AGENT-78) |
-| ChatGPT | Streamable HTTP | Allowed custom plugins, HTTPS ingress and OAuth provider | Hosted check pending |
+| ChatGPT | Streamable HTTP | Allowed custom plugins, HTTPS ingress and OAuth provider | Blocked: no run. Waits on AGENT-92 and on an approved public endpoint; see the [matrix](mcp-compatibility-matrix.md#blocked-remote-rows) |
 
 The Codex and Claude Code STDIO guides below use only the steps validated on
 2026-12-17 (macOS arm64, rustgrid-agent 1.22.3, MCP protocol 2025-11-25). The

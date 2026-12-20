@@ -5,6 +5,16 @@ Semantic Versioning.
 
 ## Unreleased
 
+### Added
+
+- `scripts/mcp_redaction_scan.py` scans MCP validation evidence for the
+  shaped items of the redaction checklist (tokens, keys, OAuth parameters,
+  session identifiers, cookies, email addresses, account paths, URLs with
+  credentials or a query string) before it is committed or posted (AGENT-74).
+  Its report names a file by its position and a line by its number, never
+  the matched text or a path. A clean scan does not replace reading the
+  checklist.
+
 ### Changed
 
 - Remote Streamable HTTP MCP now enforces its read-only boundary in the agent
