@@ -60,35 +60,40 @@ pub fn serve_http(
         .build()?;
     runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
-        let slots = Arc::new(Semaphore::new(32));
-        loop {
-            let slot = slots.clone().acquire_owned().await?;
-            let (socket, _) = listener.accept().await?;
-            let service = server.clone();
-            tokio::spawn(async move {
-                let _slot = slot;
-                let conn = http1::Builder::new()
-                    .keep_alive(false)
-                    .max_buf_size(32768)
-                    .serve_connection(
-                        TokioIo::new(socket),
-                        service_fn(move |request| {
-                            let service = service.clone();
-                            async move {
-                                let mut result =
-                                    service.respond(request).await.unwrap_or_else(empty);
-                                result.headers_mut().insert(
-                                    "cache-control",
-                                    hyper::header::HeaderValue::from_static("no-store"),
-                                );
-                                Ok::<_, Infallible>(result)
-                            }
-                        }),
-                    );
-                let _ = timeout(Duration::from_secs(60), conn).await;
-            });
-        }
+        accept(listener, server).await
     })
+}
+
+/// Serves connections on a bound listener until it fails. Needs a runtime
+/// with blocking threads: tool calls and token checks run on them.
+async fn accept(listener: tokio::net::TcpListener, server: Arc<Server>) -> anyhow::Result<()> {
+    let slots = Arc::new(Semaphore::new(32));
+    loop {
+        let slot = slots.clone().acquire_owned().await?;
+        let (socket, _) = listener.accept().await?;
+        let service = server.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            let conn = http1::Builder::new()
+                .keep_alive(false)
+                .max_buf_size(32768)
+                .serve_connection(
+                    TokioIo::new(socket),
+                    service_fn(move |request| {
+                        let service = service.clone();
+                        async move {
+                            let mut result = service.respond(request).await.unwrap_or_else(empty);
+                            result.headers_mut().insert(
+                                "cache-control",
+                                hyper::header::HeaderValue::from_static("no-store"),
+                            );
+                            Ok::<_, Infallible>(result)
+                        }
+                    }),
+                );
+            let _ = timeout(Duration::from_secs(60), conn).await;
+        });
+    }
 }
 
 fn empty(status: Status) -> Reply {
@@ -742,5 +747,174 @@ mod tests {
             assert!(!text(reply).contains("ticket"), "{intruder}");
         }
         assert_eq!(calls.try_iter().count(), 0);
+    }
+
+    /// The production accept loop on 127.0.0.1 and an ephemeral port. Returns
+    /// the port; the runtime must stay alive for as long as requests are sent.
+    fn listen(server: Server) -> (tokio::runtime::Runtime, u16) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind((
+                std::net::Ipv4Addr::LOCALHOST,
+                0,
+            )))
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        assert!(address.ip().is_loopback());
+        runtime.spawn(accept(listener, Arc::new(server)));
+        (runtime, address.port())
+    }
+
+    /// One HTTP/1.1 request over a real connection: status, lower-cased
+    /// header block and body, as the client sees them.
+    fn request(
+        port: u16,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> (u16, String, String) {
+        use std::io::{Read, Write};
+        let mut stream =
+            std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut head = format!("{method} {path} HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\n");
+        for (name, value) in headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str(&format!("content-length: {}\r\n\r\n{body}", body.len()));
+        stream.write_all(head.as_bytes()).unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").expect("a complete reply");
+        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+        (status, head.to_ascii_lowercase(), body.to_owned())
+    }
+
+    const METADATA: &str = "/.well-known/oauth-protected-resource/mcp";
+    const ALLOWED: &str = "https://client.example";
+
+    #[test]
+    fn over_a_real_connection_only_the_metadata_is_public_and_only_the_trusted_origin_is_served() {
+        let verified = Arc::new(AtomicUsize::new(0));
+        let made = Arc::new(AtomicUsize::new(0));
+        let (checks, clients) = (verified.clone(), made.clone());
+        let (_runtime, port) = listen(server(
+            move |authorization| {
+                checks.fetch_add(1, Ordering::SeqCst);
+                by_name(authorization)
+            },
+            move |_, _| {
+                clients.fetch_add(1, Ordering::SeqCst);
+                open("", "")
+            },
+        ));
+        let document = OAuth::fixture().metadata();
+
+        // The metadata document needs no token, with or without the trusted origin.
+        for headers in [&[][..], &[("origin", ALLOWED)]] {
+            let (status, head, body) = request(port, "GET", METADATA, headers, "");
+            assert_eq!(status, 200, "{headers:?}");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+                document
+            );
+            assert!(head.contains("content-type: application/json"), "{head}");
+            assert!(head.contains("cache-control: no-store"), "{head}");
+            assert!(!head.contains("mcp-session-id"), "{head}");
+        }
+
+        // Any other origin gets nothing, not even the public document.
+        let json = [
+            ("accept", "application/json, text/event-stream"),
+            ("content-type", "application/json"),
+            ("authorization", "Bearer alice"),
+        ];
+        for origin in [
+            "https://client.example.evil",
+            "https://evil.example",
+            "http://client.example",
+            "https://client.example:443",
+            "https://client.example/",
+            "https://CLIENT.example",
+            "https://client.exampl",
+            "null",
+            "",
+        ] {
+            let (status, head, body) = request(port, "GET", METADATA, &[("origin", origin)], "");
+            assert_eq!((status, body.as_str()), (403, ""), "{origin:?}");
+            assert!(head.contains("cache-control: no-store"), "{head}");
+            let mut headers = json.to_vec();
+            headers.push(("origin", origin));
+            let (status, head, body) = request(port, "POST", "/mcp", &headers, INIT);
+            assert_eq!((status, body.as_str()), (403, ""), "{origin:?}");
+            assert!(!head.contains("mcp-session-id") && !head.contains("www-authenticate"));
+        }
+        // Two Origin headers are ambiguous, whichever comes first.
+        for pair in [
+            [ALLOWED, "https://evil.example"],
+            ["https://evil.example", ALLOWED],
+            [ALLOWED, ALLOWED],
+        ] {
+            let headers = [("origin", pair[0]), ("origin", pair[1])];
+            let (status, _, body) = request(port, "GET", METADATA, &headers, "");
+            assert_eq!((status, body.as_str()), (400, ""), "{pair:?}");
+        }
+        assert_eq!(
+            (verified.load(Ordering::SeqCst), made.load(Ordering::SeqCst)),
+            (0, 0),
+            "an untrusted origin is refused before the token is checked or a client made"
+        );
+
+        // Nothing but that one GET is public.
+        for (method, path) in [
+            ("POST", METADATA),
+            ("DELETE", METADATA),
+            ("GET", "/.well-known/oauth-protected-resource"),
+            ("GET", "/.well-known/oauth-protected-resource/mcp/"),
+            ("GET", "/.well-known/oauth-protected-resource/other"),
+            ("GET", "/"),
+            ("POST", "/mcp/"),
+            ("POST", "/other"),
+        ] {
+            let (status, _, body) = request(port, method, path, &json, INIT);
+            assert_eq!((status, body.as_str()), (404, ""), "{method} {path}");
+        }
+        assert_eq!(made.load(Ordering::SeqCst), 0);
+        for method in ["POST", "GET", "DELETE"] {
+            let headers = [
+                ("accept", "application/json, text/event-stream"),
+                ("content-type", "application/json"),
+            ];
+            let (status, head, body) = request(port, method, "/mcp", &headers, INIT);
+            assert_eq!((status, body.as_str()), (401, ""), "{method}");
+            assert!(
+                head.contains("www-authenticate: bearer resource_metadata="),
+                "{head}"
+            );
+            assert!(head.contains("cache-control: no-store"), "{head}");
+        }
+        assert_eq!(made.load(Ordering::SeqCst), 0);
+
+        // The trusted origin, or no origin, with a verified token is served.
+        for origin in [Some(ALLOWED), None] {
+            let mut headers = json.to_vec();
+            headers.extend(origin.map(|origin| ("origin", origin)));
+            let (status, head, body) = request(port, "POST", "/mcp", &headers, INIT);
+            assert_eq!(status, 200, "{origin:?}");
+            assert!(head.contains("mcp-session-id: "), "{head}");
+            assert!(head.contains("cache-control: no-store"), "{head}");
+            assert!(
+                body.contains("\"protocolVersion\":\"2025-11-25\""),
+                "{body}"
+            );
+        }
+        assert_eq!(made.load(Ordering::SeqCst), 2);
     }
 }
