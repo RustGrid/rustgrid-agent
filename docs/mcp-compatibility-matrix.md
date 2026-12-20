@@ -133,8 +133,10 @@ python3 scripts/mcp_redaction_scan.py docs/evidence/mcp/<file>.md
 pbpaste | python3 scripts/mcp_redaction_scan.py
 ```
 
-It prints `source:line: kind` for each finding and never the matched text,
-and exits 1 when it finds anything. A finding blocks the commit or the post
+It prints `file N:line: kind` for each finding, where N is the position of the
+file on the command line, and exits 1 when it finds anything. Its output never
+holds the matched text, a file name or path, or a system error message, so it
+can be posted as it is. A finding blocks the commit or the post
 until the evidence is redacted. Placeholders such as `<redacted:bearer>` pass.
 
 It looks for bearer tokens and other `Authorization` values, RustGrid API

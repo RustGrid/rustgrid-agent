@@ -76,26 +76,33 @@ class RedactionScan(unittest.TestCase):
         for line in ALLOWED:
             self.assertEqual(self.kinds(line), set(), line)
 
-    def test_report_names_the_line_and_kind_but_never_the_value(self):
+    def test_report_names_the_line_and_kind_but_never_the_value_or_the_path(self):
         secret = "rg" + "k_" + FILL
-        with tempfile.TemporaryDirectory() as folder:
-            clean = Path(folder, "clean.md")
+        with tempfile.TemporaryDirectory(prefix="account-name-") as folder:
+            clean = Path(folder, "private-label-clean.md")
             clean.write_text("\n".join(ALLOWED), encoding="utf-8")
-            dirty = Path(folder, "dirty.md")
+            dirty = Path(folder, "private-label-dirty.md")
             dirty.write_text("fine\nAuthorization: Bearer " + secret + "\nfine\n", encoding="utf-8")
+            absent = Path(folder, "private-label-absent.md")
             out = io.StringIO()
             self.assertEqual(scan.main([str(clean)], out=out), 0)
             self.assertIn("PASS", out.getvalue())
             out = io.StringIO()
             self.assertEqual(scan.main([str(clean), str(dirty)], out=out), 1)
             report = out.getvalue()
-            self.assertIn(f"{dirty}:2: bearer token", report)
-            self.assertIn(f"{dirty}:2: RustGrid API key", report)
+            self.assertIn("file 2:2: bearer token", report)
+            self.assertIn("file 2:2: RustGrid API key", report)
+            self.assertNotIn("file 1:", report)
             self.assertNotIn(secret, report)
             self.assertNotIn(FILL, report)
-            self.assertNotIn(f"{clean}:", report)
-            out = io.StringIO()
-            self.assertEqual(scan.main([str(Path(folder, "absent.md"))], out=out), 2)
+            unreadable = io.StringIO()
+            self.assertEqual(scan.main([str(clean), str(absent)], out=unreadable), 2)
+            self.assertEqual(unreadable.getvalue(), "file 2: cannot read\n")
+            # Neither report may be traced back to where the evidence lives.
+            for text in (out.getvalue(), report, unreadable.getvalue()):
+                for private in (folder, "account-name-", "private-label", ".md",
+                                "No such file", "Errno", "Error"):
+                    self.assertNotIn(private, text)
 
     def test_standard_input_is_scanned_when_no_file_is_named(self):
         out = io.StringIO()

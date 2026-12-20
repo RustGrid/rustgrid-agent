@@ -2,8 +2,11 @@
 """Scan MCP validation evidence for values the redaction checklist forbids.
 
 Reads the named files, or standard input when none is named. Prints one line
-per finding as `source:line: kind`, never the matched text, and exits 1 when
-anything is found. A value written as a placeholder such as `<redacted:bearer>`
+per finding as `file N:line: kind`, where N is the position of the file on the
+command line, and exits 1 when anything is found. The report can be pasted
+into a ticket as it is: it never holds the matched text, a file name or path
+(a path can carry an account name or a private label), or a system error
+message. A value written as a placeholder such as `<redacted:bearer>`
 or `<uuid>` is not a finding. The checklist in docs/mcp-compatibility-matrix.md
 remains the rule: a clean scan does not replace reading the evidence.
 """
@@ -68,7 +71,7 @@ def main(argv=None, stdin=None, out=None):
     out = out or sys.stdout
     findings = 0
     sources = args.files or ["-"]
-    for name in sources:
+    for position, name in enumerate(sources, 1):
         if name == "-":
             text = (stdin or sys.stdin).read()
             label = "<stdin>"
@@ -76,10 +79,10 @@ def main(argv=None, stdin=None, out=None):
             try:
                 with open(name, encoding="utf-8", errors="replace") as handle:
                     text = handle.read()
-            except OSError as error:
-                print(f"{name}: cannot read ({type(error).__name__})", file=out)
+            except OSError:
+                print(f"file {position}: cannot read", file=out)
                 return 2
-            label = name
+            label = f"file {position}"
         for number, kind in scan(text.splitlines()):
             findings += 1
             print(f"{label}:{number}: {kind}", file=out)

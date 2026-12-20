@@ -64,8 +64,10 @@ agent session and stopped before any client was started:
   session would have to be linked to a ticket and would be recorded on it,
   which is a write to a real project that the rerun was not allowed to make.
 
-So no client was run, nothing is claimed for 1.24.0, and the two rows stay
-Verified for 1.23.0 only.
+The timeout is an observation about the server process alone. It is not a
+client result, it does not show that either client fails on 1.24.0, and it
+does not confirm a Keychain cause. No client was run, nothing is claimed for
+1.24.0, and the two rows stay Verified for 1.23.0 only.
 
 ## What closing the epic needs
 
