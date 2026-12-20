@@ -46,10 +46,17 @@ Semantic Versioning.
   refusal is tried three times in all; one that outlasts them ends the run as
   a retryable infrastructure failure, and any other refusal ends it blocked as
   an infrastructure failure instead of returning the ticket to todo to fail
-  the same way again. The last saved checkpoint and the run's sandbox are
-  kept, a symbolic link in place of `journal.json.tmp` is refused rather than
-  followed, and a run whose journal cannot be opened is ended in RustGrid at
-  once instead of waiting for its lease to run out.
+  the same way again. A write that fails before the rename leaves the last
+  saved checkpoint as it was; one that fails at the directory sync after it
+  is reported as a replaced checkpoint whose durability is unconfirmed. A
+  symbolic link in place of `journal.json.tmp` is refused rather than
+  followed. A run whose journal cannot be opened has its terminal update
+  attempted without one, which still depends on its lease and on RustGrid
+  answering.
+- A sandbox is journaled as `retained` only after the executor confirmed it
+  stopped (AGENT-103). In two failure paths the stop's result was ignored and
+  `retained` recorded regardless; a failed stop is now recorded as
+  `retain_failed` and logged apart from a journal that refused the record.
 
 ## 1.24.0 - 2026-12-18
 

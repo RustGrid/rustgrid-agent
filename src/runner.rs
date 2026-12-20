@@ -715,23 +715,13 @@ fn execute_claimed(
             |item| item.repo.root.clone(),
         );
         if outcome.should_retain_sandbox() {
-            match executor.retain(handle, &cwd) {
-                Ok(()) => {
-                    if let Some(id) = handle.id() {
-                        record_retained(&reporter, context.config.executor.kind(), id);
-                    }
-                }
-                Err(error) => {
-                    eprintln!("[warning] could not stop retained sandbox: {error:#}");
-                    if let Some(id) = handle.id() {
-                        let _ = reporter.record_executor(
-                            context.config.executor.kind(),
-                            id,
-                            "retain_failed",
-                        );
-                    }
-                }
-            }
+            retain_sandbox_for_recovery(
+                &executor,
+                handle,
+                &cwd,
+                &reporter,
+                context.config.executor.kind(),
+            );
         }
     }
     let retain_sandbox = outcome.should_retain_sandbox();
@@ -753,10 +743,15 @@ fn execute_claimed(
                     || context.workspace_root.clone(),
                     |item| item.repo.root.clone(),
                 );
-                let _ = executor.retain(handle, &cwd);
-                if let Some(id) = handle.id() {
-                    record_retained(&reporter, context.config.executor.kind(), id);
-                }
+                // The run's own error stays the one returned; what became of
+                // the sandbox is logged beside it.
+                retain_sandbox_for_recovery(
+                    &executor,
+                    handle,
+                    &cwd,
+                    &reporter,
+                    context.config.executor.kind(),
+                );
             }
             return Err(error);
         }
@@ -768,10 +763,13 @@ fn execute_claimed(
         );
         if let Err(error) = executor.destroy(handle, &cwd) {
             let cleanup_error = error.context("run completed but sandbox cleanup failed");
-            let _ = executor.retain(handle, &cwd);
-            if let Some(id) = handle.id() {
-                record_retained(&reporter, context.config.executor.kind(), id);
-            }
+            retain_sandbox_for_recovery(
+                &executor,
+                handle,
+                &cwd,
+                &reporter,
+                context.config.executor.kind(),
+            );
             return Err(cleanup_error);
         }
         if let Some(id) = handle.id() {
@@ -784,14 +782,89 @@ fn execute_claimed(
     Ok(summary)
 }
 
-/// Journals that a stopped sandbox is kept. The sandbox stays whether or not
-/// the journal takes the record, so a refused write is named with the sandbox
-/// rather than dropped: the journal then still holds the state before it.
-fn record_retained(reporter: &Reporter<'_>, kind: &str, id: &str) {
-    if let Err(error) = reporter.record_executor(kind, id, "retained") {
-        eprintln!(
-            "[warning] sandbox {id} is stopped and kept, but the recovery journal could not record it: {error:#}"
-        );
+/// Stops the run's sandbox so a later run can recover it, journals what the
+/// executor answered and logs anything that went wrong. It never fails: the
+/// caller already holds the error the run ends with.
+fn retain_sandbox_for_recovery(
+    executor: &Executor,
+    handle: &ExecutionHandle,
+    cwd: &std::path::Path,
+    reporter: &Reporter<'_>,
+    kind: &str,
+) -> Retention {
+    let retention = retain_sandbox(
+        handle.id(),
+        || executor.retain(handle, cwd),
+        |id, state| reporter.record_executor(kind, id, state),
+    );
+    for warning in &retention.warnings {
+        eprintln!("[warning] {warning}");
+    }
+    retention
+}
+
+/// What became of a sandbox the run tried to keep.
+#[derive(Debug, Eq, PartialEq)]
+struct Retention {
+    /// The executor confirmed that the sandbox is stopped and kept.
+    confirmed: bool,
+    /// The journal took the record of that answer.
+    journaled: bool,
+    warnings: Vec<String>,
+}
+
+/// Asks the executor to stop and keep the sandbox, then journals its answer:
+/// `retained` only once the executor confirmed it, `retain_failed` otherwise.
+/// A sandbox the executor could not stop is never called kept, and a refused
+/// stop is told apart from a refused journal write.
+fn retain_sandbox(
+    id: Option<&str>,
+    retain: impl FnOnce() -> Result<()>,
+    record: impl FnOnce(&str, &str) -> Result<()>,
+) -> Retention {
+    let name = id.map_or_else(
+        || "the run's sandbox".to_owned(),
+        |id| format!("sandbox {id}"),
+    );
+    let mut warnings = Vec::new();
+    let confirmed = match retain() {
+        Ok(()) => true,
+        Err(error) => {
+            warnings.push(format!(
+                "could not stop {name}: {error:#}. It is not confirmed stopped or kept; check it on the worker"
+            ));
+            false
+        }
+    };
+    let journaled = match id {
+        None => true,
+        Some(id) => {
+            let state = if confirmed {
+                "retained"
+            } else {
+                "retain_failed"
+            };
+            match record(id, state) {
+                Ok(()) => true,
+                Err(error) => {
+                    warnings.push(if confirmed {
+                        format!(
+                            "sandbox {id} is stopped and kept, but the recovery journal could not record that: {error:#}. A later run cannot take it over from the journal as it is"
+                        )
+                    } else {
+                        format!(
+                            "the recovery journal could not record that sandbox {id} was not stopped: {error:#}"
+                        )
+                    });
+                    false
+                }
+            }
+        }
+    };
+    Retention {
+        confirmed,
+        journaled,
+        warnings,
     }
 }
 
@@ -1061,9 +1134,11 @@ fn report_preparation_failure(
     if classify(error) == RunErrorKind::LeaseLost {
         return Err(anyhow::anyhow!("{error:#}").context("skipped stale terminal updates"));
     }
-    // The journal itself may be what failed. The run is still reported to
-    // RustGrid then, through a journal that writes nothing, so the files on
-    // disk stay as they are and the run does not wait for its lease to end.
+    // The journal itself may be what failed. The terminal update is still
+    // attempted then, through a journal that writes nothing, so the files on
+    // disk stay as they are. Nothing of it is kept locally: it reaches
+    // RustGrid only while the run holds its lease and RustGrid answers, and
+    // otherwise the run ends when its lease expires, as it did before.
     let journal_failure = error
         .downcast_ref::<JournalError>()
         .filter(|failure| failure.io_failure().is_some())
@@ -3099,6 +3174,283 @@ mod tests {
         )
         .unwrap();
         requests.try_iter().collect()
+    }
+
+    #[test]
+    fn a_sandbox_is_recorded_as_kept_only_after_the_executor_confirms_it() {
+        let recorded = RefCell::new(Vec::new());
+        let record = |id: &str, state: &str| {
+            recorded.borrow_mut().push(format!("{id}={state}"));
+            Ok(())
+        };
+
+        let kept = retain_sandbox(Some("rustgrid-1"), || Ok(()), record);
+
+        assert_eq!(
+            kept,
+            Retention {
+                confirmed: true,
+                journaled: true,
+                warnings: Vec::new(),
+            }
+        );
+        assert_eq!(*recorded.borrow(), ["rustgrid-1=retained"]);
+    }
+
+    #[test]
+    fn a_sandbox_the_executor_could_not_stop_is_never_recorded_or_called_kept() {
+        let recorded = RefCell::new(Vec::new());
+        let record = |id: &str, state: &str| {
+            recorded.borrow_mut().push(format!("{id}={state}"));
+            Ok(())
+        };
+
+        let failed = retain_sandbox(
+            Some("rustgrid-1"),
+            || bail!("docker sandbox stop exited with exit status: 1"),
+            record,
+        );
+
+        assert!(!failed.confirmed);
+        assert!(failed.journaled);
+        assert_eq!(*recorded.borrow(), ["rustgrid-1=retain_failed"]);
+        assert_eq!(
+            failed.warnings,
+            [
+                "could not stop sandbox rustgrid-1: docker sandbox stop exited with exit status: 1. It is not confirmed stopped or kept; check it on the worker"
+            ]
+        );
+        assert!(
+            failed
+                .warnings
+                .iter()
+                .all(|warning| !warning.contains("is stopped and kept"))
+        );
+    }
+
+    #[test]
+    fn a_refused_journal_write_is_told_apart_from_a_refused_stop() {
+        let journal_refused = retain_sandbox(
+            Some("rustgrid-1"),
+            || Ok(()),
+            |_, _| bail!("permission denied (os error 13)"),
+        );
+        assert!(journal_refused.confirmed);
+        assert!(!journal_refused.journaled);
+        assert_eq!(journal_refused.warnings.len(), 1);
+        assert!(
+            journal_refused.warnings[0].starts_with(
+                "sandbox rustgrid-1 is stopped and kept, but the recovery journal could not record that: permission denied (os error 13)"
+            ),
+            "{:?}",
+            journal_refused.warnings
+        );
+
+        let both_refused = retain_sandbox(
+            Some("rustgrid-1"),
+            || bail!("stop failed"),
+            |_, _| bail!("permission denied (os error 13)"),
+        );
+        assert!(!both_refused.confirmed);
+        assert!(!both_refused.journaled);
+        assert_eq!(both_refused.warnings.len(), 2);
+        assert!(
+            both_refused.warnings[0].starts_with("could not stop sandbox rustgrid-1: stop failed")
+        );
+        assert_eq!(
+            both_refused.warnings[1],
+            "the recovery journal could not record that sandbox rustgrid-1 was not stopped: permission denied (os error 13)"
+        );
+        assert!(
+            both_refused
+                .warnings
+                .iter()
+                .all(|warning| !warning.contains("is stopped and kept"))
+        );
+    }
+
+    #[test]
+    fn an_executor_without_a_sandbox_id_records_nothing() {
+        let kept = retain_sandbox(None, || Ok(()), |_, _| panic!("there is nothing to record"));
+        assert!(kept.confirmed && kept.journaled && kept.warnings.is_empty());
+
+        let failed = retain_sandbox(None, || bail!("stop failed"), |_, _| panic!("no id"));
+        assert!(!failed.confirmed);
+        assert!(failed.warnings[0].starts_with("could not stop the run's sandbox: stop failed"));
+    }
+
+    /// A Docker Sandbox executor whose every command is `program`, so a
+    /// stop succeeds with `/usr/bin/true` and fails with `/usr/bin/false`.
+    #[cfg(unix)]
+    fn sandbox_executor(program: &str) -> (Executor, ExecutionHandle) {
+        (
+            Executor::DockerSandbox {
+                command: program.into(),
+                template: "default".into(),
+                codex_version: "0.144.4".into(),
+                claude_template: None,
+                claude_version: None,
+                gemini_template: None,
+                gemini_version: None,
+                cpus: 1,
+                memory: "1g".into(),
+            },
+            ExecutionHandle::DockerSandbox {
+                name: "rustgrid-0123456789abcdef0123456789abcdef".into(),
+            },
+        )
+    }
+
+    /// Runs the retention step against a real journal file with the given
+    /// stop program and returns its answer with the journaled executor state.
+    #[cfg(unix)]
+    fn retention_with(program: &str, journal_writable: bool) -> (Retention, String) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("journal.json");
+        let mut journal = RunJournal::create(&path, "run-1", "t-1").unwrap();
+        journal
+            .record_executor(
+                "docker_sandbox",
+                "rustgrid-0123456789abcdef0123456789abcdef",
+                "created",
+            )
+            .unwrap();
+        // Nothing is sent: journaling the executor state makes no request.
+        let api = RustGridClient::for_tests("http://127.0.0.1:9");
+        let reporter = Reporter::new(
+            &api,
+            "run-1",
+            Arc::new(AtomicI64::new(1)),
+            "t-1",
+            1,
+            journal,
+            root.path(),
+        );
+        let (executor, handle) = sandbox_executor(program);
+        if !journal_writable {
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        }
+
+        let retention = retain_sandbox_for_recovery(
+            &executor,
+            &handle,
+            root.path(),
+            &reporter,
+            "docker_sandbox",
+        );
+
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        (
+            retention,
+            saved["executor"]["state"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_sandbox_is_journaled_as_retained() {
+        let (retention, state) = retention_with("/usr/bin/true", true);
+
+        assert!(retention.confirmed && retention.journaled, "{retention:?}");
+        assert!(retention.warnings.is_empty(), "{retention:?}");
+        assert_eq!(state, "retained");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sandbox_whose_stop_failed_is_journaled_as_retain_failed_not_retained() {
+        let (retention, state) = retention_with("/usr/bin/false", true);
+
+        assert!(!retention.confirmed, "{retention:?}");
+        assert!(retention.journaled, "{retention:?}");
+        assert_eq!(state, "retain_failed");
+        assert_eq!(retention.warnings.len(), 1);
+        assert!(
+            retention.warnings[0].starts_with(
+                "could not stop sandbox rustgrid-0123456789abcdef0123456789abcdef: could not stop Docker Sandbox"
+            ),
+            "{retention:?}"
+        );
+        assert!(!retention.warnings[0].contains("is stopped and kept"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_sandbox_the_journal_refuses_to_record_keeps_the_earlier_state_and_says_so() {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            // Root ignores directory permissions, so nothing would be refused.
+            return;
+        }
+        let (retention, state) = retention_with("/usr/bin/true", false);
+
+        assert!(retention.confirmed, "{retention:?}");
+        assert!(!retention.journaled, "{retention:?}");
+        assert_eq!(state, "created");
+        assert_eq!(retention.warnings.len(), 1);
+        assert!(
+            retention.warnings[0].contains(&format!(
+                "is stopped and kept, but the recovery journal could not record that: could not open the recovery journal's temporary file journal.json.tmp: permission denied (os error {})",
+                libc::EACCES
+            )),
+            "{retention:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_report_only_terminal_update_that_rustgrid_never_receives_still_returns_and_writes_nothing()
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let journal_path = root.path().join("run-1").join("journal.json");
+        let error =
+            anyhow::Error::new(RunJournal::create(&journal_path, "run-1", "t-1").unwrap_err());
+        // Every request is refused: RustGrid is told nothing.
+        let (api, requests) = crate::api::test_support::run_server(
+            (0..5)
+                .map(|_| ("403 Forbidden", r#"{"code":"forbidden"}"#.to_owned()))
+                .collect(),
+        );
+        let ticket: Ticket =
+            serde_json::from_value(json!({"id": "t-1", "key": "T-1", "title": "Ticket"})).unwrap();
+
+        let reported = report_preparation_failure(
+            &api,
+            &AgentRun {
+                id: "run-1".into(),
+                ticket_id: "t-1".into(),
+                row_version: 1,
+            },
+            &ticket,
+            Arc::new(AtomicI64::new(1)),
+            &journal_path,
+            root.path(),
+            &error,
+        );
+
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        // The attempt is made and its refusal does not replace the journal
+        // error the caller returns; no local record of the update exists.
+        reported.unwrap();
+        let sent: Vec<String> = requests.try_iter().collect();
+        assert!(!sent.is_empty());
+        assert!(
+            sent.iter()
+                .any(|request| request.starts_with("PATCH /agent-runs/run-1 ")),
+            "{sent:#?}"
+        );
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+        assert!(error.downcast_ref::<JournalError>().is_some());
     }
 
     #[cfg(unix)]

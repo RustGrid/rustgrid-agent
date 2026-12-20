@@ -656,6 +656,19 @@ impl ExecutionFailure {
         };
         if let Some(io) = failure.io_failure() {
             let transient = io.transient();
+            // Before the rename the saved checkpoint is untouched; after it
+            // the new one is in place but the host did not confirm it lasts.
+            let (checkpoint, checkpoint_note) = if io.journal_replaced() {
+                (
+                    "replaced_unconfirmed",
+                    "journal.json already holds the new checkpoint, but the host did not confirm it is durable: after a crash or power loss it may hold this checkpoint or the one before it.",
+                )
+            } else {
+                (
+                    "previous_kept",
+                    "journal.json still holds the last checkpoint that was saved before this.",
+                )
+            };
             let remedy = if transient {
                 "The worker host kept refusing the operation; the run can be retried."
             } else {
@@ -672,6 +685,7 @@ impl ExecutionFailure {
                         "os_error_code": io.os_error_code,
                         "transient": transient,
                         "attempts": failure.attempts(),
+                        "checkpoint": checkpoint,
                     })),
                     ..FailureExtras::default()
                 })),
@@ -681,7 +695,7 @@ impl ExecutionFailure {
                         retryable: transient,
                     }),
                     format!(
-                        "{failure}. This is an infrastructure failure on the worker host, not a code failure. {remedy} The last saved checkpoint in journal.json and any sandbox the run created are kept."
+                        "{failure}. This is an infrastructure failure on the worker host, not a code failure. {remedy} {checkpoint_note} A sandbox the run created is stopped for recovery when the run ends; the worker log says whether that was confirmed."
                     ),
                     "the worker host refused a recovery journal read or write",
                 )
@@ -1404,10 +1418,11 @@ mod tests {
         ]
     }
 
-    /// Refuses every journal write with one OS error.
+    /// Refuses every journal write with one OS error, at the first step or
+    /// at the directory sync that follows the rename.
     #[cfg(unix)]
     #[derive(Debug)]
-    struct RefusingJournalStore(i32);
+    struct RefusingJournalStore(i32, crate::journal::JournalStep);
 
     #[cfg(unix)]
     impl crate::journal::EventStore for RefusingJournalStore {
@@ -1419,7 +1434,7 @@ mod tests {
 
         fn persist_atomic(&self, _path: &Path, _contents: &[u8]) -> anyhow::Result<()> {
             Err(anyhow::Error::new(crate::journal::JournalIoFailure::new(
-                crate::journal::JournalStep::OpenTemporary,
+                self.1,
                 &std::io::Error::from_raw_os_error(self.0),
             )))
         }
@@ -1427,11 +1442,16 @@ mod tests {
 
     #[cfg(unix)]
     fn refused_journal_write(os_error: i32) -> ExecutionFailure {
+        refused_journal_step(os_error, crate::journal::JournalStep::OpenTemporary)
+    }
+
+    #[cfg(unix)]
+    fn refused_journal_step(os_error: i32, step: crate::journal::JournalStep) -> ExecutionFailure {
         let error = crate::journal::RunJournal::create_with_store(
             Path::new("memory/journal.json"),
             "run-1",
             "ticket-1",
-            std::sync::Arc::new(RefusingJournalStore(os_error)),
+            std::sync::Arc::new(RefusingJournalStore(os_error, step)),
         )
         .unwrap_err();
         // The runner sees it under whatever context the caller added.
@@ -1470,13 +1490,17 @@ mod tests {
                 "os_error_code": libc::EACCES,
                 "transient": false,
                 "attempts": 1,
+                "checkpoint": "previous_kept",
             })
         );
         let message = failure.to_string();
         assert!(message.contains(&format!("permission denied (os error {})", libc::EACCES)));
         assert!(message.contains("not a code failure"));
         assert!(message.contains("Retrying will not help"));
-        assert!(message.contains("kept"));
+        assert!(message.contains("still holds the last checkpoint that was saved"));
+        // Whether the sandbox was stopped is the executor's to confirm.
+        assert!(message.contains("the worker log says whether that was confirmed"));
+        assert!(!message.contains("are kept"));
     }
 
     #[cfg(unix)]
@@ -1525,6 +1549,31 @@ mod tests {
         );
         assert!(matches!(failed, RunOutcome::Failed(_)), "{failed:?}");
         assert!(failed.should_retain_sandbox());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failure_after_the_rename_does_not_promise_the_previous_checkpoint() {
+        let failure = refused_journal_step(libc::EIO, crate::journal::JournalStep::SyncDirectory);
+
+        let details = failure.diagnostic_details().unwrap();
+        assert_eq!(details["step"], "sync_directory");
+        assert_eq!(details["checkpoint"], "replaced_unconfirmed");
+        assert_eq!(details["classification"], "infrastructure");
+        assert_eq!(failure.terminal_outcome(), TerminalOutcome::Blocked);
+        let message = failure.to_string();
+        assert!(
+            message.contains("already holds the new checkpoint"),
+            "{message}"
+        );
+        assert!(
+            message.contains("did not confirm it is durable"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("still holds the last checkpoint"),
+            "{message}"
+        );
     }
 
     #[test]

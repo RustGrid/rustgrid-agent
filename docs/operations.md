@@ -522,14 +522,26 @@ reconciles the existing branch, commit, push, and open pull request. Never edit
 the journal manually while the worker is running.
 
 The journal is replaced atomically: the worker writes `journal.json.tmp`,
-syncs it and renames it over `journal.json`, so a failed write leaves the last
-saved checkpoint as it was. When the host refuses a journal read or write, the
-failure names the step, the I/O error kind and the OS error code, for example
-`could not open the recovery journal's temporary file journal.json.tmp:
-permission denied (os error 13)`, and the `run_failed` step carries them as
-`operation`, `step`, `io_error_kind`, `os_error_code`, `transient` and
-`attempts` with `classification: infrastructure`. No path and none of the
-operating system's own message text is reported.
+syncs it, renames it over `journal.json` and syncs the directory. When the
+host refuses a journal read or write, the failure names the step, the I/O
+error kind and the OS error code, for example `could not open the recovery
+journal's temporary file journal.json.tmp: permission denied (os error 13)`,
+and the `run_failed` step carries them as `operation`, `step`,
+`io_error_kind`, `os_error_code`, `transient`, `attempts` and `checkpoint`
+with `classification: infrastructure`. No path and none of the operating
+system's own message text is reported.
+
+What `journal.json` holds after a failed write depends on the step:
+
+- Up to and including the rename (`create_directory`, `open_temporary`,
+  `write_temporary`, `sync_temporary`, `replace`), it still holds the last
+  checkpoint that was saved: `checkpoint: previous_kept`.
+- At `sync_directory`, the rename already happened. The file holds the new
+  checkpoint, but the host did not confirm that it is durable, so after a
+  crash or power loss it may hold the new checkpoint or the one before it:
+  `checkpoint: replaced_unconfirmed`.
+
+Whether the write is tried again depends on the error:
 
 - A transient refusal (an interrupted or timed-out call, a busy resource, no
   free file descriptor: `EINTR`, `EAGAIN`, `EBUSY`, `ETIMEDOUT`, `ENFILE`,
@@ -543,13 +555,29 @@ operating system's own message text is reported.
   ticket again.
 
 Neither is counted as a code failure or spent as a coding agent attempt, and
-neither is reported as success. The run's sandbox is stopped and kept as for
-any other unsuccessful run. If the journal also refuses the record that the
-sandbox is kept, the worker logs `sandbox <id> is stopped and kept, but the
-recovery journal could not record it` and the journal still holds the state
-before it. A run whose journal cannot be opened at all is still ended in
-RustGrid at once, with the same details, instead of waiting for its lease to
-run out.
+neither is reported as success.
+
+When a run ends unsuccessfully the worker asks the executor to stop its
+sandbox and journals the answer. The journal says `retained` only after the
+executor confirmed the stop. The worker log tells the cases apart:
+
+- `could not stop sandbox <id>: … It is not confirmed stopped or kept; check
+  it on the worker`: the stop failed. The journal records `retain_failed`,
+  and the sandbox may still be running.
+- `sandbox <id> is stopped and kept, but the recovery journal could not
+  record that: …`: the sandbox is stopped, but the journal still holds the
+  state before it, so a later run cannot take the sandbox over from the
+  journal as it is.
+- `the recovery journal could not record that sandbox <id> was not stopped:
+  …`: both failed.
+
+None of these replaces the error the run ended with.
+
+A run whose journal cannot be opened or written while it is being prepared
+has its terminal update attempted anyway, with the same details, without
+writing a journal. That update is kept nowhere locally: it reaches RustGrid
+only while the run still holds its lease and RustGrid answers. If it does
+not, the run ends when its lease expires.
 
 Publication also reconciles concurrent updates to the generated remote branch.
 If the remote is ahead of the agent commit, the local branch fast-forwards. If

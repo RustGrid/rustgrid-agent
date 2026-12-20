@@ -57,7 +57,9 @@ impl JournalStep {
             Self::WriteTemporary => "write the recovery journal's temporary file journal.json.tmp",
             Self::SyncTemporary => "sync the recovery journal's temporary file journal.json.tmp",
             Self::Replace => "replace journal.json with its temporary file journal.json.tmp",
-            Self::SyncDirectory => "sync the recovery journal's directory",
+            Self::SyncDirectory => {
+                "sync the recovery journal's directory after journal.json was replaced"
+            }
         }
     }
 }
@@ -81,6 +83,15 @@ impl JournalIoFailure {
             kind: error.kind(),
             os_error_code: error.raw_os_error(),
         }
+    }
+
+    /// Whether the failed step came after the rename. `journal.json` then
+    /// already holds the new checkpoint, but the host did not confirm that
+    /// the rename is durable: after a crash or power loss the file may hold
+    /// either the new checkpoint or the one before it. A failure at any
+    /// earlier step leaves `journal.json` as it was.
+    pub const fn journal_replaced(&self) -> bool {
+        matches!(self.step, JournalStep::SyncDirectory)
     }
 
     /// Whether repeating the step may succeed without anyone changing the
@@ -240,22 +251,33 @@ impl EventStore for FilesystemEventStore {
     }
 
     fn persist_atomic(&self, path: &Path, contents: &[u8]) -> Result<()> {
-        let parent = path
-            .parent()
-            .context("recovery journal path has no parent")?;
-        fs::create_dir_all(parent)
-            .map_err(|error| io_failure(JournalStep::CreateDirectory, &error))?;
-        let temporary = path.with_extension("json.tmp");
-        let mut file = temporary_options()
-            .open(&temporary)
-            .map_err(|error| io_failure(JournalStep::OpenTemporary, &error))?;
-        file.write_all(contents)
-            .map_err(|error| io_failure(JournalStep::WriteTemporary, &error))?;
-        file.sync_all()
-            .map_err(|error| io_failure(JournalStep::SyncTemporary, &error))?;
-        fs::rename(&temporary, path).map_err(|error| io_failure(JournalStep::Replace, &error))?;
-        sync_directory(parent)
+        replace_atomically(path, contents, &sync_directory)
     }
+}
+
+/// Writes `contents` to the temporary file, syncs it, renames it over `path`
+/// and syncs the directory. Up to the rename a failure leaves `path` as it
+/// was. A failure of the directory sync comes after the rename: `path` then
+/// already has the new contents, without the host's word that they last.
+fn replace_atomically(
+    path: &Path,
+    contents: &[u8],
+    sync_directory: &dyn Fn(&Path) -> io::Result<()>,
+) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("recovery journal path has no parent")?;
+    fs::create_dir_all(parent).map_err(|error| io_failure(JournalStep::CreateDirectory, &error))?;
+    let temporary = path.with_extension("json.tmp");
+    let mut file = temporary_options()
+        .open(&temporary)
+        .map_err(|error| io_failure(JournalStep::OpenTemporary, &error))?;
+    file.write_all(contents)
+        .map_err(|error| io_failure(JournalStep::WriteTemporary, &error))?;
+    file.sync_all()
+        .map_err(|error| io_failure(JournalStep::SyncTemporary, &error))?;
+    fs::rename(&temporary, path).map_err(|error| io_failure(JournalStep::Replace, &error))?;
+    sync_directory(parent).map_err(|error| io_failure(JournalStep::SyncDirectory, &error))
 }
 
 fn io_failure(step: JournalStep, error: &io::Error) -> anyhow::Error {
@@ -375,6 +397,9 @@ impl RunJournal {
     /// A journal that is never written to disk, for reporting to RustGrid
     /// that a run stopped because its real journal could not be opened or
     /// written. It touches no file, so whatever `journal.json` holds stays.
+    /// Nothing is kept locally of what is reported through it: the report
+    /// reaches RustGrid only if the run still holds its lease and RustGrid
+    /// answers, and is not repeated after a restart.
     pub fn report_only(run_id: &str, ticket_id: &str) -> Self {
         Self {
             schema_version: 1,
@@ -578,8 +603,10 @@ impl RunJournal {
     /// Replaces the journal atomically. A transient filesystem failure is
     /// tried again, at most [`PERSIST_ATTEMPTS`] times in all; any other
     /// failure is returned at once. Every try writes the whole temporary file
-    /// again and only a completed one replaces `journal.json`, so a failed
-    /// write leaves the last saved checkpoint as it was.
+    /// again and only a completed one is renamed over `journal.json`, so a
+    /// write that fails before the rename leaves the last saved checkpoint as
+    /// it was. One that fails after it has replaced the checkpoint without
+    /// confirming it: see [`JournalIoFailure::journal_replaced`].
     fn persist(&self) -> JournalResult<()> {
         let contents = serde_json::to_vec_pretty(self)
             .map_err(|error| JournalError::from_anyhow(JournalOperation::Persist, error.into()))?;
@@ -602,14 +629,12 @@ impl RunJournal {
 }
 
 #[cfg(unix)]
-fn sync_directory(path: &Path) -> Result<()> {
-    fs::File::open(path)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| io_failure(JournalStep::SyncDirectory, &error))
+fn sync_directory(path: &Path) -> io::Result<()> {
+    fs::File::open(path).and_then(|directory| directory.sync_all())
 }
 
 #[cfg(not(unix))]
-fn sync_directory(_path: &Path) -> Result<()> {
+fn sync_directory(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
@@ -892,6 +917,89 @@ mod tests {
         assert_eq!(error.attempts(), 1);
         assert_eq!(fs::read(&elsewhere).unwrap(), b"not the journal");
         assert_eq!(fs::read(&path).unwrap(), saved);
+    }
+
+    /// A filesystem store whose directory sync, after the rename, is refused.
+    #[cfg(unix)]
+    #[derive(Debug)]
+    struct UnsyncedDirectoryStore;
+
+    #[cfg(unix)]
+    impl EventStore for UnsyncedDirectoryStore {
+        type Error = anyhow::Error;
+
+        fn load(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+            FilesystemEventStore.load(path)
+        }
+
+        fn persist_atomic(&self, path: &Path, contents: &[u8]) -> Result<()> {
+            replace_atomically(path, contents, &|_| {
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_sync_refused_after_the_rename_reports_a_replaced_unconfirmed_checkpoint() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("journal.json");
+        let mut journal = RunJournal::create(&path, "run-1", "ticket-1").unwrap();
+        journal.checkpoint(RunPhase::Preparing, 2).unwrap();
+        journal.store = Arc::new(UnsyncedDirectoryStore);
+
+        let error = journal.checkpoint(RunPhase::Executing, 4).unwrap_err();
+
+        let io = error.io_failure().unwrap();
+        assert_eq!(io.step, JournalStep::SyncDirectory);
+        assert_eq!(io.os_error_code, Some(libc::EIO));
+        assert!(io.journal_replaced());
+        assert_eq!(error.attempts(), 1);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "could not sync the recovery journal's directory after journal.json was replaced: {} (os error {})",
+                io.kind,
+                libc::EIO
+            )
+        );
+        // The rename happened: the file already holds the new checkpoint and
+        // the temporary file is gone. Only its durability is unconfirmed.
+        let visible: RunJournal = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(visible.phase, RunPhase::Executing);
+        assert_eq!(visible.last_sequence, 4);
+        assert!(!directory.path().join("journal.json.tmp").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failure_before_the_rename_is_not_reported_as_a_replaced_checkpoint() {
+        // The rename itself is refused: journal.json is a directory here.
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("journal.json");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("kept"), b"previous").unwrap();
+
+        let error = replace_atomically(&path, b"{}", &|_| {
+            panic!("the directory is not synced when the rename failed")
+        })
+        .unwrap_err();
+
+        let io = error.downcast_ref::<JournalIoFailure>().unwrap();
+        assert_eq!(io.step, JournalStep::Replace);
+        assert!(!io.journal_replaced());
+        assert_eq!(fs::read(path.join("kept")).unwrap(), b"previous");
+        for step in [
+            JournalStep::Read,
+            JournalStep::CreateDirectory,
+            JournalStep::OpenTemporary,
+            JournalStep::WriteTemporary,
+            JournalStep::SyncTemporary,
+            JournalStep::Replace,
+        ] {
+            let failure = JournalIoFailure::new(step, &io::Error::from_raw_os_error(libc::EIO));
+            assert!(!failure.journal_replaced(), "{step:?}");
+        }
     }
 
     #[cfg(unix)]
