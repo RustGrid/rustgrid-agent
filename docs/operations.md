@@ -332,9 +332,9 @@ structured lifecycle events collected by a service manager.
 A Docker Sandbox created from Docker's template has no browser, so every new
 sandbox for a repository that locks Playwright downloads Chromium and its
 system packages. `packaging/sandbox-playwright/` builds a template that
-already holds them: Docker's sandbox template, pinned by digest and otherwise
-unchanged, plus one exact Playwright version's Chromium and the operating
-system packages it needs.
+already holds them: Docker's sandbox template, pinned by digest, with its
+installed apt packages brought up to date, plus one exact Playwright
+version's Chromium and the operating system packages it needs.
 
 Publishing an image enables nothing. No worker pulls it, and no release or
 default configuration refers to it. A worker uses it only when its operator
@@ -353,7 +353,17 @@ What the image contains:
 
 - The base, `docker.io/docker/sandbox-templates@sha256:<digest>`. The build
   refuses a base that is not pinned by a full digest, and refuses a base whose
-  operating system is not the one recorded for the Playwright version.
+  operating system is not the one recorded for the Playwright version. The
+  workflow's default is
+  `docker.io/docker/sandbox-templates@sha256:982f4518e7e5544e92a23e7fb7eaca9cd5ce9c7178782155a628c92ed723d9de`,
+  the `codex-docker-0.11.0` (and, when it was pinned, `codex-docker`) tag on
+  Ubuntu 26.04. It is newer than the template `sandbox.template` defaults to,
+  so its embedded Codex CLI may differ from the default `codex_version`:
+  a worker that uses the image sets `codex_version` to the Codex CLI the image
+  holds, as for any template.
+- The base's installed apt packages, upgraded from the base's own apt sources
+  (Ubuntu, Docker and GitHub CLI) with `apt-get upgrade`, which installs and
+  removes nothing. Everything else in the base is as Docker built it.
 - Chromium, the Chromium headless shell and FFmpeg for that Playwright
   version, installed with `playwright install --with-deps chromium` by the
   template's non-root `agent` user into `/opt/rustgrid/ms-playwright`. The
@@ -367,14 +377,17 @@ What the image contains:
   build fails if the base or the running Node disagrees with it.
 - No repository code, no credential and no `PLAYWRIGHT_BROWSERS_PATH`
   setting: a sandbox started from the image behaves like one from the base
-  until something points Playwright at the browsers path.
+  (with newer apt packages) until something points Playwright at the browsers
+  path.
 
 The build fails unless Chromium starts headless and renders a page with the
 network taken away, as the headless shell and as the full browser. Browsers
 other than Chromium are not installed.
 
-Supported today: Playwright 1.61.1 (`chromium-1228`) on the Ubuntu 26.04
-template that `sandbox.template` defaults to. To support another Playwright
+Supported today: Playwright 1.66.1 (`chromium-1260`, Chromium 161.0.8219.4)
+on Ubuntu 26.04. Playwright 1.61.1 was removed: its Chromium 149 has
+high-severity fixes, some on CISA's known-exploited list, in later Chromium
+releases, so its image could not pass the scan. To support another Playwright
 version, add `versions/<version>/` with its `package.json`,
 `package-lock.json` and `image.json` in a reviewed change. A base with a
 different operating system needs Playwright to support that system, and the
@@ -410,7 +423,7 @@ guest platform's image and the worker mapping, one line per guest platform:
 
 ```text
 ghcr.io/<owner>/rustgrid-agent-sandbox-playwright@sha256:<64 hex digits>
-{"template":"ghcr.io/<owner>/rustgrid-agent-sandbox-playwright@sha256:<64 hex digits>","playwright_version":"1.61.1","platform":"linux/arm64","browsers_path":"/opt/rustgrid/ms-playwright"}
+{"template":"ghcr.io/<owner>/rustgrid-agent-sandbox-playwright@sha256:<64 hex digits>","playwright_version":"1.66.1","platform":"linux/arm64","browsers_path":"/opt/rustgrid/ms-playwright"}
 ```
 
 If anything after the first push fails, the run's summary says
@@ -444,10 +457,13 @@ pinned, and why a digest is never taken from the package listing alone.
 
 The scan covers Docker's base as well: if the pinned base has a fixable
 high-severity vulnerability, validation fails and nothing is published, and
-the answer is a newer base digest, not a weaker scan.
+the answer is a newer base digest, not a weaker scan. The apt upgrade covers
+what the base installed as packages; the Go toolchain, Node.js and npm, the
+Codex CLI and other programs the base copied in outside apt keep the versions
+Docker built them with.
 
 The size of the image is not known: it has not been built. Docker's pinned
-base alone is about 757 MiB compressed for linux/arm64 and 785 MiB for
+base alone is about 792 MiB compressed for linux/arm64 and 825 MiB for
 linux/amd64 (the sum of its layers in the registry); Chromium, the headless
 shell, FFmpeg and their system packages come on top, and the workflow run
 prints the unpacked size per platform. A sandbox host that already has the

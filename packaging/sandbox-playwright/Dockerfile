@@ -1,8 +1,11 @@
 # RustGrid sandbox template with one Playwright version's Chromium installed.
 #
-# Docker's sandbox template, unchanged, plus the Chromium that
-# PLAYWRIGHT_VERSION pins and the OS packages it needs, so a Docker Sandbox
-# created from this image does not download a browser. Built and published
+# Docker's sandbox template plus the Chromium that PLAYWRIGHT_VERSION pins
+# and the OS packages it needs, so a Docker Sandbox created from this image
+# does not download a browser. The base's own apt packages are brought up to
+# date from its configured apt sources, so the image does not carry security
+# fixes that were published after the base was built; nothing else in the
+# base changes. Built and published
 # only by .github/workflows/sandbox-template.yml; see docs/operations.md.
 #
 # The build context is this directory alone: no repository code, no secret.
@@ -54,7 +57,10 @@ RUN set -eu; \
 COPY --chown=agent:agent versions/${PLAYWRIGHT_VERSION}/package.json versions/${PLAYWRIGHT_VERSION}/package-lock.json smoke.cjs ${INSTALLER}/
 
 # Installed by the image's non-root user with Playwright's own installer,
-# which uses the template's passwordless sudo for the OS packages.
+# which uses the template's passwordless sudo for the OS packages. Then the
+# packages already installed get the fixes released since the base was built
+# (`apt-get upgrade` installs and removes nothing, and keeps the base's
+# configuration files); the smoke test below runs on the result.
 USER agent
 RUN set -eu; \
     cd "${INSTALLER}"; \
@@ -63,6 +69,9 @@ RUN set -eu; \
     test "$(node -p "require('playwright-core/package.json').version")" = "${PLAYWRIGHT_VERSION}"; \
     PLAYWRIGHT_BROWSERS_PATH="${BROWSERS_PATH}" DEBIAN_FRONTEND=noninteractive \
       ./node_modules/.bin/playwright install --with-deps chromium; \
+    sudo apt-get update; \
+    sudo DEBIAN_FRONTEND=noninteractive apt-get -y \
+      -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade; \
     test -d "${BROWSERS_PATH}/${CHROMIUM_REVISION_DIR}"; \
     found="$(find "${BROWSERS_PATH}" -mindepth 1 -maxdepth 1 -type d -name 'chromium-*' | wc -l)"; \
     test "${found}" -eq 1 \

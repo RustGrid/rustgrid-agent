@@ -17,12 +17,12 @@ on:
       playwright_version:
         description: Exact Playwright version; packaging/sandbox-playwright/versions/<version>/ must exist.
         required: true
-        default: "1.61.1"
+        default: "1.66.1"
         type: string
       base_template_digest:
         description: Digest (sha256:<64 hex>) of the docker.io/docker/sandbox-templates image to build on.
         required: true
-        default: "sha256:943c52aa48a4f4473a9c91e43aced8def51667935ad9866ffc29a821d5982f97"
+        default: "sha256:982f4518e7e5544e92a23e7fb7eaca9cd5ce9c7178782155a628c92ed723d9de"
         type: string
       publish:
         description: Publish after both validations pass. Needs the protected sandbox-template environment.
