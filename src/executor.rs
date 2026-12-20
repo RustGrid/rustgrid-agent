@@ -110,7 +110,8 @@ pub(crate) struct RunCommand<'a> {
     pub extra_environment: &'a [(String, String)],
     pub limits: Option<command::ChildLimits>,
     pub max_workspace_bytes: u64,
-    /// Streaming only: called while the command prints nothing.
+    /// Streaming: called while the command prints nothing. Captured: called
+    /// about four times a second while the command runs.
     pub on_quiet: Option<&'a dyn Fn()>,
 }
 
@@ -586,7 +587,7 @@ impl Executor {
             request.cwd,
             request.max_workspace_bytes,
         );
-        let result = command::capture_cancellable_with_environment(
+        let result = command::capture_cancellable_with_tick(
             &shlex::try_join(wrapped.args.iter().map(String::as_str))
                 .context("could not encode executor command")?,
             request.cwd,
@@ -595,6 +596,7 @@ impl Executor {
             request.max_output_bytes,
             self.runs_on_host().then_some(request.environment_allowlist),
             self.runs_on_host().then_some(request.limits).flatten(),
+            request.on_quiet,
         );
         let quota_exceeded = monitor.finish();
         if quota_exceeded {

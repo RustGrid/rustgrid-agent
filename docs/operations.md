@@ -78,6 +78,62 @@ and error once all fail. If an install fails, run `sbx policy log <sandbox>` on
 the worker host: a host listed under blocked requests needs reviewing before it
 is allowlisted.
 
+### Playwright Chromium for runs
+
+When a repository's lockfile resolves `@playwright/test` or `playwright`, the
+worker makes that version's Chromium available before the coding agent starts
+and reports it as the `playwright_browser` step. Host-run executors install
+into `<workspace_root>/.cache/ms-playwright/<version>`. A Docker Sandbox
+installs into its own `~/.cache/ms-playwright`; nothing is shared between
+sandboxes, so every new sandbox downloads Chromium once.
+
+- **Reuse within a sandbox.** The worker first launches Chromium through the
+  repository's own Playwright. If it launches, nothing is downloaded
+  (`source: already_installed`). That is how a later attempt in a retained
+  sandbox avoids a second download. A partial download does not launch and is
+  installed again.
+- **Install.** Otherwise the executor runs
+  `node_modules/.bin/playwright install chromium`. After a successful exit the
+  worker launches Chromium again. Only if that launch succeeds is the browser
+  reported as installed (`source: installed`). If it fails, the step fails
+  with `cause: playwright_launch_unverified`, the run continues, and the
+  agent, the summary and the pull request are told that browser tests could
+  not run because the installed browser could not be launched. A gate that
+  needs the browser is still run, not skipped.
+- **Budget.** `playwright_install_timeout_seconds` bounds the install over all
+  its attempts, their pauses and the time spent reporting them: 1800 seconds
+  unless set, held between 60 and 7200. It is separate from the run timeout
+  and never extends the coding agent's time. The run's own deadline and
+  cancellation still stop an install, including during a pause. An install
+  that does not finish in its budget ends the attempt as a retryable
+  infrastructure failure (`cause: playwright_install_budget_exhausted`); the
+  worker does not know whether a partial download remains. It is not tried
+  again within the attempt. The two launch checks are not part of the budget;
+  each may take up to 120 seconds.
+- **Retry.** An install that exits non-zero is tried again only when its output
+  shows a failed download (a reset, refused or timed-out connection, a name
+  lookup failure, an HTTP 5xx), at most three attempts in all, after pauses of
+  2 and 4 seconds, and never past the budget. Any other failure, or a third
+  failed download, fails the step with `transient` and the output; the run
+  then continues and the agent is told browser tests cannot run.
+- **Progress.** Each attempt is a step with the attempt number and the budget
+  left. While an install runs, a "still installing" step follows at most once
+  a minute.
+
+- **A launch check that times out.** A timed-out command stops a Docker
+  Sandbox. After a launch check times out the worker runs one command in the
+  executor. If it answers, the check counts as "does not launch". If it does
+  not, the attempt ends as a retryable infrastructure failure
+  (`cause: playwright_launch_check_timeout`) and nothing more is run in that
+  executor.
+
+These rules are tested against a stand-in for `sbx` and a synthetic installer
+only. Nothing here has been observed with a real Docker Sandbox, a real
+Playwright or a real download. Not established: whether a sandbox stopped by
+a timed-out install or launch check starts again, and whether the launch
+check passes for a working Chromium. Validate on a disposable worker before
+relying on this.
+
 The example systemd unit is in
 `packaging/systemd/rustgrid-agent.service`. Prefer logging in once as the
 dedicated service account so the credential lands in that account's secret
@@ -520,6 +576,89 @@ Each run stores `journal.json` beside its isolated repository. On a repeated
 claim for the same run, the agent restores client/server event sequences and
 reconciles the existing branch, commit, push, and open pull request. Never edit
 the journal manually while the worker is running.
+
+The journal is replaced atomically: the worker writes `journal.json.tmp`,
+syncs it, renames it over `journal.json` and syncs the directory. When the
+host refuses a journal read or write, the failure names the step, the I/O
+error kind and the OS error code, for example `could not open the recovery
+journal's temporary file journal.json.tmp: permission denied (os error 13)`,
+and the `run_failed` step carries them as `operation`, `step`,
+`io_error_kind`, `os_error_code`, `transient`, `attempts` and `checkpoint`
+with `classification: infrastructure`. No path and none of the operating
+system's own message text is reported.
+
+What `journal.json` holds after a failed write is reported as `checkpoint`.
+It follows from every attempt of that write and from the writes before it,
+not from the step the last attempt stopped at; `step`, `io_error_kind` and
+`os_error_code` are the last attempt's.
+
+- `previous_kept`: no attempt got past the rename (each stopped at
+  `create_directory`, `open_temporary`, `write_temporary`, `sync_temporary`
+  or `replace`), and no earlier write is unconfirmed. The file holds the last
+  checkpoint that was saved.
+- `replaced_unconfirmed`: at least one attempt renamed the new checkpoint
+  over the file and failed at `sync_directory`, and no later attempt
+  completed. The file holds the new checkpoint, but the host did not confirm
+  that it is durable, so after a crash or power loss it may hold the new
+  checkpoint or the one before it. This is reported even when the last
+  attempt stopped before the rename.
+- `previous_unconfirmed`: no attempt of this write got past the rename, but
+  an earlier write of the same run was left `replaced_unconfirmed` and no
+  write completed since. The file holds that earlier write, unconfirmed.
+
+A write that completes confirms the file and clears this. The worker keeps
+the fact in memory for the life of the run's process, not across a restart.
+
+Whether the write is tried again depends on the error:
+
+- A transient refusal (an interrupted or timed-out call, a busy resource, no
+  free file descriptor: `EINTR`, `EAGAIN`, `EBUSY`, `ETIMEDOUT`, `ENFILE`,
+  `EMFILE`) is tried again, three times in all with pauses of 25 ms and
+  100 ms. If it outlasts them the run ends as a retryable infrastructure
+  failure and the ticket returns to todo.
+- Every other refusal (`EACCES`, `ENOSPC`, `EROFS`, `EIO`, a symbolic link in
+  place of `journal.json.tmp`, and any error not listed above) is not tried
+  again. The run ends blocked as an infrastructure failure: repair the
+  worker's workspace directory (permissions, free space, mount), then run the
+  ticket again.
+
+Neither is counted as a code failure or spent as a coding agent attempt, and
+neither is reported as success.
+
+When a run ends unsuccessfully the worker asks the executor to stop its
+sandbox and journals the answer. The journal says `retained` only after the
+executor confirmed the stop. The worker log tells the cases apart:
+
+- `could not stop sandbox <id>: … It is not confirmed stopped or kept; check
+  it on the worker`: the stop failed, and the sandbox may still be running.
+  The worker tries to journal `retain_failed`.
+- `sandbox <id> is stopped and kept, and the recovery journal could not
+  record that: … The journal holds the state before it`: the sandbox is
+  stopped, and no attempt to write `retained` got past the rename
+  (`checkpoint: previous_kept` above). The journal does not say `retained`,
+  so a later run cannot take the sandbox over from it as it is.
+- `sandbox <id> is stopped and kept. The recovery journal holds the
+  `retained` record, but the host did not confirm it is durable: …`: an
+  attempt renamed the record into place and failed at `sync_directory`
+  (`replaced_unconfirmed`). The record is in the
+  file and a later run can read it, but after a crash or power loss the
+  journal may hold that record or the state before it.
+- `… could not record that: … The journal holds an earlier write that the
+  host did not confirm is durable`: the write of `retained` was not made,
+  and the file holds an earlier unconfirmed write (`previous_unconfirmed`).
+- The same endings follow `sandbox <id> was not stopped` when the stop
+  failed and the write of `retain_failed` failed as well.
+
+Which ending is logged follows the `checkpoint` rules above, across every
+attempt of the record.
+
+None of these replaces the error the run ended with.
+
+A run whose journal cannot be opened or written while it is being prepared
+has its terminal update attempted anyway, with the same details, without
+writing a journal. That update is kept nowhere locally: it reaches RustGrid
+only while the run still holds its lease and RustGrid answers. If it does
+not, the run ends when its lease expires.
 
 Publication also reconciles concurrent updates to the generated remote branch.
 If the remote is ahead of the agent commit, the local branch fast-forwards. If

@@ -34,10 +34,51 @@ Semantic Versioning.
 
 ### Fixed
 
+- The session trace no longer invents `exit_code: 1` when Claude Code reports a
+  command tool error without a process exit code, for example a command that a
+  PreToolUse gate held before it ran. The exit code stays empty and the progress
+  message reads "The command tool reported an error without a process exit
+  code" instead of "A command failed". A command that ran and failed is
+  reported as before. This does not resolve AGENT-101, whose key the commit
+  borrowed.
 - A failed execution manifest read or terminal stale ticket write now reports a stable
   recovery observation without copying the server response (ADD-669). A
   manifest 404 does not diagnose a missing branch or repository binding.
   Existing retry and lease rules are unchanged.
+- A recovery journal read or write the worker host refuses now says what
+  failed (AGENT-103). The failure names the step, the I/O error kind and the
+  OS error code, for example `could not open the recovery journal's temporary
+  file journal.json.tmp: permission denied (os error 13)`, where it used to
+  drop the cause; the `run_failed` step carries the same as fields. A transient
+  refusal is tried three times in all; one that outlasts them ends the run as
+  a retryable infrastructure failure, and any other refusal ends it blocked as
+  an infrastructure failure instead of returning the ticket to todo to fail
+  the same way again. A write that fails before the rename leaves the last
+  saved checkpoint as it was; one that fails at the directory sync after it
+  is reported as a replaced checkpoint whose durability is unconfirmed, also
+  when a later attempt of the same write, or a later write, stops before the
+  rename. A
+  symbolic link in place of `journal.json.tmp` is refused rather than
+  followed. A run whose journal cannot be opened has its terminal update
+  attempted without one, which still depends on its lease and on RustGrid
+  answering.
+- A sandbox is journaled as `retained` only after the executor confirmed it
+  stopped (AGENT-103). In two failure paths the stop's result was ignored and
+  `retained` recorded regardless; a failed stop is now recorded as
+  `retain_failed` and logged apart from a journal that refused the record.
+- Installing Playwright's Chromium before a run has its own time budget,
+  `playwright_install_timeout_seconds` (1800 seconds unless set, between 60
+  and 7200), instead of the run timeout capped at 900 seconds per attempt
+  (AGENT-103). Running out of it is reported as a retryable infrastructure
+  failure rather than a bare command timeout. A failed install is retried
+  only when the download failed. An executor whose Chromium already launches
+  downloads nothing, and an install whose Chromium does not launch afterwards
+  is reported as unavailable instead of installed. A launch check that times
+  out ends the attempt as an infrastructure failure unless the executor
+  answers a command afterwards. Each Docker Sandbox still downloads Chromium
+  once. Tested with a stand-in for `sbx` only; not observed with a real
+  Docker Sandbox. See
+  [Playwright Chromium for runs](docs/operations.md#playwright-chromium-for-runs).
 
 ## 1.24.0 - 2026-12-18
 
