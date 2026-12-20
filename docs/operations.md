@@ -384,6 +384,13 @@ gh attestation verify \
   --source-ref refs/heads/main
 ```
 
+This is the same check the workflow runs, for the template digest and both
+platform digests, before it reports a template as approved, and its summary
+prints it for each of the three (`scripts/sandbox-template-verify.sh`
+defines it once). Do not leave out
+`--signer-workflow` or `--source-ref`: with `--repo` alone, an image pushed
+by a copy of the workflow edited on a branch would also pass.
+
 Then compare the labels with what the workflow run printed
 (`docker buildx imagetools inspect` shows them per platform). Use the digest
 exactly as printed. A different digest, even of an image built from the same

@@ -166,6 +166,52 @@ class WorkflowTest(unittest.TestCase):
             self.assertIn(f"SHA256_{upper}: ${{{{ needs.validate.outputs.sha256-{arch} }}}}", found["publish"])
             self.assertIn(f"ID_{upper}: ${{{{ needs.validate.outputs.id-{arch} }}}}", found["publish"])
 
+    def test_each_loaded_image_must_agree_with_what_the_report_prints(self):
+        load = self.scripts[("publish", "Load the scanned images")]
+        for line in ('test "$(label platform)" = "linux/${arch}"',
+                     'test "$(label playwright-version)" = "${PLAYWRIGHT_VERSION}"',
+                     'test "$(label base-template)" = "${BASE_REPOSITORY}@${BASE_TEMPLATE_DIGEST}"',
+                     'test -n "${CHROMIUM}"', 'test "$(label chromium-revision-dir)" = "${CHROMIUM}"',
+                     'test -n "${BROWSERS_PATH}"', 'test "$(label browsers-path)" = "${BROWSERS_PATH}"'):
+            self.assertIn(f"  {line}\n", load)
+        self.assertNotIn("&& test", load)
+
+    def push(self, amd64, arm64):
+        """Run the push step with a stand-in docker that reports the given registry digests."""
+        with tempfile.TemporaryDirectory() as scratch:
+            docker = Path(scratch, "bin/docker")
+            docker.parent.mkdir()
+            docker.write_text('#!/bin/sh\necho "$*" >> "$CALLS"\ncase "$1" in\n'
+                              '  login) cat > /dev/null ;;\n  push) ;;\n'
+                              '  image) case "$5" in *-amd64) cat "$ANSWERS/amd64" ;; *) cat "$ANSWERS/arm64" ;; esac ;;\n'
+                              '  *) exit 9 ;;\nesac\n')
+            docker.chmod(0o755)
+            Path(scratch, "amd64").write_text(json.dumps(amd64))
+            Path(scratch, "arm64").write_text(json.dumps(arm64))
+            step = Path(scratch, "step")
+            step.write_text(self.scripts[("publish", "Push both platform images and resolve their digests")])
+            out = Path(scratch, "out")
+            env = {"PATH": f"{docker.parent}:{os.environ['PATH']}", "ANSWERS": scratch,
+                   "CALLS": str(Path(scratch, "calls")), "GH_TOKEN": "stand-in", "GITHUB_ACTOR": "someone",
+                   "NAME": "ghcr.io/example/image", "TAG": "t", "GITHUB_OUTPUT": str(out)}
+            done = subprocess.run(["bash", str(step)], cwd=scratch, env=env, capture_output=True, text=True)
+            return done.returncode, out.read_text() if out.exists() else ""
+
+    def test_a_pushed_image_has_exactly_one_digest_in_this_package(self):
+        one, two = "sha256:" + "b" * 64, "sha256:" + "c" * 64
+        name = "ghcr.io/example/image"
+        self.assertEqual(self.push([f"{name}@{one}"], [f"{name}@{two}"]),
+                         (0, f"digest-amd64={one}\ndigest-arm64={two}\n"))
+        for case, answer in {
+                "two digests": [f"{name}@{one}", f"{name}@{two}"],
+                "another package first": [f"ghcr.io/example/other@{two}", f"{name}@{one}"],
+                "another package only": [f"ghcr.io/example/other@{one}"],
+                "a longer package name": [f"{name}-other@{one}"],
+                "none": [], "a tag": [f"{name}:t"], "a short digest": [f"{name}@sha256:abc"]}.items():
+            with self.subTest(case=case):
+                status, out = self.push(answer, [f"{name}@{two}"])
+                self.assertEqual((status, out), (1, ""))
+
     def test_a_template_is_approved_only_after_digests_and_attestations_verify(self):
         found = jobs(self.text)
         steps = re.findall(r"      - name: (.+)", found["publish"])
@@ -177,10 +223,16 @@ class WorkflowTest(unittest.TestCase):
             "Report whether the template is approved"])
         self.assertEqual(found["publish"].count("actions/attest@"), 3)
         verify = self.scripts[("publish", "Verify the published digests and their attestations")]
-        self.assertIn('for digest in "${AMD64}" "${ARM64}" "${DIGEST}"; do\n  gh attestation verify "oci://${NAME}@${digest}"', verify)
-        self.assertIn('--signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/sandbox-template.yml"', verify)
-        self.assertIn("--source-ref refs/heads/main", verify)
-        self.assertIn('\'. == {"linux/amd64": $amd64, "linux/arm64": $arm64}\'', verify)
+        self.assertIn('docker buildx imagetools inspect --raw "${NAME}@${DIGEST}" > index.json\n'
+                      'bash scripts/sandbox-template-verify.sh index "${AMD64}" "${ARM64}" < index.json\n', verify)
+        for digest in ("AMD64", "ARM64", "DIGEST"):
+            self.assertIn(f'bash scripts/sandbox-template-verify.sh attestation "${{NAME}}@${{{digest}}}" '
+                          '"${GITHUB_REPOSITORY}"\n', verify)
+        # The attestation check is written once, in the script; the workflow
+        # neither repeats nor rewrites it.
+        self.assertNotIn("gh attestation", self.text)
+        self.assertNotIn("--repo ", self.text.replace('--repo "${GITHUB_REPOSITORY}" --name', ""))
+        self.assertNotIn("|| true", self.text)
         self.assertIn("VERIFIED: ${{ steps.verify.outcome }}", found["publish"])
         self.assertEqual(found["publish"].count("always()"), 1)
 
@@ -195,7 +247,7 @@ class WorkflowTest(unittest.TestCase):
                    "SIZE_AMD64": "1", "SIZE_ARM64": "2", "PLAYWRIGHT_VERSION": "1.61.1",
                    "BASE_TEMPLATE_DIGEST": DIGEST, "CHROMIUM": "chromium-1228",
                    "BROWSERS_PATH": "/opt/rustgrid/ms-playwright", **values}
-            done = subprocess.run(["bash", str(step)], cwd=scratch, env=env, capture_output=True, text=True)
+            done = subprocess.run(["bash", str(step)], cwd=ROOT, env=env, capture_output=True, text=True)
             return done.returncode, Path(scratch, "summary").read_text()
 
     def test_the_report_says_not_approved_unless_verification_succeeded(self):
@@ -204,6 +256,14 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("### Sandbox template: approved", summary)
         self.assertIn(f"`ghcr.io/example/rustgrid-agent-sandbox-playwright@{DIGEST}`", summary)
         self.assertIn(f"guest linux/arm64: `ghcr.io/example/rustgrid-agent-sandbox-playwright@sha256:{'c' * 64}`", summary)
+        commands = [line for line in summary.splitlines() if "attestation verify" in line]
+        # One command per digest the job verified, each the script's own.
+        name = "ghcr.io/example/rustgrid-agent-sandbox-playwright"
+        self.assertEqual(commands, [verify_command(f"{name}@{digest}", "Example/agent")
+                                    for digest in (DIGEST, "sha256:" + "b" * 64, "sha256:" + "c" * 64)])
+        for command in commands:
+            self.assertIn(" --signer-workflow Example/agent/.github/workflows/sandbox-template.yml ", command)
+            self.assertTrue(command.endswith(" --source-ref refs/heads/main"), command)
         lines = [json.loads(line) for line in summary.splitlines() if line.startswith("{")]
         self.assertEqual([line["platform"] for line in lines], ["linux/amd64", "linux/arm64"])
         for line in lines:
@@ -324,6 +384,139 @@ class WorkflowTest(unittest.TestCase):
                 self.assertEqual(status, 1)
                 self.assertIn(reason, stderr)
                 self.assertIsNone(called)
+
+
+def verify_script(*arguments, stdin=None, path=None):
+    env = {"PATH": path or os.environ["PATH"]}
+    return subprocess.run(["bash", str(ROOT / "scripts/sandbox-template-verify.sh"), *arguments],
+                          input=stdin, env=env, capture_output=True, text=True)
+
+
+def verify_command(subject, repository):
+    done = verify_script("command", subject, repository)
+    assert done.returncode == 0, done.stderr
+    return done.stdout.rstrip("\n")
+
+
+class VerifyTest(unittest.TestCase):
+    """The one definition of what makes a published template approved."""
+    SUBJECT = "ghcr.io/example/rustgrid-agent-sandbox-playwright@" + DIGEST
+    AMD64, ARM64 = "sha256:" + "b" * 64, "sha256:" + "c" * 64
+
+    def test_the_command_is_constrained_to_this_workflow_on_main(self):
+        self.assertEqual(verify_command(self.SUBJECT, "Example/agent"),
+                         f"gh attestation verify oci://{self.SUBJECT} --repo Example/agent "
+                         "--signer-workflow Example/agent/.github/workflows/sandbox-template.yml "
+                         "--source-ref refs/heads/main")
+
+    def test_what_runs_is_what_is_printed(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            gh = Path(scratch, "gh")
+            gh.write_text(f'#!/bin/sh\necho "gh $*" > "{scratch}/called"\n')
+            gh.chmod(0o755)
+            done = verify_script("attestation", self.SUBJECT, "Example/agent",
+                                 path=f"{scratch}:{os.environ['PATH']}")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(Path(scratch, "called").read_text().rstrip("\n"),
+                             verify_command(self.SUBJECT, "Example/agent"))
+            Path(scratch, "called").unlink()
+            gh.write_text("#!/bin/sh\nexit 1\n")
+            self.assertEqual(verify_script("attestation", self.SUBJECT, "Example/agent",
+                                           path=f"{scratch}:{os.environ['PATH']}").returncode, 1)
+            for subject in ("ghcr.io/example/image:latest", "ghcr.io/example/image", "", self.SUBJECT + "0"):
+                gh.write_text(f'#!/bin/sh\necho called > "{scratch}/called"\n')
+                done = verify_script("attestation", subject, "Example/agent",
+                                     path=f"{scratch}:{os.environ['PATH']}")
+                self.assertEqual(done.returncode, 1, subject)
+                self.assertFalse(Path(scratch, "called").exists(), subject)
+
+    def test_every_written_verify_command_carries_both_constraints(self):
+        """The workflow, the docs and the script: no weaker copy anywhere."""
+        documented = (ROOT / "docs/operations.md").read_text()
+        blocks = re.findall(r"```sh\n(gh attestation verify.*?)```", documented, re.S)
+        self.assertEqual(len(blocks), 1)
+        self.assertEqual(" ".join(blocks[0].replace("\\\n", " ").split()), verify_command(
+            "ghcr.io/<owner>/rustgrid-agent-sandbox-playwright@sha256:<digest>", "RustGrid/rustgrid-agent"))
+        self.assertEqual(documented.count("gh attestation verify"), 1)
+        self.assertIn("  --signer-workflow RustGrid/rustgrid-agent/.github/workflows/sandbox-template.yml \\\n"
+                      "  --source-ref refs/heads/main\n```", documented)
+        script = (ROOT / "scripts/sandbox-template-verify.sh").read_text()
+        self.assertEqual(script.count("gh attestation verify"), 1)
+        files = [WORKFLOW, ROOT / "CHANGELOG.md", ROOT / "README.md", CONTEXT / "Dockerfile",
+                 ROOT / "scripts/check-sandbox-template-environment.sh"]
+        for file in files:
+            self.assertNotIn("attestation verify", file.read_text().replace(
+                "GitHub artifact attestation", ""), file.name)
+
+    def index(self, manifests, amd64=None, arm64=None, media="application/vnd.oci.image.index.v1+json"):
+        document = manifests if isinstance(manifests, str) else json.dumps(
+            {"schemaVersion": 2, "mediaType": media, "manifests": manifests})
+        return verify_script("index", self.AMD64 if amd64 is None else amd64,
+                             self.ARM64 if arm64 is None else arm64, stdin=document)
+
+    @staticmethod
+    def descriptor(architecture, digest, os_name="linux", **more):
+        return {"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": digest, "size": 1,
+                "platform": {"architecture": architecture, "os": os_name}, **more}
+
+    def test_an_index_of_exactly_the_two_validated_images_is_accepted(self):
+        amd64, arm64 = self.descriptor("amd64", self.AMD64), self.descriptor("arm64", self.ARM64)
+        for manifests in ([amd64, arm64], [arm64, amd64]):
+            done = self.index(manifests)
+            self.assertEqual((done.returncode, done.stderr), (0, ""))
+        v8 = self.descriptor("arm64", self.ARM64)
+        v8["platform"]["variant"] = "v8"
+        self.assertEqual(self.index([amd64, v8]).returncode, 0)
+        docker = "application/vnd.docker.distribution.manifest.list.v2+json"
+        self.assertEqual(self.index([amd64, arm64], media=docker).returncode, 0)
+
+    def test_any_other_index_is_refused(self):
+        amd64, arm64 = self.descriptor("amd64", self.AMD64), self.descriptor("arm64", self.ARM64)
+        other = "sha256:" + "d" * 64
+        attestation = {"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": other, "size": 1,
+                       "platform": {"architecture": "unknown", "os": "unknown"},
+                       "annotations": {"vnd.docker.reference.type": "attestation-manifest",
+                                       "vnd.docker.reference.digest": self.ARM64}}
+        v7 = self.descriptor("arm64", self.ARM64)
+        v7["platform"]["variant"] = "v7"
+        versioned = self.descriptor("amd64", self.AMD64)
+        versioned["platform"]["os.version"] = "10.1"
+        cases = {
+            "duplicate platform, second digest wins in a map": [self.descriptor("arm64", other), amd64, arm64],
+            "duplicate platform, first digest wins in a map": [amd64, arm64, self.descriptor("arm64", other)],
+            "duplicate platform instead of the other": [amd64, self.descriptor("amd64", self.AMD64)],
+            "the same descriptor twice": [amd64, amd64],
+            "duplicate digest under both platforms": [amd64, self.descriptor("arm64", self.AMD64)],
+            "duplicate digest as a third entry": [amd64, arm64, self.descriptor("arm64", self.ARM64)],
+            "a third platform": [amd64, arm64, self.descriptor("riscv64", other)],
+            "an attestation manifest": [amd64, arm64, attestation],
+            "an attestation in place of a platform": [amd64, attestation],
+            "an unknown platform": [amd64, arm64, self.descriptor("unknown", other, "unknown")],
+            "missing arm64": [amd64],
+            "missing amd64": [arm64],
+            "no descriptors": [],
+            "platforms swapped": [self.descriptor("amd64", self.ARM64), self.descriptor("arm64", self.AMD64)],
+            "another digest": [amd64, self.descriptor("arm64", other)],
+            "another os": [amd64, self.descriptor("arm64", self.ARM64, "windows")],
+            "another variant": [amd64, v7],
+            "an extra platform field": [versioned, arm64],
+            "an annotated descriptor": [amd64, self.descriptor("arm64", self.ARM64, annotations={"x": "y"})],
+            "no platform": [amd64, {k: v for k, v in arm64.items() if k != "platform"}],
+            "a nested index": [amd64, {**arm64, "mediaType": "application/vnd.oci.image.index.v1+json"}],
+            "manifests is a map": {"linux/amd64": amd64, "linux/arm64": arm64},
+            "not json": "<html>",
+            "empty": "",
+            "a single image, not an index": json.dumps({"mediaType": "application/vnd.oci.image.manifest.v1+json",
+                                                        "config": {}, "layers": []}),
+        }
+        for case, manifests in cases.items():
+            with self.subTest(case=case):
+                done = self.index(manifests)
+                self.assertEqual(done.returncode, 1)
+                self.assertTrue(done.stderr.startswith("Not approved: "), done.stderr)
+        self.assertEqual(self.index([amd64, arm64], media="application/vnd.oci.image.manifest.v1+json").returncode, 1)
+        self.assertEqual(self.index([amd64, self.descriptor("arm64", self.AMD64)], arm64=self.AMD64).returncode, 1)
+        self.assertEqual(self.index([amd64, arm64], arm64="").returncode, 1)
 
 
 class EnvironmentTest(unittest.TestCase):

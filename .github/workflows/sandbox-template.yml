@@ -246,6 +246,8 @@ jobs:
           SHA256_ARM64: ${{ needs.validate.outputs.sha256-arm64 }}
           ID_AMD64: ${{ needs.validate.outputs.id-amd64 }}
           ID_ARM64: ${{ needs.validate.outputs.id-arm64 }}
+          CHROMIUM: ${{ needs.validate.outputs.chromium }}
+          BROWSERS_PATH: ${{ needs.validate.outputs.browsers-path }}
         shell: bash
         run: |
           set -euo pipefail
@@ -265,7 +267,16 @@ jobs:
             local validated="${IMAGE_NAME}:validated-${arch}"
             test "$(docker image inspect --format '{{.Id}}' "${validated}")" = "${id}" \
               || { echo "the loaded ${arch} image is not the one that was scanned" >&2; exit 1; }
-            test "$(docker image inspect --format '{{index .Config.Labels "com.rustgrid.sandbox.platform"}}' "${validated}")" = "linux/${arch}"
+            label() { docker image inspect --format "{{index .Config.Labels \"com.rustgrid.sandbox.$1\"}}" "${validated}"; }
+            test "$(label platform)" = "linux/${arch}"
+            # Both validations report these under one output name; each
+            # image must agree with what the report will print.
+            test "$(label playwright-version)" = "${PLAYWRIGHT_VERSION}"
+            test "$(label base-template)" = "${BASE_REPOSITORY}@${BASE_TEMPLATE_DIGEST}"
+            test -n "${CHROMIUM}"
+            test "$(label chromium-revision-dir)" = "${CHROMIUM}"
+            test -n "${BROWSERS_PATH}"
+            test "$(label browsers-path)" = "${BROWSERS_PATH}"
             docker tag "${validated}" "${name}:${tag}-${arch}"
           }
           load amd64 "${SHA256_AMD64}" "${ID_AMD64}"
@@ -287,8 +298,13 @@ jobs:
           for arch in amd64 arm64; do
             image="${NAME}:${TAG}-${arch}"
             docker push "${image}"
-            digest="$(docker inspect --format='{{index .RepoDigests 0}}' "${image}" | cut -d@ -f2)"
-            [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]
+            # Exactly one registry digest, in this package: never "the first".
+            pushed="$(docker image inspect --format '{{json .RepoDigests}}' "${image}")"
+            digest="$(jq -r --arg name "${NAME}" \
+              'if length == 1 and (.[0] | startswith($name + "@")) then .[0] | ltrimstr($name + "@") else empty end' \
+              <<< "${pushed}")"
+            [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]] \
+              || { echo "expected one digest of ${NAME} for ${arch}, found ${pushed}" >&2; exit 1; }
             echo "digest-${arch}=${digest}" >> "${GITHUB_OUTPUT}"
           done
 
@@ -330,7 +346,9 @@ jobs:
 
       # Read back from the registry: the template holds exactly the two
       # platform digests that were pushed, and each of the three digests has
-      # an attestation signed by this workflow on main.
+      # an attestation signed by this workflow on main. The checks live in
+      # scripts/sandbox-template-verify.sh, which also prints the command the
+      # report gives an operator, so the two cannot differ.
       - name: Verify the published digests and their attestations
         id: verify
         env:
@@ -345,17 +363,11 @@ jobs:
           for digest in "${DIGEST}" "${AMD64}" "${ARM64}"; do
             [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]
           done
-          platforms="$(docker buildx imagetools inspect "${NAME}@${DIGEST}" --format '{{json .Manifest}}' \
-            | jq -c '[.manifests[] | {("\(.platform.os)/\(.platform.architecture)"): .digest}] | add')"
-          jq -e --arg amd64 "${AMD64}" --arg arm64 "${ARM64}" \
-            '. == {"linux/amd64": $amd64, "linux/arm64": $arm64}' <<< "${platforms}" > /dev/null \
-            || { echo "the template does not hold exactly the two validated platforms: ${platforms}" >&2; exit 1; }
-          for digest in "${AMD64}" "${ARM64}" "${DIGEST}"; do
-            gh attestation verify "oci://${NAME}@${digest}" \
-              --repo "${GITHUB_REPOSITORY}" \
-              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/sandbox-template.yml" \
-              --source-ref refs/heads/main
-          done
+          docker buildx imagetools inspect --raw "${NAME}@${DIGEST}" > index.json
+          bash scripts/sandbox-template-verify.sh index "${AMD64}" "${ARM64}" < index.json
+          bash scripts/sandbox-template-verify.sh attestation "${NAME}@${AMD64}" "${GITHUB_REPOSITORY}"
+          bash scripts/sandbox-template-verify.sh attestation "${NAME}@${ARM64}" "${GITHUB_REPOSITORY}"
+          bash scripts/sandbox-template-verify.sh attestation "${NAME}@${DIGEST}" "${GITHUB_REPOSITORY}"
 
       - name: Report whether the template is approved
         if: ${{ always() }}
@@ -405,9 +417,13 @@ jobs:
             echo "- guest linux/arm64: \`${NAME}@${ARM64}\`, ${SIZE_ARM64} bytes unpacked"
             echo
             echo "Both platform digests and the template digest were read back and their attestations verified."
-            echo "Verify again before use:"
+            echo "Verify again before use, with exactly these commands (the template, then each platform):"
             echo
-            echo "\`gh attestation verify oci://${template} --repo ${GITHUB_REPOSITORY}\`"
+            echo '```sh'
+            for subject in "${template}" "${NAME}@${AMD64}" "${NAME}@${ARM64}"; do
+              bash scripts/sandbox-template-verify.sh command "${subject}" "${GITHUB_REPOSITORY}"
+            done
+            echo '```'
             echo
             echo "Worker mapping, one entry per sandbox guest platform (a Mac host runs a Linux guest):"
             echo
