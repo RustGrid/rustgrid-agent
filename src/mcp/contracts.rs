@@ -16,6 +16,10 @@ pub trait Client {
     fn approved_tool(&self) -> Option<&str> {
         None
     }
+    /// Whether this surface offers the named tool at all. Local STDIO offers every tool.
+    fn offers(&self, _tool: &str) -> bool {
+        true
+    }
     /// The single project a project-scoped credential may read; `None` is tenant-wide.
     fn project_scope(&self) -> Result<Option<uuid::Uuid>, ToolError> {
         Ok(None)

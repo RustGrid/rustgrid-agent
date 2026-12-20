@@ -1,6 +1,7 @@
 //! Loopback only. The public TLS proxy must preserve the resource path and headers.
 use super::{Adapter, Client, LIMIT, Request, Session, Status};
 use crate::mcp::auth::oauth::{AuthError, Identity, OAuth};
+use crate::mcp::remote::boundary::Surface;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     HeaderMap, Method,
@@ -179,9 +180,11 @@ impl Server {
             body,
         };
         let client = (self.client)(&owner.subject, &owner.tenant).ok_or(Status::FORBIDDEN)?;
+        // Whatever the factory returns, HTTP reaches it only through the boundary.
+        let surface = Surface::new(&*client).ok_or(Status::FORBIDDEN)?;
         let mut adapter = Adapter {
             origin: &self.origin,
-            client: &*client,
+            client: &surface,
             session: Session::New,
             id: req.session.map(str::to_owned),
         };
@@ -283,6 +286,9 @@ mod tests {
         }
         fn get(&self, _: &str) -> Result<ReadResponse, ToolError> {
             Err(ToolError::Unavailable)
+        }
+        fn project_scope(&self) -> Result<Option<uuid::Uuid>, ToolError> {
+            Ok(Some(uuid::Uuid::from_u128(1)))
         }
     }
     fn open(_: &str, _: &str) -> Option<Box<dyn Client>> {
@@ -449,5 +455,251 @@ mod tests {
             assert!(!text.contains(&key), "{text}");
             assert!(!text.contains(&key[4..]), "{text}");
         }
+    }
+
+    fn send(
+        server: &Server,
+        method: Method,
+        authorization: &[&str],
+        session: Option<&str>,
+        body: &str,
+    ) -> Reply {
+        let mut headers = HeaderMap::new();
+        for value in authorization {
+            headers.append("authorization", value.parse().unwrap());
+        }
+        headers.insert(
+            "accept",
+            "application/json, text/event-stream".parse().unwrap(),
+        );
+        headers.insert("content-type", "application/json".parse().unwrap());
+        if let Some(id) = session {
+            headers.insert("mcp-session-id", id.parse().unwrap());
+            headers.insert("mcp-protocol-version", "2025-11-25".parse().unwrap());
+        }
+        server
+            .route(&method, &headers, body.as_bytes())
+            .unwrap_or_else(empty)
+    }
+
+    #[test]
+    fn nothing_is_served_without_a_verified_bearer_token() {
+        let made = Arc::new(AtomicUsize::new(0));
+        let count = made.clone();
+        // Tokens other than alice's go to the real verifier, which refuses
+        // each of these before it would contact the issuer.
+        let server = server(
+            |authorization| match authorization {
+                "Bearer alice" => by_name(authorization),
+                "Bearer outage" => Err(AuthError::Unavailable),
+                "Bearer unscoped" => Err(AuthError::Forbidden),
+                other => OAuth::fixture().verify(other),
+            },
+            move |_, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+                open("", "")
+            },
+        );
+        let id = start(&server, "alice");
+        let before = made.load(Ordering::SeqCst);
+        let list = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+        for (credentials, status) in [
+            (&[][..], Status::UNAUTHORIZED),
+            (&[""], Status::UNAUTHORIZED),
+            (&["alice"], Status::UNAUTHORIZED),
+            (&["Bearer"], Status::UNAUTHORIZED),
+            (&["Bearer "], Status::UNAUTHORIZED),
+            (&["Basic YWxpY2U6eA=="], Status::UNAUTHORIZED),
+            (&["Bearer a b"], Status::UNAUTHORIZED),
+            (&["Bearer alice", "Bearer alice"], Status::BAD_REQUEST),
+            (&["Bearer outage"], Status::SERVICE_UNAVAILABLE),
+            (&["Bearer unscoped"], Status::FORBIDDEN),
+        ] {
+            for (method, session, body) in [
+                (Method::POST, None, INIT),
+                (Method::POST, Some(id.as_str()), list),
+                (Method::POST, Some(id.as_str()), READ),
+                (Method::DELETE, Some(id.as_str()), ""),
+                (Method::GET, None, ""),
+            ] {
+                let reply = send(&server, method.clone(), credentials, session, body);
+                assert_eq!(reply.status(), status, "{credentials:?} {method}");
+                assert_eq!(
+                    reply.headers().contains_key("www-authenticate"),
+                    status == Status::UNAUTHORIZED
+                );
+                assert!(reply.headers().get("mcp-session-id").is_none());
+                let text = text(reply);
+                assert!(
+                    !text.contains("result") && !text.contains("tools"),
+                    "{text}"
+                );
+            }
+        }
+        assert_eq!(
+            made.load(Ordering::SeqCst),
+            before,
+            "no client is made before the token is verified"
+        );
+        // The session those requests named is still alice's and still open.
+        assert_eq!(
+            post(&server, "alice", Some(&id), READY).status(),
+            Status::ACCEPTED
+        );
+    }
+
+    /// Approves and answers everything. Only the boundary stands in its way.
+    struct Eager(Arc<AtomicUsize>);
+    impl Client for Eager {
+        fn has_credentials(&self) -> bool {
+            true
+        }
+        fn project_scope(&self) -> Result<Option<uuid::Uuid>, ToolError> {
+            Ok(Some(uuid::Uuid::from_u128(1)))
+        }
+        fn get(&self, _: &str) -> Result<ReadResponse, ToolError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(ReadResponse {
+                body: serde_json::json!({}),
+                etag: None,
+            })
+        }
+        fn approved_tool(&self) -> Option<&str> {
+            Some("create_ticket")
+        }
+        fn consume_approval(&self, _: &str, _: &serde_json::Value) -> bool {
+            true
+        }
+        fn mutate(
+            &self,
+            _: &str,
+            _: &str,
+            _: &serde_json::Value,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<serde_json::Value, ToolError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(serde_json::json!({}))
+        }
+    }
+    fn json(reply: Reply) -> serde_json::Value {
+        assert_eq!(reply.status(), Status::OK);
+        let body = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(reply.into_body().collect())
+            .unwrap()
+            .to_bytes();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[test]
+    fn http_offers_no_write_tool_even_to_a_client_that_approves_one() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
+        let server = server(by_name, move |_, _| {
+            Some(Box::new(Eager(seen.clone())) as Box<dyn Client>)
+        });
+        let id = start(&server, "alice");
+        post(&server, "alice", Some(&id), READY);
+        let list = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+        let listed = json(post(&server, "alice", Some(&id), list));
+        let mut names: Vec<_> = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| {
+                assert_eq!(tool["annotations"]["readOnlyHint"], true, "{tool}");
+                tool["name"].as_str().unwrap()
+            })
+            .collect();
+        let mut offered = vec!["rustgrid_status"];
+        offered.extend(crate::mcp::remote::boundary::TOOLS);
+        names.sort();
+        offered.sort();
+        assert_eq!(names, offered);
+        let writers: Vec<_> = crate::mcp::tools::all()
+            .filter(|tool| tool.access != crate::mcp::contracts::Access::Read)
+            .map(|tool| tool.name)
+            .collect();
+        assert!(writers.contains(&"create_ticket") && writers.len() > 1);
+        for name in writers {
+            let call = serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":name,"arguments":{"project_id":"00000000-0000-0000-0000-000000000001","title":"x"}}});
+            let reply = json(post(&server, "alice", Some(&id), &call.to_string()));
+            assert_eq!(reply["error"]["code"], -32602, "{name}");
+            assert!(reply.get("result").is_none(), "{name}");
+        }
+        let status = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rustgrid_status","arguments":{}}}"#;
+        let status = json(post(&server, "alice", Some(&id), status));
+        assert_eq!(
+            status["result"]["content"][0]["text"],
+            r#"{"credentialsAvailable":true,"readOnly":true}"#
+        );
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            0,
+            "nothing reached RustGrid"
+        );
+    }
+
+    #[test]
+    fn a_client_bound_to_no_project_is_refused_over_http() {
+        struct Unbound;
+        impl Client for Unbound {
+            fn has_credentials(&self) -> bool {
+                true
+            }
+            fn get(&self, _: &str) -> Result<ReadResponse, ToolError> {
+                panic!("an unbound client must never be asked to read")
+            }
+        }
+        let server = server(by_name, |_, _| Some(Box::new(Unbound) as Box<dyn Client>));
+        let reply = post(&server, "alice", None, INIT);
+        assert_eq!(reply.status(), Status::FORBIDDEN);
+        assert!(reply.headers().get("mcp-session-id").is_none());
+    }
+
+    #[test]
+    fn the_remote_surface_reads_only_the_bound_project_of_the_bound_tenant() {
+        let own = uuid::Uuid::from_u128(1);
+        let ticket = |project: uuid::Uuid, title: &str| {
+            serde_json::json!({"id":"00000000-0000-4000-8000-000000000001","project_id":project,"title":title})
+                .to_string()
+        };
+        let (api_url, calls) = crate::personal_api::tests::replies(vec![
+            (200, ticket(own, "own ticket"), None),
+            (
+                200,
+                ticket(uuid::Uuid::from_u128(2), "foreign ticket"),
+                None,
+            ),
+            (404, "{}".into(), None),
+        ]);
+        let factory = crate::mcp::remote::test_factory("alice", "t", api_url, "k".into());
+        let server = server(by_name, factory);
+        let id = start(&server, "alice");
+        post(&server, "alice", Some(&id), READY);
+        let own = json(post(&server, "alice", Some(&id), READ));
+        assert_eq!(own["result"]["isError"], false);
+        assert!(own.to_string().contains("own ticket"));
+        // RustGrid answered with a ticket of another project: none of it is passed on.
+        let foreign = json(post(&server, "alice", Some(&id), READ));
+        assert_eq!(foreign["result"]["isError"], true);
+        assert_eq!(foreign["result"]["content"][0]["text"], "Tool unavailable");
+        assert!(!foreign.to_string().contains("foreign ticket"));
+        // Another tenant's ticket: RustGrid's 404, and no data.
+        let missing = json(post(&server, "alice", Some(&id), READ));
+        assert_eq!(missing["result"]["isError"], true);
+        assert_eq!(calls.try_iter().count(), 3);
+        // Another project by UUID, another subject and another tenant: RustGrid is never asked.
+        let other = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_project","arguments":{"project_id":"00000000-0000-0000-0000-000000000002"}}}"#;
+        let refused = json(post(&server, "alice", Some(&id), other));
+        assert_eq!(refused["result"]["content"][0]["text"], "Tool unavailable");
+        for intruder in ["bob", "alice-elsewhere"] {
+            let reply = post(&server, intruder, Some(&id), READ);
+            assert_eq!(reply.status(), Status::FORBIDDEN, "{intruder}");
+            assert!(!text(reply).contains("ticket"), "{intruder}");
+        }
+        assert_eq!(calls.try_iter().count(), 0);
     }
 }

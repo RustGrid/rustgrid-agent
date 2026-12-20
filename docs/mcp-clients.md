@@ -296,6 +296,23 @@ to RustGrid. Verify invalid, expired, wrong-audience and revoked tokens are
 denied. Check that a second identity cannot use a session established by
 the first.
 
+### What the remote surface can do
+
+The HTTP listener serves every client through one boundary, whatever
+credential or client it was started with. RustGrid still checks every
+request; these limits hold in the agent as well.
+
+| Limit | Behaviour |
+| --- | --- |
+| Authentication | Every request to the resource path is introspected before anything else happens. A missing, malformed or inactive token gets 401 with the bearer challenge, a duplicated `Authorization` header 400, a token without `rustgrid:read` 403, and an unreachable issuer 503. None of them gets a session or a tool reply. Only the OAuth metadata document is served without a token. |
+| Identity | Only the configured `sub` and `tenant_id` are served. Any other subject or tenant gets 403, and cannot use a session another identity opened. |
+| Read-only | Discovery lists `rustgrid_status`, `get_project`, `list_project_members`, `list_tickets`, `search_tickets`, `get_ticket`, `get_ticket_activity` and `list_comments`. No write, dispatch or approval tool exists on this transport, and `--approve-once` does not apply to it. |
+| Project | Reads are pinned to `RUSTGRID_MCP_PROJECT_ID`. A ticket is returned only when RustGrid places it in that project; its activity and comments are read only after that check. Ticket listings and searches always name that project. Another project's UUID, a project key, and every other RustGrid path are refused with "Tool unavailable" before RustGrid is asked. |
+
+The worker, agent-run, usage, evidence, project-health and equilibrium tools
+are local STDIO tools only. Pass the project UUID, not its key, to
+`get_project`, `list_project_members` and the `project_id` filter.
+
 ### Roll back the remote transport
 
 The remote listener is separate from STDIO. Rolling it back does not
