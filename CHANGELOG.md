@@ -34,6 +34,13 @@ Semantic Versioning.
 
 ### Fixed
 
+- The session trace no longer invents `exit_code: 1` when Claude Code reports a
+  command tool error without a process exit code, for example a command that a
+  PreToolUse gate held before it ran. The exit code stays empty and the progress
+  message reads "The command tool reported an error without a process exit
+  code" instead of "A command failed". A command that ran and failed is
+  reported as before. This does not resolve AGENT-101, whose key the commit
+  borrowed.
 - A failed execution manifest read or terminal stale ticket write now reports a stable
   recovery observation without copying the server response (ADD-669). A
   manifest 404 does not diagnose a missing branch or repository binding.
