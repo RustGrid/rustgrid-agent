@@ -336,9 +336,7 @@ fn run_job(
     }
 
     // A sandbox left by an interrupted attempt is never reused either.
-    let stale = ExecutionHandle::DockerSandbox {
-        name: Executor::sandbox_name_for_run(workspace_id),
-    };
+    let stale = ExecutionHandle::retained_sandbox(Executor::sandbox_name_for_run(workspace_id));
     if matches!(executor, Executor::DockerSandbox { .. }) {
         let _ = executor.destroy(&stale, &root);
     }
@@ -369,7 +367,7 @@ fn run_job(
     bootstrap_playwright(app, &ConsoleLog, &repo, running, policy, executor, &handle)?;
     prepare_rust_toolchain(app, &ConsoleLog, &repo, running, policy, executor, &handle)?;
 
-    let mut environment = playwright_environment(app, executor, &repo_root);
+    let mut environment = playwright_environment(app, executor, &handle, &repo_root);
     environment.extend(rust_toolchain::build_environment(&repo_root));
     for (index, command_text) in job.commands.iter().enumerate() {
         console_event(

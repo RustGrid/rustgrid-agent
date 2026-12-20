@@ -94,6 +94,15 @@ pub struct Config {
     /// this never extends the coding agent's time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playwright_install_timeout_seconds: Option<u64>,
+    /// The platform of the sandboxes on this host, `linux/amd64` or
+    /// `linux/arm64`. Unset: not known, and no template's browsers are used.
+    /// It is never taken from the worker's own operating system.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_guest_platform: Option<String>,
+    /// Digest-pinned sandbox templates that already hold the browsers of a
+    /// Playwright version. Empty: every sandbox installs its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub playwright_templates: Vec<crate::playwright_template::PlaywrightTemplate>,
     /// Extension step of a run's elastic time budget. Unset: 15 minutes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_extension_step_seconds: Option<u64>,
@@ -930,6 +939,10 @@ fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
 
 impl Config {
     pub(crate) fn validate(&self) -> Result<()> {
+        crate::playwright_template::validate(
+            &self.playwright_templates,
+            self.sandbox_guest_platform.as_deref(),
+        )?;
         if let Some(instance_url) = self.instance_url.as_deref() {
             normalize_instance_url(instance_url)?;
         }
@@ -1080,6 +1093,8 @@ mod tests {
             provision_gate_tools: true,
             run_ceiling_seconds: None,
             playwright_install_timeout_seconds: None,
+            sandbox_guest_platform: None,
+            playwright_templates: Vec::new(),
             run_extension_step_seconds: None,
             run_sample_interval_seconds: None,
             max_continuations: None,

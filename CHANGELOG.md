@@ -15,6 +15,21 @@ Semantic Versioning.
   the matched text or a path. A clean scan does not replace reading the
   checklist.
 
+- `playwright_templates` and `sandbox_guest_platform` (AGENT-103), both
+  unset by default, which leaves every run as it was. An operator may list
+  digest-pinned sandbox templates that already hold the browsers of an exact
+  Playwright version. A sandbox freshly created from a listed template, on
+  the configured guest platform, then skips the Chromium install, but only
+  after the guest reported that platform and Chromium launched through the
+  repository's own Playwright. Anything else falls back to the sandbox's own
+  install with a named reason in the `playwright_browser` step, and the agent
+  and the gates then get the ordinary browser environment. A retained
+  sandbox is never reported as template reuse. The digest pin is the only
+  statement about where the browsers come from; the launch is a
+  compatibility check. Tested against a stand-in for `sbx` only: no real
+  Docker Sandbox, template image or download has been exercised, and no
+  image is built, published or referenced by this change.
+
 ### Changed
 
 - Remote Streamable HTTP MCP now enforces its read-only boundary in the agent

@@ -215,6 +215,8 @@ fn context(base_url: String) -> AppContext {
             provision_gate_tools: true,
             run_ceiling_seconds: None,
             playwright_install_timeout_seconds: None,
+            sandbox_guest_platform: None,
+            playwright_templates: Vec::new(),
             run_extension_step_seconds: None,
             run_sample_interval_seconds: None,
             max_continuations: None,

@@ -15,6 +15,7 @@ pub mod credentials;
 pub mod error;
 mod execution;
 mod playwright;
+pub mod playwright_template;
 mod repository_gate;
 // Protocol v1 is intentionally compiled but not routed to production while its
 // conformance suite and backend contract are built phase by phase.

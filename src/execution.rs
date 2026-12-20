@@ -27,7 +27,7 @@ use crate::{
     manifest::{CODEX_GATEWAY_TOKEN_ENV, ExecutionManifest, codex_gateway_args},
     mission::{BudgetStage, BudgetUsage, MissionBudget, MissionClass, MissionProfile},
     optimization::{DependencyState, process_command_output},
-    playwright,
+    playwright, playwright_template,
     reporting::Reporter,
     repository_gate,
     run_error::RunFailure,
@@ -443,11 +443,25 @@ pub(crate) fn bootstrap_dependencies(
 /// `PLAYWRIGHT_BROWSERS_PATH` for the agent and quality gates when the
 /// repository locks Playwright. Docker Sandboxes keep their own default cache,
 /// because only the run clone crosses into the sandbox.
+///
+/// The one exception is a sandbox whose template keeps the browsers
+/// somewhere else, and only after a launch from there was checked for this
+/// handle. A template whose check did not pass leaves nothing here: the
+/// agent and the gates then get the ordinary environment, the same one the
+/// sandbox's own install used.
 pub(crate) fn playwright_environment(
     app: &AppContext,
     executor: &Executor,
+    executor_handle: &ExecutionHandle,
     root: &std::path::Path,
 ) -> Vec<(String, String)> {
+    if let ExecutionHandle::DockerSandbox {
+        template_browsers, ..
+    } = executor_handle
+        && let Some(path) = template_browsers.get()
+    {
+        return vec![(playwright::BROWSERS_PATH_ENV.to_owned(), path)];
+    }
     playwright::environment(&app.workspace_root, executor.runs_on_host(), root)
 }
 
@@ -511,7 +525,77 @@ fn provision_playwright(
     let Some(version) = playwright::locked_version(&repo.root) else {
         return Ok(None);
     };
-    let environment = playwright_environment(app, executor, &repo.root);
+    // Whatever an earlier check on this handle found is void until this one
+    // has passed.
+    if let ExecutionHandle::DockerSandbox {
+        template_browsers, ..
+    } = executor_handle
+    {
+        template_browsers.set(None);
+    }
+    let template = match template_browsers(
+        app,
+        &version,
+        &ExecutorBrowserHost {
+            app,
+            repo,
+            running,
+            policy,
+            executor,
+            handle: executor_handle,
+            environment: &[],
+            launch_check,
+        },
+    ) {
+        Ok(template) => template,
+        Err(error) => {
+            report_unusable_executor(reporter, &version, &error);
+            return Err(error);
+        }
+    };
+    let template_fallback = match template {
+        TemplateBrowsersUse::Verified {
+            entry,
+            guest_platform,
+        } => {
+            let mut metadata = json!({
+                "version": version,
+                "source": "template",
+                "install_seconds": 0,
+                "template": {
+                    "used": true,
+                    "digest": playwright_template::digest(&entry.template),
+                    "platform": entry.platform,
+                    "guest_platform": guest_platform,
+                },
+            });
+            if let Some(path) = &entry.browsers_path {
+                metadata["browsers_path"] = json!(path);
+            }
+            reporter.step(
+                "playwright_browser",
+                StepStatus::Completed,
+                &format!(
+                    "Playwright {version} Chromium from the sandbox template launches; nothing was downloaded"
+                ),
+                Some(metadata),
+            )?;
+            // Only now, with the step recorded, do the agent and the gates
+            // get the template's browser directory.
+            if let ExecutionHandle::DockerSandbox {
+                template_browsers, ..
+            } = executor_handle
+            {
+                template_browsers.set(entry.browsers_path.clone());
+            }
+            return Ok(None);
+        }
+        TemplateBrowsersUse::Fallback(reason) => Some(reason),
+        TemplateBrowsersUse::NotASandbox => None,
+    };
+    // From here on this is the ordinary path, with the ordinary
+    // environment: nothing of a template that was not used is in it.
+    let environment = playwright_environment(app, executor, executor_handle, &repo.root);
     if let Some((_, path)) = environment.first() {
         let created = std::fs::create_dir_all(path);
         #[cfg(unix)]
@@ -623,22 +707,7 @@ fn provision_playwright(
     ) {
         Ok(provisioned) => provisioned,
         Err(error) => {
-            // An executor that a timed-out check left unusable: say so in
-            // the step as well. Any other error is reported by the caller.
-            if let Some(RunFailure::InfrastructureTransient { detail }) =
-                error.downcast_ref::<RunFailure>()
-            {
-                let _ = reporter.step(
-                    "playwright_browser",
-                    StepStatus::Failed,
-                    detail,
-                    Some(json!({
-                        "version": version,
-                        "classification": "infrastructure",
-                        "cause": "playwright_launch_check_timeout",
-                    })),
-                );
-            }
+            report_unusable_executor(reporter, &version, &error);
             return Err(error);
         }
     };
@@ -646,6 +715,9 @@ fn provision_playwright(
     let (status, message, mut metadata, outcome) = playwright_step(&version, budget, &provisioned);
     if let Some((_, path)) = environment.first() {
         metadata["browsers_path"] = json!(path);
+    }
+    if let Some(reason) = template_fallback {
+        metadata["template"] = json!({"used": false, "reason": reason.as_str()});
     }
     let step = reporter.step("playwright_browser", status, &message, Some(metadata));
     if matches!(outcome, PlaywrightOutcome::BudgetExhausted) {
@@ -662,6 +734,114 @@ fn provision_playwright(
         PlaywrightOutcome::Available => Ok(None),
         PlaywrightOutcome::Unavailable(note) => Ok(Some(note)),
         PlaywrightOutcome::BudgetExhausted => unreachable!("returned above"),
+    }
+}
+
+/// An executor that a timed-out check left unusable: say so in the
+/// `playwright_browser` step as well. Any other error is reported by the
+/// caller. The step is best effort; the error itself ends the run.
+fn report_unusable_executor(reporter: &dyn PreparationLog, version: &str, error: &anyhow::Error) {
+    if let Some(RunFailure::InfrastructureTransient { detail }) = error.downcast_ref::<RunFailure>()
+        && let Err(unreported) = reporter.step(
+            "playwright_browser",
+            StepStatus::Failed,
+            detail,
+            Some(json!({
+                "version": version,
+                "classification": "infrastructure",
+                "cause": "playwright_launch_check_timeout",
+            })),
+        )
+    {
+        eprintln!("[warning] could not report the unusable executor: {unreported:#}");
+    }
+}
+
+/// Whether this run's Chromium comes from its sandbox template.
+enum TemplateBrowsersUse<'a> {
+    /// The executor is not a Docker Sandbox; templates do not apply.
+    NotASandbox,
+    /// The sandbox installs for itself, for this reason.
+    Fallback(playwright_template::Fallback),
+    /// A fresh sandbox from a listed template, whose guest reported the
+    /// configured platform and in which Chromium launched.
+    Verified {
+        entry: &'a playwright_template::PlaywrightTemplate,
+        guest_platform: String,
+    },
+}
+
+/// Decides whether the sandbox's template supplies Chromium.
+///
+/// Only a sandbox this handle created from a listed, digest-pinned template
+/// qualifies. A sandbox retained from an earlier attempt has its own reuse
+/// path (a Chromium that is already installed in it and launches) and is
+/// never reported as template reuse: what it was created from is not known
+/// here.
+///
+/// The digest pin is the only statement about where the browsers come
+/// from. The guest's own `uname` answer can only withdraw a match, and the
+/// launch is a compatibility check: neither is evidence of provenance.
+fn template_browsers<'a>(
+    app: &'a AppContext,
+    version: &str,
+    host: &ExecutorBrowserHost<'_>,
+) -> Result<TemplateBrowsersUse<'a>> {
+    use playwright_template::Fallback;
+    let ExecutionHandle::DockerSandbox { created_from, .. } = host.handle else {
+        return Ok(TemplateBrowsersUse::NotASandbox);
+    };
+    let entries = &app.config.playwright_templates;
+    if entries.is_empty() {
+        return Ok(TemplateBrowsersUse::Fallback(Fallback::FeatureOff));
+    }
+    let Some(template) = created_from else {
+        return Ok(TemplateBrowsersUse::Fallback(Fallback::RetainedSandbox));
+    };
+    let entry = match playwright_template::select(
+        entries,
+        template,
+        app.config.sandbox_guest_platform.as_deref(),
+        version,
+    ) {
+        Ok(entry) => entry,
+        Err(reason) => return Ok(TemplateBrowsersUse::Fallback(reason)),
+    };
+    // The guest speaks for itself only to contradict the configuration.
+    let Some(answer) = host.answered(&["uname", "-sm"], &[], "sandbox platform check")? else {
+        return Ok(TemplateBrowsersUse::Fallback(
+            Fallback::GuestPlatformUnverified,
+        ));
+    };
+    if !answer.status.success() {
+        return Ok(TemplateBrowsersUse::Fallback(
+            Fallback::GuestPlatformUnverified,
+        ));
+    }
+    let Some(guest_platform) = playwright_template::platform_of_uname(&answer.stdout) else {
+        return Ok(TemplateBrowsersUse::Fallback(
+            Fallback::GuestPlatformUnverified,
+        ));
+    };
+    if guest_platform != entry.platform {
+        return Ok(TemplateBrowsersUse::Fallback(
+            Fallback::GuestPlatformMismatch,
+        ));
+    }
+    let environment = entry
+        .browsers_path
+        .iter()
+        .map(|path| (playwright::BROWSERS_PATH_ENV.to_owned(), path.clone()))
+        .collect::<Vec<_>>();
+    if host.check(&["node", "-e", LAUNCH_PROBE], &environment)? {
+        Ok(TemplateBrowsersUse::Verified {
+            entry,
+            guest_platform,
+        })
+    } else {
+        Ok(TemplateBrowsersUse::Fallback(
+            Fallback::TemplateBrowserNotLaunchable,
+        ))
     }
 }
 
@@ -807,12 +987,30 @@ impl ExecutorBrowserHost<'_> {
     /// a command again; otherwise the run ends as an infrastructure failure
     /// and nothing more is run on the handle.
     fn check(&self, args: &[&str], environment: &[(String, String)]) -> Result<bool> {
+        Ok(self
+            .answered(args, environment, "Chromium launch check")?
+            .is_some_and(|output| output.status.success()))
+    }
+
+    /// One bounded command and its output. `None` when it timed out and the
+    /// executor answered a command afterwards; when it did not answer, the
+    /// error of [`after_launch_check_timeout`].
+    fn answered(
+        &self,
+        args: &[&str],
+        environment: &[(String, String)],
+        what: &str,
+    ) -> Result<Option<command::CommandOutput>> {
         match self.run(args, environment, self.launch_check, None) {
-            Ok(output) => Ok(output.status.success()),
-            Err(error) if command::is_timeout(&error) => after_launch_check_timeout(
-                self.run(&["true"], &[], EXECUTOR_USABLE_TIMEOUT, None),
-                self.launch_check,
-            ),
+            Ok(output) => Ok(Some(output)),
+            Err(error) if command::is_timeout(&error) => {
+                after_launch_check_timeout(
+                    self.run(&["true"], &[], EXECUTOR_USABLE_TIMEOUT, None),
+                    self.launch_check,
+                    what,
+                )?;
+                Ok(None)
+            }
             Err(error) => Err(error),
         }
     }
@@ -826,11 +1024,12 @@ impl ExecutorBrowserHost<'_> {
 fn after_launch_check_timeout(
     answer: Result<command::CommandOutput>,
     launch_check: Duration,
+    what: &str,
 ) -> Result<bool> {
     let unusable = |how: String| {
         RunFailure::InfrastructureTransient {
             detail: format!(
-                "The Chromium launch check did not finish within {}s, and the executor did not answer a command afterwards ({how}). This is an infrastructure failure, not a code failure. Nothing more was run in the executor; whether Chromium is installed in it is not known",
+                "The {what} did not finish within {}s, and the executor did not answer a command afterwards ({how}). This is an infrastructure failure, not a code failure. Nothing more was run in the executor; whether Chromium is installed in it is not known",
                 launch_check.as_secs()
             ),
         }
@@ -1827,6 +2026,7 @@ fn run_agent_session(
         gateway_environment.extend(playwright_environment(
             context.app,
             context.executor,
+            context.executor_handle,
             &context.repo.root,
         ));
         // Exporting usage is not part of the agent's context, so telemetry
@@ -3682,7 +3882,8 @@ fn run_quality_gates(
             continue;
         }
         // Playwright's browser cache and, for Rust repositories, SQLX_OFFLINE.
-        let mut gate_environment = playwright_environment(app, executor, &repo.root);
+        let mut gate_environment =
+            playwright_environment(app, executor, executor_handle, &repo.root);
         gate_environment.extend(rust_toolchain::build_environment(&repo.root));
         // The backend gate gets its CI's pinned tools and a fresh Postgres.
         let ci_gate = (gate_policy.id == repository_gate::REPOSITORY_GATE_ID
@@ -7128,6 +7329,13 @@ case "$0" in
             shift
         done
         mkdir -p "$state/home"
+        # What the template image holds: Chromium, where `template-browsers`
+        # says, when the stand-in image has one.
+        if [ -f "$state/template-browsers" ]; then
+            held="$(cat "$state/template-browsers")"
+            mkdir -p "$held/chromium-1228"
+            : > "$held/chromium-1228/INSTALLATION_COMPLETE"
+        fi
         echo created > "$state/status" ;;
     exec)
         [ "$1" = "-i" ] && shift
@@ -7149,6 +7357,13 @@ case "$0" in
         case "$1" in
             codex) echo "codex-cli 1.2.3" ;;
             true) exit 0 ;;
+            uname)
+                if [ -f "$state/uname-hangs-once" ]; then
+                    mv "$state/uname-hangs-once" "$state/uname-hung"
+                    sleep 30
+                fi
+                [ -f "$state/uname-fails" ] && exit 1
+                cat "$state/uname" ;;
             node)
                 # The launch probe: Chromium starts if it is fully installed
                 # in the sandbox's own browser directory.
@@ -7156,8 +7371,10 @@ case "$0" in
                     rm "$state/launch-hangs-once"
                     sleep 30
                 fi
+                browsers="${PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-playwright}"
+                echo "$browsers" >> "$state/launches"
                 [ -f "$state/launch-fails" ] && exit 4
-                ls "$HOME"/.cache/ms-playwright/chromium-*/INSTALLATION_COMPLETE >/dev/null 2>&1 || exit 4 ;;
+                ls "$browsers"/chromium-*/INSTALLATION_COMPLETE >/dev/null 2>&1 || exit 4 ;;
             *)
                 cd "$dir" || exit 97
                 program="$1"; shift
@@ -7172,6 +7389,7 @@ esac
     /// is downloaded.
     const SYNTHETIC_INSTALLER: &str = r#"state="$PWD/../fake-sandbox"
 echo "$*" >> "$state/installs"
+echo "${PLAYWRIGHT_BROWSERS_PATH:-unset}" >> "$state/install-browsers-path"
 browsers="${PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-playwright}"
 mkdir -p "$browsers/chromium-1228/chrome-linux"
 echo partial > "$browsers/chromium-1228/chrome-linux/chrome"
@@ -7223,9 +7441,15 @@ done
     }
 
     fn app(workspace_root: &Path) -> AppContext {
+        app_configured(workspace_root, json!({}))
+    }
+
+    fn app_configured(workspace_root: &Path, config: serde_json::Value) -> AppContext {
         let local = "http://127.0.0.1:9".to_owned();
+        let config: crate::config::Config = serde_json::from_value(config).unwrap();
+        config.validate().unwrap();
         AppContext {
-            config: serde_json::from_value(json!({})).unwrap(),
+            config,
             config_path: workspace_root.join("config.json"),
             instance_url: local.clone(),
             api_url: local.clone(),
@@ -7242,10 +7466,14 @@ done
         }
     }
 
+    /// The template every stand-in sandbox is created from.
+    const TEMPLATE: &str =
+        "pinned-template@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
     fn executor() -> Executor {
         Executor::DockerSandbox {
             command: "/bin/sh".into(),
-            template: "pinned-template@sha256:aaaa".into(),
+            template: TEMPLATE.into(),
             codex_version: "1.2.3".into(),
             claude_template: None,
             claude_version: None,
@@ -7625,7 +7853,9 @@ done
         let limit = Duration::from_secs(120);
 
         // It answered: the launch check counts as "does not launch".
-        assert!(!after_launch_check_timeout(Ok(exited(0)), limit).unwrap());
+        assert!(
+            !after_launch_check_timeout(Ok(exited(0)), limit, "Chromium launch check").unwrap()
+        );
 
         // The workspace is over its limit: that error, unchanged, so the run
         // is blocked on a resource limit and not retried as infrastructure.
@@ -7633,7 +7863,8 @@ done
             limit_bytes: 10,
             used_bytes: Some(11),
         };
-        let error = after_launch_check_timeout(Err(quota.into()), limit).unwrap_err();
+        let error = after_launch_check_timeout(Err(quota.into()), limit, "Chromium launch check")
+            .unwrap_err();
         assert_eq!(
             error.downcast_ref::<crate::workspace::WorkspaceLimitExceeded>(),
             Some(&quota)
@@ -7641,9 +7872,12 @@ done
         assert!(error.downcast_ref::<RunFailure>().is_none());
 
         // The run was cancelled: the cancellation, unchanged.
-        let error =
-            after_launch_check_timeout(Err(command::CommandFailure::Cancelled.into()), limit)
-                .unwrap_err();
+        let error = after_launch_check_timeout(
+            Err(command::CommandFailure::Cancelled.into()),
+            limit,
+            "Chromium launch check",
+        )
+        .unwrap_err();
         assert!(matches!(
             error.downcast_ref::<command::CommandFailure>(),
             Some(command::CommandFailure::Cancelled)
@@ -7662,7 +7896,8 @@ done
                 "failed to start sbx",
             ),
         ] {
-            let error = after_launch_check_timeout(answer, limit).unwrap_err();
+            let error =
+                after_launch_check_timeout(answer, limit, "Chromium launch check").unwrap_err();
             let Some(RunFailure::InfrastructureTransient { detail }) =
                 error.downcast_ref::<RunFailure>()
             else {
@@ -7744,5 +7979,433 @@ done
         assert_eq!(still[0].2["attempt"], 1);
         assert_eq!(still[0].2["budget_seconds"], 60);
         assert!(still[0].2["elapsed_seconds"].as_u64().unwrap() >= 1);
+    }
+    /// A guest platform that is never the worker host's own: the other
+    /// architecture, and Linux where a Mac runs these tests.
+    fn guest() -> (&'static str, &'static str) {
+        if std::env::consts::ARCH == "aarch64" {
+            ("linux/amd64", "Linux x86_64")
+        } else {
+            ("linux/arm64", "Linux aarch64")
+        }
+    }
+
+    /// A worker whose template list names the stand-in template for
+    /// Playwright 1.56.1 on the stand-in guest.
+    fn app_with_template(workspace_root: &Path, browsers_path: Option<&Path>) -> AppContext {
+        app_configured(
+            workspace_root,
+            json!({
+                "sandbox_guest_platform": guest().0,
+                "playwright_templates": [{
+                    "template": TEMPLATE,
+                    "playwright_version": "1.56.1",
+                    "platform": guest().0,
+                    "browsers_path": browsers_path,
+                }],
+            }),
+        )
+    }
+
+    /// Where a run's stand-in template image keeps Chromium when that is
+    /// not Playwright's default place.
+    fn image_browsers(workspace_root: &Path, id: &str) -> PathBuf {
+        workspace_root
+            .join(id)
+            .join("fake-sandbox/image/opt/browsers")
+    }
+
+    /// A run whose stand-in template image holds Chromium at `held`.
+    fn run_from_template(workspace_root: &Path, id: &str, held: Option<&Path>) -> Run {
+        let run = Run::new(workspace_root, id);
+        run.set("uname", guest().1);
+        if let Some(held) = held {
+            run.set("template-browsers", held.to_str().unwrap());
+        }
+        run
+    }
+
+    fn environment_for_agent_and_gates(app: &AppContext, run: &Run) -> Vec<(String, String)> {
+        playwright_environment(
+            app,
+            &executor(),
+            run.handle.as_ref().unwrap(),
+            &run.repo.root,
+        )
+    }
+
+    fn sandbox_commands(run: &Run) -> Vec<String> {
+        run.read("calls")
+            .lines()
+            .filter(|call| call.starts_with("exec "))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn a_fresh_sandbox_from_a_listed_template_uses_its_browsers_and_downloads_nothing() {
+        let workspaces = tempfile::tempdir().unwrap();
+        for id in ["run-one", "run-two"] {
+            let held = image_browsers(workspaces.path(), id);
+            let app = app_with_template(workspaces.path(), Some(&held));
+            let mut run = run_from_template(workspaces.path(), id, Some(&held));
+            run.prepare();
+
+            let (result, steps) = run.provision(&app, BUDGET);
+            assert_eq!(result.unwrap(), None);
+            assert_eq!(steps.0.borrow().len(), 1);
+            let (status, message, details) = steps.last();
+            assert_eq!(status, "completed");
+            assert_eq!(
+                message,
+                "Playwright 1.56.1 Chromium from the sandbox template launches; nothing was downloaded"
+            );
+            assert_eq!(details["source"], "template");
+            assert_eq!(details["install_seconds"], 0);
+            assert_eq!(
+                details["template"],
+                json!({
+                    "used": true,
+                    "digest": "a".repeat(64),
+                    "platform": guest().0,
+                    "guest_platform": guest().0,
+                })
+            );
+            assert_eq!(details["browsers_path"], held.to_str().unwrap());
+            assert_eq!(run.installs(), 0);
+            assert_eq!(run.read("launches").trim(), held.to_str().unwrap());
+            // The agent and the gates get the directory that was checked.
+            assert_eq!(
+                environment_for_agent_and_gates(&app, &run),
+                [(
+                    "PLAYWRIGHT_BROWSERS_PATH".to_owned(),
+                    held.to_str().unwrap().to_owned()
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn a_template_with_browsers_in_the_default_place_sets_no_environment() {
+        let workspaces = tempfile::tempdir().unwrap();
+        let held = workspaces
+            .path()
+            .join("run-one/fake-sandbox/home/.cache/ms-playwright");
+        let app = app_with_template(workspaces.path(), None);
+        let mut run = run_from_template(workspaces.path(), "run-one", Some(&held));
+        run.prepare();
+
+        let (result, steps) = run.provision(&app, BUDGET);
+        assert_eq!(result.unwrap(), None);
+        let (_, _, details) = steps.last();
+        assert_eq!(details["source"], "template");
+        assert!(details.get("browsers_path").is_none());
+        assert_eq!(run.installs(), 0);
+        assert!(environment_for_agent_and_gates(&app, &run).is_empty());
+    }
+
+    #[test]
+    fn a_retained_sandbox_is_never_reported_as_template_reuse() {
+        let workspaces = tempfile::tempdir().unwrap();
+        let held = image_browsers(workspaces.path(), "run-one");
+        let app = app_with_template(workspaces.path(), Some(&held));
+        let mut run = run_from_template(workspaces.path(), "run-one", Some(&held));
+        run.prepare();
+        let (_, steps) = run.provision(&app, BUDGET);
+        assert_eq!(steps.last().2["source"], "template");
+        let before = sandbox_commands(&run).len();
+
+        // A later attempt reuses the sandbox. What it was created from is
+        // not known to that attempt, so it takes the retained sandbox's own
+        // path: its own Chromium, installed once, in the ordinary place.
+        run.prepare();
+        assert_eq!(run.creations(), 1);
+        let (result, steps) = run.provision(&app, BUDGET);
+        assert_eq!(result.unwrap(), None);
+        let (status, _, details) = steps.last();
+        assert_eq!(status, "completed");
+        assert_eq!(details["source"], "installed");
+        assert_eq!(
+            details["template"],
+            json!({"used": false, "reason": "retained_sandbox"})
+        );
+        assert_eq!(run.installs(), 1);
+        assert_eq!(run.read("install-browsers-path").trim(), "unset");
+        assert!(environment_for_agent_and_gates(&app, &run).is_empty());
+        // The template's directory was not looked at again.
+        assert!(
+            sandbox_commands(&run)[before..]
+                .iter()
+                .all(|call| !call.contains("uname"))
+        );
+        assert_eq!(
+            run.read("launches")
+                .lines()
+                .filter(|line| *line == held.to_str().unwrap())
+                .count(),
+            1
+        );
+
+        run.prepare();
+        let (_, steps) = run.provision(&app, BUDGET);
+        assert_eq!(steps.last().2["source"], "already_installed");
+        assert_eq!(
+            steps.last().2["template"],
+            json!({"used": false, "reason": "retained_sandbox"})
+        );
+        assert_eq!(run.installs(), 1);
+    }
+
+    #[test]
+    fn a_template_whose_browser_does_not_launch_leaves_the_ordinary_install_and_environment() {
+        let workspaces = tempfile::tempdir().unwrap();
+        let claimed = image_browsers(workspaces.path(), "run-one");
+        let app = app_with_template(workspaces.path(), Some(&claimed));
+        // The list says the image holds Chromium there. It does not.
+        let mut run = run_from_template(workspaces.path(), "run-one", None);
+        run.prepare();
+
+        let (result, steps) = run.provision(&app, BUDGET);
+        assert_eq!(result.unwrap(), None);
+        let (status, message, details) = steps.last();
+        assert_eq!(status, "completed");
+        assert_eq!(
+            message,
+            "Installed Playwright 1.56.1 Chromium and launched it"
+        );
+        assert_eq!(details["source"], "installed");
+        assert_eq!(
+            details["template"],
+            json!({"used": false, "reason": "template_browser_not_launchable"})
+        );
+        assert!(details.get("browsers_path").is_none());
+        // The install ran without the template's directory, the launch after
+        // it looked in the sandbox's own, and the agent and the gates get
+        // the ordinary environment: for a sandbox, nothing.
+        assert_eq!(run.installs(), 1);
+        assert_eq!(run.read("install-browsers-path").trim(), "unset");
+        let launches = run.read("launches");
+        let launches = launches.lines().collect::<Vec<_>>();
+        assert_eq!(launches[0], claimed.to_str().unwrap());
+        assert!(launches.len() > 1);
+        assert!(
+            launches[1..]
+                .iter()
+                .all(|line| line.ends_with("/fake-sandbox/home/.cache/ms-playwright"))
+        );
+        assert!(environment_for_agent_and_gates(&app, &run).is_empty());
+        assert!(!claimed.exists());
+    }
+
+    #[test]
+    fn a_check_that_passed_earlier_does_not_outlive_one_that_fails() {
+        let workspaces = tempfile::tempdir().unwrap();
+        let held = image_browsers(workspaces.path(), "run-one");
+        let app = app_with_template(workspaces.path(), Some(&held));
+        let mut run = run_from_template(workspaces.path(), "run-one", Some(&held));
+        run.prepare();
+        let (_, steps) = run.provision(&app, BUDGET);
+        assert_eq!(steps.last().2["source"], "template");
+        assert_eq!(environment_for_agent_and_gates(&app, &run).len(), 1);
+
+        // The same handle is provisioned again and now nothing launches.
+        run.set("launch-fails", "");
+        let (result, steps) = run.provision(&app, BUDGET);
+        assert_eq!(result.unwrap(), Some(playwright::UNVERIFIED_NOTE));
+        assert_eq!(
+            steps.last().2["template"],
+            json!({"used": false, "reason": "template_browser_not_launchable"})
+        );
+        assert_eq!(run.read("install-browsers-path").trim(), "unset");
+        assert!(environment_for_agent_and_gates(&app, &run).is_empty());
+    }
+
+    #[test]
+    fn the_guest_can_only_withdraw_a_match_and_the_worker_host_is_never_asked() {
+        let workspaces = tempfile::tempdir().unwrap();
+        let reason_for = |id: &str, config: serde_json::Value, arrange: &dyn Fn(&Run)| {
+            let app = app_configured(workspaces.path(), config);
+            let held = image_browsers(workspaces.path(), id);
+            let mut run = run_from_template(workspaces.path(), id, Some(&held));
+            arrange(&run);
+            run.prepare();
+            let (result, steps) = run.provision(&app, BUDGET);
+            assert_eq!(result.unwrap(), None, "{id}");
+            let details = steps.last().2;
+            assert!(
+                environment_for_agent_and_gates(&app, &run).is_empty(),
+                "{id}"
+            );
+            assert_eq!(run.installs(), 1, "{id}");
+            assert_eq!(details["source"], "installed", "{id}");
+            (details["template"].clone(), sandbox_commands(&run))
+        };
+        let listed = |id: &str, guest_platform: Option<&str>, platform: &str| {
+            json!({
+                "sandbox_guest_platform": guest_platform,
+                "playwright_templates": [{
+                    "template": TEMPLATE,
+                    "playwright_version": "1.56.1",
+                    "platform": platform,
+                    "browsers_path": image_browsers(workspaces.path(), id),
+                }],
+            })
+        };
+        let configured = |id: &str| listed(id, Some(guest().0), guest().0);
+
+        // The guest reports the worker host's own kind of machine, not the
+        // configured one.
+        let host_line = if std::env::consts::ARCH == "aarch64" {
+            "Linux aarch64"
+        } else {
+            "Linux x86_64"
+        };
+        let (template, _) = reason_for("mismatch", configured("mismatch"), &|run| {
+            run.set("uname", host_line)
+        });
+        assert_eq!(
+            template,
+            json!({"used": false, "reason": "guest_platform_mismatch"})
+        );
+
+        // The guest does not say, or says something this worker cannot read.
+        let silent: &dyn Fn(&Run) = &|run| run.set("uname-fails", "");
+        let darwin: &dyn Fn(&Run) = &|run| run.set("uname", "Darwin arm64");
+        let riscv: &dyn Fn(&Run) = &|run| run.set("uname", "Linux riscv64");
+        for (id, arrange) in [("silent", silent), ("darwin", darwin), ("riscv", riscv)] {
+            let (template, _) = reason_for(id, configured(id), arrange);
+            assert_eq!(
+                template,
+                json!({"used": false, "reason": "guest_platform_unverified"}),
+                "{id}"
+            );
+        }
+
+        // No configured guest platform: nothing is claimed, and the guest is
+        // not asked, even though it would report the listed platform.
+        let (template, commands) =
+            reason_for("unknown", listed("unknown", None, guest().0), &|_| {});
+        assert_eq!(
+            template,
+            json!({"used": false, "reason": "guest_platform_unknown"})
+        );
+        assert!(commands.iter().all(|call| !call.contains("uname")));
+
+        // A list for another platform than the configured guest's.
+        let other = if guest().0 == "linux/amd64" {
+            "linux/arm64"
+        } else {
+            "linux/amd64"
+        };
+        let (template, commands) =
+            reason_for("wrong", listed("wrong", Some(guest().0), other), &|_| {});
+        assert_eq!(template, json!({"used": false, "reason": "wrong_platform"}));
+        assert!(commands.iter().all(|call| !call.contains("uname")));
+    }
+
+    #[test]
+    fn a_list_that_does_not_name_this_template_or_version_changes_nothing() {
+        let workspaces = tempfile::tempdir().unwrap();
+        let entry = |template: &str, version: &str| {
+            json!({
+                "sandbox_guest_platform": guest().0,
+                "playwright_templates": [{
+                    "template": template,
+                    "playwright_version": version,
+                    "platform": guest().0,
+                }],
+            })
+        };
+        let other = TEMPLATE.replace("aaaa", "bbbb");
+        for (id, config, reason) in [
+            ("off", json!({}), "feature_off"),
+            ("digest", entry(&other, "1.56.1"), "unknown_digest"),
+            ("version", entry(TEMPLATE, "1.56.0"), "version_mismatch"),
+        ] {
+            let app = app_configured(workspaces.path(), config);
+            let held = image_browsers(workspaces.path(), id);
+            let mut run = run_from_template(workspaces.path(), id, Some(&held));
+            run.prepare();
+            let (result, steps) = run.provision(&app, BUDGET);
+            assert_eq!(result.unwrap(), None, "{id}");
+            let details = steps.last().2;
+            assert_eq!(details["source"], "installed", "{id}");
+            assert_eq!(
+                details["template"],
+                json!({"used": false, "reason": reason}),
+                "{id}"
+            );
+            assert_eq!(run.installs(), 1, "{id}");
+            assert!(
+                sandbox_commands(&run)
+                    .iter()
+                    .all(|call| !call.contains("uname")),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_platform_check_that_times_out_follows_the_launch_check_rule() {
+        let workspaces = tempfile::tempdir().unwrap();
+
+        // The sandbox does not come back: infrastructure, nothing more runs.
+        let held = image_browsers(workspaces.path(), "run-dead");
+        let app = app_with_template(workspaces.path(), Some(&held));
+        let mut dead = run_from_template(workspaces.path(), "run-dead", Some(&held));
+        dead.launch_check = Duration::from_secs(1);
+        dead.prepare();
+        dead.set("uname-hangs-once", "");
+        dead.set("restart-fails", "");
+        let (result, steps) = dead.provision(&app, BUDGET);
+        let error = result.unwrap_err();
+        let Some(RunFailure::InfrastructureTransient { detail }) =
+            error.downcast_ref::<RunFailure>()
+        else {
+            panic!("an executor that does not answer is an infrastructure failure: {error:#}");
+        };
+        assert_eq!(
+            detail,
+            "The sandbox platform check did not finish within 1s, and the executor did not answer a command afterwards (it exited with exit status: 1). This is an infrastructure failure, not a code failure. Nothing more was run in the executor; whether Chromium is installed in it is not known"
+        );
+        assert_eq!(steps.0.borrow().len(), 1);
+        assert_eq!(steps.last().0, "failed");
+        assert_eq!(dead.installs(), 0);
+        assert_eq!(dead.read("launches"), "");
+        assert!(environment_for_agent_and_gates(&app, &dead).is_empty());
+
+        // It answers again: the platform stays unverified and the sandbox
+        // installs for itself.
+        let held = image_browsers(workspaces.path(), "run-back");
+        let app = app_with_template(workspaces.path(), Some(&held));
+        let mut back = run_from_template(workspaces.path(), "run-back", Some(&held));
+        back.launch_check = Duration::from_secs(1);
+        back.prepare();
+        back.set("uname-hangs-once", "");
+        let (result, steps) = back.provision(&app, BUDGET);
+        assert_eq!(result.unwrap(), None);
+        assert_eq!(
+            steps.last().2["template"],
+            json!({"used": false, "reason": "guest_platform_unverified"})
+        );
+        assert_eq!(back.installs(), 1);
+        assert!(environment_for_agent_and_gates(&app, &back).is_empty());
+    }
+
+    #[test]
+    fn a_refused_step_keeps_the_template_directory_from_the_agent_and_gates() {
+        let workspaces = tempfile::tempdir().unwrap();
+        let held = image_browsers(workspaces.path(), "run-one");
+        let app = app_with_template(workspaces.path(), Some(&held));
+        let mut run = run_from_template(workspaces.path(), "run-one", Some(&held));
+        run.prepare();
+        let refusing = Steps::default();
+        refusing.1.set(true);
+        let (result, _) = run.provision_reporting_to(&app, BUDGET, refusing);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "the recovery journal refused the step"
+        );
+        assert!(environment_for_agent_and_gates(&app, &run).is_empty());
     }
 }

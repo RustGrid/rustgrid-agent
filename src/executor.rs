@@ -62,14 +62,63 @@ const BROWSER_INSTALL_HOSTS: &[&str] = &[
 #[derive(Clone, Debug)]
 pub(crate) enum ExecutionHandle {
     Local,
-    DockerSandbox { name: String },
+    DockerSandbox {
+        name: String,
+        /// The template this handle's sandbox was created from, when this
+        /// worker process created it for this handle. `None` for a sandbox
+        /// that was reused: what it was created from is then not known.
+        created_from: Option<String>,
+        /// Shared by every clone of the handle.
+        template_browsers: TemplateBrowsers,
+    },
+}
+
+/// Where the sandbox's template keeps Playwright's browsers, once a launch
+/// from there has been checked for this handle. Empty until then, and
+/// emptied again whenever the check is repeated and does not pass.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TemplateBrowsers(std::sync::Arc<std::sync::Mutex<Option<String>>>);
+
+impl TemplateBrowsers {
+    pub(crate) fn set(&self, path: Option<String>) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
+    }
+
+    pub(crate) fn get(&self) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
 }
 
 impl ExecutionHandle {
     pub(crate) fn id(&self) -> Option<&str> {
         match self {
             Self::Local => None,
-            Self::DockerSandbox { name } => Some(name),
+            Self::DockerSandbox { name, .. } => Some(name),
+        }
+    }
+
+    /// A sandbox that existed before this handle: retained by an earlier
+    /// attempt, or otherwise not created for it.
+    pub(crate) fn retained_sandbox(name: impl Into<String>) -> Self {
+        Self::DockerSandbox {
+            name: name.into(),
+            created_from: None,
+            template_browsers: TemplateBrowsers::default(),
+        }
+    }
+
+    /// A sandbox just created from `template`.
+    pub(crate) fn created_sandbox(name: impl Into<String>, template: &str) -> Self {
+        Self::DockerSandbox {
+            name: name.into(),
+            created_from: Some(template.to_owned()),
+            template_browsers: TemplateBrowsers::default(),
         }
     }
 }
@@ -353,7 +402,7 @@ impl Executor {
                                         "Retained Docker Sandbox npm registry network preflight passed",
                                         "32",
                                     );
-                                    return Ok(ExecutionHandle::DockerSandbox { name });
+                                    return Ok(ExecutionHandle::retained_sandbox(name));
                                 }
                                 Err(error) => last_failure = format!("{error:#}"),
                             }
@@ -377,7 +426,7 @@ impl Executor {
                         }
                         .into());
                     }
-                    return Ok(ExecutionHandle::DockerSandbox { name });
+                    return Ok(ExecutionHandle::retained_sandbox(name));
                 }
                 // No output flag: `--quiet` is gone from sbx 0.55 ("unknown
                 // flag") and `--no-progress` is newer than the oldest sbx this
@@ -444,7 +493,7 @@ impl Executor {
                                 });
                         match verified {
                             Ok(()) if !probe_npm_registry => {
-                                return Ok(ExecutionHandle::DockerSandbox { name });
+                                return Ok(ExecutionHandle::created_sandbox(name, template));
                             }
                             Ok(()) => match probe_sandbox_network(command, &name, workspace) {
                                 Ok(()) => {
@@ -453,7 +502,7 @@ impl Executor {
                                         "Docker Sandbox npm registry network preflight passed",
                                         "32",
                                     );
-                                    return Ok(ExecutionHandle::DockerSandbox { name });
+                                    return Ok(ExecutionHandle::created_sandbox(name, template));
                                 }
                                 Err(error) => last_failure = format!("{error:#}"),
                             },
@@ -625,7 +674,7 @@ impl Executor {
         port: u16,
     ) -> Result<String> {
         match (self, handle) {
-            (Self::DockerSandbox { command, .. }, ExecutionHandle::DockerSandbox { name }) => {
+            (Self::DockerSandbox { command, .. }, ExecutionHandle::DockerSandbox { name, .. }) => {
                 allow_sandbox_hosts(command, name, &[format!("localhost:{port}")], cwd, running)?;
                 Ok(format!("host.docker.internal:{port}"))
             }
@@ -634,7 +683,7 @@ impl Executor {
     }
 
     pub(crate) fn destroy(&self, handle: &ExecutionHandle, cwd: &Path) -> Result<()> {
-        let (Self::DockerSandbox { command, .. }, ExecutionHandle::DockerSandbox { name }) =
+        let (Self::DockerSandbox { command, .. }, ExecutionHandle::DockerSandbox { name, .. }) =
             (self, handle)
         else {
             return Ok(());
@@ -661,7 +710,7 @@ impl Executor {
     }
 
     pub(crate) fn retain(&self, handle: &ExecutionHandle, cwd: &Path) -> Result<()> {
-        let (Self::DockerSandbox { command, .. }, ExecutionHandle::DockerSandbox { name }) =
+        let (Self::DockerSandbox { command, .. }, ExecutionHandle::DockerSandbox { name, .. }) =
             (self, handle)
         else {
             return Ok(());
@@ -676,7 +725,7 @@ impl Executor {
     }
 
     fn stop(&self, handle: &ExecutionHandle, cwd: &Path) {
-        let (Self::DockerSandbox { command, .. }, ExecutionHandle::DockerSandbox { name }) =
+        let (Self::DockerSandbox { command, .. }, ExecutionHandle::DockerSandbox { name, .. }) =
             (self, handle)
         else {
             return;
@@ -702,7 +751,7 @@ impl Executor {
                 args: run_as_user(run_as, args, allowlist, extra_environment),
                 _env_file: None,
             }),
-            (Self::DockerSandbox { command, .. }, ExecutionHandle::DockerSandbox { name }) => {
+            (Self::DockerSandbox { command, .. }, ExecutionHandle::DockerSandbox { name, .. }) => {
                 let mut wrapped = vec![command.clone(), "exec".into()];
                 if interactive {
                     wrapped.push("-i".into());
@@ -1574,9 +1623,7 @@ mod tests {
         fs::create_dir(workspace.join(".git")).unwrap();
         let command = executor
             .wrap(
-                &ExecutionHandle::DockerSandbox {
-                    name: "rustgrid-test".into(),
-                },
+                &ExecutionHandle::retained_sandbox("rustgrid-test"),
                 &workspace,
                 &["cargo".into(), "test".into()],
                 &[],
@@ -1592,9 +1639,7 @@ mod tests {
 
         let interactive = executor
             .wrap(
-                &ExecutionHandle::DockerSandbox {
-                    name: "rustgrid-test".into(),
-                },
+                &ExecutionHandle::retained_sandbox("rustgrid-test"),
                 &workspace,
                 &["codex".into()],
                 &[],

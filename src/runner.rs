@@ -3361,9 +3361,7 @@ mod tests {
                 cpus: 1,
                 memory: "1g".into(),
             },
-            ExecutionHandle::DockerSandbox {
-                name: "rustgrid-0123456789abcdef0123456789abcdef".into(),
-            },
+            ExecutionHandle::retained_sandbox("rustgrid-0123456789abcdef0123456789abcdef"),
         )
     }
 
@@ -3773,9 +3771,7 @@ mod tests {
     #[test]
     fn a_new_sandbox_is_registered_for_cleanup_before_the_first_step_that_can_fail() {
         let slot = RefCell::new(None::<ExecutionHandle>);
-        let handle = ExecutionHandle::DockerSandbox {
-            name: "rustgrid-new".into(),
-        };
+        let handle = ExecutionHandle::retained_sandbox("rustgrid-new");
 
         let seen_when_the_step_ran = RefCell::new(None);
         let error = adopt_executor_then(&slot, &handle, |_| {
