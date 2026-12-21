@@ -3988,6 +3988,11 @@ fn run_quality_gates(
         // Set when a required gate was killed for lack of memory and no retry
         // with fewer build jobs passed: the run stops once it is reported.
         let mut out_of_memory = None;
+        // The test reports present before the gate, so that only one it
+        // writes names the tests it ran (ADD-652).
+        let test_reports = crate::test_ids::ReportSnapshot::take(&repo.root);
+        let command_started = std::time::SystemTime::now();
+        let mut command_ran = false;
         let gate = if let Some(failure) = ci_gate
             .as_ref()
             .and_then(|preparation| preparation.migration_failure.as_ref())
@@ -4004,6 +4009,7 @@ fn run_quality_gates(
             if let Some(budget) = reporter.time_budget() {
                 budget.gate_started(&gate_policy.id);
             }
+            command_ran = true;
             let checked = run_gate_with_memory_retry(
                 reporter,
                 &gate_policy.id,
@@ -4031,6 +4037,11 @@ fn run_quality_gates(
             checked.gate
         };
         let gate_duration = gate.duration;
+        let tests_run = command_ran
+            .then(|| {
+                test_reports.tests_since(&repo.root, command_started, std::time::SystemTime::now())
+            })
+            .flatten();
         let database_provisioned = ci_gate
             .as_ref()
             .is_some_and(|preparation| preparation.postgres.is_some());
@@ -4133,6 +4144,7 @@ fn run_quality_gates(
                 command: &effective_command,
                 passed,
                 output: &gate_output,
+                tests: tests_run.as_ref(),
             },
         )?;
         // A gate that ran only in part must not look like a pass: the parts

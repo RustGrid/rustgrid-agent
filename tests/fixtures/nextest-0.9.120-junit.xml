@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="nextest-run" tests="4" failures="1" errors="0" uuid="00000000-0000-4000-8000-000000000000" timestamp="2026-12-21T09:20:10.446+01:00" time="0.010">
+    <testsuite name="nxdemo::it" tests="1" disabled="0" errors="0" failures="0">
+        <testcase name="integration" classname="nxdemo::it" timestamp="2026-12-21T09:20:10.446+01:00" time="0.008">
+        </testcase>
+    </testsuite>
+    <testsuite name="nxdemo" tests="3" disabled="0" errors="0" failures="1">
+        <testcase name="tests::passes" classname="nxdemo" timestamp="2026-12-21T09:20:10.446+01:00" time="0.009">
+        </testcase>
+        <testcase name="tests::inner::nested" classname="nxdemo" timestamp="2026-12-21T09:20:10.446+01:00" time="0.009">
+        </testcase>
+        <testcase name="tests::fails" classname="nxdemo" timestamp="2026-12-21T09:20:10.446+01:00" time="0.009">
+            <failure message="thread &apos;tests::fails&apos; (12345) panicked at src/lib.rs:4:26" type="test failure with exit code 101">thread &apos;tests::fails&apos; (12345) panicked at src/lib.rs:4:26:
+assertion `left == right` failed: a &lt;b&gt; &amp; &quot;c&quot;
+  left: 1
+ right: 2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace</failure>
+            <system-out>
+running 1 test
+test tests::fails ... FAILED
+
+failures:
+
+failures:
+    tests::fails
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+</system-out>
+            <system-err>
+thread &apos;tests::fails&apos; (12345) panicked at src/lib.rs:4:26:
+assertion `left == right` failed: a &lt;b&gt; &amp; &quot;c&quot;
+  left: 1
+ right: 2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+</system-err>
+        </testcase>
+    </testsuite>
+</testsuites>
