@@ -4,6 +4,7 @@
 // image build. It then records what the image holds in SANDBOX_RECORD.
 'use strict';
 
+const { execFileSync } = require('child_process');
 const fs = require('fs');
 const { chromium } = require('playwright');
 
@@ -45,6 +46,7 @@ async function launch(options) {
     base_os: env.BASE_OS,
     platform: env.GUEST_PLATFORM,
     node_version: process.version,
+    npm_version: execFileSync('npm', ['--version'], { encoding: 'utf8' }).trim(),
     started: { headless_shell: headlessShell, chromium: chromiumBrowser },
   };
   for (const [name, value] of Object.entries(record)) {

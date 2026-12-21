@@ -5,9 +5,10 @@
 # does not download a browser. The base's own apt packages are brought up to
 # date from its configured apt sources, so the image does not carry security
 # fixes that were published after the base was built. Two things the base
-# copied in outside apt change as well: its Go toolchain is removed, and its
-# Node.js is replaced by a checksum-pinned official release. Nothing else in
-# the base changes. Built and published
+# copied in outside apt change as well: its Go toolchain and its
+# clipboard-bridge are removed, its Node.js is replaced by a checksum-pinned
+# official release, and that release's npm by a newer, integrity-pinned npm.
+# Nothing else in the base changes. Built and published
 # only by .github/workflows/sandbox-template.yml; see docs/operations.md.
 #
 # The build context is this directory alone: no repository code, no secret.
@@ -69,6 +70,21 @@ RUN set -eu; \
       if command -v "${tool}"; then echo "${tool} is still on PATH" >&2; exit 1; fi; \
     done
 
+# The base's clipboard-bridge goes as well. Docker installs it outside apt as
+# one Go binary, /usr/local/bin/clipboard-bridge, built with a Go release
+# that has fixable vulnerabilities. The base wires it into nothing (no link,
+# no environment variable, no start-up file; the entrypoint is `tini --` and
+# the command `codex`), and neither the worker, its agent runs nor this
+# image's smoke test call it. The build stops if a shell start-up file names it.
+RUN set -eu; \
+    test -f /usr/local/bin/clipboard-bridge; \
+    rm -f /usr/local/bin/clipboard-bridge; \
+    if command -v clipboard-bridge; then echo "clipboard-bridge is still on PATH" >&2; exit 1; fi; \
+    if grep -rlsF clipboard-bridge /etc/sandbox-persistent.sh /etc/profile /etc/profile.d /etc/bash.bashrc \
+         /etc/environment /home/agent/.bashrc /home/agent/.profile; then \
+      echo "a shell start-up file above still names clipboard-bridge" >&2; exit 1; \
+    fi
+
 # The base's Node.js (22.23.4, copied in outside apt with the npm it bundles)
 # is replaced, not shadowed, by an official Node.js release from
 # nodejs.org/dist, checked against the SHA-256 that release's SHASUMS256.txt
@@ -111,6 +127,34 @@ RUN set -eu; \
     test "$(node -p process.execPath)" = /usr/local/bin/node; \
     test "$(npm --version)" = "$(node -p "require('/usr/local/lib/node_modules/npm/package.json').version")"; \
     npx --version > /dev/null
+
+# Node.js 22.24.0 bundles npm 10.9.9, whose own dependencies have fixable
+# vulnerabilities (cross-spawn, brace-expansion, pacote, sigstore, picomatch,
+# ip-address). Its place is taken by npm 11.21.3, the newest npm 11 release,
+# from the npm registry. The tarball is checked against the sha512 integrity
+# the registry lists for it, pinned here and never fetched while building,
+# before anything is replaced; a different file fails the build. npm 11 runs
+# on Node.js 22.9.0 or newer. npm 12 also does, but turns off git and remote
+# tarball dependencies by default, which repositories in a sandbox may use.
+RUN set -eu; \
+    npm_version=11.21.3; \
+    npm_integrity=sha512-5Cf+jE+XctbhH/zjOOqXC+ity7eec/Tkk4Ql38tf6w+1htp2wYPHmE4c1R1Es3DY227Ac14+SLrlYJwkBicbTg==; \
+    npm_tarball="npm-${npm_version}.tgz"; \
+    npm_sha512="$(printf '%s' "${npm_integrity#sha512-}" | base64 -d | od -An -v -tx1 | tr -d ' \n')"; \
+    test "${#npm_sha512}" -eq 128; \
+    download="$(mktemp -d)"; \
+    curl -fsSL --proto '=https' --tlsv1.2 -o "${download}/${npm_tarball}" \
+      "https://registry.npmjs.org/npm/-/${npm_tarball}"; \
+    (cd "${download}" && printf '%s  %s\n' "${npm_sha512}" "${npm_tarball}" | sha512sum -c -); \
+    rm -rf /usr/local/lib/node_modules/npm; \
+    install -d -m 0755 /usr/local/lib/node_modules/npm; \
+    tar -xzf "${download}/${npm_tarball}" -C /usr/local/lib/node_modules/npm --strip-components=1 --no-same-owner; \
+    rm -rf "${download}"; \
+    test "$(readlink /usr/local/bin/npm)" = ../lib/node_modules/npm/bin/npm-cli.js; \
+    test "$(readlink /usr/local/bin/npx)" = ../lib/node_modules/npm/bin/npx-cli.js; \
+    test "$(npm --version)" = "${npm_version}"; \
+    test "$(npx --version)" = "${npm_version}"; \
+    test "$(node -p "require('/usr/local/lib/node_modules/npm/package.json').version")" = "${npm_version}"
 
 # The installer, pinned by npm integrity hashes in the lockfile.
 COPY --chown=agent:agent versions/${PLAYWRIGHT_VERSION}/package.json versions/${PLAYWRIGHT_VERSION}/package-lock.json smoke.cjs ${INSTALLER}/
