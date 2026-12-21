@@ -5,6 +5,22 @@ Semantic Versioning.
 
 ## Unreleased
 
+### Added
+
+- A quality-gate result names the tests the gate ran (ADD-652), read from
+  the cargo-nextest JUnit XML the gate wrote under `target/nextest/<profile>/`
+  or `target/llvm-cov-target/nextest/<profile>/`. The check sends
+  `test_ids` (each `<binary-id> <test-name>`, skipped tests left out) with
+  `test_ids_total`, or `test_ids_total` alone when the gate ran more than
+  2,000 tests. Only a report written while the gate ran counts, not one
+  already in the workspace. When there is none, or one cannot be read or
+  names a test RustGrid would refuse (blank, over 300 characters, or with a
+  control character), the check names no tests: never part of a list. The
+  worker does not turn JUnit on; a repository's `.config/nextest.toml` does,
+  with a `junit` path for the profile the gate uses. RustGrid 3.80.0 stores
+  the list as the run's own, unverified statement; an older server keeps the
+  members in the stored check unread.
+
 ### Security
 
 - The sandbox template image (AGENT-103) moves to Playwright 1.66.1
