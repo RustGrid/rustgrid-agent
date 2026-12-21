@@ -44,6 +44,7 @@ async function launch(options) {
     base_template: env.SANDBOX_TEMPLATE,
     base_os: env.BASE_OS,
     platform: env.GUEST_PLATFORM,
+    node_version: process.version,
     started: { headless_shell: headlessShell, chromium: chromiumBrowser },
   };
   for (const [name, value] of Object.entries(record)) {
