@@ -4,8 +4,10 @@
 # and the OS packages it needs, so a Docker Sandbox created from this image
 # does not download a browser. The base's own apt packages are brought up to
 # date from its configured apt sources, so the image does not carry security
-# fixes that were published after the base was built; nothing else in the
-# base changes. Built and published
+# fixes that were published after the base was built. Two things the base
+# copied in outside apt change as well: its Go toolchain is removed, and its
+# Node.js is replaced by a checksum-pinned official release. Nothing else in
+# the base changes. Built and published
 # only by .github/workflows/sandbox-template.yml; see docs/operations.md.
 #
 # The build context is this directory alone: no repository code, no secret.
@@ -53,6 +55,63 @@ RUN set -eu; \
     test "$(id -u agent)" -ne 0; \
     install -d -o agent -g agent -m 0755 /opt/rustgrid "${BROWSERS_PATH}" "${INSTALLER}"
 
+# The base's Go toolchain goes: /usr/local/go and the two links the base puts
+# on PATH for it. Nothing in a sandbox from this image needs it, and Docker
+# built it outside apt, so the upgrade below cannot bring it up to date. The
+# Docker, containerd and GitHub CLI programs the base installs as apt packages
+# are Go programs too; they stay, and the apt upgrade below updates them.
+RUN set -eu; \
+    test "$(readlink /usr/local/bin/go)" = /usr/local/go/bin/go; \
+    test "$(readlink /usr/local/bin/gofmt)" = /usr/local/go/bin/gofmt; \
+    rm -f /usr/local/bin/go /usr/local/bin/gofmt; \
+    rm -rf /usr/local/go; \
+    for tool in go gofmt; do \
+      if command -v "${tool}"; then echo "${tool} is still on PATH" >&2; exit 1; fi; \
+    done
+
+# The base's Node.js (22.23.4, copied in outside apt with the npm it bundles)
+# is replaced, not shadowed, by an official Node.js release from
+# nodejs.org/dist, checked against the SHA-256 that release's SHASUMS256.txt
+# lists for each tarball. The hashes are pinned here, never fetched while
+# building, so a different file fails the build. The base installs no global
+# npm packages (the Codex CLI is a standalone binary in ~/.codex), so nothing
+# has to be reinstalled; the build stops if that is no longer true.
+RUN set -eu; \
+    node_version=22.24.0; \
+    case "${TARGETARCH}" in \
+      amd64) node_arch=x64; node_sha256=041b90ba23e6cdf953295aa9eb437e4eba1e161eb492d52b63c1860ae428a463 ;; \
+      arm64) node_arch=arm64; node_sha256=c43161714546e5d65752727747aa2cec49248b03429bc26d406a8c1b097cee85 ;; \
+    esac; \
+    node_tarball="node-v${node_version}-linux-${node_arch}.tar.gz"; \
+    test "$(command -v node)" = /usr/local/bin/node; \
+    test "$(readlink /usr/local/bin/npm)" = ../lib/node_modules/npm/bin/npm-cli.js; \
+    test "$(readlink /usr/local/bin/npx)" = ../lib/node_modules/npm/bin/npx-cli.js; \
+    for global in /usr/local/lib/node_modules/*; do \
+      case "${global##*/}" in npm|corepack) ;; *) echo "the base installs ${global} with npm" >&2; exit 1 ;; esac; \
+    done; \
+    test -z "$(ls -A /usr/local/share/npm-global)" \
+      || { echo "the base installs global npm packages in /usr/local/share/npm-global" >&2; exit 1; }; \
+    download="$(mktemp -d)"; \
+    curl -fsSL --proto '=https' --tlsv1.2 -o "${download}/${node_tarball}" \
+      "https://nodejs.org/dist/v${node_version}/${node_tarball}"; \
+    (cd "${download}" && printf '%s  %s\n' "${node_sha256}" "${node_tarball}" | sha256sum -c -); \
+    rm -rf /usr/local/bin/node /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
+      /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /usr/local/include/node \
+      /usr/local/share/doc/node /usr/local/share/man/man1/node.1 /usr/local/share/systemtap/tapset/node.stp \
+      /usr/local/CHANGELOG.md /usr/local/LICENSE /usr/local/README.md /tmp/node-compile-cache; \
+    tar -xzf "${download}/${node_tarball}" -C /usr/local --strip-components=1 --no-same-owner; \
+    rm -rf "${download}"; \
+    for tool in node npm npx; do \
+      found="$(IFS=:; for dir in ${PATH}; do if [ -x "${dir}/${tool}" ]; then echo "${dir}/${tool}"; fi; done)"; \
+      test "${found}" = "/usr/local/bin/${tool}" \
+        || { echo "expected only /usr/local/bin/${tool} on PATH, found: ${found}" >&2; exit 1; }; \
+    done; \
+    test "$(node --version)" = "v${node_version}"; \
+    test "$(/usr/local/bin/nodejs --version)" = "v${node_version}"; \
+    test "$(node -p process.execPath)" = /usr/local/bin/node; \
+    test "$(npm --version)" = "$(node -p "require('/usr/local/lib/node_modules/npm/package.json').version")"; \
+    npx --version > /dev/null
+
 # The installer, pinned by npm integrity hashes in the lockfile.
 COPY --chown=agent:agent versions/${PLAYWRIGHT_VERSION}/package.json versions/${PLAYWRIGHT_VERSION}/package-lock.json smoke.cjs ${INSTALLER}/
 
@@ -64,6 +123,7 @@ COPY --chown=agent:agent versions/${PLAYWRIGHT_VERSION}/package.json versions/${
 USER agent
 RUN set -eu; \
     cd "${INSTALLER}"; \
+    codex --version; \
     npm ci --ignore-scripts --no-audit --no-fund; \
     test "$(node -p "require('playwright/package.json').version")" = "${PLAYWRIGHT_VERSION}"; \
     test "$(node -p "require('playwright-core/package.json').version")" = "${PLAYWRIGHT_VERSION}"; \

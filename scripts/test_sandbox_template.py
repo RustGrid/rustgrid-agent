@@ -625,8 +625,11 @@ class ImageTest(unittest.TestCase):
         self.assertEqual(len(copies), 1)
         self.assertIn("versions/${PLAYWRIGHT_VERSION}/package-lock.json", copies[0])
         self.assertNotIn("..", copies[0])
-        for word in ("--mount=type=secret", "--mount=type=ssh", "TOKEN", "PASSWORD", "curl ", "wget "):
+        for word in ("--mount=type=secret", "--mount=type=ssh", "TOKEN", "PASSWORD", "wget "):
             self.assertNotIn(word, self.text)
+        # The one download is the pinned Node.js release, from nodejs.org.
+        self.assertEqual(self.text.count("curl "), 1)
+        self.assertIn('"https://nodejs.org/dist/v${node_version}/${node_tarball}"', self.text)
         self.assertEqual(sorted(path.name for path in CONTEXT.iterdir()),
                          ["Dockerfile", "smoke.cjs", "versions"])
 
@@ -650,6 +653,45 @@ class ImageTest(unittest.TestCase):
         script = (CONTEXT / "smoke.cjs").read_text()
         self.assertIn("chromium.launch({ headless: true", script)
         self.assertIn("process.exit(1)", script)
+
+    def test_the_go_toolchain_is_removed(self):
+        removal = self.text[self.text.index("rm -rf /usr/local/go;"):]
+        self.assertIn("rm -f /usr/local/bin/go /usr/local/bin/gofmt;", self.text)
+        self.assertIn('if command -v "${tool}"; then', removal)
+        self.assertLess(self.text.index("rm -rf /usr/local/go;"), self.text.index("USER agent"))
+
+    def test_node_is_replaced_by_a_checksum_pinned_release(self):
+        replace = self.text[self.text.index("node_version="):self.text.index("\nCOPY ")]
+        version = re.search(r"node_version=(\d+)\.(\d+)\.(\d+);", replace)
+        self.assertIsNotNone(version)
+        # Node 22, and no older than 22.24.0: validation run 50691574258
+        # reported Node CVEs fixed in 22.23.5 and others fixed only in 22.24.0.
+        major, minor, patch = map(int, version.groups())
+        self.assertEqual(major, 22)
+        self.assertGreaterEqual((minor, patch), (24, 0))
+        hashes = dict(re.findall(r"(amd64|arm64)\) node_arch=\w+; node_sha256=([0-9a-f]{64}) ;;", replace))
+        self.assertEqual(sorted(hashes), ["amd64", "arm64"])
+        self.assertNotEqual(hashes["amd64"], hashes["arm64"])
+        self.assertIn("amd64) node_arch=x64;", replace)
+        self.assertIn("arm64) node_arch=arm64;", replace)
+        # Checked against the pinned hash before anything is replaced; the
+        # checksum is never fetched.
+        check = replace.index("| sha256sum -c -")
+        self.assertLess(replace.index("curl "), check)
+        self.assertLess(check, replace.index("rm -rf /usr/local/bin/node "))
+        self.assertLess(replace.index("rm -rf /usr/local/bin/node "), replace.index("tar -xzf "))
+        self.assertNotIn("SHASUMS", replace)
+        for removed in ("/usr/local/bin/npm", "/usr/local/bin/npx", "/usr/local/lib/node_modules/npm",
+                        "/usr/local/lib/node_modules/corepack"):
+            self.assertIn(removed, replace[replace.index("rm -rf /usr/local/bin/node "):replace.index("tar -xzf ")])
+        # Replaced, not shadowed: one node, npm and npx on PATH, the new one.
+        self.assertIn('test "${found}" = "/usr/local/bin/${tool}"', replace)
+        self.assertIn('test "$(node --version)" = "v${node_version}"', replace)
+        # The base must not have installed global npm packages that would be lost.
+        self.assertIn('npm|corepack) ;; *) echo "the base installs ${global} with npm"', replace)
+        self.assertLess(self.text.index("tar -xzf "), self.text.index("USER agent"))
+        self.assertLess(self.text.index("codex --version"), self.text.index("npm ci --ignore-scripts"))
+        self.assertIn("node_version: process.version", (CONTEXT / "smoke.cjs").read_text())
 
     def test_the_labels_record_what_was_built(self):
         labels = self.text[self.text.index("\nLABEL "):]

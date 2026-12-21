@@ -363,7 +363,24 @@ What the image contains:
   holds, as for any template.
 - The base's installed apt packages, upgraded from the base's own apt sources
   (Ubuntu, Docker and GitHub CLI) with `apt-get upgrade`, which installs and
-  removes nothing. Everything else in the base is as Docker built it.
+  removes nothing.
+- No Go toolchain: the base's `/usr/local/go` and its `go` and `gofmt` links
+  in `/usr/local/bin` are removed. A Go repository's own validation commands
+  (`go test`, `go build`) therefore do not run in a sandbox from this image;
+  the base's Go programs installed as apt packages (Docker, containerd, the
+  GitHub CLI) stay and are upgraded with the rest.
+- Node.js 22.24.0 with the npm it bundles, from
+  `https://nodejs.org/dist/`, in place of the base's Node.js 22.23.4 and its
+  npm. The tarball for each platform is checked with `sha256sum -c` against
+  the SHA-256 that release's `SHASUMS256.txt` lists, pinned in the
+  Dockerfile; a different file fails the build. The base's `node`, `npm`,
+  `npx` and `corepack` are removed before the release is unpacked into
+  `/usr/local`, and the build checks that the new `node`, `npm` and `npx` are
+  the only ones on `PATH`. The base installs no global npm packages (its Codex
+  CLI is a standalone binary), so none is reinstalled. The release bundles
+  npm 10.9.9, the same npm as the base's Node.js, and npm is not upgraded
+  beyond it.
+- Everything else in the base is as Docker built it.
 - Chromium, the Chromium headless shell and FFmpeg for that Playwright
   version, installed with `playwright install --with-deps chromium` by the
   template's non-root `agent` user into `/opt/rustgrid/ms-playwright`. The
@@ -377,8 +394,8 @@ What the image contains:
   build fails if the base or the running Node disagrees with it.
 - No repository code, no credential and no `PLAYWRIGHT_BROWSERS_PATH`
   setting: a sandbox started from the image behaves like one from the base
-  (with newer apt packages) until something points Playwright at the browsers
-  path.
+  (with newer apt packages, the newer Node.js and no Go toolchain) until
+  something points Playwright at the browsers path.
 
 The build fails unless Chromium starts headless and renders a page with the
 network taken away, as the headless shell and as the full browser. Browsers
@@ -458,9 +475,10 @@ pinned, and why a digest is never taken from the package listing alone.
 The scan covers Docker's base as well: if the pinned base has a fixable
 high-severity vulnerability, validation fails and nothing is published, and
 the answer is a newer base digest, not a weaker scan. The apt upgrade covers
-what the base installed as packages; the Go toolchain, Node.js and npm, the
-Codex CLI and other programs the base copied in outside apt keep the versions
-Docker built them with.
+what the base installed as packages, the Go toolchain is removed and Node.js
+with its npm is replaced as above; the Codex CLI, `clipboard-bridge`, `uv`
+and other programs the base copied in outside apt keep the versions Docker
+built them with.
 
 The size of the image is not known: it has not been built. Docker's pinned
 base alone is about 792 MiB compressed for linux/arm64 and 825 MiB for

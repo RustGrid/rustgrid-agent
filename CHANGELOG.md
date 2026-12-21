@@ -15,6 +15,15 @@ Semantic Versioning.
   test. Validation of Playwright 1.61.1 on the earlier base failed the
   high-severity scan, chiefly on its Chromium 149. Playwright 1.61.1 is no
   longer a supported version of the image. The scan itself is unchanged.
+- The sandbox template image (AGENT-103) no longer contains the base's Go
+  toolchain (`/usr/local/go` and its `go`/`gofmt` links), and replaces the
+  base's Node.js 22.23.4 and its bundled npm with the official Node.js
+  22.24.0 release, whose linux-x64 and linux-arm64 tarballs are
+  pinned by SHA-256 and checked with `sha256sum -c`. Validation run
+  50691574258 failed the scan on both. Go repositories' own `go` commands do
+  not run in a sandbox from this image. Node.js 22.24.0 bundles the same npm,
+  10.9.9, as 22.23.4, so the npm packages that scan flagged inside npm are
+  unchanged. The scan itself is unchanged.
 
 ## 1.25.0 - 2026-12-20
 
