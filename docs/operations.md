@@ -369,7 +369,7 @@ What the image contains:
   (`go test`, `go build`) therefore do not run in a sandbox from this image;
   the base's Go programs installed as apt packages (Docker, containerd, the
   GitHub CLI) stay and are upgraded with the rest.
-- Node.js NODE_VERSION_TBD with the npm it bundles, from
+- Node.js 22.24.0 with the npm it bundles, from
   `https://nodejs.org/dist/`, in place of the base's Node.js 22.23.4 and its
   npm. The tarball for each platform is checked with `sha256sum -c` against
   the SHA-256 that release's `SHASUMS256.txt` lists, pinned in the
@@ -377,7 +377,9 @@ What the image contains:
   `npx` and `corepack` are removed before the release is unpacked into
   `/usr/local`, and the build checks that the new `node`, `npm` and `npx` are
   the only ones on `PATH`. The base installs no global npm packages (its Codex
-  CLI is a standalone binary), so none is reinstalled.
+  CLI is a standalone binary), so none is reinstalled. The release bundles
+  npm 10.9.9, the same npm as the base's Node.js, and npm is not upgraded
+  beyond it.
 - Everything else in the base is as Docker built it.
 - Chromium, the Chromium headless shell and FFmpeg for that Playwright
   version, installed with `playwright install --with-deps chromium` by the

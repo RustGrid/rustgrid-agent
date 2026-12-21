@@ -77,10 +77,10 @@ RUN set -eu; \
 # npm packages (the Codex CLI is a standalone binary in ~/.codex), so nothing
 # has to be reinstalled; the build stops if that is no longer true.
 RUN set -eu; \
-    node_version=NODE_VERSION_TBD; \
+    node_version=22.24.0; \
     case "${TARGETARCH}" in \
-      amd64) node_arch=x64; node_sha256=NODE_SHA256_X64_TBD ;; \
-      arm64) node_arch=arm64; node_sha256=NODE_SHA256_ARM64_TBD ;; \
+      amd64) node_arch=x64; node_sha256=041b90ba23e6cdf953295aa9eb437e4eba1e161eb492d52b63c1860ae428a463 ;; \
+      arm64) node_arch=arm64; node_sha256=c43161714546e5d65752727747aa2cec49248b03429bc26d406a8c1b097cee85 ;; \
     esac; \
     node_tarball="node-v${node_version}-linux-${node_arch}.tar.gz"; \
     test "$(command -v node)" = /usr/local/bin/node; \

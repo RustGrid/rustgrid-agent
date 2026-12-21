@@ -664,10 +664,11 @@ class ImageTest(unittest.TestCase):
         replace = self.text[self.text.index("node_version="):self.text.index("\nCOPY ")]
         version = re.search(r"node_version=(\d+)\.(\d+)\.(\d+);", replace)
         self.assertIsNotNone(version)
-        # Node 22, and no older than 22.23.5, the first 22.x the scan accepts.
+        # Node 22, and no older than 22.24.0: validation run 50691574258
+        # reported Node CVEs fixed in 22.23.5 and others fixed only in 22.24.0.
         major, minor, patch = map(int, version.groups())
         self.assertEqual(major, 22)
-        self.assertGreaterEqual((minor, patch), (23, 5))
+        self.assertGreaterEqual((minor, patch), (24, 0))
         hashes = dict(re.findall(r"(amd64|arm64)\) node_arch=\w+; node_sha256=([0-9a-f]{64}) ;;", replace))
         self.assertEqual(sorted(hashes), ["amd64", "arm64"])
         self.assertNotEqual(hashes["amd64"], hashes["arm64"])
