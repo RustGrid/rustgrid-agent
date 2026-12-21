@@ -627,9 +627,13 @@ class ImageTest(unittest.TestCase):
         self.assertNotIn("..", copies[0])
         for word in ("--mount=type=secret", "--mount=type=ssh", "TOKEN", "PASSWORD", "wget "):
             self.assertNotIn(word, self.text)
-        # The one download is the pinned Node.js release, from nodejs.org.
-        self.assertEqual(self.text.count("curl "), 1)
+        # The only downloads are the pinned Node.js release, from nodejs.org,
+        # and the pinned npm release, from the npm registry.
+        self.assertEqual(self.text.count("curl "), 2)
         self.assertIn('"https://nodejs.org/dist/v${node_version}/${node_tarball}"', self.text)
+        self.assertIn('"https://registry.npmjs.org/npm/-/${npm_tarball}"', self.text)
+        self.assertEqual(re.findall(r"https://[^/\"$]+", self.text),
+                         ["https://nodejs.org", "https://registry.npmjs.org"])
         self.assertEqual(sorted(path.name for path in CONTEXT.iterdir()),
                          ["Dockerfile", "smoke.cjs", "versions"])
 
@@ -660,8 +664,48 @@ class ImageTest(unittest.TestCase):
         self.assertIn('if command -v "${tool}"; then', removal)
         self.assertLess(self.text.index("rm -rf /usr/local/go;"), self.text.index("USER agent"))
 
+    def test_clipboard_bridge_is_removed(self):
+        removal = self.text[self.text.index("rm -f /usr/local/bin/clipboard-bridge;"):]
+        removal = removal[:removal.index("\n\n")]
+        self.assertIn('if command -v clipboard-bridge; then', removal)
+        self.assertIn("grep -rlsF clipboard-bridge /etc/sandbox-persistent.sh", removal)
+        self.assertLess(self.text.index("rm -f /usr/local/bin/clipboard-bridge;"), self.text.index("USER agent"))
+        # Nothing the image runs calls it.
+        self.assertEqual(self.text.count("clipboard-bridge"),
+                         self.text[:self.text.index("RUN --network=none")].count("clipboard-bridge"))
+        self.assertNotIn("clipboard", (CONTEXT / "smoke.cjs").read_text())
+
+    def test_npm_is_replaced_by_an_integrity_pinned_release(self):
+        start = self.text.index("npm_version=")
+        replace = self.text[start:self.text.index("\nCOPY ")]
+        version = re.search(r"npm_version=(\d+)\.(\d+)\.(\d+);", replace)
+        self.assertIsNotNone(version)
+        # Newer than the npm 10.9.9 that Node.js 22.24.0 bundles, whose
+        # dependencies validation run 50691574258 flagged.
+        self.assertGreaterEqual(tuple(map(int, version.groups())), (11, 21, 3))
+        integrity = re.search(r"npm_integrity=(sha512-[A-Za-z0-9+/]{86}==);", replace)
+        self.assertIsNotNone(integrity)
+        self.assertIn('"${npm_integrity#sha512-}" | base64 -d | od -An -v -tx1', replace)
+        self.assertIn('test "${#npm_sha512}" -eq 128;', replace)
+        # Checked against the pinned integrity before the bundled npm goes,
+        # and installed from that checked file only.
+        check = replace.index('| sha512sum -c -);')
+        self.assertLess(replace.index("curl "), check)
+        self.assertLess(check, replace.index("rm -rf /usr/local/lib/node_modules/npm;"))
+        self.assertLess(replace.index("rm -rf /usr/local/lib/node_modules/npm;"),
+                        replace.index('tar -xzf "${download}/${npm_tarball}"'))
+        self.assertNotIn("npm install", replace)
+        self.assertNotIn("npm view", replace)
+        self.assertIn('test "$(npm --version)" = "${npm_version}";', replace)
+        self.assertIn('test "$(npx --version)" = "${npm_version}";', replace)
+        # After Node.js is replaced (which brings npm 10.9.9 back) and before
+        # anything uses npm.
+        self.assertLess(self.text.index('test "$(node --version)" = "v${node_version}"'), start)
+        self.assertLess(start, self.text.index("USER agent"))
+        self.assertIn("npm_version: execFileSync('npm', ['--version']", (CONTEXT / "smoke.cjs").read_text())
+
     def test_node_is_replaced_by_a_checksum_pinned_release(self):
-        replace = self.text[self.text.index("node_version="):self.text.index("\nCOPY ")]
+        replace = self.text[self.text.index("node_version="):self.text.index("npm_version=")]
         version = re.search(r"node_version=(\d+)\.(\d+)\.(\d+);", replace)
         self.assertIsNotNone(version)
         # Node 22, and no older than 22.24.0: validation run 50691574258

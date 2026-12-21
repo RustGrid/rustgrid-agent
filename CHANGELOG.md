@@ -24,6 +24,14 @@ Semantic Versioning.
   not run in a sandbox from this image. Node.js 22.24.0 bundles the same npm,
   10.9.9, as 22.23.4, so the npm packages that scan flagged inside npm are
   unchanged. The scan itself is unchanged.
+- The sandbox template image (AGENT-103) replaces that bundled npm 10.9.9
+  with npm 11.21.3 from the npm registry, checked with `sha512sum -c` against
+  its pinned registry integrity, which clears the flagged `cross-spawn`,
+  `brace-expansion`, `pacote`, `sigstore`, `picomatch` and `ip-address`
+  versions; npm 11.21.3 still bundles `tar` 7.5.22, as every npm release does
+  so far. It also removes the base's `clipboard-bridge`, which nothing in the
+  image or the worker uses. The smoke record now includes `npm_version`. The
+  scan itself is unchanged.
 
 ## 1.25.0 - 2026-12-20
 

@@ -369,17 +369,28 @@ What the image contains:
   (`go test`, `go build`) therefore do not run in a sandbox from this image;
   the base's Go programs installed as apt packages (Docker, containerd, the
   GitHub CLI) stay and are upgraded with the rest.
-- Node.js 22.24.0 with the npm it bundles, from
-  `https://nodejs.org/dist/`, in place of the base's Node.js 22.23.4 and its
-  npm. The tarball for each platform is checked with `sha256sum -c` against
+- Node.js 22.24.0 from `https://nodejs.org/dist/`, in place of the base's
+  Node.js 22.23.4 and its npm. The tarball for each platform is checked with `sha256sum -c` against
   the SHA-256 that release's `SHASUMS256.txt` lists, pinned in the
   Dockerfile; a different file fails the build. The base's `node`, `npm`,
   `npx` and `corepack` are removed before the release is unpacked into
   `/usr/local`, and the build checks that the new `node`, `npm` and `npx` are
   the only ones on `PATH`. The base installs no global npm packages (its Codex
-  CLI is a standalone binary), so none is reinstalled. The release bundles
-  npm 10.9.9, the same npm as the base's Node.js, and npm is not upgraded
-  beyond it.
+  CLI is a standalone binary), so none is reinstalled.
+- npm 11.21.3 in place of the npm 10.9.9 that Node.js 22.24.0 bundles, whose
+  own dependencies had fixable vulnerabilities. The tarball comes from
+  `https://registry.npmjs.org/npm/-/npm-11.21.3.tgz` and is checked with
+  `sha512sum -c` against the `sha512` integrity the registry lists for it,
+  pinned in the Dockerfile, before it replaces
+  `/usr/local/lib/node_modules/npm`; the build checks `npm --version` and
+  `npx --version`. npm 12 runs on this Node.js too, but by default refuses git
+  and remote tarball dependencies, which a repository in a sandbox may use.
+  npm 11.21.3 still bundles `tar` 7.5.22, and no npm release bundles a newer
+  `tar`, so the scan's `tar` rows remain.
+- No `clipboard-bridge`: the base's `/usr/local/bin/clipboard-bridge`, a Go
+  binary Docker installs outside apt, is removed. The base wires it into
+  nothing, and the worker, its agent runs and the smoke test do not use it;
+  the build fails if a shell start-up file still names it.
 - Everything else in the base is as Docker built it.
 - Chromium, the Chromium headless shell and FFmpeg for that Playwright
   version, installed with `playwright install --with-deps chromium` by the
@@ -475,8 +486,8 @@ pinned, and why a digest is never taken from the package listing alone.
 The scan covers Docker's base as well: if the pinned base has a fixable
 high-severity vulnerability, validation fails and nothing is published, and
 the answer is a newer base digest, not a weaker scan. The apt upgrade covers
-what the base installed as packages, the Go toolchain is removed and Node.js
-with its npm is replaced as above; the Codex CLI, `clipboard-bridge`, `uv`
+what the base installed as packages, the Go toolchain and `clipboard-bridge`
+are removed and Node.js and npm are replaced as above; the Codex CLI, `uv`
 and other programs the base copied in outside apt keep the versions Docker
 built them with.
 
