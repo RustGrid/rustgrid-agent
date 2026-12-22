@@ -397,8 +397,9 @@ branches, other tickets' branches, and fork branches.
 }
 ```
 
-Both fields are optional, but at least one is required. The worker rejects the
-manifest when `starting_point` has any other field, `branch` is not a valid
+Both fields are optional, but at least one is required. A guarded recovery
+also has `commit` (see [start commits](#start-commits)). The worker rejects
+the manifest when `starting_point` has any other field, `branch` is not a valid
 branch name or names the default branch, `patch_attachment_id` is not a UUID,
 or it is combined with `resume_from_run_id`. A `branch` cannot be combined
 with `fresh_start: true`; a patch can.
@@ -425,13 +426,22 @@ with `fresh_start: true`; a patch can.
 ### Start commits
 
 A guarded recovery that starts from a branch carries the commit the person
-reviewed as `execution_policy.start_commit` (40 lower-case hexadecimal
-digits). It is part of the policy RustGrid snapshots on the first manifest
-read, so `execution_policy_sha256` covers it and every read returns it
-unchanged. RustGrid sends such a run only to a worker that advertises the
-`run_start_commit` capability; a worker without it would start from the
-branch's head. The worker rejects a manifest whose `start_commit` is not a full
-commit id, or that names one without a `starting_point.branch`.
+reviewed twice: as `execution_policy.start_commit` (40 lower-case
+hexadecimal digits), part of the policy RustGrid snapshots on the first
+manifest read, so `execution_policy_sha256` covers it and every read returns
+it unchanged; and as `metadata.starting_point.commit`. RustGrid sends such a
+run only to a worker that advertises the `run_start_commit` capability.
+
+The second copy makes every version combination fail closed. A worker that
+predates start commits rejects a `starting_point` with a field it does not
+know, so it refuses the run instead of starting from the branch's head. A
+RustGrid release that predates them passes the metadata on unchanged but
+leaves `start_commit` out of the policy it snapshots and serializes, so this
+worker refuses any manifest that names the commit in one place but not the
+other, names two different commits, or names one that is not a full commit
+id or has no `starting_point.branch` (`InvalidPolicy`). Nothing is fetched,
+checked out or pushed. A policy whose `start_commit` was dropped after
+hashing fails the hash check.
 
 The worker fetches the branch, checks that the start commit is on it (the
 commit itself or an ancestor of the branch's head, so a branch that moved on

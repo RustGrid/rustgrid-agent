@@ -64,6 +64,15 @@ pub struct StartingPoint {
     pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patch_attachment_id: Option<String>,
+    /// The commit a guarded recovery is pinned to (ADD-689), which RustGrid
+    /// also names in the hashed `execution_policy.start_commit`. RustGrid
+    /// puts it here, where a worker that predates it refuses the whole
+    /// starting point, and where a RustGrid release that predates it passes
+    /// it on unchanged while leaving it out of the policy: a manifest that
+    /// names it in one place but not the other is refused
+    /// ([`crate::manifest::ExecutionManifest::start_commit`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
 }
 
 impl StartingPoint {
@@ -75,7 +84,7 @@ impl StartingPoint {
             Some(value) => value,
         };
         let starting_point: Self = serde_json::from_value(value.clone()).with_context(|| {
-            format!("execution manifest metadata.{METADATA_KEY} is invalid; it accepts only branch and patch_attachment_id")
+            format!("execution manifest metadata.{METADATA_KEY} is invalid; it accepts only branch, patch_attachment_id and commit")
         })?;
         starting_point.validate()?;
         Ok(Some(starting_point))
@@ -96,6 +105,18 @@ impl StartingPoint {
             && uuid::Uuid::parse_str(id).is_err()
         {
             bail!("execution manifest metadata.{METADATA_KEY}.patch_attachment_id must be a UUID");
+        }
+        if let Some(commit) = &self.commit {
+            if !is_full_commit(commit) {
+                bail!(
+                    "execution manifest metadata.{METADATA_KEY}.commit must be a full lower-case commit id"
+                );
+            }
+            if self.branch.is_none() {
+                bail!(
+                    "execution manifest metadata.{METADATA_KEY}.commit needs a branch to check it out on"
+                );
+            }
         }
         Ok(())
     }
@@ -829,6 +850,7 @@ mod tests {
             Some(StartingPoint {
                 branch: Some("agent/rg-1-fix".into()),
                 patch_attachment_id: None,
+                commit: None,
             })
         );
         assert_eq!(
@@ -1149,6 +1171,7 @@ mod tests {
         let requested = StartingPoint {
             branch: None,
             patch_attachment_id: Some(PATCH_ID.into()),
+            commit: None,
         };
 
         let error = prepare_unpinned(
@@ -1187,6 +1210,7 @@ mod tests {
         let requested = StartingPoint {
             branch: None,
             patch_attachment_id: Some(PATCH_ID.into()),
+            commit: None,
         };
         let download = |id: &str| {
             assert_eq!(id, PATCH_ID);
@@ -1267,6 +1291,7 @@ mod tests {
         let requested = StartingPoint {
             branch: Some("agent/rg-1-fix".into()),
             patch_attachment_id: None,
+            commit: None,
         };
 
         let prepared = prepare_unpinned(
@@ -1328,6 +1353,7 @@ mod tests {
         let requested = StartingPoint {
             branch: Some("agent/rg-1-fix".into()),
             patch_attachment_id: None,
+            commit: Some(commit.into()),
         };
         prepare(
             repo,
@@ -1536,6 +1562,7 @@ mod tests {
         let requested = StartingPoint {
             branch: Some("agent/rg-1-fix".into()),
             patch_attachment_id: Some(PATCH_ID.into()),
+            commit: None,
         };
         let prepared = prepare_unpinned(
             &repo,
@@ -1671,6 +1698,7 @@ mod tests {
         let requested = StartingPoint {
             branch: Some("main".into()),
             patch_attachment_id: None,
+            commit: None,
         };
         let error = prepare_unpinned(
             &repo,

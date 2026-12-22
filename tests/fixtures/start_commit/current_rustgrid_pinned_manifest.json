@@ -1,0 +1,114 @@
+{
+  "architecture": null,
+  "attachments": [],
+  "clone_url": "https://github.com/fixture/recovery.git",
+  "default_branch": "main",
+  "execution_policy": {
+    "codex": {
+      "command": [
+        "codex",
+        "exec",
+        "--json"
+      ],
+      "environment_allowlist": [
+        "PATH",
+        "HOME",
+        "CARGO_HOME",
+        "RUSTUP_HOME"
+      ]
+    },
+    "policy_version": 1,
+    "quality_gates": [
+      {
+        "command": "cargo fmt --all -- --check",
+        "id": "gate-1",
+        "required": true,
+        "timeout_seconds": 900
+      },
+      {
+        "command": "cargo clippy --all-targets --all-features -- -D warnings",
+        "id": "gate-2",
+        "required": true,
+        "timeout_seconds": 900
+      },
+      {
+        "command": "cargo test --all-features",
+        "id": "gate-3",
+        "required": true,
+        "timeout_seconds": 900
+      }
+    ],
+    "sandbox": {
+      "approval_policy": "never",
+      "mode": "workspace_write",
+      "network_access": true,
+      "writable_roots": [
+        "."
+      ]
+    },
+    "start_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "timeout_seconds": 3600
+  },
+  "execution_policy_sha256": "9bbe657862ad463c74b674ada3f721f65db5517dbe23a50fadc86248bef0b2fc",
+  "installation_id": 65101,
+  "manifest_version": 2,
+  "project_id": "ae720ba1-07d0-4fe4-8def-13164e91a62d",
+  "project_key": "REC",
+  "project_name": "Demo",
+  "repository": "fixture/recovery",
+  "repository_id": 65102,
+  "required_permissions": {
+    "actions": "read",
+    "checks": "read",
+    "contents": "write",
+    "pull_requests": "write"
+  },
+  "required_workflows": [
+    "CI"
+  ],
+  "retry_of": null,
+  "run": {
+    "architecture_escalation": null,
+    "attempt": 2,
+    "claim_expires_at": "2026-12-22T02:25:35.328577Z",
+    "claim_released_at": null,
+    "claimed_at": "2026-12-22T02:10:35.328577Z",
+    "created_at": "2026-12-22T02:10:35.328577Z",
+    "ended_at": null,
+    "error_message": null,
+    "estimated_cost_micros": null,
+    "external_service": null,
+    "failure_kind": null,
+    "id": "840d9d11-7935-44ea-ba47-41a37cf6f9d0",
+    "input_prompt": "the failed prompt",
+    "limit_source": {
+      "cost": "request",
+      "duration": "request"
+    },
+    "maximum_cost_micros": 5000000,
+    "maximum_cost_usd": "5.00",
+    "maximum_duration_seconds": 600,
+    "metadata": {
+      "context_attachments": [],
+      "recovery_of": "ca4284c7-0c47-494a-b963-db6f643d4a4b",
+      "starting_point": {
+        "branch": "agent/rec-1",
+        "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    },
+    "output_summary": null,
+    "row_version": 1,
+    "started_at": "2026-12-22T02:10:35.328577Z",
+    "status": "running",
+    "stop_reason": null,
+    "ticket_id": "3ec52e5b-5438-41a9-8d2f-b7fd875a72be",
+    "updated_at": "2026-12-22T02:10:35.351148Z",
+    "worker_id": "6db15ac0-99c0-49ce-8ee5-c715b742be40"
+  },
+  "starting_point": null,
+  "ticket_id": "3ec52e5b-5438-41a9-8d2f-b7fd875a72be",
+  "ticket_key": "REC-1",
+  "ticket_title": "Recovery action test",
+  "time_budget": null,
+  "web_base_url": "https://github.com"
+}

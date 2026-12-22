@@ -3873,6 +3873,7 @@ mod tests {
             requested: StartingPoint {
                 branch: Some("agent/rg-1-fix".into()),
                 patch_attachment_id: None,
+                commit: None,
             },
             branch: "agent/rg-1-fix".into(),
             branch_head: Some("0123456789abcdef0123456789abcdef01234567".into()),

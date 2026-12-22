@@ -18,7 +18,12 @@ Semantic Versioning.
   `start_commit_failure` `unreachable` or `not_on_branch`) before anything
   is checked out or pushed. The worker reports the new `run_start_commit`
   heartbeat capability, so RustGrid hands such a run only to a worker that
-  enforces it.
+  enforces it. RustGrid also names the commit in
+  `metadata.starting_point.commit` (accepted now), and the worker refuses a
+  manifest whose policy and metadata do not name the same commit, as one
+  served by a RustGrid release without start commits does. Older workers
+  refuse the unknown field, so no version combination starts a pinned run
+  from the branch's head.
 
 ### Security
 
