@@ -9,7 +9,9 @@ use crate::{
     architecture::ArchitectureContext,
     config::RepoConfig,
     error::ManifestError,
-    starting_point::{StartingPoint, ensure_not_default_branch},
+    starting_point::{
+        START_COMMIT_POLICY_KEY, StartingPoint, ensure_not_default_branch, is_full_commit,
+    },
 };
 
 pub type ManifestResult<T> = std::result::Result<T, ManifestValidationError>;
@@ -353,6 +355,35 @@ impl ExecutionManifest {
         })
     }
 
+    /// The commit the run must start from (a guarded recovery's reviewed
+    /// commit): `execution_policy.start_commit`, which the policy hash
+    /// covers. `None` when the policy names none. It needs a starting branch,
+    /// the branch the commit is checked on.
+    pub fn start_commit(&self) -> ManifestResult<Option<String>> {
+        self.start_commit_impl().map_err(|error| {
+            ManifestValidationError::from_anyhow(ManifestError::InvalidPolicy, error)
+        })
+    }
+
+    fn start_commit_impl(&self) -> Result<Option<String>> {
+        let commit = match self.execution_policy.get(START_COMMIT_POLICY_KEY) {
+            None | Some(serde_json::Value::Null) => return Ok(None),
+            Some(serde_json::Value::String(commit)) if is_full_commit(commit) => commit.clone(),
+            Some(_) => bail!(
+                "execution policy {START_COMMIT_POLICY_KEY} must be a full lower-case commit id"
+            ),
+        };
+        if StartingPoint::from_metadata(&self.run.metadata)?
+            .and_then(|start| start.branch)
+            .is_none()
+        {
+            bail!(
+                "execution policy {START_COMMIT_POLICY_KEY} needs a starting_point branch to check it out on"
+            );
+        }
+        Ok(Some(commit))
+    }
+
     fn starting_point_impl(&self) -> Result<Option<StartingPoint>> {
         let Some(starting_point) = StartingPoint::from_metadata(&self.run.metadata)? else {
             return Ok(None);
@@ -445,6 +476,7 @@ impl ExecutionManifest {
             bail!("execution policy hash does not match the manifest payload");
         }
         self.policy()?.validate()?;
+        self.start_commit()?;
         if let Some(architecture) = &self.architecture {
             architecture
                 .validate(run_id)
@@ -1145,6 +1177,51 @@ mod tests {
             "resume_from_run_id": "run-previous"
         });
         assert!(fresh.resume_from_run_id().is_err());
+    }
+
+    #[test]
+    fn reads_the_start_commit_from_the_hashed_policy() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let mut run = manifest();
+        run.run.metadata = serde_json::json!({"starting_point": {"branch": "agent/rg-1-fix"}});
+        let hashed = |run: &mut ExecutionManifest| {
+            run.execution_policy_sha256 =
+                hex::encode(Sha256::digest(run.execution_policy.to_string().as_bytes()));
+        };
+        hashed(&mut run);
+        assert_eq!(run.start_commit().unwrap(), None);
+
+        run.execution_policy["start_commit"] = serde_json::json!(commit);
+        // The hash covers it: a start commit added after hashing is refused.
+        assert!(run.validate("run-1", "ticket-1").is_err());
+        hashed(&mut run);
+        assert!(run.validate("run-1", "ticket-1").is_ok());
+        assert_eq!(run.start_commit().unwrap().as_deref(), Some(commit));
+
+        for bad in [
+            serde_json::json!(commit.to_ascii_uppercase()),
+            serde_json::json!(&commit[..39]),
+            serde_json::json!(7),
+        ] {
+            run.execution_policy["start_commit"] = bad.clone();
+            hashed(&mut run);
+            let error = run.validate("run-1", "ticket-1").unwrap_err();
+            assert_eq!(error.kind, ManifestError::InvalidPolicy, "{bad}");
+        }
+
+        // A start commit is checked out on a starting branch only.
+        run.execution_policy["start_commit"] = serde_json::json!(commit);
+        for metadata in [
+            serde_json::json!({}),
+            serde_json::json!({"starting_point": {
+                "patch_attachment_id": "7f1c2a0e-3b4d-4c5e-8f60-718293a4b5c6"
+            }}),
+        ] {
+            run.run.metadata = metadata;
+            hashed(&mut run);
+            assert!(run.start_commit().is_err());
+            assert!(run.validate("run-1", "ticket-1").is_err());
+        }
     }
 
     #[test]

@@ -90,6 +90,34 @@ pub enum RunFailure {
         base_branch: String,
         conflicted_files: Vec<String>,
     },
+    /// The run must start from a commit RustGrid named (a guarded recovery's
+    /// reviewed commit), and the worker cannot check it out. Nothing was
+    /// checked out or pushed; a person decides how to go on.
+    StartCommitUnavailable {
+        commit: String,
+        branch: String,
+        problem: StartCommitProblem,
+    },
+}
+
+/// Why a run's start commit cannot be checked out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartCommitProblem {
+    /// The repository has no such commit the worker can fetch.
+    Unreachable,
+    /// The commit exists but is no longer on the run's branch: the branch was
+    /// rewritten after the commit was reviewed.
+    NotOnBranch,
+}
+
+impl StartCommitProblem {
+    /// The stable code reported as the run's `start_commit_failure`.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Unreachable => "unreachable",
+            Self::NotOnBranch => "not_on_branch",
+        }
+    }
 }
 
 impl std::fmt::Display for RunFailure {
@@ -186,6 +214,20 @@ impl std::fmt::Display for RunFailure {
                     format!(" in {}", human_list(conflicted_files))
                 }
             ),
+            Self::StartCommitUnavailable {
+                commit,
+                branch,
+                problem,
+            } => match problem {
+                StartCommitProblem::Unreachable => write!(
+                    formatter,
+                    "human intervention required: the run must start from the reviewed commit {commit} on branch {branch}, but the repository has no such commit the worker can fetch. Nothing was checked out or pushed. Review the branch again and start a new recovery."
+                ),
+                StartCommitProblem::NotOnBranch => write!(
+                    formatter,
+                    "human intervention required: the run must start from the reviewed commit {commit}, but it is no longer on branch {branch} (the branch was rewritten). Nothing was checked out or pushed. Review the branch again and start a new recovery."
+                ),
+            },
         }
     }
 }
@@ -229,6 +271,7 @@ pub fn classify(error: &anyhow::Error) -> RunErrorKind {
             RunFailure::PolicyViolation { .. } => RunErrorKind::PolicyViolation,
             RunFailure::Invariant { .. } => RunErrorKind::Invariant,
             RunFailure::MergeConflict { .. } => RunErrorKind::HumanBlocked,
+            RunFailure::StartCommitUnavailable { .. } => RunErrorKind::HumanBlocked,
         };
     }
     if error

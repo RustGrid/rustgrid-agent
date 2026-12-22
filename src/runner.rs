@@ -1784,15 +1784,25 @@ fn prepare_from(
         tokens,
         running,
     } = *execution;
+    // A guarded recovery's reviewed commit, which the policy hash covers.
+    let start_commit = manifest.start_commit()?;
     starting_point::prepare(
         repo,
-        requested,
+        starting_point::StartRequest {
+            requested,
+            start_commit: start_commit.as_deref(),
+        },
         branch,
         base_branch,
         &format!("{}: apply the starting patch", ticket.key),
         |name| {
             retry_github(reporter, running, "starting_point", || {
                 starting_point::fetch_branch(repo, name, &tokens.token()?, &manifest.web_base_url)
+            })
+        },
+        |commit| {
+            retry_github(reporter, running, "starting_point", || {
+                starting_point::fetch_commit(repo, commit, &tokens.token()?, &manifest.web_base_url)
             })
         },
         |attachment_id| attachments::download_patch(api, manifest, attachment_id),
@@ -1973,7 +1983,7 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
     let starting_point_note = prepared_start.as_ref().map(PreparedStartingPoint::describe);
     let mut continued_head = prepared_start
         .as_ref()
-        .and_then(|prepared| prepared.branch_head.clone());
+        .and_then(PreparedStartingPoint::continued_head);
     if let Some(budget) = reporter.time_budget() {
         budget.set_work(WorkTarget {
             root: repo.root.clone(),
@@ -3866,6 +3876,7 @@ mod tests {
             },
             branch: "agent/rg-1-fix".into(),
             branch_head: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            start_commit: None,
             patch: None,
         };
         refresh_starting_point_section(&github, &repo, &pr, &prepared);

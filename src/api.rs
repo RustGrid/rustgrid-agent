@@ -262,6 +262,7 @@ fn default_capabilities() -> Vec<String> {
     vec![
         VERIFICATION_CAPABILITY.to_owned(),
         crate::starting_point::CAPABILITY.to_owned(),
+        crate::starting_point::START_COMMIT_CAPABILITY.to_owned(),
     ]
 }
 

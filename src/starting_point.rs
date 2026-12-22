@@ -21,7 +21,7 @@ use crate::{
     execution::short_sha,
     git::{Repo, github_environment},
     github_retry::GitHubFailure,
-    run_error::{RunFailure, human_list},
+    run_error::{RunFailure, StartCommitProblem, human_list},
     workspace::git_hooks_disabled,
 };
 
@@ -31,6 +31,24 @@ pub const CAPABILITY: &str = "run_starting_point";
 
 /// The run metadata key RustGrid sets.
 pub const METADATA_KEY: &str = "starting_point";
+
+/// Advertised in the worker heartbeat: this worker checks out a run's
+/// `execution_policy.start_commit` exactly, so RustGrid hands it a guarded
+/// recovery pinned to its reviewed commit. A worker without it would start
+/// from the branch's head, so RustGrid never sends it such a run.
+pub const START_COMMIT_CAPABILITY: &str = "run_start_commit";
+
+/// The execution policy key naming the commit the run starts from.
+pub const START_COMMIT_POLICY_KEY: &str = "start_commit";
+
+/// Whether `commit` is a full commit id as RustGrid sends it: 40 lower-case
+/// hexadecimal digits.
+pub fn is_full_commit(commit: &str) -> bool {
+    commit.len() == 40
+        && commit
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
 
 /// Where the prepared starting point is recorded, inside the clone's `.git`, so
 /// a resumed attempt of the same run does not fetch or apply it again.
@@ -147,6 +165,10 @@ pub struct PreparedStartingPoint {
     /// The fetched head of the requested branch, when the run continues one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_head: Option<String>,
+    /// The commit RustGrid named and the run started from instead of the
+    /// branch's head (a guarded recovery's reviewed commit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patch: Option<AppliedPatch>,
 }
@@ -165,10 +187,22 @@ pub struct AppliedPatch {
 impl PreparedStartingPoint {
     /// For run summaries: the branch and its head, and the patch and its sha256.
     pub fn describe(&self) -> String {
-        let branch = self
-            .branch_head
-            .as_deref()
-            .map(|head| format!("branch `{}` at {}", self.branch, short_sha(head)));
+        let branch = match (self.start_commit.as_deref(), self.branch_head.as_deref()) {
+            (Some(commit), Some(head)) if commit != head => Some(format!(
+                "branch `{}` at the reviewed commit {} (the branch is at {})",
+                self.branch,
+                short_sha(commit),
+                short_sha(head)
+            )),
+            (Some(commit), _) => Some(format!(
+                "branch `{}` at the reviewed commit {}",
+                self.branch,
+                short_sha(commit)
+            )),
+            (None, head) => {
+                head.map(|head| format!("branch `{}` at {}", self.branch, short_sha(head)))
+            }
+        };
         let patch = self
             .patch
             .as_ref()
@@ -179,6 +213,16 @@ impl PreparedStartingPoint {
             (None, Some(patch)) => patch,
             (None, None) => format!("branch `{}`", self.branch),
         }
+    }
+
+    /// The commit the run's work starts from on the branch, which publication
+    /// reconciles the branch from: the start commit when RustGrid pinned one,
+    /// else the branch head the worker fetched. Commits pushed to the branch
+    /// after it are kept, as concurrent work is.
+    pub fn continued_head(&self) -> Option<String> {
+        self.start_commit
+            .clone()
+            .or_else(|| self.branch_head.clone())
     }
 
     /// Tells the agent it continues existing work.
@@ -239,29 +283,49 @@ pub struct Prepared {
     pub resumed: bool,
 }
 
+/// What the run starts from: the requested starting point and, for a guarded
+/// recovery, the commit RustGrid pinned it to.
+#[derive(Clone, Copy, Debug)]
+pub struct StartRequest<'a> {
+    pub requested: &'a StartingPoint,
+    /// `execution_policy.start_commit`: the branch is checked out at exactly
+    /// this commit, not at its head.
+    pub start_commit: Option<&'a str>,
+}
+
 /// Checks out the run's branch at its starting point and commits the patch.
 ///
 /// For a branch, `fetch_branch` fetches it and returns its head, and `branch`
-/// must be that branch. Otherwise `branch` is the run's own branch, created from
-/// `base_branch`. Setup that an earlier attempt finished is reused; setup it
-/// did not finish is redone from the start.
+/// must be that branch. With a start commit the branch is checked out at that
+/// commit instead of its head, once [`ensure_start_commit`] found it on the
+/// branch (`fetch_commit` fetches it by id when it is not); `HEAD` is verified
+/// before anything else happens. Otherwise `branch` is the run's own branch,
+/// created from `base_branch`. Setup that an earlier attempt finished is
+/// reused; setup it did not finish is redone from the start.
+#[allow(clippy::too_many_arguments)]
 pub fn prepare(
     repo: &Repo,
-    requested: &StartingPoint,
+    start: StartRequest<'_>,
     branch: &str,
     base_branch: &str,
     patch_message: &str,
     fetch_branch: impl FnOnce(&str) -> Result<String>,
+    fetch_commit: impl FnOnce(&str) -> Result<()>,
     download_patch: impl FnOnce(&str) -> Result<PatchAttachment>,
 ) -> Result<Prepared> {
+    let requested = start.requested;
     ensure_not_default_branch(branch, base_branch)?;
     if let Some(requested_branch) = &requested.branch
         && requested_branch != branch
     {
         bail!("the run's branch {branch} is not the requested starting branch {requested_branch}");
     }
+    if start.start_commit.is_some() && requested.branch.is_none() {
+        bail!("a start commit needs a starting branch to check it out on");
+    }
     if let Some(record) = read_record(repo)?
         && record.requested == *requested
+        && record.start_commit.as_deref() == start.start_commit
         && record.branch == branch
         && repo.local_branch_exists(branch)?
     {
@@ -288,7 +352,13 @@ pub fn prepare(
         Some(requested_branch) => Some(fetch_branch(requested_branch)?),
         None => None,
     };
-    let start = branch_head.as_deref().unwrap_or(base_branch);
+    if let (Some(commit), Some(head)) = (start.start_commit, branch_head.as_deref()) {
+        ensure_start_commit(repo, commit, head, branch, fetch_commit)?;
+    }
+    let start_ref = start
+        .start_commit
+        .or(branch_head.as_deref())
+        .unwrap_or(base_branch);
     command::checked(
         "git",
         [
@@ -299,10 +369,23 @@ pub fn prepare(
             "--no-track",
             "--force-create",
             branch,
-            start,
+            start_ref,
         ],
         &repo.root,
     )?;
+    if let Some(commit) = start.start_commit {
+        let head = command::checked("git", ["rev-parse", "HEAD"], &repo.root)?;
+        if head != commit {
+            return Err(RunFailure::Invariant {
+                detail: format!(
+                    "branch {branch} was checked out at {head}, not at the start commit {commit}"
+                ),
+            }
+            .into());
+        }
+    }
+    let start_commit = start.start_commit.map(str::to_owned);
+    let start = start_ref;
 
     let patch = match &requested.patch_attachment_id {
         Some(attachment_id) => {
@@ -333,6 +416,7 @@ pub fn prepare(
         requested: requested.clone(),
         branch: branch.to_owned(),
         branch_head,
+        start_commit,
         patch,
     };
     write_record(repo, &record)?;
@@ -381,6 +465,99 @@ pub fn fetch_branch(
         ["rev-parse", "--verify", &format!("{local_ref}^{{commit}}")],
         &repo.root,
     )
+}
+
+/// Checks that `commit` is on the run's branch, whose fetched head is `head`,
+/// before anything is checked out: the commit itself or one of its
+/// ancestors, so a branch that moved on from it is fine. When the branch's
+/// history does not hold it, `fetch_commit` fetches it by id to tell a
+/// rewritten branch (the commit exists elsewhere) from one the worker cannot
+/// reach. Either ends the run with [`RunFailure::StartCommitUnavailable`];
+/// GitHub being unavailable is reported as such.
+pub fn ensure_start_commit(
+    repo: &Repo,
+    commit: &str,
+    head: &str,
+    branch: &str,
+    fetch_commit: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+    if has_commit(repo, commit)? && is_ancestor(repo, commit, head)? {
+        return Ok(());
+    }
+    let unavailable = |problem| RunFailure::StartCommitUnavailable {
+        commit: commit.to_owned(),
+        branch: branch.to_owned(),
+        problem,
+    };
+    if !has_commit(repo, commit)? {
+        if let Err(error) = fetch_commit(commit) {
+            // GitHub being down says nothing about the commit.
+            if error
+                .downcast_ref::<crate::github_retry::GitHubUnavailable>()
+                .is_some()
+                || crate::github_retry::is_transient(&error)
+            {
+                return Err(error);
+            }
+            eprintln!("[warning] could not fetch the start commit {commit}: {error:#}");
+            return Err(unavailable(StartCommitProblem::Unreachable).into());
+        }
+        if !has_commit(repo, commit)? {
+            return Err(unavailable(StartCommitProblem::Unreachable).into());
+        }
+    }
+    Err(unavailable(StartCommitProblem::NotOnBranch).into())
+}
+
+fn has_commit(repo: &Repo, commit: &str) -> Result<bool> {
+    Ok(command::capture(
+        "git",
+        ["cat-file", "-e", &format!("{commit}^{{commit}}")],
+        &repo.root,
+    )?
+    .status
+    .success())
+}
+
+fn is_ancestor(repo: &Repo, commit: &str, head: &str) -> Result<bool> {
+    let output = command::capture(
+        "git",
+        ["merge-base", "--is-ancestor", commit, head],
+        &repo.root,
+    )?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!(
+            "git merge-base --is-ancestor failed: {}",
+            bounded(&output.stderr)
+        ),
+    }
+}
+
+/// Fetches `commit` from origin by its id into a ref of the worker's own, so
+/// a commit no branch holds can still be told apart from a missing one.
+pub fn fetch_commit(
+    repo: &Repo,
+    commit: &str,
+    github_token: &str,
+    web_base_url: &str,
+) -> Result<()> {
+    let fetch = command::capture_with_env(
+        "git",
+        [
+            "fetch",
+            "--no-tags",
+            "origin",
+            &format!("{commit}:refs/rustgrid-agent/start-commit"),
+        ],
+        &repo.root,
+        github_environment(github_token, web_base_url),
+    )?;
+    if !fetch.status.success() {
+        return Err(GitHubFailure::git("git fetch", fetch.status, &fetch.stderr).into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -614,6 +791,31 @@ mod tests {
 
     const PATCH_ID: &str = "7f1c2a0e-3b4d-4c5e-8f60-718293a4b5c6";
 
+    /// [`prepare`] for a run that names no start commit.
+    fn prepare_unpinned(
+        repo: &Repo,
+        requested: &StartingPoint,
+        branch: &str,
+        base_branch: &str,
+        patch_message: &str,
+        fetch_branch: impl FnOnce(&str) -> Result<String>,
+        download_patch: impl FnOnce(&str) -> Result<PatchAttachment>,
+    ) -> Result<Prepared> {
+        prepare(
+            repo,
+            StartRequest {
+                requested,
+                start_commit: None,
+            },
+            branch,
+            base_branch,
+            patch_message,
+            fetch_branch,
+            |_| unreachable!("no start commit is fetched"),
+            download_patch,
+        )
+    }
+
     #[test]
     fn parses_a_branch_a_patch_or_both_from_run_metadata() {
         assert_eq!(StartingPoint::from_metadata(&json!({})).unwrap(), None);
@@ -687,6 +889,7 @@ mod tests {
             requested: StartingPoint::default(),
             branch: "agent/rg-1-fix".into(),
             branch_head: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            start_commit: None,
             patch: Some(AppliedPatch {
                 attachment_id: PATCH_ID.into(),
                 filename: "fix.patch".into(),
@@ -948,7 +1151,7 @@ mod tests {
             patch_attachment_id: Some(PATCH_ID.into()),
         };
 
-        let error = prepare(
+        let error = prepare_unpinned(
             &repo,
             &requested,
             "agent/rg-1-fix",
@@ -993,7 +1196,7 @@ mod tests {
             })
         };
 
-        let prepared = prepare(
+        let prepared = prepare_unpinned(
             &repo,
             &requested,
             "agent/rg-1-fix",
@@ -1017,7 +1220,7 @@ mod tests {
 
         // A resumed attempt of the same run reuses the committed patch.
         git(&repo.root, &["switch", "--quiet", "main"]);
-        let resumed = prepare(
+        let resumed = prepare_unpinned(
             &repo,
             &requested,
             "agent/rg-1-fix",
@@ -1066,7 +1269,7 @@ mod tests {
             patch_attachment_id: None,
         };
 
-        let prepared = prepare(
+        let prepared = prepare_unpinned(
             &repo,
             &requested,
             "agent/rg-1-fix",
@@ -1120,6 +1323,209 @@ mod tests {
         );
     }
 
+    /// `repo` prepared from branch `agent/rg-1-fix` pinned to `commit`.
+    fn prepare_pinned(repo: &Repo, commit: &str) -> Result<Prepared> {
+        let requested = StartingPoint {
+            branch: Some("agent/rg-1-fix".into()),
+            patch_attachment_id: None,
+        };
+        prepare(
+            repo,
+            StartRequest {
+                requested: &requested,
+                start_commit: Some(commit),
+            },
+            "agent/rg-1-fix",
+            "main",
+            "RG-1: apply starting patch",
+            |branch| fetch_branch(repo, branch, "token", "https://github.com"),
+            |commit| fetch_commit(repo, commit, "token", "https://github.com"),
+            |_| unreachable!("no patch is downloaded"),
+        )
+    }
+
+    /// Pushes one more commit to `agent/rg-1-fix` and returns it.
+    fn move_branch(seed: &Repo, file: &str) -> String {
+        git(&seed.root, &["switch", "--quiet", "agent/rg-1-fix"]);
+        fs::write(seed.root.join(file), "pushed after the review\n").unwrap();
+        let head = commit_all(&seed.root, "RG-1: pushed after the review");
+        git(
+            &seed.root,
+            &["push", "--quiet", "--force", "origin", "agent/rg-1-fix"],
+        );
+        git(&seed.root, &["switch", "--quiet", "main"]);
+        head
+    }
+
+    /// The worker clone's state a failed start must leave as it was.
+    fn clone_state(repo: &Repo) -> (String, String, Vec<String>, bool) {
+        (
+            git(&repo.root, &["rev-parse", "HEAD"]),
+            git(&repo.root, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            git(
+                &repo.root,
+                &["for-each-ref", "--format=%(refname)", "refs/heads"],
+            )
+            .lines()
+            .map(str::to_owned)
+            .collect(),
+            repo.dirty_paths().unwrap().is_empty(),
+        )
+    }
+
+    #[test]
+    fn a_pinned_run_starts_from_the_reviewed_commit_after_the_branch_moved() {
+        let directory = tempfile::tempdir().unwrap();
+        let (seed, remote) = repository(directory.path());
+        let reviewed = pull_request_branch(&seed);
+        let moved = move_branch(&seed, "later.txt");
+        let repo = worker_clone(&remote, &directory.path().join("clone"));
+
+        let prepared = prepare_pinned(&repo, &reviewed).unwrap();
+
+        assert_eq!(git(&repo.root, &["rev-parse", "HEAD"]), reviewed);
+        assert_eq!(
+            git(&repo.root, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "agent/rg-1-fix"
+        );
+        assert!(!repo.root.join("later.txt").exists());
+        assert_eq!(
+            prepared.record.start_commit.as_deref(),
+            Some(reviewed.as_str())
+        );
+        assert_eq!(prepared.record.branch_head.as_deref(), Some(moved.as_str()));
+        let description = prepared.record.describe();
+        assert!(description.contains(&format!("reviewed commit {}", short_sha(&reviewed))));
+        assert!(description.contains(&format!("the branch is at {}", short_sha(&moved))));
+
+        // A resumed attempt reuses it; one pinned to another commit does not.
+        git(&repo.root, &["switch", "--quiet", "main"]);
+        let resumed = prepare_pinned(&repo, &reviewed).unwrap();
+        assert!(resumed.resumed);
+        assert_eq!(git(&repo.root, &["rev-parse", "HEAD"]), reviewed);
+        let repinned = prepare_pinned(&repo, &moved).unwrap();
+        assert!(!repinned.resumed);
+        assert_eq!(git(&repo.root, &["rev-parse", "HEAD"]), moved);
+    }
+
+    #[test]
+    fn publishing_a_pinned_run_keeps_the_commits_pushed_after_the_review() {
+        let directory = tempfile::tempdir().unwrap();
+        let (seed, remote) = repository(directory.path());
+        let reviewed = pull_request_branch(&seed);
+        let moved = move_branch(&seed, "later.txt");
+        let repo = worker_clone(&remote, &directory.path().join("clone"));
+        let prepared = prepare_pinned(&repo, &reviewed).unwrap();
+        let continued = prepared.record.continued_head();
+        assert_eq!(continued.as_deref(), Some(reviewed.as_str()));
+
+        // The agent works from the reviewed commit, then the run publishes as
+        // any run continuing a branch does: reconciled with the branch's head
+        // and pushed with a lease on it.
+        fs::write(repo.root.join("feature.txt"), "after review\n").unwrap();
+        let commit = repo
+            .commit_paths(&["feature.txt".into()], "RG-1: address review")
+            .unwrap();
+        let reconciled = repo
+            .reconcile_remote_branch_from(
+                "agent/rg-1-fix",
+                &commit,
+                continued.as_deref(),
+                "token",
+                "https://github.com",
+            )
+            .unwrap();
+        repo.push_with_lease(
+            "agent/rg-1-fix",
+            &reconciled.commit,
+            Some(&moved),
+            "token",
+            "https://github.com",
+        )
+        .unwrap();
+
+        let pushed = git(&remote, &["rev-parse", "agent/rg-1-fix"]);
+        assert_eq!(pushed, reconciled.commit);
+        assert!(repo.contains_commit(&moved, &pushed).unwrap());
+        assert!(repo.contains_commit(&reviewed, &pushed).unwrap());
+        assert_eq!(
+            git(&remote, &["show", &format!("{pushed}:feature.txt")]),
+            "after review"
+        );
+    }
+
+    #[test]
+    fn a_commit_no_longer_on_the_rewritten_branch_stops_the_run_and_changes_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let (seed, remote) = repository(directory.path());
+        let reviewed = pull_request_branch(&seed);
+        // The reviewed commit survives on another branch, as GitHub keeps a
+        // force-pushed commit fetchable by id, while the run's branch is
+        // rewritten from main.
+        git(
+            &seed.root,
+            &[
+                "push",
+                "--quiet",
+                "origin",
+                &format!("{reviewed}:refs/heads/keep"),
+            ],
+        );
+        git(
+            &seed.root,
+            &["switch", "--quiet", "-C", "agent/rg-1-fix", "main"],
+        );
+        git(&seed.root, &["switch", "--quiet", "main"]);
+        move_branch(&seed, "rewritten.txt");
+        git(
+            &remote,
+            &["config", "uploadpack.allowAnySHA1InWant", "true"],
+        );
+        let repo = worker_clone(&remote, &directory.path().join("clone"));
+        let before = clone_state(&repo);
+        let remote_before = remote_heads(&remote);
+
+        let error = prepare_pinned(&repo, &reviewed).unwrap_err();
+
+        let Some(RunFailure::StartCommitUnavailable {
+            commit, problem, ..
+        }) = error.downcast_ref::<RunFailure>()
+        else {
+            panic!("unexpected error: {error:#}");
+        };
+        assert_eq!(
+            (commit.as_str(), *problem),
+            (reviewed.as_str(), StartCommitProblem::NotOnBranch)
+        );
+        assert_eq!(clone_state(&repo), before);
+        assert_eq!(remote_heads(&remote), remote_before);
+        assert!(read_record(&repo).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_unreachable_start_commit_stops_the_run_and_changes_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let (seed, remote) = repository(directory.path());
+        pull_request_branch(&seed);
+        let repo = worker_clone(&remote, &directory.path().join("clone"));
+        let before = clone_state(&repo);
+        let remote_before = remote_heads(&remote);
+        let missing = "0123456789abcdef0123456789abcdef01234567";
+
+        let error = prepare_pinned(&repo, missing).unwrap_err();
+
+        let Some(failure @ RunFailure::StartCommitUnavailable { problem, .. }) =
+            error.downcast_ref::<RunFailure>()
+        else {
+            panic!("unexpected error: {error:#}");
+        };
+        assert_eq!(*problem, StartCommitProblem::Unreachable);
+        assert!(failure.to_string().contains(missing), "{failure}");
+        assert_eq!(clone_state(&repo), before);
+        assert_eq!(remote_heads(&remote), remote_before);
+        assert!(read_record(&repo).unwrap().is_none());
+    }
+
     #[test]
     fn concurrent_pushes_to_the_branch_keep_the_patch_commit() {
         let directory = tempfile::tempdir().unwrap();
@@ -1131,7 +1537,7 @@ mod tests {
             branch: Some("agent/rg-1-fix".into()),
             patch_attachment_id: Some(PATCH_ID.into()),
         };
-        let prepared = prepare(
+        let prepared = prepare_unpinned(
             &repo,
             &requested,
             "agent/rg-1-fix",
@@ -1266,7 +1672,7 @@ mod tests {
             branch: Some("main".into()),
             patch_attachment_id: None,
         };
-        let error = prepare(
+        let error = prepare_unpinned(
             &repo,
             &requested,
             "main",

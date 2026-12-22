@@ -503,13 +503,11 @@ fn heartbeat_advertises_the_verification_and_starting_point_capabilities() {
     let client = RustGridClient::new(&context(url)).unwrap();
     assert!(client.advertises(rustgrid_agent::verification::CAPABILITY));
     assert!(client.advertises(rustgrid_agent::starting_point::CAPABILITY));
+    assert!(client.advertises(rustgrid_agent::starting_point::START_COMMIT_CAPABILITY));
     client.heartbeat("worker-1").unwrap();
-    assert!(
-        request
-            .recv()
-            .unwrap()
-            .contains("\"capabilities\":[\"verification\",\"run_starting_point\"]")
-    );
+    assert!(request.recv().unwrap().contains(
+        "\"capabilities\":[\"verification\",\"run_starting_point\",\"run_start_commit\"]"
+    ));
 
     let Some((url, request)) = server(json!({})) else {
         return;
