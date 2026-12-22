@@ -933,7 +933,8 @@ impl ExecutionFailure {
                 | RunFailure::RequiredCheckNeedsAttention { .. }
                 | RunFailure::CiRepairDeclinedCodeFailure { .. }
                 | RunFailure::ValidationRepairDeclinedChange { .. }
-                | RunFailure::HumanIntervention { .. } => ExecutionFailureKind::HumanBlocked,
+                | RunFailure::HumanIntervention { .. }
+                | RunFailure::StartCommitUnavailable { .. } => ExecutionFailureKind::HumanBlocked,
                 RunFailure::InfrastructureTransient { .. } => {
                     ExecutionFailureKind::Infrastructure(InfrastructureError {
                         component: "worker".into(),
@@ -968,7 +969,8 @@ impl ExecutionFailure {
                 RunFailure::HumanIntervention { .. }
                 | RunFailure::CiRepairDeclinedCodeFailure { .. }
                 | RunFailure::ValidationRepairDeclinedChange { .. }
-                | RunFailure::GateEnvironmentMissing { .. } => FailureKind::HumanIntervention,
+                | RunFailure::GateEnvironmentMissing { .. }
+                | RunFailure::StartCommitUnavailable { .. } => FailureKind::HumanIntervention,
                 RunFailure::MergeConflict { .. } => FailureKind::MergeConflict,
                 RunFailure::RequiredCheckNeedsAttention { .. } => FailureKind::CiNeedsAttention,
                 RunFailure::GateOutOfMemory { .. } => FailureKind::ResourceLimit,
@@ -976,13 +978,16 @@ impl ExecutionFailure {
             };
             let failure_details =
                 gate_out_of_memory_details(failure).or_else(|| gate_environment_details(failure));
+            let metadata = start_commit_metadata(failure);
+            let extra = (failure_details.is_some() || !metadata.is_empty()).then(|| {
+                Box::new(FailureExtras {
+                    metadata,
+                    details: failure_details,
+                    ..FailureExtras::default()
+                })
+            });
             return Self {
-                extra: failure_details.map(|details| {
-                    Box::new(FailureExtras {
-                        details: Some(details),
-                        ..FailureExtras::default()
-                    })
-                }),
+                extra,
                 ..Self::with_safe_source(kind, error.to_string(), failure.to_string())
                     .with_failure_kind(failure_kind)
             };
@@ -1052,6 +1057,20 @@ impl ExecutionFailure {
             message,
             "an unclassified local worker operation failed",
         )
+    }
+}
+
+/// The run `metadata` of a start commit the worker could not check out: the
+/// typed `start_commit_failure` (`unreachable` or `not_on_branch`), so
+/// RustGrid and a person can tell why it stopped. The message names the
+/// commit.
+fn start_commit_metadata(failure: &RunFailure) -> serde_json::Map<String, serde_json::Value> {
+    match failure {
+        RunFailure::StartCommitUnavailable { problem, .. } => serde_json::Map::from_iter([(
+            "start_commit_failure".to_owned(),
+            serde_json::json!(problem.code()),
+        )]),
+        _ => serde_json::Map::new(),
     }
 }
 
@@ -1997,6 +2016,39 @@ mod tests {
         assert!(message.contains("not a code failure"), "{message}");
         assert!(message.contains("`executor.memory`"), "{message}");
         assert!(message.contains("8 GiB"), "{message}");
+    }
+
+    #[test]
+    fn an_unavailable_start_commit_is_a_typed_failure_for_a_person() {
+        for (problem, code) in [
+            (
+                crate::run_error::StartCommitProblem::Unreachable,
+                "unreachable",
+            ),
+            (
+                crate::run_error::StartCommitProblem::NotOnBranch,
+                "not_on_branch",
+            ),
+        ] {
+            let failure = ExecutionFailure::from_anyhow(
+                RunFailure::StartCommitUnavailable {
+                    commit: "0123456789abcdef0123456789abcdef01234567".into(),
+                    branch: "agent/rg-1-fix".into(),
+                    problem,
+                }
+                .into(),
+            );
+            assert_eq!(failure.terminal_outcome(), TerminalOutcome::Blocked);
+            assert!(!failure.retryable());
+            assert_eq!(failure.failure_kind(), FailureKind::HumanIntervention);
+            assert_eq!(
+                failure.metadata(),
+                serde_json::json!({
+                    "failure_kind": "human_intervention",
+                    "start_commit_failure": code,
+                })
+            );
+        }
     }
 
     #[test]

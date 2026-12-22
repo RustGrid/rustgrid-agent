@@ -9,7 +9,9 @@ use crate::{
     architecture::ArchitectureContext,
     config::RepoConfig,
     error::ManifestError,
-    starting_point::{StartingPoint, ensure_not_default_branch},
+    starting_point::{
+        START_COMMIT_POLICY_KEY, StartingPoint, ensure_not_default_branch, is_full_commit,
+    },
 };
 
 pub type ManifestResult<T> = std::result::Result<T, ManifestValidationError>;
@@ -353,6 +355,49 @@ impl ExecutionManifest {
         })
     }
 
+    /// The commit the run must start from (a guarded recovery's reviewed
+    /// commit, ADD-689). RustGrid names it twice: in
+    /// `execution_policy.start_commit`, which the policy hash covers, and in
+    /// `metadata.starting_point.commit`. Both or neither, and the same
+    /// commit, or the manifest is refused: a RustGrid release that predates
+    /// start commits passes the metadata on but leaves the policy without
+    /// it, and such a run must not start from the branch's head. `None` when
+    /// neither names one.
+    pub fn start_commit(&self) -> ManifestResult<Option<String>> {
+        self.start_commit_impl().map_err(|error| {
+            ManifestValidationError::from_anyhow(ManifestError::InvalidPolicy, error)
+        })
+    }
+
+    fn start_commit_impl(&self) -> Result<Option<String>> {
+        let policy = match self.execution_policy.get(START_COMMIT_POLICY_KEY) {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(commit)) if is_full_commit(commit) => {
+                Some(commit.clone())
+            }
+            Some(_) => bail!(
+                "execution policy {START_COMMIT_POLICY_KEY} must be a full lower-case commit id"
+            ),
+        };
+        let starting_point = StartingPoint::from_metadata(&self.run.metadata)?;
+        let pinned = starting_point
+            .as_ref()
+            .and_then(|start| start.commit.clone());
+        match (policy, pinned) {
+            (None, None) => Ok(None),
+            (Some(policy), Some(pinned)) if policy == pinned => Ok(Some(policy)),
+            (Some(policy), Some(pinned)) => bail!(
+                "execution policy {START_COMMIT_POLICY_KEY} {policy} is not the run's pinned commit {pinned}"
+            ),
+            (None, Some(pinned)) => bail!(
+                "the run is pinned to commit {pinned}, but its execution policy names no {START_COMMIT_POLICY_KEY}: the manifest was served or first read by a RustGrid release without start commits, and the run must not start from the branch's head"
+            ),
+            (Some(policy), None) => bail!(
+                "execution policy {START_COMMIT_POLICY_KEY} {policy} needs a starting_point branch pinned to it"
+            ),
+        }
+    }
+
     fn starting_point_impl(&self) -> Result<Option<StartingPoint>> {
         let Some(starting_point) = StartingPoint::from_metadata(&self.run.metadata)? else {
             return Ok(None);
@@ -445,6 +490,7 @@ impl ExecutionManifest {
             bail!("execution policy hash does not match the manifest payload");
         }
         self.policy()?.validate()?;
+        self.start_commit()?;
         if let Some(architecture) = &self.architecture {
             architecture
                 .validate(run_id)
@@ -1145,6 +1191,88 @@ mod tests {
             "resume_from_run_id": "run-previous"
         });
         assert!(fresh.resume_from_run_id().is_err());
+    }
+
+    #[test]
+    fn reads_the_start_commit_from_the_hashed_policy() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let mut run = manifest();
+        let hashed = |run: &mut ExecutionManifest| {
+            run.execution_policy_sha256 =
+                hex::encode(Sha256::digest(run.execution_policy.to_string().as_bytes()));
+        };
+        run.run.metadata = serde_json::json!({"starting_point": {"branch": "agent/rg-1-fix"}});
+        hashed(&mut run);
+        // An unpinned run is unchanged.
+        assert_eq!(run.start_commit().unwrap(), None);
+        assert!(run.validate("run-1", "ticket-1").is_ok());
+
+        // As this RustGrid serves a pinned run: both places, one commit.
+        run.run.metadata = serde_json::json!({"starting_point": {
+            "branch": "agent/rg-1-fix", "commit": commit
+        }});
+        run.execution_policy["start_commit"] = serde_json::json!(commit);
+        // The hash covers it: a start commit added after hashing is refused.
+        assert!(run.validate("run-1", "ticket-1").is_err());
+        hashed(&mut run);
+        assert!(run.validate("run-1", "ticket-1").is_ok());
+        assert_eq!(run.start_commit().unwrap().as_deref(), Some(commit));
+
+        // A later read by a RustGrid release that predates start commits
+        // serializes the policy without the key but keeps the stored hash.
+        let snapshot_hash = run.execution_policy_sha256.clone();
+        run.execution_policy
+            .as_object_mut()
+            .unwrap()
+            .remove("start_commit");
+        run.execution_policy_sha256 = snapshot_hash;
+        assert!(run.validate("run-1", "ticket-1").is_err());
+        // The first read by such a release hashes a policy without it.
+        hashed(&mut run);
+        let error = run.validate("run-1", "ticket-1").unwrap_err();
+        assert_eq!(error.kind, ManifestError::InvalidPolicy);
+        assert!(run.start_commit().unwrap_err().to_string().contains(commit));
+
+        let other = "1123456789abcdef0123456789abcdef01234567";
+        for (policy, metadata) in [
+            // The two names disagree.
+            (
+                serde_json::json!(other),
+                serde_json::json!({"starting_point": {"branch": "agent/rg-1-fix", "commit": commit}}),
+            ),
+            // A policy commit without the metadata pin.
+            (
+                serde_json::json!(commit),
+                serde_json::json!({"starting_point": {"branch": "agent/rg-1-fix"}}),
+            ),
+            (serde_json::json!(commit), serde_json::json!({})),
+            // Malformed commits.
+            (
+                serde_json::json!(commit.to_ascii_uppercase()),
+                serde_json::json!({"starting_point": {"branch": "agent/rg-1-fix", "commit": commit}}),
+            ),
+            (serde_json::json!(7), serde_json::json!({})),
+            (
+                serde_json::Value::Null,
+                serde_json::json!({"starting_point": {"branch": "agent/rg-1-fix", "commit": &commit[..39]}}),
+            ),
+            // A pin needs a branch.
+            (
+                serde_json::json!(commit),
+                serde_json::json!({"starting_point": {
+                    "patch_attachment_id": "7f1c2a0e-3b4d-4c5e-8f60-718293a4b5c6",
+                    "commit": commit
+                }}),
+            ),
+        ] {
+            run.execution_policy["start_commit"] = policy.clone();
+            run.run.metadata = metadata.clone();
+            hashed(&mut run);
+            assert!(
+                run.validate("run-1", "ticket-1").is_err(),
+                "{policy} {metadata}"
+            );
+        }
     }
 
     #[test]

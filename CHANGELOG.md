@@ -5,6 +5,26 @@ Semantic Versioning.
 
 ## Unreleased
 
+### Added
+
+- A guarded recovery that RustGrid pinned to the commit a person reviewed
+  (ADD-689, RustGrid contract 3.93.0) starts from exactly that commit. The
+  worker reads it from `execution_policy.start_commit`, which the policy
+  hash covers, fetches the starting branch, checks that the commit is on it
+  (a branch that moved on from it is fine), checks the branch out at that
+  commit and verifies `HEAD` before the agent starts. A commit it cannot
+  fetch, or one no longer on the branch because the branch was rewritten,
+  ends the run for a person (`failure_kind` `human_intervention`, new
+  `start_commit_failure` `unreachable` or `not_on_branch`) before anything
+  is checked out or pushed. The worker reports the new `run_start_commit`
+  heartbeat capability, so RustGrid hands such a run only to a worker that
+  enforces it. RustGrid also names the commit in
+  `metadata.starting_point.commit` (accepted now), and the worker refuses a
+  manifest whose policy and metadata do not name the same commit, as one
+  served by a RustGrid release without start commits does. Older workers
+  refuse the unknown field, so no version combination starts a pinned run
+  from the branch's head.
+
 ### Security
 
 - The sandbox template image (AGENT-103) moves to Playwright 1.66.1

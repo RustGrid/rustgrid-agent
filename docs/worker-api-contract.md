@@ -357,9 +357,10 @@ worker using its runtime credential.
 
 The heartbeat advertises `max_concurrency` and `capabilities`, the work kinds
 this worker can run besides plain coding runs. This version advertises
-`["verification", "run_starting_point"]`; see
-[verification jobs](#verification-jobs) and
-[run starting points](#run-starting-points). The worker resumes
+`["verification", "run_starting_point", "run_start_commit"]`; see
+[verification jobs](#verification-jobs),
+[run starting points](#run-starting-points) and
+[start commits](#start-commits). The worker resumes
 `GET /agent-workers/{worker_id}/queue/stream` with `Last-Event-ID`, replays gaps
 through `GET /agent-workers/{worker_id}/queue`, and reconciles only active runs
 from `GET /agent-workers/{worker_id}/runs?status=running`. That recovery
@@ -396,8 +397,9 @@ branches, other tickets' branches, and fork branches.
 }
 ```
 
-Both fields are optional, but at least one is required. The worker rejects the
-manifest when `starting_point` has any other field, `branch` is not a valid
+Both fields are optional, but at least one is required. A guarded recovery
+also has `commit` (see [start commits](#start-commits)). The worker rejects
+the manifest when `starting_point` has any other field, `branch` is not a valid
 branch name or names the default branch, `patch_attachment_id` is not a UUID,
 or it is combined with `resume_from_run_id`. A `branch` cannot be combined
 with `fresh_start: true`; a patch can.
@@ -420,6 +422,39 @@ with `fresh_start: true`; a patch can.
   or changes nothing, stops the run for a person with the conflicting files and
   Git's error. The worker never falls back to the default branch.
 - **Both.** The worker checks out the branch, then applies the patch on top.
+
+### Start commits
+
+A guarded recovery that starts from a branch carries the commit the person
+reviewed twice: as `execution_policy.start_commit` (40 lower-case
+hexadecimal digits), part of the policy RustGrid snapshots on the first
+manifest read, so `execution_policy_sha256` covers it and every read returns
+it unchanged; and as `metadata.starting_point.commit`. RustGrid sends such a
+run only to a worker that advertises the `run_start_commit` capability.
+
+The second copy makes every version combination fail closed. A worker that
+predates start commits rejects a `starting_point` with a field it does not
+know, so it refuses the run instead of starting from the branch's head. A
+RustGrid release that predates them passes the metadata on unchanged but
+leaves `start_commit` out of the policy it snapshots and serializes, so this
+worker refuses any manifest that names the commit in one place but not the
+other, names two different commits, or names one that is not a full commit
+id or has no `starting_point.branch` (`InvalidPolicy`). Nothing is fetched,
+checked out or pushed. A policy whose `start_commit` was dropped after
+hashing fails the hash check.
+
+The worker fetches the branch, checks that the start commit is on it (the
+commit itself or an ancestor of the branch's head, so a branch that moved on
+from it is fine), checks the branch out at that commit, and verifies that
+`HEAD` is that commit before it applies a patch or starts the agent. When the
+branch's history does not hold the commit, it fetches the commit by id: a
+commit it can fetch is no longer on the branch (the branch was rewritten), and
+one it cannot fetch is unreachable. Either stops the run for a person
+(`failure_kind` `human_intervention`, `start_commit_failure` `not_on_branch` or
+`unreachable`) before anything is checked out or pushed. GitHub being
+unavailable is reported as such, not as a missing commit. Publication then
+reconciles the branch from the start commit, so commits pushed to the branch
+after the review are kept and the agent's commits land on top of them.
 
 The worker checks that the run's branch is not the repository's default branch
 when it reads the manifest, when it checks out the branch, and before every
