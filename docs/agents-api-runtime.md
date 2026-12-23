@@ -38,7 +38,7 @@ stdin and these variables (set by the worker, never by a policy):
 | --- | --- |
 | `RUSTGRID_AGENTS_API_URL` | `<api>/agent-gateway/openai-agents` |
 | `RUSTGRID_MODEL_GATEWAY_TOKEN` | the run-scoped gateway token |
-| `RUSTGRID_AGENTS_API_INPUT_KEY` | `<run>-input`, the run's one input key |
+| `RUSTGRID_AGENTS_API_INPUT_KEY` | `<run>-input`, the prefix of the run's one input key |
 | `RUSTGRID_AGENTS_API_EXEC_SERVER` | the signed exec-server command (JSON) |
 
 It then:
@@ -59,15 +59,22 @@ It then:
    attempt or a restarted worker sent the input), it is this attempt's
    turn. Two or more, or a root turn without an id, end the run for a
    person before any input (`agents_api_turn_ambiguous`).
-4. Sends the prompt with `POST session/events` under the run's one
-   `Idempotency-Key`, `<run>-input`, the same for every attempt and after a
-   worker restart. RustGrid forwards that key again, which OpenAI
-   deduplicates, and refuses any other key with 409
-   `codex_agents_api_input_already_sent`: that, or any other 409, ends the
-   run for a person and nothing more is sent. A transient failure of the
-   send is retried with the same key (at most three tries). When the
-   session already has its root turn, a failed resend is logged and the
-   turn followed.
+4. Sends the prompt with `POST session/events`. The input's identity is
+   bound to the exact prompt: its digest is the SHA-256 of the canonical
+   input body (serde_json's compact form, keys sorted), hex, first 32
+   characters; the `Idempotency-Key` is `<run>-input-<digest>` and the
+   digest also goes in `X-RustGrid-Input-Digest`. RustGrid records the
+   session's one input digest, forwards the same key and digest again
+   (a worker restart sending the same prompt), which OpenAI deduplicates,
+   and refuses any other with 409 `codex_agents_api_input_already_sent`:
+   that, or any other 409, ends the run for a person and nothing more is
+   sent. A transient failure of the send is retried with the same key (at
+   most three tries). Only a confirmed send of the byte-equivalent input
+   lets the attempt follow, recover or report the session's root turn: a
+   send that still fails without a definite answer (no response, 429 or
+   5xx) cancels the turn (`<run>-input-cancel`) and ends the run for a
+   person (`agents_api_session_unresolved`), even when the session already
+   has a turn.
 5. Prints Codex `--json` events for the root turn only: `turn.started`,
    `agent_message` items for its text, `command_execution` items for the
    commands it ran, and throttled activity so the idle watchdog sees a live
@@ -95,10 +102,9 @@ reconnects, and eight drops end the attempt (`stream_lost`). An
 exec-server that exits before the turn ends cancels the turn and fails the
 attempt.
 
-When the attempt cannot follow its turn any further (a send that failed
-without a definite answer: no response, 429 or 5xx; a refused or lost
-stream; the turn not found; any error after the send), the worker reads the
-session's one root turn: if its resource shows it ended, that end is
+When the attempt cannot follow its turn any further after a confirmed send
+(a refused or lost stream, the turn not found, any error), the worker reads
+the session's one root turn: if its resource shows it ended, that end is
 reported. Otherwise the worker cancels it (`<run>-input-cancel`) and the run
 ends for a person (`agents_api_session_unresolved`), with no further input.
 
@@ -114,6 +120,7 @@ running.
 | `session_budget_exceeded`, `codex_agents_api_spend_cap_reached` | `spend_limit_reached` | human intervention |
 | `codex_agents_api_session_unresolved`, `codex_agents_api_spend_cap_unverified`, `codex_agents_api_spend_ceiling_too_small`, `codex_agents_api_raw_gateway_refused` (RustGrid) | `agents_api_unverified` | human intervention |
 | `codex_agents_api_input_already_sent`, or any 409 to the input (RustGrid) | `agents_api_unverified` | human intervention |
+| `agents_api_repair_unsupported` (the worker, before any gateway call) | `agents_api_unverified` | human intervention |
 | `agents_api_session_unresolved`, `agents_api_turn_not_found`, `agents_api_turn_ambiguous`, `agents_api_turn_boundary_unavailable` (the worker) | `agents_api_unverified` | human intervention |
 | `credit_balance_exhausted`, `codex_agents_api_credit_exhausted` | `out_of_credits` | human intervention |
 | `codex_agents_api_ineligible` | `provider_account_restricted` | human intervention |
@@ -121,11 +128,15 @@ running.
 
 ## Limits
 
-- One input per session means one turn per run. A later attempt in the
-  same run (a follow-up after the completion check, for example) sends the
-  same input again, which starts nothing: it reports the session's one root
-  turn as it stands. A follow-up prompt does not reach the agent on this
-  route.
+- **One prompt per run.** The session takes the run's first implementation
+  prompt and nothing else. A repair or follow-up prompt (a validation
+  repair, a CI repair, a gate repair, or a later attempt whose prompt
+  differs, such as the completion handoff) ends the run for a person
+  (`agents_api_repair_unsupported`) before anything reaches RustGrid's
+  gateway or OpenAI: no input is sent, and no output, usage, message or
+  evidence of the earlier turn is reported for it. Only the same prompt
+  again (a retry after an idle timeout, or a restarted worker) is the same
+  input.
 - Runs only where the executor runs commands on the host: hosted VMs and the
   local executor. A Docker Sandbox executor refuses the run.
 - The exec-server and the commands it runs share the coding-agent user, so

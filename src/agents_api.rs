@@ -115,13 +115,62 @@ pub(crate) fn session_args() -> Result<Vec<String>> {
     ])
 }
 
-/// The run's one input key. A session takes exactly one input, ever: RustGrid
-/// forwards the same key again (a retry, a restarted worker, a later
-/// attempt), which OpenAI deduplicates, and refuses any other key with
-/// `codex_agents_api_input_already_sent`. So the key is the run's, stable
-/// across attempts and worker restarts.
+/// The prefix of the run's input key (`<run>-input`), which the subcommand
+/// completes with the input's digest; the cancel key is `<run>-input-cancel`.
 pub(crate) fn input_key(run_id: &str) -> String {
     format!("{run_id}-input")
+}
+
+/// The header that carries the input's digest to RustGrid.
+pub(crate) const INPUT_DIGEST_HEADER: &str = "X-RustGrid-Input-Digest";
+/// The worker's code for a repair or follow-up prompt on this route.
+pub(crate) const REPAIR_UNSUPPORTED: &str = "agents_api_repair_unsupported";
+
+/// The input message's body, as sent.
+fn input_body(prompt: &str) -> Value {
+    json!({"events": [{
+        "type": "agent.session.input.message",
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": prompt}]}]
+    }]})
+}
+
+/// The input's identity: the SHA-256 of its canonical body (serde_json's
+/// compact form, keys sorted), hex, first 32 characters. A session takes
+/// exactly one input, ever: RustGrid records its digest, forwards the same
+/// key and digest again (a retry, a restarted worker), which OpenAI
+/// deduplicates, and refuses any other with
+/// `codex_agents_api_input_already_sent`. Only a byte-equivalent replay can
+/// so reach the session's turn.
+pub(crate) fn input_digest(prompt: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let body = serde_json::to_string(&input_body(prompt)).unwrap_or_default();
+    let hex = Sha256::digest(body.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    hex[..32].to_owned()
+}
+
+/// The run's input key for this prompt, `<run>-input-<digest>`, and the
+/// digest.
+pub(crate) fn keyed_input(input_key: &str, prompt: &str) -> (String, String) {
+    let digest = input_digest(prompt);
+    (format!("{input_key}-{digest}"), digest)
+}
+
+/// Ends the run for a person, before anything reaches RustGrid's gateway or
+/// OpenAI: a repair or follow-up prompt on this route, whose session takes
+/// the run's one prompt. Nothing of an earlier turn is reported for it.
+pub(crate) fn repair_unsupported(reason: &str) -> anyhow::Error {
+    anyhow::Error::new(crate::agent_exit::AgentProcessExit::from_parts(
+        "Codex",
+        None,
+        None,
+        "",
+        Some(&format!(
+            "{REPAIR_UNSUPPORTED}: {reason}; an OpenAI Agents API session takes one prompt per run"
+        )),
+    ))
 }
 
 /// Deletes the run's session when the run ends. Best effort, and logged:
@@ -306,23 +355,22 @@ impl Gateway {
         }
     }
 
-    /// Sends one input message; a transient failure is retried with the same
-    /// key, which OpenAI deduplicates.
+    /// Sends one input message under its key and digest; a transient
+    /// failure is retried with the same key, which OpenAI deduplicates.
     pub(crate) fn send_input(
         &self,
         key: &str,
+        digest: &str,
         prompt: &str,
     ) -> std::result::Result<(), GatewayError> {
-        let body = json!({"events": [{
-            "type": "agent.session.input.message",
-            "input": [{"role": "user", "content": [{"type": "input_text", "text": prompt}]}]
-        }]});
+        let body = input_body(prompt);
         let mut attempt = 0;
         loop {
             attempt += 1;
             let response = self
                 .request(&self.http, reqwest::Method::POST, "session/events")
                 .header("Idempotency-Key", key)
+                .header(INPUT_DIGEST_HEADER, digest)
                 .json(&body)
                 .send();
             let result = match response {
@@ -984,9 +1032,10 @@ pub(crate) fn drive(
             return Err(stop(gateway, input_key, TURN_AMBIGUOUS, &message));
         }
     }
-    // Always the run's one key: a session that already has its input
-    // deduplicates it.
-    if let Err(error) = gateway.send_input(input_key, prompt) {
+    // The run's key for exactly this prompt: a session that already took it
+    // deduplicates it, and RustGrid refuses any other prompt.
+    let (key, digest) = keyed_input(input_key, prompt);
+    if let Err(error) = gateway.send_input(&key, &digest, prompt) {
         if error.status == Some(409) || error.code == INPUT_ALREADY_SENT {
             // Another key's input is the session's: nothing more is sent.
             return Err(GatewayError {
@@ -999,22 +1048,17 @@ pub(crate) fn drive(
             }
             .into());
         }
-        if translator.root_turn.is_none() {
-            if error.uncertain() {
-                // The input may have been accepted: report its turn only if
-                // it is seen to have ended, otherwise stop for a person.
-                return resolve_or_stop(
-                    gateway,
-                    &mut translator,
-                    input_key,
-                    &error.to_string(),
-                    out,
-                );
-            }
+        if translator.root_turn.is_none() && !error.uncertain() {
             return Err(error.into());
         }
-        // The session took this key's input before; its turn is followed.
-        eprintln!("[agents-api] the input was sent before ({error}); following its turn");
+        // Without a confirmed send nothing shows the session's turn is this
+        // prompt's: it is never reported, only stopped.
+        return Err(stop(
+            gateway,
+            input_key,
+            SESSION_UNRESOLVED,
+            &format!("the input was not confirmed ({error})"),
+        ));
     }
 
     let end = match follow_turn(

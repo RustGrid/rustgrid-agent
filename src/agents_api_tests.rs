@@ -24,6 +24,7 @@ struct Recorded {
     method: String,
     path: String,
     idempotency_key: Option<String>,
+    input_digest: Option<String>,
     authorization: Option<String>,
     body: String,
 }
@@ -279,6 +280,7 @@ fn read_request(stream: &mut TcpStream) -> Option<Recorded> {
         method,
         path,
         idempotency_key: header("idempotency-key"),
+        input_digest: header("x-rustgrid-input-digest"),
         authorization: header("authorization"),
         body: String::from_utf8_lossy(&bytes[header_end + 4..]).into_owned(),
     })
@@ -385,6 +387,22 @@ fn run_drive(mock: &Mock, server: &FakeExecServer, key: &str) -> (Result<()>, St
     (result, String::from_utf8(out).unwrap())
 }
 
+/// The key an input of "Do the task." goes out under.
+fn sent_key(prefix: &str) -> String {
+    keyed_input(prefix, "Do the task.").0
+}
+
+fn run_drive_with(
+    mock: &Mock,
+    server: &FakeExecServer,
+    key: &str,
+    prompt: &str,
+) -> (Result<()>, String) {
+    let mut out = Vec::new();
+    let result = drive(&mock.gateway(), &server.command(), key, prompt, &mut out);
+    (result, String::from_utf8(out).unwrap())
+}
+
 fn failure_code(result: &Result<()>) -> String {
     result
         .as_ref()
@@ -453,7 +471,12 @@ fn a_completed_root_turn_is_the_only_success_and_reports_exact_output_and_usage(
     assert_eq!(inputs.len(), 1);
     assert_eq!(
         inputs[0].idempotency_key.as_deref(),
-        Some("run-1-implement-input-1")
+        Some(sent_key("run-1-implement-input-1").as_str())
+    );
+    assert_eq!(
+        inputs[0].input_digest.as_deref(),
+        Some(input_digest("Do the task.").as_str()),
+        "the digest travels with the input"
     );
     assert!(inputs[0].body.contains("agent.session.input.message"));
     assert!(inputs[0].body.contains("Do the task."));
@@ -728,8 +751,8 @@ fn a_repeated_session_request_gets_the_runs_one_session() {
         .collect::<Vec<_>>();
     assert_eq!(
         keys,
-        ["run-1-input", "run-1-input"],
-        "the run's one key, again"
+        [sent_key("run-1-input"), sent_key("run-1-input")],
+        "the run's one key for this prompt, again"
     );
 }
 
@@ -1135,7 +1158,7 @@ fn a_hidden_first_input_is_never_followed_by_a_second() {
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(
         keys.into_iter().collect::<Vec<_>>(),
-        std::slice::from_ref(&key),
+        std::slice::from_ref(&sent_key(&key)),
         "never an input under another key"
     );
     let cancels = mock
@@ -1161,7 +1184,7 @@ fn a_restarted_worker_adopts_the_sessions_one_root_turn() {
         json!({"status": "in_progress"}),
         json!({"status": "completed", "usage": usage()}),
     ]);
-    script.accepted_key = Some(input_key("run-1"));
+    script.accepted_key = Some(sent_key(&input_key("run-1")));
     let Some(mock) = Mock::start(script) else {
         return;
     };
@@ -1178,7 +1201,10 @@ fn a_restarted_worker_adopts_the_sessions_one_root_turn() {
     );
     let sends = input_sends(&mock);
     assert_eq!(sends.len(), 1, "the same input, sent again");
-    assert_eq!(sends[0].idempotency_key.as_deref(), Some("run-1-input"));
+    assert_eq!(
+        sends[0].idempotency_key.as_deref(),
+        Some(sent_key("run-1-input").as_str())
+    );
 }
 
 #[test]
@@ -1223,7 +1249,7 @@ fn an_uncertain_send_is_cancelled_and_stops_without_another_input() {
     assert!(
         sends
             .iter()
-            .all(|send| send.idempotency_key.as_deref() == Some("k"))
+            .all(|send| send.idempotency_key.as_deref() == Some(sent_key("k").as_str()))
     );
     let cancel = requests
         .iter()
@@ -1242,7 +1268,9 @@ fn an_uncertain_send_is_cancelled_and_stops_without_another_input() {
 }
 
 #[test]
-fn an_uncertain_send_whose_one_turn_is_seen_to_end_reports_that_turn() {
+fn an_unconfirmed_send_never_reports_the_sessions_turn() {
+    // The send fails without an answer; the session shows a completed root
+    // turn. Nothing confirms it is this prompt's: it is not reported.
     let mut script = Script::new(vec![]);
     script.input = VecDeque::from(vec![(503, json!({"code": "server_error"})); 3]);
     script.turn_list = VecDeque::from([
@@ -1258,22 +1286,10 @@ fn an_uncertain_send_whose_one_turn_is_seen_to_end_reports_that_turn() {
     };
     let server = FakeExecServer::new(false);
     let (result, output) = run_drive(&mock, &server, "k");
-    assert!(result.is_ok(), "{result:?}");
-    assert!(output.contains(r#""text":"it finished""#), "{output}");
-    assert!(
-        output
-            .lines()
-            .last()
-            .unwrap()
-            .contains(r#""total_tokens":1500"#)
-    );
-    assert!(
-        !mock
-            .requests()
-            .iter()
-            .any(|request| request.body.contains("agent.session.input.cancel")),
-        "an ended turn needs no cancel"
-    );
+    assert_eq!(failure_code(&result), SESSION_UNRESOLVED);
+    assert!(!output.contains("it finished"), "{output}");
+    assert!(!output.contains("turn.completed"));
+    assert_eq!(mock.count("GET", "session/turns/turn_root"), 0);
 }
 
 #[test]
@@ -1463,4 +1479,114 @@ fn an_unknown_consumed_spend_is_never_reported_as_zero() {
                "reasoning_output_tokens": 120, "total_tokens": 1500}),
         "usage comes from the root turn alone"
     );
+}
+
+fn agent_messages(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|line| line["item"]["type"] == "agent_message")
+        .map(|line| line["item"]["text"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// Prompt A completes; a different prompt B then reaches the same session
+/// (directly, or as a restarted worker would send it). RustGrid refuses B's
+/// digest: nothing of A's turn is reported as B's.
+#[test]
+fn a_different_prompt_after_a_completed_one_never_reports_its_turn() {
+    let root_turn = root("turn_root");
+    let mut script = Script::new(vec![
+        vec![
+            json!({"type": "agent.session.turn.created", "turn": root_turn}),
+            json!({"type": "agent.session.turn.item.done", "turn": root_turn, "item": {"id": "c", "type": "command_execution", "command": "cargo test", "exit_code": 0}}),
+            json!({"type": "agent.session.turn.output_text.done", "turn": root_turn, "text": "A done"}),
+            json!({"type": "agent.session.turn.completed", "turn": root_turn}),
+        ],
+        vec![],
+    ]);
+    script.turn_list = VecDeque::from([
+        json!({"data": []}),
+        json!({"data": [{"id": "turn_root", "subagent_id": null, "status": "completed"}]}),
+    ]);
+    script.items = json!({"data": [
+        {"id": "m", "turn_id": "turn_root", "type": "message", "role": "assistant",
+         "content": [{"type": "output_text", "text": "A done"}]},
+    ]});
+    let Some(mock) = Mock::start(script) else {
+        return;
+    };
+    let server = FakeExecServer::new(false);
+    let prefix = input_key("run-1");
+    let (a, a_output) = run_drive_with(&mock, &server, &prefix, "Prompt A.");
+    assert!(a.is_ok(), "{a:?}");
+    assert_eq!(agent_messages(&a_output), ["A done"]);
+
+    let (b, b_output) = run_drive_with(&mock, &server, &prefix, "Prompt B: repair it.");
+    let code = failure_code(&b);
+    assert_eq!(code, "codex_agents_api_input_already_sent");
+    assert_eq!(needs_a_person(&code), AgentExitCause::AgentsApiUnverified);
+    assert!(agent_messages(&b_output).is_empty(), "{b_output}");
+    assert!(commands(&b_output).is_empty(), "{b_output}");
+    assert!(!b_output.contains("turn.completed"), "{b_output}");
+    let keys = input_sends(&mock)
+        .into_iter()
+        .filter_map(|send| send.idempotency_key)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        keys,
+        [
+            keyed_input(&prefix, "Prompt A.").0,
+            keyed_input(&prefix, "Prompt B: repair it.").0
+        ],
+        "B goes out under its own digest and is refused"
+    );
+}
+
+#[test]
+fn a_different_prompt_whose_send_fails_never_reports_the_sessions_turn() {
+    // B's send gets only 5xx answers while the session holds A's completed
+    // turn: B is stopped, and A's turn is never read as B's.
+    let mut script = Script::new(vec![vec![]]);
+    script.turn_list = VecDeque::from([json!({"data": [
+        {"id": "turn_root", "subagent_id": null, "status": "completed"},
+    ]})]);
+    script.input = VecDeque::from(vec![(503, json!({"code": "server_error"})); 3]);
+    script.items = json!({"data": [
+        {"id": "m", "turn_id": "turn_root", "type": "message", "role": "assistant",
+         "content": [{"type": "output_text", "text": "A done"}]},
+    ]});
+    let Some(mock) = Mock::start(script) else {
+        return;
+    };
+    let server = FakeExecServer::new(false);
+    let (b, b_output) = run_drive_with(&mock, &server, &input_key("run-1"), "Prompt B.");
+    assert_eq!(failure_code(&b), SESSION_UNRESOLVED);
+    assert!(agent_messages(&b_output).is_empty(), "{b_output}");
+    assert!(!b_output.contains("turn.completed"), "{b_output}");
+    assert_eq!(
+        mock.count("GET", "session/turns/turn_root"),
+        0,
+        "A's turn is never read for B"
+    );
+}
+
+#[test]
+fn the_input_digest_is_the_canonical_bodys_and_names_the_key() {
+    let digest = input_digest("Do the task.");
+    assert_eq!(digest.len(), 32);
+    assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(digest, input_digest("Do the task."), "stable");
+    assert_ne!(digest, input_digest("Do the task. "), "byte-exact");
+    let (key, same) = keyed_input("run-1-input", "Do the task.");
+    assert_eq!(key, format!("run-1-input-{digest}"));
+    assert_eq!(same, digest);
+    // The digest is of the exact body sent.
+    use sha2::{Digest, Sha256};
+    let body = r#"{"events":[{"input":[{"content":[{"text":"Do the task.","type":"input_text"}],"role":"user"}],"type":"agent.session.input.message"}]}"#;
+    let expected = Sha256::digest(body.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    assert_eq!(digest, expected[..32]);
 }

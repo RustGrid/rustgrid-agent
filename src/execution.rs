@@ -1928,6 +1928,10 @@ fn run_agent_session(
     let escalation_signal = RefCell::new(None);
     let session_tree = session_start_tree(kind, &context.repo.root)?;
     let agent_args = policy.agent_args(externally_isolated, image_paths);
+    let agents_api = provider == AgentProvider::Codex && policy.uses_agents_api();
+    if agents_api {
+        agents_api_session_allowed(kind, 1, prompt, prompt)?;
+    }
     let mut agent_sessions = 0u32;
     // Idle attempts are counted per phase: the completion handoff gets its own.
     let mut idle_attempt = 1u32;
@@ -2027,9 +2031,21 @@ fn run_agent_session(
     } else {
         None
     };
+    // The Agents API route's one prompt: what the first attempt sends.
+    let first_session_prompt = session_prompt.clone();
     let agent_succeeded = loop {
         agent_sessions = agent_sessions.saturating_add(1);
         let agent_attempt = agent_sessions;
+        if agents_api {
+            // Before anything reaches the gateway: the session's one input
+            // is this run's first prompt.
+            agents_api_session_allowed(
+                kind,
+                agent_attempt,
+                &session_prompt,
+                &first_session_prompt,
+            )?;
+        }
         completion_rejection_reported.set(false);
         let mut stream = AgentStream::new(provider);
         // Each session gets a fresh run-scoped token; the tenant key stays in RustGrid.
@@ -2826,6 +2842,28 @@ fn model_gateway_session(
             agents_api_token: None,
         },
     })
+}
+
+/// On the OpenAI Agents API route a run sends one prompt: its
+/// implementation session's first, or that same prompt again (a retry after
+/// an idle timeout). A repair session, or a later attempt with another
+/// prompt, ends the run for a person before anything reaches the gateway.
+fn agents_api_session_allowed(
+    kind: AgentSessionKind,
+    agent_attempt: u32,
+    prompt: &str,
+    first_prompt: &str,
+) -> Result<()> {
+    let reason = match kind {
+        AgentSessionKind::Implementation if agent_attempt <= 1 || prompt == first_prompt => {
+            return Ok(());
+        }
+        AgentSessionKind::Implementation => "a follow-up prompt after the run's first",
+        AgentSessionKind::Coding => "a repair prompt",
+        AgentSessionKind::CiRepair => "a CI repair prompt",
+        AgentSessionKind::ValidationRepair => "a validation repair prompt",
+    };
+    Err(crate::agents_api::repair_unsupported(reason))
 }
 
 /// Cancels the run's active Agents API turn after an interrupted attempt.
@@ -5718,6 +5756,58 @@ AGENT_EVENTS
             Some(RunFailure::GateOutOfMemory { .. })
         ));
         assert!(outcome.failures.is_empty(), "no repair session");
+    }
+
+    /// June's review: on the Agents API route a repair or follow-up prompt
+    /// ends the run for a person before any gateway call, so no input, old
+    /// output, usage, message or evidence is ever reported for it.
+    #[test]
+    fn the_agents_api_route_sends_one_prompt_per_run() {
+        let first = "Implement the ticket.";
+        assert!(
+            agents_api_session_allowed(AgentSessionKind::Implementation, 1, first, first).is_ok()
+        );
+        assert!(
+            agents_api_session_allowed(AgentSessionKind::Implementation, 2, first, first).is_ok(),
+            "the same prompt again (an idle retry) is the same input"
+        );
+        for (kind, attempt, prompt) in [
+            (
+                AgentSessionKind::Implementation,
+                2,
+                "Finish: the completion check failed.",
+            ),
+            (AgentSessionKind::Coding, 1, "Repair the gate failure."),
+            (AgentSessionKind::CiRepair, 1, "Repair the failed CI check."),
+            (
+                AgentSessionKind::ValidationRepair,
+                1,
+                "Repair the validation failure.",
+            ),
+        ] {
+            let error = agents_api_session_allowed(kind, attempt, prompt, first).unwrap_err();
+            let exit = error
+                .downcast_ref::<crate::agent_exit::AgentProcessExit>()
+                .expect("a typed agent exit");
+            assert_eq!(
+                exit.cause,
+                crate::agent_exit::AgentExitCause::AgentsApiUnverified,
+                "{kind:?}"
+            );
+            assert!(
+                format!("{error:#}").contains(crate::agents_api::REPAIR_UNSUPPORTED)
+                    || exit
+                        .provider_error
+                        .as_deref()
+                        .is_some_and(|text| text.contains(crate::agents_api::REPAIR_UNSUPPORTED))
+            );
+            let failure = crate::error::ExecutionFailure::from_anyhow(error);
+            assert_eq!(
+                failure.failure_kind(),
+                crate::error::FailureKind::HumanIntervention,
+                "{kind:?}"
+            );
+        }
     }
 
     #[test]
