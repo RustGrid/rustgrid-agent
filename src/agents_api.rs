@@ -100,7 +100,7 @@ const SETTLE_QUIET: Duration = Duration::from_millis(100);
 pub(crate) const SESSION_UNSETTLED: &str = "agents_api_session_unsettled";
 pub(crate) const TURN_NOT_FOUND: &str = "agents_api_turn_not_found";
 pub(crate) const TURN_AMBIGUOUS: &str = "agents_api_turn_ambiguous";
-const TURN_BOUNDARY_UNAVAILABLE: &str = "agents_api_turn_boundary_unavailable";
+pub(crate) const TURN_BOUNDARY_UNAVAILABLE: &str = "agents_api_turn_boundary_unavailable";
 
 /// The environment the session loop gives the subcommand. The token reaches
 /// only RustGrid's gateway; the environment key is fetched by the

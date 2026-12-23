@@ -1279,6 +1279,10 @@ fn rustgrids_agents_api_stops_end_the_run_for_a_person() {
             AgentExitCause::SpendLimitReached,
         ),
         (TURN_AMBIGUOUS, AgentExitCause::AgentsApiUnverified),
+        (
+            TURN_BOUNDARY_UNAVAILABLE,
+            AgentExitCause::AgentsApiUnverified,
+        ),
     ] {
         assert_eq!(needs_a_person(code), cause, "{code}");
     }

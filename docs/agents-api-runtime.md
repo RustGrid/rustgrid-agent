@@ -115,7 +115,7 @@ running.
 | --- | --- | --- |
 | `session_budget_exceeded`, `codex_agents_api_spend_cap_reached` | `spend_limit_reached` | human intervention |
 | `codex_agents_api_session_unresolved`, `codex_agents_api_spend_cap_unverified`, `codex_agents_api_spend_ceiling_too_small`, `codex_agents_api_raw_gateway_refused` (RustGrid) | `agents_api_unverified` | human intervention |
-| `agents_api_session_unsettled`, `agents_api_turn_not_found`, `agents_api_turn_ambiguous` (the worker) | `agents_api_unverified` | human intervention |
+| `agents_api_session_unsettled`, `agents_api_turn_not_found`, `agents_api_turn_ambiguous`, `agents_api_turn_boundary_unavailable` (the worker) | `agents_api_unverified` | human intervention |
 | `credit_balance_exhausted`, `codex_agents_api_credit_exhausted` | `out_of_credits` | human intervention |
 | `codex_agents_api_ineligible` | `provider_account_restricted` | human intervention |
 | anything else | `unrecognized` | not retried by the worker |

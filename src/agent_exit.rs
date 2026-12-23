@@ -355,6 +355,7 @@ const AGENTS_API_UNVERIFIED_CODES: &[&str] = &[
     crate::agents_api::SESSION_UNSETTLED,
     crate::agents_api::TURN_NOT_FOUND,
     crate::agents_api::TURN_AMBIGUOUS,
+    crate::agents_api::TURN_BOUNDARY_UNAVAILABLE,
 ];
 
 /// Error codes OpenAI and Anthropic use when they refuse an account or
