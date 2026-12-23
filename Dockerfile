@@ -14,6 +14,7 @@ ARG CODEX_VERSION=0.144.4
 ARG CLAUDE_CODE_VERSION=2.1.251
 ARG NPM_VERSION=12.0.1
 ARG NPM_BRACE_EXPANSION_VERSION=5.0.11
+ARG NPM_HTTP_CACHE_SEMANTICS_VERSION=4.3.0
 ARG NPM_IP_ADDRESS_VERSION=10.3.1
 # tar stays on 7.x: npm pipes into tar.x() as a stream, which tar 8 removed
 # (AGENT-25). The smoke install below fails the build if a patch breaks npm.
@@ -23,6 +24,7 @@ RUN test -n "${CODEX_VERSION}" \
     && test -n "${CLAUDE_CODE_VERSION}" \
     && test -n "${NPM_VERSION}" \
     && test -n "${NPM_BRACE_EXPANSION_VERSION}" \
+    && test -n "${NPM_HTTP_CACHE_SEMANTICS_VERSION}" \
     && test -n "${NPM_IP_ADDRESS_VERSION}" \
     && test -n "${NPM_TAR_VERSION}" \
     && test -n "${NPM_UNDICI_VERSION}" \
@@ -34,17 +36,22 @@ RUN test -n "${CODEX_VERSION}" \
     && npm install --global "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
     && npm install --prefix /tmp/npm-security-patches --ignore-scripts --no-audit --no-fund \
       "brace-expansion@${NPM_BRACE_EXPANSION_VERSION}" \
+      "http-cache-semantics@${NPM_HTTP_CACHE_SEMANTICS_VERSION}" \
       "ip-address@${NPM_IP_ADDRESS_VERSION}" \
       "tar@${NPM_TAR_VERSION}" \
       "undici@${NPM_UNDICI_VERSION}" \
     && rm -rf \
       /usr/local/lib/node_modules/npm/node_modules/brace-expansion \
+      /usr/local/lib/node_modules/npm/node_modules/http-cache-semantics \
       /usr/local/lib/node_modules/npm/node_modules/ip-address \
       /usr/local/lib/node_modules/npm/node_modules/tar \
       /usr/local/lib/node_modules/npm/node_modules/undici \
     && cp -a \
       /tmp/npm-security-patches/node_modules/brace-expansion \
       /usr/local/lib/node_modules/npm/node_modules/brace-expansion \
+    && cp -a \
+      /tmp/npm-security-patches/node_modules/http-cache-semantics \
+      /usr/local/lib/node_modules/npm/node_modules/http-cache-semantics \
     && cp -a \
       /tmp/npm-security-patches/node_modules/ip-address \
       /usr/local/lib/node_modules/npm/node_modules/ip-address \
@@ -55,6 +62,7 @@ RUN test -n "${CODEX_VERSION}" \
       /tmp/npm-security-patches/node_modules/undici \
       /usr/local/lib/node_modules/npm/node_modules/undici \
     && test "$(node -p "require('/usr/local/lib/node_modules/npm/node_modules/brace-expansion/package.json').version")" = "${NPM_BRACE_EXPANSION_VERSION}" \
+    && test "$(node -p "require('/usr/local/lib/node_modules/npm/node_modules/http-cache-semantics/package.json').version")" = "${NPM_HTTP_CACHE_SEMANTICS_VERSION}" \
     && test "$(node -p "require('/usr/local/lib/node_modules/npm/node_modules/ip-address/package.json').version")" = "${NPM_IP_ADDRESS_VERSION}" \
     && test "$(node -p "require('/usr/local/lib/node_modules/npm/node_modules/tar/package.json').version")" = "${NPM_TAR_VERSION}" \
     && test "$(node -p "require('/usr/local/lib/node_modules/npm/node_modules/undici/package.json').version")" = "${NPM_UNDICI_VERSION}" \
