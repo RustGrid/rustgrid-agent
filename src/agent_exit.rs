@@ -23,6 +23,9 @@ pub enum AgentExitCause {
     OutOfCredits,
     /// An Agents API session reached the spend limit RustGrid set for it.
     SpendLimitReached,
+    /// RustGrid or the worker could not verify an Agents API session's
+    /// spend cap or state, and stopped it rather than spend unverified.
+    AgentsApiUnverified,
     RateLimited,
     ProviderAccountRestricted,
     KilledBySandbox,
@@ -35,6 +38,7 @@ impl AgentExitCause {
         match self {
             Self::OutOfCredits => "out_of_credits",
             Self::SpendLimitReached => "spend_limit_reached",
+            Self::AgentsApiUnverified => "agents_api_unverified",
             Self::RateLimited => "rate_limited",
             Self::ProviderAccountRestricted => "provider_account_restricted",
             Self::KilledBySandbox => "killed_by_sandbox",
@@ -48,6 +52,9 @@ impl AgentExitCause {
             Self::OutOfCredits => "the model provider account is out of credits",
             Self::SpendLimitReached => {
                 "the Agents API session reached the spend limit RustGrid set for this run"
+            }
+            Self::AgentsApiUnverified => {
+                "the Agents API session's spend cap or state could not be verified, so it was stopped"
             }
             Self::RateLimited => "the model provider rate limited the agent",
             Self::ProviderAccountRestricted => {
@@ -285,8 +292,17 @@ pub(crate) fn classify(
     let output = stderr.to_ascii_lowercase();
     let mentions =
         |text: &str, needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
-    if mentions(&reported, &["session_budget_exceeded"]) {
+    if mentions(
+        &reported,
+        &[
+            "session_budget_exceeded",
+            "codex_agents_api_spend_cap_reached",
+        ],
+    ) {
         return AgentExitCause::SpendLimitReached;
+    }
+    if mentions(&reported, AGENTS_API_UNVERIFIED_CODES) {
+        return AgentExitCause::AgentsApiUnverified;
     }
     const OUT_OF_CREDITS: &[&str] = &[
         "credit balance",
@@ -328,6 +344,18 @@ pub(crate) fn classify(
     }
     AgentExitCause::Unrecognized
 }
+
+/// RustGrid's and the worker's codes for an Agents API session that could
+/// not be brought to a verified state (RUSTGRID-200). None is retried.
+const AGENTS_API_UNVERIFIED_CODES: &[&str] = &[
+    "codex_agents_api_session_unresolved",
+    "codex_agents_api_spend_cap_unverified",
+    "codex_agents_api_spend_ceiling_too_small",
+    "codex_agents_api_raw_gateway_refused",
+    crate::agents_api::SESSION_UNSETTLED,
+    crate::agents_api::TURN_NOT_FOUND,
+    crate::agents_api::TURN_AMBIGUOUS,
+];
 
 /// Error codes OpenAI and Anthropic use when they refuse an account or
 /// organization for a configuration reason a person must change.

@@ -755,7 +755,9 @@ impl ExecutionFailure {
                     retryable: true,
                 })
             }
-            AgentExitCause::ProviderAccountRestricted => ExecutionFailureKind::HumanBlocked,
+            AgentExitCause::ProviderAccountRestricted | AgentExitCause::AgentsApiUnverified => {
+                ExecutionFailureKind::HumanBlocked
+            }
             AgentExitCause::KilledBySandbox => {
                 ExecutionFailureKind::Infrastructure(InfrastructureError {
                     component: "sandbox".into(),
@@ -773,6 +775,7 @@ impl ExecutionFailure {
         let failure_kind = match exit.cause {
             AgentExitCause::OutOfCredits
             | AgentExitCause::SpendLimitReached
+            | AgentExitCause::AgentsApiUnverified
             | AgentExitCause::ProviderAccountRestricted => FailureKind::HumanIntervention,
             _ => FailureKind::Other,
         };

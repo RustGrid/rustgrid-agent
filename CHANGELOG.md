@@ -37,6 +37,24 @@ Semantic Versioning.
   earlier snapshots. The runtime runs only on executors that run commands on
   the host (hosted VMs, the local executor), not in Docker Sandboxes.
   RustGrid assigns such runs only to workers at the release that ships this.
+  Each attempt reads every turn the session already has before it sends its
+  input, and none of those is ever its turn: a reused session's older
+  completed turn, its events, final message and usage are never taken as
+  this attempt's. After a drop that hid `turn.created`, the attempt takes
+  only the one new root turn, waits for it up to five minutes
+  (`agents_api_turn_not_found`), and refuses two (`agents_api_turn_ambiguous`);
+  a recovered final message must name that turn. Earlier work still running
+  is cancelled and settled before the input. A send that fails without a
+  definite answer, a lost stream or an error after the input is cancelled
+  and settled before the attempt ends; a session that will not stop ends the
+  run for a person (`agents_api_session_unsettled`) and gets no further
+  input. RustGrid's `codex_agents_api_session_unresolved`,
+  `codex_agents_api_spend_cap_unverified`,
+  `codex_agents_api_spend_ceiling_too_small` and
+  `codex_agents_api_raw_gateway_refused` end the run for a person (new exit
+  cause `agents_api_unverified`); `codex_agents_api_spend_cap_reached` is
+  `spend_limit_reached`. An unknown `spend_control.consumed` is never
+  reported as zero.
 
 - A guarded recovery that RustGrid pinned to the commit a person reviewed
   (ADD-689, RustGrid contract 3.93.0) starts from exactly that commit. The
