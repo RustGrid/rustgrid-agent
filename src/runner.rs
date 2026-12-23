@@ -723,6 +723,10 @@ fn execute_claimed(
             time_budget.deadline().current().as_secs(),
         ),
     };
+    if execution_policy.uses_agents_api() {
+        // One session per run: it ends with the run, however the run ended.
+        crate::agents_api::delete_run_session(api, &run.id);
+    }
     if let Some(handle) = executor_handle.borrow().as_ref() {
         let cwd = workspace.borrow().as_ref().map_or_else(
             || context.workspace_root.clone(),

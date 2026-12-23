@@ -21,6 +21,8 @@ const MAX_STDERR_TAIL_BYTES: usize = 16 * 1024;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AgentExitCause {
     OutOfCredits,
+    /// An Agents API session reached the spend limit RustGrid set for it.
+    SpendLimitReached,
     RateLimited,
     ProviderAccountRestricted,
     KilledBySandbox,
@@ -32,6 +34,7 @@ impl AgentExitCause {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::OutOfCredits => "out_of_credits",
+            Self::SpendLimitReached => "spend_limit_reached",
             Self::RateLimited => "rate_limited",
             Self::ProviderAccountRestricted => "provider_account_restricted",
             Self::KilledBySandbox => "killed_by_sandbox",
@@ -43,6 +46,9 @@ impl AgentExitCause {
     pub const fn description(self) -> &'static str {
         match self {
             Self::OutOfCredits => "the model provider account is out of credits",
+            Self::SpendLimitReached => {
+                "the Agents API session reached the spend limit RustGrid set for this run"
+            }
             Self::RateLimited => "the model provider rate limited the agent",
             Self::ProviderAccountRestricted => {
                 "the model provider refused this account or organization"
@@ -279,6 +285,9 @@ pub(crate) fn classify(
     let output = stderr.to_ascii_lowercase();
     let mentions =
         |text: &str, needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
+    if mentions(&reported, &["session_budget_exceeded"]) {
+        return AgentExitCause::SpendLimitReached;
+    }
     const OUT_OF_CREDITS: &[&str] = &[
         "credit balance",
         "insufficient credit",
@@ -287,6 +296,8 @@ pub(crate) fn classify(
         "exceeded your current quota",
         "billing_error",
         "payment required",
+        "credit_balance_exhausted",
+        "codex_agents_api_credit_exhausted",
     ];
     if mentions(&reported, OUT_OF_CREDITS) || mentions(&output, OUT_OF_CREDITS) {
         return AgentExitCause::OutOfCredits;
@@ -322,6 +333,7 @@ pub(crate) fn classify(
 /// organization for a configuration reason a person must change.
 const ACCOUNT_RESTRICTED_CODES: &[&str] = &[
     "codex_byok_restricted_by_api_credit_promo",
+    "codex_agents_api_ineligible",
     "organization_restricted",
     "organization_not_verified",
     "organization_disabled",

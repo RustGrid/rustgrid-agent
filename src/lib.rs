@@ -1,6 +1,7 @@
 pub mod agent;
 mod agent_exit;
 mod agent_gemini;
+pub mod agents_api;
 pub mod api;
 pub mod architecture;
 pub mod attachments;

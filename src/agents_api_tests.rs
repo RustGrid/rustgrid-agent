@@ -1,0 +1,840 @@
+//! The Agents API runtime against a scripted RustGrid gateway and a fake
+//! `codex exec-server`. No network beyond 127.0.0.1, no OpenAI.
+
+use std::{
+    collections::VecDeque,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde_json::{Value, json};
+
+use super::*;
+use crate::agent_exit::{AgentExitCause, AgentProcessExit, provider_error_from_line};
+
+const ENVIRONMENT_KEY: &str = "ek-proj-ENVIRONMENTKEYSECRET0123456789";
+const GATEWAY_TOKEN: &str = "rgmg_testtoken0123456789abcdefghijklmnopq";
+
+#[derive(Clone, Debug)]
+struct Recorded {
+    method: String,
+    path: String,
+    idempotency_key: Option<String>,
+    authorization: Option<String>,
+    body: String,
+}
+
+/// What the scripted gateway answers.
+struct Script {
+    create: (u16, Value),
+    /// One entry per event-stream connection: the events it sends before it
+    /// closes. Connections past the script get an empty stream.
+    streams: VecDeque<Vec<Value>>,
+    /// Successive answers to `GET session/turns/{id}`; the last repeats.
+    turns: VecDeque<Value>,
+    session: Value,
+    /// When set, event streams wait for this file (the fake exec-server's
+    /// record) before sending: the environment connects before its turn runs.
+    connected: Option<PathBuf>,
+    deleted: bool,
+}
+
+impl Script {
+    fn new(streams: Vec<Vec<Value>>) -> Self {
+        Self {
+            create: (
+                200,
+                json!({
+                    "session_id": "sess_123",
+                    "environment_id": "env_456",
+                    "remote_url": "wss://codex-cloud-environments.example/remote",
+                    "spend_limit_cents": 25,
+                    "environment_key": ENVIRONMENT_KEY,
+                }),
+            ),
+            streams: streams.into(),
+            turns: VecDeque::from([json!({"status": "completed", "usage": usage()})]),
+            session: json!({"status": "active"}),
+            connected: None,
+            deleted: false,
+        }
+    }
+}
+
+fn usage() -> Value {
+    json!({
+        "input_tokens": 1200,
+        "input_tokens_details": {"cached_tokens": 800},
+        "output_tokens": 300,
+        "output_tokens_details": {"reasoning_tokens": 120},
+        "total_tokens": 1500,
+    })
+}
+
+struct Mock {
+    url: String,
+    requests: Arc<Mutex<Vec<Recorded>>>,
+}
+
+impl Mock {
+    fn start(script: Script) -> Option<Self> {
+        let listener = match TcpListener::bind("127.0.0.1:0") {
+            Ok(listener) => listener,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return None,
+            Err(error) => panic!("could not bind the scripted gateway: {error}"),
+        };
+        let url = format!(
+            "http://{}/api/v1/agent-gateway/openai-agents",
+            listener.local_addr().unwrap()
+        );
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let script = Arc::new(Mutex::new(script));
+        let recorded = Arc::clone(&requests);
+        thread::spawn(move || {
+            for stream in listener.incoming().map_while(Result::ok) {
+                let recorded = Arc::clone(&recorded);
+                let script = Arc::clone(&script);
+                thread::spawn(move || serve(stream, &recorded, &script));
+            }
+        });
+        Some(Self { url, requests })
+    }
+
+    fn requests(&self) -> Vec<Recorded> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    fn count(&self, method: &str, path: &str) -> usize {
+        self.requests()
+            .iter()
+            .filter(|request| request.method == method && request.path == path)
+            .count()
+    }
+
+    fn gateway(&self) -> Gateway {
+        Gateway::new(&self.url, GATEWAY_TOKEN).unwrap()
+    }
+}
+
+fn serve(mut stream: TcpStream, recorded: &Mutex<Vec<Recorded>>, script: &Mutex<Script>) {
+    let Some(request) = read_request(&mut stream) else {
+        return;
+    };
+    let path = request
+        .path
+        .trim_start_matches("/api/v1/agent-gateway/openai-agents/")
+        .to_owned();
+    recorded.lock().unwrap().push(Recorded {
+        path: path.clone(),
+        ..request.clone()
+    });
+    let mut script = script.lock().unwrap();
+    let (status, body) = match (request.method.as_str(), path.as_str()) {
+        ("POST", "session") => script.create.clone(),
+        ("GET", "session/events") => {
+            let events = script.streams.pop_front().unwrap_or_default();
+            let connected = script.connected.clone();
+            drop(script);
+            if let Some(path) = connected {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !std::fs::read_to_string(&path)
+                    .is_ok_and(|text| text.contains("rustgrid_vars="))
+                    && Instant::now() < deadline
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            let mut response = String::from(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            );
+            for event in events {
+                response.push_str(&format!("event: {}\ndata: {event}\n\n", event["type"]));
+            }
+            let _ = stream.write_all(response.as_bytes());
+            return;
+        }
+        ("POST", "session/events") => (202, Value::Null),
+        ("GET", "session") => (200, script.session.clone()),
+        ("DELETE", "session") if script.deleted => {
+            (404, json!({"code": "not_found_error", "message": "gone"}))
+        }
+        ("DELETE", "session") => {
+            script.deleted = true;
+            (200, json!({"deleted": true}))
+        }
+        ("GET", turn) if turn.starts_with("session/turns/") => {
+            let answer = if script.turns.len() > 1 {
+                script.turns.pop_front().unwrap()
+            } else {
+                script.turns.front().cloned().unwrap_or(Value::Null)
+            };
+            (200, answer)
+        }
+        _ => (404, json!({"code": "not_found", "message": "not routed"})),
+    };
+    let body = if body.is_null() {
+        String::new()
+    } else {
+        body.to_string()
+    };
+    let reason = if status < 300 { "OK" } else { "Error" };
+    let _ = stream.write_all(
+        format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    );
+}
+
+fn read_request(stream: &mut TcpStream) -> Option<Recorded> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; 8192];
+    let header_end = loop {
+        let read = stream.read(&mut buffer).ok()?;
+        if read == 0 {
+            return None;
+        }
+        bytes.extend_from_slice(&buffer[..read]);
+        if let Some(end) = find(&bytes, b"\r\n\r\n") {
+            break end;
+        }
+    };
+    let head = String::from_utf8_lossy(&bytes[..header_end]).into_owned();
+    let header = |name: &str| {
+        head.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_owned())
+        })
+    };
+    let length = header("content-length")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    while bytes.len() < header_end + 4 + length {
+        let read = stream.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buffer[..read]);
+    }
+    let mut first = head.lines().next()?.split_whitespace();
+    let method = first.next()?.to_owned();
+    let path = first.next()?.split('?').next()?.to_owned();
+    Some(Recorded {
+        method,
+        path,
+        idempotency_key: header("idempotency-key"),
+        authorization: header("authorization"),
+        body: String::from_utf8_lossy(&bytes[header_end + 4..]).into_owned(),
+    })
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// A fake `codex exec-server`: records its arguments, whether it received
+/// the environment key and any RustGrid variable, its pid, then waits (or
+/// exits at once with `exit_now`). It prints the key on stderr, which must
+/// never surface unredacted.
+struct FakeExecServer {
+    _dir: tempfile::TempDir,
+    bin: PathBuf,
+    record: PathBuf,
+}
+
+impl FakeExecServer {
+    fn new(exit_now: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("codex");
+        let record = dir.path().join("record");
+        let tail = if exit_now { "exit 3" } else { "exec sleep 300" };
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\n\
+                 {{ echo \"pid=$$\"; echo \"args=$*\"; \
+                 if [ \"$CODEX_API_KEY\" = '{ENVIRONMENT_KEY}' ]; then echo key=yes; else echo key=no; fi; \
+                 env | grep -c '^RUSTGRID_' | sed 's/^/rustgrid_vars=/'; }} > '{record}'\n\
+                 echo \"connecting with $CODEX_API_KEY\" >&2\n\
+                 {tail}\n",
+                record = record.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        Self {
+            _dir: dir,
+            bin,
+            record,
+        }
+    }
+
+    fn command(&self) -> Vec<String> {
+        vec![self.bin.display().to_string(), "exec-server".into()]
+    }
+
+    fn record(&self) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&self.record)
+                && text.contains("rustgrid_vars=")
+            {
+                return text;
+            }
+            if Instant::now() > deadline {
+                return String::new();
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn started(&self) -> bool {
+        Path::new(&self.record).exists()
+    }
+
+    fn pid(&self) -> i32 {
+        self.record()
+            .lines()
+            .find_map(|line| line.strip_prefix("pid="))
+            .and_then(|pid| pid.parse().ok())
+            .expect("the fake exec-server recorded its pid")
+    }
+}
+
+#[cfg(unix)]
+fn alive(pid: i32) -> bool {
+    // Signal 0 checks for the process without touching it.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+fn root_turn_created() -> Value {
+    json!({"type": "agent.session.turn.created", "turn": {"id": "turn_root", "subagent_id": null}})
+}
+
+fn run_drive(mock: &Mock, server: &FakeExecServer, key: &str) -> (Result<()>, String) {
+    let mut out = Vec::new();
+    let result = drive(
+        &mock.gateway(),
+        &server.command(),
+        key,
+        "Do the task.",
+        &mut out,
+    );
+    (result, String::from_utf8(out).unwrap())
+}
+
+fn failure_code(result: &Result<()>) -> String {
+    result
+        .as_ref()
+        .unwrap_err()
+        .downcast_ref::<GatewayError>()
+        .map(|error| error.code.clone())
+        .unwrap_or_else(|| format!("{:#}", result.as_ref().unwrap_err()))
+}
+
+#[test]
+fn a_completed_root_turn_is_the_only_success_and_reports_exact_output_and_usage() {
+    let script = Script::new(vec![vec![
+        json!({"type": "agent.session.created"}),
+        json!({"type": "agent.session.environment.connected"}),
+        root_turn_created(),
+        json!({"type": "agent.session.turn.created", "turn": {"id": "turn_sub", "subagent_id": "sub_1"}}),
+        json!({"type": "agent.session.turn.item.added", "item": {"id": "item_1", "type": "command_execution", "command": "cargo test --all-features", "exit_code": 0, "aggregated_output": "ok"}}),
+        json!({"type": "agent.session.turn.output_text.done", "turn": {"id": "turn_sub", "subagent_id": "sub_1"}, "text": "subagent text"}),
+        json!({"type": "agent.session.turn.completed", "turn": {"id": "turn_sub", "subagent_id": "sub_1"}}),
+        json!({"type": "agent.session.turn.output_text.done", "turn": {"id": "turn_root", "subagent_id": null}, "text": "rustgrid-200 probe ok"}),
+        json!({"type": "agent.session.turn.completed", "turn": {"id": "turn_root", "subagent_id": null, "usage": null}}),
+    ]]);
+    let server = FakeExecServer::new(false);
+    let mut script = script;
+    script.connected = Some(server.record.clone());
+    let Some(mock) = Mock::start(script) else {
+        return;
+    };
+    let (result, output) = run_drive(&mock, &server, "run-1-implement-input-1");
+    result.unwrap();
+
+    let lines = output
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    let messages = lines
+        .iter()
+        .filter(|line| line["type"] == "item.completed" && line["item"]["type"] == "agent_message")
+        .map(|line| line["item"]["text"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        messages,
+        ["rustgrid-200 probe ok"],
+        "only the root turn's text"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line["item"]["type"] == "command_execution"
+                && line["item"]["command"] == "cargo test --all-features"
+                && line["item"]["exit_code"] == 0)
+    );
+    let completed = lines.last().unwrap();
+    assert_eq!(completed["type"], "turn.completed");
+    assert_eq!(
+        completed["usage"],
+        json!({"input_tokens": 1200, "cached_input_tokens": 800, "output_tokens": 300,
+               "reasoning_output_tokens": 120, "total_tokens": 1500})
+    );
+
+    let inputs = mock
+        .requests()
+        .into_iter()
+        .filter(|request| request.method == "POST" && request.path == "session/events")
+        .collect::<Vec<_>>();
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(
+        inputs[0].idempotency_key.as_deref(),
+        Some("run-1-implement-input-1")
+    );
+    assert!(inputs[0].body.contains("agent.session.input.message"));
+    assert!(inputs[0].body.contains("Do the task."));
+    assert_eq!(mock.count("POST", "session"), 1);
+    assert!(
+        mock.requests()
+            .iter()
+            .all(|request| request.authorization.as_deref()
+                == Some(&format!("Bearer {GATEWAY_TOKEN}"))),
+        "every call carries only the run-scoped gateway token"
+    );
+
+    let record = server.record();
+    assert!(record.contains("args=exec-server --remote wss://codex-cloud-environments.example/remote --environment-id env_456"));
+    assert!(
+        record.contains("key=yes"),
+        "the exec-server gets the environment key"
+    );
+    assert!(
+        record.contains("rustgrid_vars=0"),
+        "and none of RustGrid's variables"
+    );
+    assert!(
+        !output.contains(ENVIRONMENT_KEY),
+        "the key never reaches the event output"
+    );
+    assert!(!output.contains(GATEWAY_TOKEN));
+    #[cfg(unix)]
+    {
+        let pid = server.pid();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive(pid) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!alive(pid), "the exec-server stops when the session ends");
+    }
+}
+
+#[test]
+fn a_failed_root_turn_fails_with_the_provider_code() {
+    let script = Script::new(vec![vec![
+        root_turn_created(),
+        json!({"type": "agent.session.turn.failed", "turn": {"id": "turn_root", "subagent_id": null},
+               "error": {"code": "sandbox_error", "message": "the sandbox could not start"}}),
+    ]]);
+    let Some(mock) = Mock::start(script) else {
+        return;
+    };
+    let server = FakeExecServer::new(false);
+    let (result, output) = run_drive(&mock, &server, "k");
+    assert_eq!(failure_code(&result), "sandbox_error");
+    assert!(!output.contains("turn.completed"), "no pretend success");
+}
+
+#[test]
+fn a_reached_budget_and_an_exhausted_credit_balance_need_a_person() {
+    let script = Script::new(vec![vec![
+        root_turn_created(),
+        json!({"type": "agent.session.budget_reached"}),
+    ]]);
+    let Some(mock) = Mock::start(script) else {
+        return;
+    };
+    let server = FakeExecServer::new(false);
+    let (result, _) = run_drive(&mock, &server, "k");
+    assert_eq!(failure_code(&result), "session_budget_exceeded");
+
+    let script = Script::new(vec![vec![
+        root_turn_created(),
+        json!({"type": "agent.session.turn.failed", "turn": {"id": "turn_root", "subagent_id": null},
+               "error": {"code": "credit_balance_exhausted", "message": "no credits remain"}}),
+    ]]);
+    let Some(mock) = Mock::start(script) else {
+        return;
+    };
+    let (result, _) = run_drive(&mock, &server, "k");
+    assert_eq!(failure_code(&result), "credit_balance_exhausted");
+
+    for (code, cause) in [
+        ("session_budget_exceeded", AgentExitCause::SpendLimitReached),
+        ("credit_balance_exhausted", AgentExitCause::OutOfCredits),
+        (
+            "codex_agents_api_credit_exhausted",
+            AgentExitCause::OutOfCredits,
+        ),
+        (
+            "codex_agents_api_ineligible",
+            AgentExitCause::ProviderAccountRestricted,
+        ),
+    ] {
+        let line = turn_failed_line(code, "provider said no");
+        let reported = provider_error_from_line(&line).unwrap();
+        let exit = AgentProcessExit::from_parts("Codex", Some(1), None, "", Some(&reported));
+        assert_eq!(exit.cause, cause, "{code}");
+        let failure = crate::error::ExecutionFailure::agent_process_exit(&exit, "Codex stopped");
+        assert_eq!(
+            failure.failure_kind(),
+            crate::error::FailureKind::HumanIntervention,
+            "{code} is never retried automatically"
+        );
+    }
+}
+
+#[test]
+fn an_ineligible_project_is_refused_before_any_executor_or_input() {
+    let mut script = Script::new(vec![]);
+    script.create = (
+        403,
+        json!({"code": "codex_agents_api_ineligible",
+               "message": "OpenAI refused the Agents API for this organization (API Credits benefit). Do not cancel the benefit."}),
+    );
+    let Some(mock) = Mock::start(script) else {
+        return;
+    };
+    let server = FakeExecServer::new(false);
+    let (result, _) = run_drive(&mock, &server, "k");
+    assert_eq!(failure_code(&result), "codex_agents_api_ineligible");
+    assert!(!server.started(), "no exec-server started");
+    assert_eq!(mock.count("POST", "session/events"), 0, "no input sent");
+    assert_eq!(mock.count("GET", "session/events"), 0);
+}
+
+#[test]
+fn a_dropped_stream_reconnects_without_sending_the_input_again() {
+    let mut script = Script::new(vec![
+        vec![root_turn_created()],
+        vec![
+            json!({"type": "agent.session.turn.output_text.done", "turn": {"id": "turn_root", "subagent_id": null}, "text": "done"}),
+            json!({"type": "agent.session.turn.completed", "turn": {"id": "turn_root", "subagent_id": null}}),
+        ],
+    ]);
+    script.turns = VecDeque::from([
+        json!({"status": "in_progress"}),
+        json!({"status": "completed", "usage": usage()}),
+    ]);
+    let Some(mock) = Mock::start(script) else {
+        return;
+    };
+    let server = FakeExecServer::new(false);
+    let (result, output) = run_drive(&mock, &server, "run-1-input-1");
+    result.unwrap();
+    assert!(output.contains("\"text\":\"done\""));
+    assert_eq!(
+        mock.count("GET", "session/events"),
+        2,
+        "the stream reopened once"
+    );
+    assert_eq!(
+        mock.count("POST", "session/events"),
+        1,
+        "the input was sent once"
+    );
+    assert_eq!(mock.count("POST", "session"), 1, "the same session");
+}
+
+#[test]
+fn a_turn_that_ended_while_the_stream_was_down_is_read_from_its_resource() {
+    let mut script = Script::new(vec![vec![root_turn_created()], vec![]]);
+    script.turns = VecDeque::from([
+        json!({"status": "failed", "error": {"code": "context_length_exceeded", "message": "too long"}}),
+    ]);
+    let Some(mock) = Mock::start(script) else {
+        return;
+    };
+    let server = FakeExecServer::new(false);
+    let (result, _) = run_drive(&mock, &server, "k");
+    assert_eq!(failure_code(&result), "context_length_exceeded");
+}
+
+#[test]
+fn a_failed_session_stops_reconnecting() {
+    let mut script = Script::new(vec![vec![root_turn_created()]]);
+    script.session = json!({"status": "failed", "error": {"code": "environment_connection_timeout", "message": "no executor"}});
+    let Some(mock) = Mock::start(script) else {
+        return;
+    };
+    let server = FakeExecServer::new(false);
+    let (result, _) = run_drive(&mock, &server, "k");
+    assert_eq!(failure_code(&result), "environment_connection_timeout");
+    assert_eq!(mock.count("GET", "session/events"), 2);
+}
+
+#[test]
+fn a_repeated_session_request_gets_the_runs_one_session() {
+    let script = Script::new(vec![
+        vec![
+            root_turn_created(),
+            json!({"type": "agent.session.turn.completed", "turn": {"id": "turn_root", "subagent_id": null}}),
+        ],
+        vec![
+            root_turn_created(),
+            json!({"type": "agent.session.turn.completed", "turn": {"id": "turn_root", "subagent_id": null}}),
+        ],
+    ]);
+    let Some(mock) = Mock::start(script) else {
+        return;
+    };
+    let server = FakeExecServer::new(false);
+    let (first, first_output) = run_drive(&mock, &server, &input_key("run-1", "implement", 1));
+    let (second, second_output) = run_drive(&mock, &server, &input_key("run-1", "implement", 2));
+    first.unwrap();
+    second.unwrap();
+    for output in [first_output, second_output] {
+        assert!(output.starts_with(r#"{"thread_id":"sess_123","type":"thread.started"}"#));
+    }
+    let keys = mock
+        .requests()
+        .into_iter()
+        .filter(|request| request.method == "POST" && request.path == "session/events")
+        .filter_map(|request| request.idempotency_key)
+        .collect::<Vec<_>>();
+    assert_eq!(keys, ["run-1-implement-input-1", "run-1-implement-input-2"]);
+}
+
+#[test]
+fn an_exec_server_that_exits_cancels_the_turn_and_fails_the_attempt() {
+    // The stream stays quiet, so only the exec-server's exit ends the attempt.
+    let mut script = Script::new(vec![vec![root_turn_created()]]);
+    script.turns = VecDeque::from([json!({"status": "in_progress"})]);
+    let Some(mock) = Mock::start(script) else {
+        return;
+    };
+    let server = FakeExecServer::new(true);
+    let started = Instant::now();
+    let (result, _) = run_drive(&mock, &server, "run-1-input-1");
+    let code = failure_code(&result);
+    // The quiet stream may close first; either way the attempt fails and
+    // nothing claims success.
+    assert!(
+        code == "environment_connection_failed" || code == "stream_lost",
+        "{code}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(30));
+    if code == "environment_connection_failed" {
+        let cancel = mock
+            .requests()
+            .into_iter()
+            .find(|request| request.body.contains("agent.session.input.cancel"))
+            .expect("the active turn was cancelled");
+        assert_eq!(
+            cancel.idempotency_key.as_deref(),
+            Some("run-1-input-1-cancel")
+        );
+    }
+}
+
+#[test]
+fn cancel_and_delete_reach_the_runs_session_and_dropping_stops_the_exec_server() {
+    let Some(mock) = Mock::start(Script::new(vec![])) else {
+        return;
+    };
+    let gateway = mock.gateway();
+    gateway.cancel("run-1-input-1-cancel").unwrap();
+    gateway.delete().unwrap();
+    gateway.delete().unwrap();
+    let requests = mock.requests();
+    assert!(requests[0].body.contains("agent.session.input.cancel"));
+    assert_eq!(
+        requests[0].idempotency_key.as_deref(),
+        Some("run-1-input-1-cancel")
+    );
+    assert_eq!(
+        mock.count("DELETE", "session"),
+        2,
+        "delete is safe to repeat"
+    );
+
+    let server = FakeExecServer::new(false);
+    let session = gateway.session().unwrap();
+    let process =
+        ExecServer::start(&server.command(), &session, vec![ENVIRONMENT_KEY.into()]).unwrap();
+    #[cfg(unix)]
+    {
+        let pid = server.pid();
+        assert!(alive(pid));
+        drop(process);
+        assert!(!alive(pid), "dropping the handle stops the exec-server");
+    }
+    #[cfg(not(unix))]
+    drop(process);
+}
+
+#[test]
+fn the_environment_key_and_token_are_redacted_from_exec_server_output() {
+    let line = format!("connecting with {ENVIRONMENT_KEY} via {GATEWAY_TOKEN}");
+    let redacted = redact_values(&line, &[ENVIRONMENT_KEY.into(), GATEWAY_TOKEN.into()]);
+    assert!(!redacted.contains(ENVIRONMENT_KEY));
+    assert!(!redacted.contains(GATEWAY_TOKEN));
+    let session = Session {
+        session_id: "s".into(),
+        environment_id: "e".into(),
+        remote_url: "wss://x".into(),
+        environment_key: ENVIRONMENT_KEY.into(),
+    };
+    assert!(!format!("{session:?}").contains(ENVIRONMENT_KEY));
+}
+
+#[test]
+fn an_incomplete_or_insecure_session_answer_is_refused() {
+    let mut script = Script::new(vec![]);
+    script.create.1["remote_url"] = json!("http://plain.example");
+    let Some(mock) = Mock::start(script) else {
+        return;
+    };
+    let error = mock.gateway().session().unwrap_err();
+    assert_eq!(error.code, "invalid_gateway_response");
+}
+
+#[test]
+fn missing_usage_stays_unknown() {
+    assert_eq!(turn_completed_line(None), r#"{"type":"turn.completed"}"#);
+    assert_eq!(codex_usage(&json!({"input_tokens": 3})), None);
+    assert_eq!(
+        codex_usage(&json!({"input_tokens": 3, "output_tokens": 2})),
+        Some(json!({"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}))
+    );
+}
+
+#[test]
+fn quiet_events_report_throttled_activity() {
+    let mut translator = Translator::default();
+    let start = Instant::now();
+    let event = json!({"type": "agent.session.turn.in_progress"});
+    assert_eq!(translator.translate(&event, start).0.len(), 1);
+    assert!(
+        translator
+            .translate(&event, start + Duration::from_secs(1))
+            .0
+            .is_empty()
+    );
+    assert_eq!(
+        translator
+            .translate(&event, start + ACTIVITY_INTERVAL + Duration::from_secs(1))
+            .0
+            .len(),
+        1
+    );
+    let line = &translator
+        .translate(&event, start + ACTIVITY_INTERVAL * 3)
+        .0[0];
+    assert!(crate::agent::codex_output_is_meaningful_activity(line));
+}
+
+#[test]
+fn server_sent_events_parse_multi_line_data_and_ignore_comments() {
+    let stream = ": keep-alive\n\nevent: x\ndata: {\"type\":\ndata: \"a\"}\n\ndata: not json\n\ndata: {\"type\":\"b\"}\n";
+    let mut seen = Vec::new();
+    read_sse(stream.as_bytes(), |event| {
+        seen.push(event["type"].as_str().unwrap().to_owned());
+        true
+    });
+    assert_eq!(seen, ["a", "b"]);
+}
+
+#[test]
+fn input_keys_are_stable_per_attempt_and_distinct_across_attempts() {
+    assert_eq!(
+        input_key("run-1", "implement", 1),
+        input_key("run-1", "implement", 1)
+    );
+    assert_ne!(
+        input_key("run-1", "implement", 1),
+        input_key("run-1", "implement", 2)
+    );
+    assert_eq!(input_key("r", "ci repair/1", 3), "r-ci-repair-1-input-3");
+}
+
+/// The order a live probe against OpenAI observed (RUSTGRID-200,
+/// 2026-12-23): the environment connection (`requires_action`, `connected`)
+/// and `idle` come before the turn and end nothing; the session resource's
+/// usage is null while the root turn's is set; the input send answers 202.
+#[test]
+fn the_event_order_openai_sends_completes_with_the_root_turns_usage() {
+    let root = json!({"id": "turn_root", "subagent_id": null});
+    let mut script = Script::new(vec![vec![
+        json!({"type": "agent.session.requires_action", "required_action": {"type": "environment_connection"}}),
+        json!({"type": "agent.session.environment.connected"}),
+        json!({"type": "agent.session.idle"}),
+        json!({"type": "agent.session.turn.created", "turn": root}),
+        json!({"type": "agent.session.turn.item.added", "turn": root, "item": {"id": "i1", "type": "message", "role": "user"}}),
+        json!({"type": "agent.session.in_progress"}),
+        json!({"type": "agent.session.turn.in_progress", "turn": root}),
+        json!({"type": "agent.session.turn.item.added", "turn": root, "item": {"id": "i2", "type": "command_execution", "command": "cat probe.txt"}}),
+        json!({"type": "agent.session.turn.item.done", "turn": root, "item": {"id": "i2", "type": "command_execution", "command": "cat probe.txt", "exit_code": 0, "aggregated_output": "rustgrid-200 probe ok"}}),
+        json!({"type": "agent.session.turn.item.added", "turn": root, "item": {"id": "i3", "type": "message", "role": "assistant"}}),
+        json!({"type": "agent.session.turn.content_part.added", "turn": root}),
+        json!({"type": "agent.session.turn.output_text.delta", "turn": root, "delta": "rustgrid-200 probe ok"}),
+        json!({"type": "agent.session.turn.output_text.done", "turn": root, "text": "rustgrid-200 probe ok"}),
+        json!({"type": "agent.session.turn.content_part.done", "turn": root}),
+        json!({"type": "agent.session.turn.item.done", "turn": root, "item": {"id": "i3", "type": "message", "role": "assistant"}}),
+        json!({"type": "agent.session.turn.completed", "turn": root}),
+    ]]);
+    script.session =
+        json!({"status": "idle", "usage": null, "spend_control": {"limit": 5, "consumed": 2}});
+    script.turns = VecDeque::from([json!({"status": "completed", "usage": {
+        "input_tokens": 25056, "input_tokens_details": {"cached_tokens": 16527},
+        "output_tokens": 125, "output_tokens_details": {"reasoning_tokens": 0},
+        "total_tokens": 25181,
+    }})]);
+    let server = FakeExecServer::new(false);
+    script.connected = Some(server.record.clone());
+    let Some(mock) = Mock::start(script) else {
+        return;
+    };
+    let (result, output) = run_drive(&mock, &server, "k");
+    result.unwrap();
+    let lines = output
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    let messages = lines
+        .iter()
+        .filter(|line| line["item"]["type"] == "agent_message")
+        .count();
+    assert_eq!(messages, 1, "one message, from output_text.done");
+    assert!(
+        lines.iter().any(
+            |line| line["type"] == "item.started" && line["item"]["command"] == "cat probe.txt"
+        )
+    );
+    assert!(lines.iter().any(|line| line["type"] == "item.completed"
+        && line["item"]["command"] == "cat probe.txt"
+        && line["item"]["exit_code"] == 0));
+    assert_eq!(
+        lines.last().unwrap()["usage"],
+        json!({"input_tokens": 25056, "cached_input_tokens": 16527, "output_tokens": 125,
+               "reasoning_output_tokens": 0, "total_tokens": 25181})
+    );
+    assert_eq!(
+        mock.count("GET", "session/events"),
+        1,
+        "no terminal event before the turn"
+    );
+}

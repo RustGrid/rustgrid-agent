@@ -1153,6 +1153,12 @@ impl RustGridClient {
         format!("{}{}", self.base_url, token.base_path)
     }
 
+    /// RustGrid's run-scoped OpenAI Agents API gateway (RUSTGRID-200). The
+    /// run is the token's, so the path names no session.
+    pub fn agents_api_gateway_url(&self) -> String {
+        format!("{}/agent-gateway/openai-agents", self.base_url)
+    }
+
     pub fn publish_run_event(
         &self,
         run_id: &str,

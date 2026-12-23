@@ -2000,7 +2000,15 @@ fn run_agent_session(
             )?;
         }
     }
-    let codex_usage = if provider == AgentProvider::Codex {
+    let agents_api = policy.uses_agents_api();
+    if agents_api && !context.executor.runs_on_host() {
+        bail!(
+            "the Agents API runtime runs its exec-server in the run's workspace on this host; this worker's executor isolates runs in a sandbox it cannot reach, so it cannot take this run"
+        );
+    }
+    // The Agents API reports usage per turn; there is no Codex process to
+    // export per-call usage.
+    let codex_usage = if provider == AgentProvider::Codex && !agents_api {
         match codex_usage_receiver(context) {
             Ok(receiver) => Some(receiver),
             Err(error) => {
@@ -2028,12 +2036,14 @@ fn run_agent_session(
         let GatewaySession {
             args: session_args,
             environment: mut gateway_environment,
+            agents_api_token,
         } = if policy.uses_model_gateway() {
             model_gateway_session(context, provider, &agent_args, step_id, agent_attempt)?
         } else {
             GatewaySession {
                 args: agent_args.clone(),
                 environment: Vec::new(),
+                agents_api_token: None,
             }
         };
         gateway_environment.extend(playwright_environment(
@@ -2322,6 +2332,19 @@ fn run_agent_session(
                 Ok(())
             },
         );
+        // An attempt that did not end on its own (killed at a timeout, a
+        // stop, or a worker-owned command) leaves OpenAI's turn running:
+        // cancel it, so it spends nothing more. A turn that already ended
+        // makes this a no-op.
+        if let Some(token) = &agents_api_token
+            && !matches!(&result, Ok(exit) if exit.status.success())
+        {
+            cancel_agents_api_turn(
+                context,
+                token,
+                &crate::agents_api::input_key(&context.manifest.run.id, step_id, agent_attempt),
+            );
+        }
         let outcome = match &result {
             Ok(exit) if exit.status.success() => SessionOutcome::Succeeded,
             Ok(_) => SessionOutcome::Failed,
@@ -2762,20 +2785,64 @@ fn model_gateway_session(
         )?;
     }
     let base_url = context.api.model_gateway_base_url(&token);
+    let policy = context.manifest.policy()?;
+    if provider == AgentProvider::Codex && policy.uses_agents_api() {
+        if token.provider != "openai" {
+            bail!(
+                "RustGrid issued a {} model gateway token for an OpenAI Agents API run",
+                token.provider
+            );
+        }
+        let exec_server = policy
+            .agent
+            .exec_server_command
+            .as_deref()
+            .context("the Agents API runtime requires an exec-server command")?;
+        return Ok(GatewaySession {
+            args: crate::agents_api::session_args()?,
+            environment: crate::agents_api::session_environment(
+                &context.api.agents_api_gateway_url(),
+                &token,
+                &crate::agents_api::input_key(&context.manifest.run.id, step_id, agent_attempt),
+                exec_server,
+            ),
+            agents_api_token: Some(token),
+        });
+    }
     Ok(match provider {
         AgentProvider::Claude => GatewaySession {
             args: agent_args.to_vec(),
             environment: gateway_environment(&base_url, &token),
+            agents_api_token: None,
         },
         AgentProvider::Codex => GatewaySession {
             args: codex_gateway_args(agent_args, &base_url, &token.model),
             environment: codex_gateway_environment(&token),
+            agents_api_token: None,
         },
         AgentProvider::Gemini => GatewaySession {
             args: gemini_gateway_args(agent_args, &token.model),
             environment: gemini_gateway_environment(&base_url, &token),
+            agents_api_token: None,
         },
     })
+}
+
+/// Cancels the run's active Agents API turn after an interrupted attempt.
+/// Best effort: RustGrid also cancels and deletes the session when the run
+/// ends.
+fn cancel_agents_api_turn(context: &AgentContext<'_>, token: &ModelGatewayToken, input_key: &str) {
+    let result =
+        crate::agents_api::Gateway::new(&context.api.agents_api_gateway_url(), &token.token)
+            .map_err(|error| error.to_string())
+            .and_then(|gateway| {
+                gateway
+                    .cancel(&format!("{input_key}-cancel"))
+                    .map_err(|error| error.to_string())
+            });
+    if let Err(error) = result {
+        eprintln!("[warning] could not cancel the Agents API turn: {error}");
+    }
 }
 
 /// Starts the receiver for Codex's per-response usage and resolves how Codex
@@ -2812,6 +2879,8 @@ fn is_turn_completion(line: &str) -> bool {
 struct GatewaySession {
     args: Vec<String>,
     environment: Vec<(String, String)>,
+    /// The attempt's token on the Agents API runtime, to cancel its turn.
+    agents_api_token: Option<ModelGatewayToken>,
 }
 
 /// The vendors whose key the tenant connects in RustGrid for the agent; the

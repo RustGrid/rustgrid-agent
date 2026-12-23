@@ -7,6 +7,37 @@ Semantic Versioning.
 
 ### Added
 
+- Codex through the OpenAI Agents API with a self-hosted executor
+  (RUSTGRID-200), for an API organization whose ChatGPT API Credits benefit
+  refuses Codex CLI on an API key. A version 2 Codex policy that RustGrid
+  signs with `agent.runtime` `agents_api_self_hosted` and an
+  `agent.exec_server_command` runs the hidden `rustgrid-agent
+  agents-api-session` in place of `codex exec`, under the same sandbox user,
+  timeouts and idle watchdog. It asks RustGrid's run-scoped gateway
+  (`/agent-gateway/openai-agents`) for the run's one session, starts `codex
+  exec-server --remote … --environment-id …` in the workspace with only the
+  workspace's Agents environment key (`CODEX_API_KEY`) and none of
+  RustGrid's variables, opens the event stream, sends the prompt once under
+  an idempotency key per attempt, and prints Codex `--json` events, so
+  completion, validation evidence and usage accounting are unchanged. Only
+  the root turn's `agent.session.turn.completed` counts as success; a failed
+  or cancelled turn, a failed session or environment, a dropped stream that
+  does not recover, or an exec-server that exits fails the attempt with
+  OpenAI's code. A dropped stream is reopened and the turn read back, never
+  re-sent. Usage comes from the root turn (`input_tokens`, cached, output,
+  reasoning); missing usage stays unknown. A reached spend limit
+  (`session_budget_exceeded`, new exit cause `spend_limit_reached`), an
+  exhausted credit balance (`credit_balance_exhausted`) and an ineligible
+  organization (`codex_agents_api_ineligible`) end the run for a person and
+  are never retried. The worker cancels a turn it interrupted (timeout, stop,
+  worker-owned command) and deletes the session when the run ends. A policy
+  with an unknown `runtime`, or an exec-server command that is not `codex
+  exec-server` or carries connection flags, is refused, never run on the
+  CLI; a policy without `runtime` is the CLI route, byte-compatible with
+  earlier snapshots. The runtime runs only on executors that run commands on
+  the host (hosted VMs, the local executor), not in Docker Sandboxes.
+  RustGrid assigns such runs only to workers at the release that ships this.
+
 - A guarded recovery that RustGrid pinned to the commit a person reviewed
   (ADD-689, RustGrid contract 3.93.0) starts from exactly that commit. The
   worker reads it from `execution_policy.start_commit`, which the policy
