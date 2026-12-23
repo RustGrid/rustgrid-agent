@@ -15,6 +15,68 @@ Semantic Versioning.
 
 ### Added
 
+- Codex through the OpenAI Agents API with a self-hosted executor
+  (RUSTGRID-200), for an API organization whose ChatGPT API Credits benefit
+  refuses Codex CLI on an API key. A version 2 Codex policy that RustGrid
+  signs with `agent.runtime` `agents_api_self_hosted` and an
+  `agent.exec_server_command` runs the hidden `rustgrid-agent
+  agents-api-session` in place of `codex exec`, under the same sandbox user,
+  timeouts and idle watchdog. It asks RustGrid's run-scoped gateway
+  (`/agent-gateway/openai-agents`) for the run's one session, starts `codex
+  exec-server --remote … --environment-id …` in the workspace with only the
+  workspace's Agents environment key (`CODEX_API_KEY`) and none of
+  RustGrid's variables, opens the event stream, sends the prompt once under
+  an idempotency key per attempt, and prints Codex `--json` events, so
+  completion, validation evidence and usage accounting are unchanged. Only
+  the root turn's `agent.session.turn.completed` counts as success; a failed
+  or cancelled turn, a failed session or environment, a dropped stream that
+  does not recover, or an exec-server that exits fails the attempt with
+  OpenAI's code. A dropped stream is reopened and the turn read back, never
+  re-sent. Usage comes from the root turn (`input_tokens`, cached, output,
+  reasoning); missing usage stays unknown. A reached spend limit
+  (`session_budget_exceeded`, new exit cause `spend_limit_reached`), an
+  exhausted credit balance (`credit_balance_exhausted`) and an ineligible
+  organization (`codex_agents_api_ineligible`) end the run for a person and
+  are never retried. The worker cancels a turn it interrupted (timeout, stop,
+  worker-owned command) and deletes the session when the run ends. A policy
+  with an unknown `runtime`, or an exec-server command that is not `codex
+  exec-server` or carries connection flags, is refused, never run on the
+  CLI; a policy without `runtime` is the CLI route, byte-compatible with
+  earlier snapshots. The runtime runs only on executors that run commands on
+  the host (hosted VMs, the local executor), not in Docker Sandboxes.
+  RustGrid assigns such runs only to workers at the release that ships this.
+  A session takes exactly one input, ever, bound to the exact prompt: its
+  digest is the SHA-256 of the canonical input body (hex, first 32), sent
+  as `X-RustGrid-Input-Digest` and in the `Idempotency-Key`
+  (`<run>-input-<digest>`), so only a byte-equivalent replay (a restarted
+  worker) is deduplicated and may reach the session's turn; RustGrid's
+  `codex_agents_api_input_already_sent` (another digest) ends the run for a
+  person, as do `codex_agents_api_binding_changed` (the session's OpenAI
+  connection or key changed) and `codex_agents_api_session_ended` (RustGrid
+  tore the session down). The session's one root turn, read from every page of its turns,
+  is the run's turn; two, or one without an id, end the run for a person
+  (`agents_api_turn_ambiguous`). Text, commands, usage and the turn's end
+  count only from events naming that turn: an unbound turn end only makes
+  the worker read the turn's resource, and unbound text and items are
+  dropped. After a drop that hid `turn.created`, the worker waits up to
+  five minutes for the turn to appear (`agents_api_turn_not_found`); a
+  recovered final message must name it. A send that fails without a
+  definite answer cancels the turn and stops the run for a person
+  (`agents_api_session_unresolved`), never reporting the session's turn;
+  after a confirmed send, a refused or lost stream or an error reports the
+  turn only if its resource shows it ended, and otherwise stops the same
+  way, with no further input. RustGrid's
+  `codex_agents_api_session_unresolved`,
+  `codex_agents_api_spend_cap_unverified`,
+  `codex_agents_api_spend_ceiling_too_small` and
+  `codex_agents_api_raw_gateway_refused` end the run for a person (new exit
+  cause `agents_api_unverified`); `codex_agents_api_spend_cap_reached` is
+  `spend_limit_reached`. An unknown `spend_control.consumed` is never
+  reported as zero. On this route a run sends one prompt: a validation,
+  CI or gate repair prompt, or a later attempt with a different prompt,
+  ends the run for a person (`agents_api_repair_unsupported`) before
+  anything reaches the gateway, reporting nothing of the earlier turn.
+
 - A guarded recovery that RustGrid pinned to the commit a person reviewed
   (ADD-689, RustGrid contract 3.93.0) starts from exactly that commit. The
   worker reads it from `execution_policy.start_commit`, which the policy

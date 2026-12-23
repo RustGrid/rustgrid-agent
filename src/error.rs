@@ -746,7 +746,7 @@ impl ExecutionFailure {
     /// or signal and the redacted stderr tail.
     pub fn agent_process_exit(exit: &AgentProcessExit, context: impl Into<String>) -> Self {
         let kind = match exit.cause {
-            AgentExitCause::OutOfCredits => {
+            AgentExitCause::OutOfCredits | AgentExitCause::SpendLimitReached => {
                 ExecutionFailureKind::Provider(ProviderError::BudgetExhausted)
             }
             AgentExitCause::RateLimited => {
@@ -755,7 +755,9 @@ impl ExecutionFailure {
                     retryable: true,
                 })
             }
-            AgentExitCause::ProviderAccountRestricted => ExecutionFailureKind::HumanBlocked,
+            AgentExitCause::ProviderAccountRestricted | AgentExitCause::AgentsApiUnverified => {
+                ExecutionFailureKind::HumanBlocked
+            }
             AgentExitCause::KilledBySandbox => {
                 ExecutionFailureKind::Infrastructure(InfrastructureError {
                     component: "sandbox".into(),
@@ -771,9 +773,10 @@ impl ExecutionFailure {
             }
         };
         let failure_kind = match exit.cause {
-            AgentExitCause::OutOfCredits | AgentExitCause::ProviderAccountRestricted => {
-                FailureKind::HumanIntervention
-            }
+            AgentExitCause::OutOfCredits
+            | AgentExitCause::SpendLimitReached
+            | AgentExitCause::AgentsApiUnverified
+            | AgentExitCause::ProviderAccountRestricted => FailureKind::HumanIntervention,
             _ => FailureKind::Other,
         };
         let source = match (exit.cause, exit.provider_message()) {

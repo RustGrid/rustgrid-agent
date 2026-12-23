@@ -161,6 +161,25 @@ pub struct AgentPolicy {
     pub environment_allowlist: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_seconds: Option<u64>,
+    /// How the agent runs (RUSTGRID-200). Absent is the CLI on the worker;
+    /// a value this worker does not know fails the policy, so a run is never
+    /// silently moved to another route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<AgentRuntime>,
+    /// The `codex exec-server` command for the Agents API runtime, without
+    /// `--remote` and `--environment-id`, which the worker adds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_server_command: Option<Vec<String>>,
+}
+
+/// Where a signed Codex policy runs its model. `Cli` runs `codex exec` on the
+/// worker; `AgentsApiSelfHosted` runs an OpenAI Agents API session whose
+/// commands execute here through `codex exec-server`.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRuntime {
+    Cli,
+    AgentsApiSelfHosted,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -193,6 +212,8 @@ impl TryFrom<WireExecutionPolicy> for ExecutionPolicy {
                 command: codex.command,
                 environment_allowlist: codex.environment_allowlist,
                 idle_timeout_seconds: codex.idle_timeout_seconds,
+                runtime: None,
+                exec_server_command: None,
             },
             (2, None, Some(agent)) => agent,
             (1 | 2, _, _) => {
@@ -606,6 +627,7 @@ impl ExecutionPolicy {
         {
             bail!("execution policy contains an empty command, gate id, or timeout");
         }
+        self.validate_runtime()?;
         match agent.provider {
             AgentProvider::Codex => {
                 validate_codex_command(&agent.command)?;
@@ -648,6 +670,51 @@ impl ExecutionPolicy {
     /// policies keep using the worker's own Codex login.
     pub fn uses_model_gateway(&self) -> bool {
         self.policy_version >= 2
+    }
+
+    /// Whether the run drives an OpenAI Agents API session with a
+    /// self-hosted `codex exec-server` instead of running `codex exec`.
+    pub fn uses_agents_api(&self) -> bool {
+        self.agent.runtime == Some(AgentRuntime::AgentsApiSelfHosted)
+    }
+
+    /// The Agents API runtime is a version 2 Codex policy with an
+    /// exec-server command; the CLI runtime carries none.
+    fn validate_runtime(&self) -> Result<()> {
+        let exec_server = self.agent.exec_server_command.as_deref();
+        if !self.uses_agents_api() {
+            if exec_server.is_some() {
+                bail!("execution policy names an exec-server command for the CLI runtime");
+            }
+            return Ok(());
+        }
+        let Some(command) = exec_server else {
+            bail!("the Agents API runtime requires an exec-server command");
+        };
+        let program_is_codex = command.first().is_some_and(|program| {
+            std::path::Path::new(program)
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                == Some("codex")
+        });
+        if self.policy_version != 2
+            || self.agent.provider != AgentProvider::Codex
+            || !program_is_codex
+            || command.get(1).map(String::as_str) != Some("exec-server")
+            || command.len() > 32
+            || command.iter().any(|part| {
+                let lower = part.to_ascii_lowercase();
+                part.trim().is_empty()
+                    || ["--remote", "--environment-id", "--listen", "--ws-"]
+                        .iter()
+                        .any(|flag| lower.starts_with(flag))
+            })
+        {
+            bail!(
+                "the Agents API runtime requires a version 2 Codex policy whose exec-server command is `codex exec-server` without connection flags"
+            );
+        }
+        Ok(())
     }
 
     /// The hardened agent command line. The worker, not the signed policy, owns
@@ -1760,6 +1827,83 @@ mod tests {
         let claude: ExecutionPolicy = serde_json::from_value(claude_policy()).unwrap();
         assert!(claude.uses_model_gateway());
         assert!(gateway_codex_policy(&["codex", "exec", "--json"]).uses_model_gateway());
+    }
+
+    fn agents_api_policy(extra: serde_json::Value) -> serde_json::Value {
+        let mut value = claude_policy();
+        value["agent"] = serde_json::json!({
+            "provider": "codex",
+            "command": ["codex", "exec", "--json"],
+            "environment_allowlist": ["PATH", "HOME"],
+            "runtime": "agents_api_self_hosted",
+            "exec_server_command": ["/opt/codex-agents/bin/codex", "exec-server"]
+        });
+        if let (Some(agent), Some(extra)) = (value["agent"].as_object_mut(), extra.as_object()) {
+            for (key, field) in extra {
+                agent.insert(key.clone(), field.clone());
+            }
+        }
+        value
+    }
+
+    #[test]
+    fn a_policy_without_a_runtime_keeps_the_cli_route() {
+        let policy = gateway_codex_policy(&["codex", "exec", "--json"]);
+        assert!(policy.validate().is_ok());
+        assert!(!policy.uses_agents_api());
+        assert_eq!(policy.agent.runtime, None);
+        assert_eq!(policy.agent.exec_server_command, None);
+        let round_trip = serde_json::to_value(&policy).unwrap();
+        assert!(
+            round_trip["agent"].get("runtime").is_none(),
+            "CLI snapshots stay byte-compatible"
+        );
+        let legacy: ExecutionPolicy = serde_json::from_value(manifest().execution_policy).unwrap();
+        assert!(!legacy.uses_agents_api());
+    }
+
+    #[test]
+    fn the_agents_api_runtime_is_an_explicit_version_two_codex_policy() {
+        let policy: ExecutionPolicy =
+            serde_json::from_value(agents_api_policy(serde_json::json!({}))).unwrap();
+        policy.validate().unwrap();
+        assert!(policy.uses_agents_api());
+        assert!(policy.uses_model_gateway());
+        let explicit_cli: ExecutionPolicy = serde_json::from_value(agents_api_policy(
+            serde_json::json!({"runtime": "cli", "exec_server_command": null}),
+        ))
+        .unwrap();
+        explicit_cli.validate().unwrap();
+        assert!(!explicit_cli.uses_agents_api());
+    }
+
+    #[test]
+    fn an_unknown_runtime_is_refused_instead_of_running_the_cli() {
+        let parsed = serde_json::from_value::<ExecutionPolicy>(agents_api_policy(
+            serde_json::json!({"runtime": "agents_api_hosted_sandbox"}),
+        ));
+        assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn an_agents_api_policy_must_name_a_plain_exec_server_for_codex() {
+        for extra in [
+            serde_json::json!({"exec_server_command": null}),
+            serde_json::json!({"exec_server_command": ["codex"]}),
+            serde_json::json!({"exec_server_command": ["bash", "exec-server"]}),
+            serde_json::json!({"exec_server_command": ["codex", "exec-server", "--remote", "wss://x"]}),
+            serde_json::json!({"exec_server_command": ["codex", "exec-server", "--environment-id=e"]}),
+            serde_json::json!({"exec_server_command": ["codex", "exec-server", "--listen", "ws://0.0.0.0:1"]}),
+            serde_json::json!({"provider": "claude", "command": ["claude", "-p"]}),
+        ] {
+            let policy: ExecutionPolicy =
+                serde_json::from_value(agents_api_policy(extra.clone())).unwrap();
+            assert!(policy.validate().is_err(), "{extra}");
+        }
+        let cli_with_exec_server: ExecutionPolicy =
+            serde_json::from_value(agents_api_policy(serde_json::json!({"runtime": null})))
+                .unwrap();
+        assert!(cli_with_exec_server.validate().is_err());
     }
 
     #[test]

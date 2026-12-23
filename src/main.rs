@@ -172,6 +172,11 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Internal: one OpenAI Agents API turn with a self-hosted exec-server.
+    /// The worker runs it in place of `codex exec`; it reads its settings
+    /// from the environment the worker sets.
+    #[command(name = "agents-api-session", hide = true)]
+    AgentsApiSession,
 }
 
 #[derive(Debug, Subcommand)]
@@ -509,12 +514,19 @@ fn run(cli: Cli) -> Result<()> {
             let context = AppContext::load(&config_path)?;
             runner::status(&context, json)
         }
+        Commands::AgentsApiSession => unreachable!("handled before configuration loads"),
     }
 }
 
 fn main() -> ExitCode {
     // Hooks must answer Claude Code quickly and never fail a prompt over tracing.
     let cli = Cli::parse();
+    if matches!(cli.command, Commands::AgentsApiSession) {
+        // Runs as the sandbox user, with no worker configuration or
+        // credentials: only what the worker put in its environment.
+        let code = rustgrid_agent::agents_api::run_subcommand();
+        return ExitCode::from(u8::try_from(code).unwrap_or(1));
+    }
     if let Commands::Trace {
         command: TraceCommand::Hook { event },
     } = &cli.command
