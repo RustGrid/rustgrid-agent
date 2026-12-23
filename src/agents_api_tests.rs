@@ -1423,6 +1423,14 @@ fn rustgrids_agents_api_stops_end_the_run_for_a_person() {
             AgentExitCause::AgentsApiUnverified,
         ),
         (
+            "codex_agents_api_binding_changed",
+            AgentExitCause::AgentsApiUnverified,
+        ),
+        (
+            "codex_agents_api_session_ended",
+            AgentExitCause::AgentsApiUnverified,
+        ),
+        (
             "codex_agents_api_spend_cap_reached",
             AgentExitCause::SpendLimitReached,
         ),

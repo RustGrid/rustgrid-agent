@@ -118,7 +118,7 @@ running.
 | OpenAI or RustGrid code | Exit cause | Failure kind |
 | --- | --- | --- |
 | `session_budget_exceeded`, `codex_agents_api_spend_cap_reached` | `spend_limit_reached` | human intervention |
-| `codex_agents_api_session_unresolved`, `codex_agents_api_spend_cap_unverified`, `codex_agents_api_spend_ceiling_too_small`, `codex_agents_api_raw_gateway_refused` (RustGrid) | `agents_api_unverified` | human intervention |
+| `codex_agents_api_session_unresolved`, `codex_agents_api_spend_cap_unverified`, `codex_agents_api_spend_ceiling_too_small`, `codex_agents_api_raw_gateway_refused`, `codex_agents_api_binding_changed` (the session's OpenAI connection or key changed), `codex_agents_api_session_ended` (RustGrid tore the session down) (RustGrid) | `agents_api_unverified` | human intervention |
 | `codex_agents_api_input_already_sent`, or any 409 to the input (RustGrid) | `agents_api_unverified` | human intervention |
 | `agents_api_repair_unsupported` (the worker, before any gateway call) | `agents_api_unverified` | human intervention |
 | `agents_api_session_unresolved`, `agents_api_turn_not_found`, `agents_api_turn_ambiguous`, `agents_api_turn_boundary_unavailable` (the worker) | `agents_api_unverified` | human intervention |

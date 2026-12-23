@@ -51,7 +51,9 @@ Semantic Versioning.
   (`<run>-input-<digest>`), so only a byte-equivalent replay (a restarted
   worker) is deduplicated and may reach the session's turn; RustGrid's
   `codex_agents_api_input_already_sent` (another digest) ends the run for a
-  person. The session's one root turn, read from every page of its turns,
+  person, as do `codex_agents_api_binding_changed` (the session's OpenAI
+  connection or key changed) and `codex_agents_api_session_ended` (RustGrid
+  tore the session down). The session's one root turn, read from every page of its turns,
   is the run's turn; two, or one without an id, end the run for a person
   (`agents_api_turn_ambiguous`). Text, commands, usage and the turn's end
   count only from events naming that turn: an unbound turn end only makes

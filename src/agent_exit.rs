@@ -354,6 +354,8 @@ const AGENTS_API_UNVERIFIED_CODES: &[&str] = &[
     "codex_agents_api_raw_gateway_refused",
     crate::agents_api::SESSION_UNRESOLVED,
     "codex_agents_api_input_already_sent",
+    "codex_agents_api_binding_changed",
+    "codex_agents_api_session_ended",
     crate::agents_api::REPAIR_UNSUPPORTED,
     crate::agents_api::TURN_NOT_FOUND,
     crate::agents_api::TURN_AMBIGUOUS,
