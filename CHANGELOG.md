@@ -5,6 +5,8 @@ Semantic Versioning.
 
 ## Unreleased
 
+## 1.26.0 - 2026-12-23
+
 ### Security
 
 - The container image replaces npm's bundled `http-cache-semantics` 4.2.0
