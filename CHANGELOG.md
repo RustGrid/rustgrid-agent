@@ -5,12 +5,39 @@ Semantic Versioning.
 
 ## Unreleased
 
+## 1.26.0 - 2026-12-23
+
 ### Security
 
 - The container image replaces npm's bundled `http-cache-semantics` 4.2.0
   with 4.3.0 (GHSA-f27v-pv5m-c5g6, High), the same way it already patches
   npm's `brace-expansion`, `ip-address`, `tar` and `undici`; the build checks
   the installed version and the npm smoke install still has to pass. The
+  scan itself is unchanged.
+- The sandbox template image (AGENT-103) moves to Playwright 1.66.1
+  (`chromium-1260`, Chromium 161.0.8219.4) and to the
+  `docker.io/docker/sandbox-templates` `codex-docker-0.11.0` base
+  (`sha256:982f4518e7e5544e92a23e7fb7eaca9cd5ce9c7178782155a628c92ed723d9de`),
+  and upgrades the base's installed apt packages before the Chromium smoke
+  test. Validation of Playwright 1.61.1 on the earlier base failed the
+  high-severity scan, chiefly on its Chromium 149. Playwright 1.61.1 is no
+  longer a supported version of the image. The scan itself is unchanged.
+- The sandbox template image (AGENT-103) no longer contains the base's Go
+  toolchain (`/usr/local/go` and its `go`/`gofmt` links), and replaces the
+  base's Node.js 22.23.4 and its bundled npm with the official Node.js
+  22.24.0 release, whose linux-x64 and linux-arm64 tarballs are
+  pinned by SHA-256 and checked with `sha256sum -c`. Validation run
+  50691574258 failed the scan on both. Go repositories' own `go` commands do
+  not run in a sandbox from this image. Node.js 22.24.0 bundles the same npm,
+  10.9.9, as 22.23.4, so the npm packages that scan flagged inside npm are
+  unchanged. The scan itself is unchanged.
+- The sandbox template image (AGENT-103) replaces that bundled npm 10.9.9
+  with npm 11.21.3 from the npm registry, checked with `sha512sum -c` against
+  its pinned registry integrity, which clears the flagged `cross-spawn`,
+  `brace-expansion`, `pacote`, `sigstore`, `picomatch` and `ip-address`
+  versions; npm 11.21.3 still bundles `tar` 7.5.22, as every npm release does
+  so far. It also removes the base's `clipboard-bridge`, which nothing in the
+  image or the worker uses. The smoke record now includes `npm_version`. The
   scan itself is unchanged.
 
 ### Added
@@ -94,34 +121,6 @@ Semantic Versioning.
   served by a RustGrid release without start commits does. Older workers
   refuse the unknown field, so no version combination starts a pinned run
   from the branch's head.
-
-### Security
-
-- The sandbox template image (AGENT-103) moves to Playwright 1.66.1
-  (`chromium-1260`, Chromium 161.0.8219.4) and to the
-  `docker.io/docker/sandbox-templates` `codex-docker-0.11.0` base
-  (`sha256:982f4518e7e5544e92a23e7fb7eaca9cd5ce9c7178782155a628c92ed723d9de`),
-  and upgrades the base's installed apt packages before the Chromium smoke
-  test. Validation of Playwright 1.61.1 on the earlier base failed the
-  high-severity scan, chiefly on its Chromium 149. Playwright 1.61.1 is no
-  longer a supported version of the image. The scan itself is unchanged.
-- The sandbox template image (AGENT-103) no longer contains the base's Go
-  toolchain (`/usr/local/go` and its `go`/`gofmt` links), and replaces the
-  base's Node.js 22.23.4 and its bundled npm with the official Node.js
-  22.24.0 release, whose linux-x64 and linux-arm64 tarballs are
-  pinned by SHA-256 and checked with `sha256sum -c`. Validation run
-  50691574258 failed the scan on both. Go repositories' own `go` commands do
-  not run in a sandbox from this image. Node.js 22.24.0 bundles the same npm,
-  10.9.9, as 22.23.4, so the npm packages that scan flagged inside npm are
-  unchanged. The scan itself is unchanged.
-- The sandbox template image (AGENT-103) replaces that bundled npm 10.9.9
-  with npm 11.21.3 from the npm registry, checked with `sha512sum -c` against
-  its pinned registry integrity, which clears the flagged `cross-spawn`,
-  `brace-expansion`, `pacote`, `sigstore`, `picomatch` and `ip-address`
-  versions; npm 11.21.3 still bundles `tar` 7.5.22, as every npm release does
-  so far. It also removes the base's `clipboard-bridge`, which nothing in the
-  image or the worker uses. The smoke record now includes `npm_version`. The
-  scan itself is unchanged.
 
 ## 1.25.0 - 2026-12-20
 
