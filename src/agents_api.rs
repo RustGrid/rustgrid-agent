@@ -308,6 +308,24 @@ impl Gateway {
         self.send(self.request(&self.http, reqwest::Method::GET, "session"))
     }
 
+    /// The session's newest turns, newest first.
+    pub(crate) fn list_turns(&self) -> std::result::Result<Value, GatewayError> {
+        self.send(self.request(
+            &self.http,
+            reqwest::Method::GET,
+            "session/turns?order=desc&limit=20",
+        ))
+    }
+
+    /// The session's newest items, newest first.
+    pub(crate) fn list_items(&self) -> std::result::Result<Value, GatewayError> {
+        self.send(self.request(
+            &self.http,
+            reqwest::Method::GET,
+            "session/items?order=desc&limit=100",
+        ))
+    }
+
     pub(crate) fn get_turn(&self, turn_id: &str) -> std::result::Result<Value, GatewayError> {
         if !turn_id
             .bytes()
@@ -880,7 +898,14 @@ pub(crate) fn drive(
                 generation += 1;
                 gateway.open_stream(generation, sender.clone());
                 wait_for_open(&events, generation)?;
-                if let Some(end) = recovered_end(gateway, &translator)? {
+                if let Some(end) = recovered_end(gateway, &mut translator)? {
+                    if matches!(end, TurnEnd::Completed { .. }) {
+                        // The final message may have streamed while the
+                        // stream was down; the completion check needs it.
+                        if let Some(line) = recovered_message(gateway, &translator) {
+                            writeln!(out, "{line}")?;
+                        }
+                    }
                     break end;
                 }
             }
@@ -937,7 +962,7 @@ fn wait_for_open(events: &Receiver<StreamMessage>, generation: u32) -> Result<()
 
 /// After a reconnect: whether the root turn, or the session, ended while
 /// the stream was down.
-fn recovered_end(gateway: &Gateway, translator: &Translator) -> Result<Option<TurnEnd>> {
+fn recovered_end(gateway: &Gateway, translator: &mut Translator) -> Result<Option<TurnEnd>> {
     let session = gateway.get_session()?;
     if session["status"] == "failed" {
         return Ok(Some(failure(
@@ -951,6 +976,15 @@ fn recovered_end(gateway: &Gateway, translator: &Translator) -> Result<Option<Tu
             message: "the Agents API session reached the run's spend limit".into(),
         }));
     }
+    // The drop may have hidden `turn.created`: the one input this
+    // subcommand sent makes the session's newest root turn its turn.
+    if translator.root_turn.is_none() {
+        translator.root_turn = gateway.list_turns()?["data"]
+            .as_array()
+            .and_then(|turns| turns.iter().find(|turn| turn["subagent_id"].is_null()))
+            .and_then(|turn| turn["id"].as_str())
+            .map(str::to_owned);
+    }
     let Some(turn_id) = translator.root_turn.as_deref() else {
         return Ok(None);
     };
@@ -963,6 +997,37 @@ fn recovered_end(gateway: &Gateway, translator: &Translator) -> Result<Option<Tu
         Some("cancelled") => Some(failure(&json!({"error": turn["error"]}), "turn_cancelled")),
         _ => None,
     })
+}
+
+/// The root turn's last assistant message, read back after a reconnect, as
+/// a Codex `agent_message` line. `None` when it cannot be read: the run then
+/// ends as if the turn gave no final message, never with invented text.
+fn recovered_message(gateway: &Gateway, translator: &Translator) -> Option<String> {
+    let items = gateway.list_items().ok()?;
+    let root = translator.root_turn.as_deref();
+    let text = items["data"].as_array()?.iter().find_map(|item| {
+        let same_turn = match (root, item["turn_id"].as_str()) {
+            (Some(root), Some(turn)) => root == turn,
+            _ => true,
+        };
+        (same_turn && item["type"] == "message" && item["role"] == "assistant").then_some(())?;
+        let text = item["content"]
+            .as_array()?
+            .iter()
+            .filter(|part| part["type"] == "output_text")
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("");
+        (!text.trim().is_empty()).then_some(text)
+    })?;
+    Some(
+        json!({"type": "item.completed", "item": {
+            "id": "agents-api-message-recovered",
+            "type": "agent_message",
+            "text": text,
+        }})
+        .to_string(),
+    )
 }
 
 #[cfg(test)]

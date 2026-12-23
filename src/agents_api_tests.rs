@@ -37,6 +37,9 @@ struct Script {
     /// Successive answers to `GET session/turns/{id}`; the last repeats.
     turns: VecDeque<Value>,
     session: Value,
+    /// `GET session/turns` (the list) and `GET session/items`.
+    turn_list: Value,
+    items: Value,
     /// When set, event streams wait for this file (the fake exec-server's
     /// record) before sending: the environment connects before its turn runs.
     connected: Option<PathBuf>,
@@ -59,6 +62,8 @@ impl Script {
             streams: streams.into(),
             turns: VecDeque::from([json!({"status": "completed", "usage": usage()})]),
             session: json!({"status": "active"}),
+            turn_list: json!({"data": []}),
+            items: json!({"data": []}),
             connected: None,
             deleted: false,
         }
@@ -166,6 +171,8 @@ fn serve(mut stream: TcpStream, recorded: &Mutex<Vec<Recorded>>, script: &Mutex<
             script.deleted = true;
             (200, json!({"deleted": true}))
         }
+        ("GET", "session/turns") => (200, script.turn_list.clone()),
+        ("GET", "session/items") => (200, script.items.clone()),
         ("GET", turn) if turn.starts_with("session/turns/") => {
             let answer = if script.turns.len() > 1 {
                 script.turns.pop_front().unwrap()
@@ -571,6 +578,60 @@ fn a_turn_that_ended_while_the_stream_was_down_is_read_from_its_resource() {
     let server = FakeExecServer::new(false);
     let (result, _) = run_drive(&mock, &server, "k");
     assert_eq!(failure_code(&result), "context_length_exceeded");
+}
+
+#[test]
+fn a_drop_that_hid_the_turn_finds_it_and_recovers_its_final_message() {
+    // The first stream closes before `turn.created` reaches the worker; the
+    // turn completes while the stream is down.
+    let mut script = Script::new(vec![vec![], vec![]]);
+    script.turn_list = json!({"data": [
+        {"id": "turn_sub", "subagent_id": "sub_1", "status": "completed"},
+        {"id": "turn_root", "subagent_id": null, "status": "completed"},
+    ]});
+    script.items = json!({"data": [
+        {"id": "item_other", "turn_id": "turn_earlier", "type": "message", "role": "assistant",
+         "content": [{"type": "output_text", "text": "from another turn"}]},
+        {"id": "item_tool", "turn_id": "turn_root", "type": "function_call"},
+        {"id": "item_final", "turn_id": "turn_root", "type": "message", "role": "assistant",
+         "content": [{"type": "output_text", "text": "Changed one file; "},
+                     {"type": "output_text", "text": "tests pass."}]},
+    ]});
+    let Some(mock) = Mock::start(script) else {
+        return;
+    };
+    let server = FakeExecServer::new(false);
+    let (result, output) = run_drive(&mock, &server, "k");
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        output.contains(r#""text":"Changed one file; tests pass.""#),
+        "{output}"
+    );
+    assert!(!output.contains("from another turn"), "{output}");
+    assert!(output.contains(r#""type":"turn.completed""#), "{output}");
+    assert_eq!(
+        mock.count("POST", "session/events"),
+        1,
+        "the input is sent once"
+    );
+    assert_eq!(
+        mock.count("GET", "session/turns/turn_root"),
+        2,
+        "status, then usage"
+    );
+}
+
+#[test]
+fn a_recovered_completion_without_a_readable_message_invents_none() {
+    let mut script = Script::new(vec![vec![root_turn_created()], vec![]]);
+    script.items = json!({"data": [{"id": "item_tool", "type": "function_call"}]});
+    let Some(mock) = Mock::start(script) else {
+        return;
+    };
+    let server = FakeExecServer::new(false);
+    let (result, output) = run_drive(&mock, &server, "k");
+    assert!(result.is_ok(), "{result:?}");
+    assert!(!output.contains("agents-api-message-recovered"), "{output}");
 }
 
 #[test]

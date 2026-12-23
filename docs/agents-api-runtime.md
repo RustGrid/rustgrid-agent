@@ -61,7 +61,11 @@ It then:
    or `turn.failed` with OpenAI's code (exit 1).
 
 A dropped stream is reopened, then the session and root turn are read back;
-the prompt is never sent again. A failed session stops the reconnects, and
+the prompt is never sent again. When the drop hid `turn.created`, the root
+turn is the session's newest turn without a `subagent_id`
+(`GET session/turns`). A turn that completed while the stream was down has
+its last assistant message read back from `GET session/items`; when none can
+be read, the attempt reports no completion message rather than inventing one. A failed session stops the reconnects, and
 eight drops end the attempt (`stream_lost`). An exec-server that exits
 before the turn ends cancels the turn and fails the attempt.
 
@@ -96,7 +100,7 @@ running.
 - Usage comes from the root turn resource: the session resource's `usage`
   was null in that probe. The session's `spend_control.consumed` (whole
   cents) is not reported by the worker; RustGrid reads it server-side.
-- If the stream drops after the root turn's text and before its completion,
-  the completion is read from the turn resource but the text is not
-  replayed, so that attempt reports no completion message and the session
-  loop continues as it would for a silent agent.
+- The item shapes the recovery reads (`type: message`, `role: assistant`,
+  `output_text` parts, `turn_id`) and the command item types are taken from
+  the Responses API's shapes, not yet confirmed against a live session; the
+  VM canary checks them.
