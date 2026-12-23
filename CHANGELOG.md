@@ -5,6 +5,14 @@ Semantic Versioning.
 
 ## Unreleased
 
+### Security
+
+- The container image replaces npm's bundled `http-cache-semantics` 4.2.0
+  with 4.3.0 (GHSA-f27v-pv5m-c5g6, High), the same way it already patches
+  npm's `brace-expansion`, `ip-address`, `tar` and `undici`; the build checks
+  the installed version and the npm smoke install still has to pass. The
+  scan itself is unchanged.
+
 ### Added
 
 - Codex through the OpenAI Agents API with a self-hosted executor
