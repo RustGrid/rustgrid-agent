@@ -45,24 +45,30 @@ Semantic Versioning.
   earlier snapshots. The runtime runs only on executors that run commands on
   the host (hosted VMs, the local executor), not in Docker Sandboxes.
   RustGrid assigns such runs only to workers at the release that ships this.
-  Each attempt reads every turn the session already has before it sends its
-  input, and none of those is ever its turn: a reused session's older
-  completed turn, its events, final message and usage are never taken as
-  this attempt's. After a drop that hid `turn.created`, the attempt takes
-  only the one new root turn, waits for it up to five minutes
-  (`agents_api_turn_not_found`), and refuses two (`agents_api_turn_ambiguous`);
-  a recovered final message must name that turn. Earlier work still running
-  is cancelled and settled before the input. A send that fails without a
-  definite answer, a lost stream or an error after the input is cancelled
-  and settled before the attempt ends; a session that will not stop ends the
-  run for a person (`agents_api_session_unsettled`) and gets no further
-  input. RustGrid's `codex_agents_api_session_unresolved`,
+  A session takes exactly one input, ever: the input's `Idempotency-Key` is
+  the run's (`<run>-input`), the same for every attempt and after a worker
+  restart, so a resend is deduplicated; RustGrid's
+  `codex_agents_api_input_already_sent` (another key) ends the run for a
+  person. The session's one root turn, read from every page of its turns,
+  is the run's turn; two, or one without an id, end the run for a person
+  (`agents_api_turn_ambiguous`). Text, commands, usage and the turn's end
+  count only from events naming that turn: an unbound turn end only makes
+  the worker read the turn's resource, and unbound text and items are
+  dropped. After a drop that hid `turn.created`, the worker waits up to
+  five minutes for the turn to appear (`agents_api_turn_not_found`); a
+  recovered final message must name it. A send that fails without a
+  definite answer, a refused or lost stream, or an error after the send
+  reports the turn only if its resource shows it ended; otherwise the turn
+  is cancelled and the run stops for a person
+  (`agents_api_session_unresolved`), with no further input. RustGrid's
+  `codex_agents_api_session_unresolved`,
   `codex_agents_api_spend_cap_unverified`,
   `codex_agents_api_spend_ceiling_too_small` and
   `codex_agents_api_raw_gateway_refused` end the run for a person (new exit
   cause `agents_api_unverified`); `codex_agents_api_spend_cap_reached` is
   `spend_limit_reached`. An unknown `spend_control.consumed` is never
-  reported as zero.
+  reported as zero. On this route a run has one turn: a follow-up attempt
+  reports that turn again rather than sending a new prompt.
 
 - A guarded recovery that RustGrid pinned to the commit a person reviewed
   (ADD-689, RustGrid contract 3.93.0) starts from exactly that commit. The

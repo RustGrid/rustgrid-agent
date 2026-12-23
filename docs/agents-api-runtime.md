@@ -38,7 +38,7 @@ stdin and these variables (set by the worker, never by a policy):
 | --- | --- |
 | `RUSTGRID_AGENTS_API_URL` | `<api>/agent-gateway/openai-agents` |
 | `RUSTGRID_MODEL_GATEWAY_TOKEN` | the run-scoped gateway token |
-| `RUSTGRID_AGENTS_API_INPUT_KEY` | `<run>-<step>-input-<attempt>` |
+| `RUSTGRID_AGENTS_API_INPUT_KEY` | `<run>-input`, the run's one input key |
 | `RUSTGRID_AGENTS_API_EXEC_SERVER` | the signed exec-server command (JSON) |
 
 It then:
@@ -54,55 +54,53 @@ It then:
    environment key and every `RUSTGRID_*` variable removed. Its stderr is
    relayed with the key and token redacted.
 3. Opens `GET session/events`, then reads every page of `GET
-   session/turns`: the turns the session had before this attempt, none of
-   which can be this attempt's turn. If any of them is still running, or
-   the session is `in_progress`, it is cancelled (`<key>-settle`) and
-   settled first (below); a session that will not settle gets no input.
-4. Sends the prompt with `POST session/events` and the attempt's
-   `Idempotency-Key`. A transient failure of that send is retried with the
-   same key (at most three tries). A send that still fails without a
-   definite answer (no response, 429 or 5xx) may have been accepted: the
-   worker cancels (`<key>-cancel`) and settles the session before the
-   attempt ends, and never sends another input in its place.
-5. Prints Codex `--json` events: `turn.started` for the root turn (the
-   first `turn.created` with `subagent_id` null whose id was not in the
-   session before the input), `agent_message` items for its text,
-   `command_execution` items for the commands it ran, and throttled
-   activity so the idle watchdog sees a live session.
+   session/turns`. A session takes exactly one input, ever, so it has at
+   most one root turn (`subagent_id` null): when there is one (an earlier
+   attempt or a restarted worker sent the input), it is this attempt's
+   turn. Two or more, or a root turn without an id, end the run for a
+   person before any input (`agents_api_turn_ambiguous`).
+4. Sends the prompt with `POST session/events` under the run's one
+   `Idempotency-Key`, `<run>-input`, the same for every attempt and after a
+   worker restart. RustGrid forwards that key again, which OpenAI
+   deduplicates, and refuses any other key with 409
+   `codex_agents_api_input_already_sent`: that, or any other 409, ends the
+   run for a person and nothing more is sent. A transient failure of the
+   send is retried with the same key (at most three tries). When the
+   session already has its root turn, a failed resend is logged and the
+   turn followed.
+5. Prints Codex `--json` events for the root turn only: `turn.started`,
+   `agent_message` items for its text, `command_execution` items for the
+   commands it ran, and throttled activity so the idle watchdog sees a live
+   session.
 6. Ends on the root turn: `turn.completed` with the turn's usage (exit 0),
    or `turn.failed` with OpenAI's code (exit 1).
 
-Events of a turn from before the input end nothing and report nothing.
-Once the root turn is known, an event without a turn id counts as the root
-turn's: earlier work was settled before the input.
+Text, commands, usage and the turn's end count only from an event whose
+turn id is exactly the root turn's. An event with no turn id is never
+attributed: an unbound turn end makes the worker read `GET
+session/turns/{root}`, and only that turn's own status ends the attempt;
+unbound text and items are dropped. A second root turn ends the run for a
+person (`agents_api_turn_ambiguous`).
 
 A dropped stream is reopened, then the session and root turn are read back;
 the prompt is never sent again. When the drop hid `turn.created`, the root
-turn is the one root turn in `GET session/turns` that was not there before
-the input; a turn without an id is never taken. Until it appears the list
-is read again each second, for at most five minutes
-(`agents_api_turn_not_found`); two new root turns for one input end the
-attempt (`agents_api_turn_ambiguous`). An older turn is never taken, so its
-final message and usage are never this attempt's. A turn that completed
-while the stream was down has its last assistant message read back from
-`GET session/items`, and only a message whose `turn_id` is the root turn's
-counts; when none can be read, the attempt reports no completion message
-rather than inventing one. A failed session stops the reconnects, and
-eight drops end the attempt (`stream_lost`). An exec-server that exits
-before the turn ends cancels the turn and fails the attempt.
+turn is the session's one root turn in `GET session/turns` (every page); a
+turn without an id is never taken. Until it appears the list is read again
+each second, for at most five minutes (`agents_api_turn_not_found`). A turn
+that completed while the stream was down has its last assistant message
+read back from `GET session/items`, and only a message whose `turn_id` is
+the root turn's counts; when none can be read, the attempt reports no
+completion message rather than inventing one. A failed session stops the
+reconnects, and eight drops end the attempt (`stream_lost`). An
+exec-server that exits before the turn ends cancels the turn and fails the
+attempt.
 
-Settling: after a cancel, the worker reads `GET session` and the newest page
-of turns each second until the session is `idle`, `failed` or
-`budget_reached` (or gone) and every listed turn is `completed`, `failed` or
-`cancelled`, five seconds in a row. A session that has not settled after 90
-seconds ends the run for a person (`agents_api_session_unsettled`), with no
-further input. An attempt that ends with `stream_lost`, the turn not found
-or ambiguous, or any error after its input was sent is settled the same
-way before it reports its failure. OpenAI does not link an input to the
-turn it starts, so the turns from before the input are the fence: an input
-whose send failed and whose turn appears only after the attempt settled is
-not detected by that attempt; the next attempt's check before its input
-finds and stops it if it is still running.
+When the attempt cannot follow its turn any further (a send that failed
+without a definite answer: no response, 429 or 5xx; a refused or lost
+stream; the turn not found; any error after the send), the worker reads the
+session's one root turn: if its resource shows it ended, that end is
+reported. Otherwise the worker cancels it (`<run>-input-cancel`) and the run
+ends for a person (`agents_api_session_unresolved`), with no further input.
 
 The worker cancels the turn of an attempt it interrupted (timeout, stop,
 worker-owned command) and deletes the session when the run ends. RustGrid
@@ -115,13 +113,19 @@ running.
 | --- | --- | --- |
 | `session_budget_exceeded`, `codex_agents_api_spend_cap_reached` | `spend_limit_reached` | human intervention |
 | `codex_agents_api_session_unresolved`, `codex_agents_api_spend_cap_unverified`, `codex_agents_api_spend_ceiling_too_small`, `codex_agents_api_raw_gateway_refused` (RustGrid) | `agents_api_unverified` | human intervention |
-| `agents_api_session_unsettled`, `agents_api_turn_not_found`, `agents_api_turn_ambiguous`, `agents_api_turn_boundary_unavailable` (the worker) | `agents_api_unverified` | human intervention |
+| `codex_agents_api_input_already_sent`, or any 409 to the input (RustGrid) | `agents_api_unverified` | human intervention |
+| `agents_api_session_unresolved`, `agents_api_turn_not_found`, `agents_api_turn_ambiguous`, `agents_api_turn_boundary_unavailable` (the worker) | `agents_api_unverified` | human intervention |
 | `credit_balance_exhausted`, `codex_agents_api_credit_exhausted` | `out_of_credits` | human intervention |
 | `codex_agents_api_ineligible` | `provider_account_restricted` | human intervention |
 | anything else | `unrecognized` | not retried by the worker |
 
 ## Limits
 
+- One input per session means one turn per run. A later attempt in the
+  same run (a follow-up after the completion check, for example) sends the
+  same input again, which starts nothing: it reports the session's one root
+  turn as it stands. A follow-up prompt does not reach the agent on this
+  route.
 - Runs only where the executor runs commands on the host: hosted VMs and the
   local executor. A Docker Sandbox executor refuses the run.
 - The exec-server and the commands it runs share the coding-agent user, so

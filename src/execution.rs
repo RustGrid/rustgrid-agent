@@ -2342,7 +2342,7 @@ fn run_agent_session(
             cancel_agents_api_turn(
                 context,
                 token,
-                &crate::agents_api::input_key(&context.manifest.run.id, step_id, agent_attempt),
+                &crate::agents_api::input_key(&context.manifest.run.id),
             );
         }
         let outcome = match &result {
@@ -2803,7 +2803,7 @@ fn model_gateway_session(
             environment: crate::agents_api::session_environment(
                 &context.api.agents_api_gateway_url(),
                 &token,
-                &crate::agents_api::input_key(&context.manifest.run.id, step_id, agent_attempt),
+                &crate::agents_api::input_key(&context.manifest.run.id),
                 exec_server,
             ),
             agents_api_token: Some(token),

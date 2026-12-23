@@ -44,6 +44,10 @@ struct Script {
     items: Value,
     /// Successive answers to the input send; past them, 202.
     input: VecDeque<(u16, Value)>,
+    /// The one input key the session took (RustGrid's one-input rule): the
+    /// first key sent is taken, even when its answer is lost; any other key
+    /// is refused with `codex_agents_api_input_already_sent`.
+    accepted_key: Option<String>,
     /// How many session requests answer 409 pending before the real answer.
     create_pending: u32,
     /// When set, event streams wait for this file (the fake exec-server's
@@ -71,6 +75,7 @@ impl Script {
             turn_list: VecDeque::from([json!({"data": []})]),
             items: json!({"data": []}),
             input: VecDeque::new(),
+            accepted_key: None,
             create_pending: 0,
             connected: None,
             deleted: false,
@@ -178,7 +183,18 @@ fn serve(mut stream: TcpStream, recorded: &Mutex<Vec<Recorded>>, script: &Mutex<
             return;
         }
         ("POST", "session/events") if request.body.contains("agent.session.input.message") => {
-            script.input.pop_front().unwrap_or((202, Value::Null))
+            let key = request.idempotency_key.clone();
+            match &script.accepted_key {
+                Some(accepted) if Some(accepted) != key.as_ref() => (
+                    409,
+                    json!({"code": "codex_agents_api_input_already_sent",
+                           "message": "the session already has its input"}),
+                ),
+                _ => {
+                    script.accepted_key = key;
+                    script.input.pop_front().unwrap_or((202, Value::Null))
+                }
+            }
         }
         ("POST", "session/events") => (202, Value::Null),
         ("GET", "session") => (200, next(&mut script.session)),
@@ -385,7 +401,7 @@ fn a_completed_root_turn_is_the_only_success_and_reports_exact_output_and_usage(
         json!({"type": "agent.session.environment.connected"}),
         root_turn_created(),
         json!({"type": "agent.session.turn.created", "turn": {"id": "turn_sub", "subagent_id": "sub_1"}}),
-        json!({"type": "agent.session.turn.item.added", "item": {"id": "item_1", "type": "command_execution", "command": "cargo test --all-features", "exit_code": 0, "aggregated_output": "ok"}}),
+        json!({"type": "agent.session.turn.item.added", "turn": {"id": "turn_root", "subagent_id": null}, "item": {"id": "item_1", "type": "command_execution", "command": "cargo test --all-features", "exit_code": 0, "aggregated_output": "ok"}}),
         json!({"type": "agent.session.turn.output_text.done", "turn": {"id": "turn_sub", "subagent_id": "sub_1"}, "text": "subagent text"}),
         json!({"type": "agent.session.turn.completed", "turn": {"id": "turn_sub", "subagent_id": "sub_1"}}),
         json!({"type": "agent.session.turn.output_text.done", "turn": {"id": "turn_root", "subagent_id": null}, "text": "rustgrid-200 probe ok"}),
@@ -670,7 +686,6 @@ fn a_recovered_completion_without_a_readable_message_invents_none() {
 fn a_failed_session_stops_reconnecting() {
     let mut script = Script::new(vec![vec![root_turn_created()]]);
     script.session = VecDeque::from([
-        json!({"status": "idle"}),
         json!({"status": "failed", "error": {"code": "environment_connection_timeout", "message": "no executor"}}),
     ]);
     let Some(mock) = Mock::start(script) else {
@@ -698,8 +713,8 @@ fn a_repeated_session_request_gets_the_runs_one_session() {
         return;
     };
     let server = FakeExecServer::new(false);
-    let (first, first_output) = run_drive(&mock, &server, &input_key("run-1", "implement", 1));
-    let (second, second_output) = run_drive(&mock, &server, &input_key("run-1", "implement", 2));
+    let (first, first_output) = run_drive(&mock, &server, &input_key("run-1"));
+    let (second, second_output) = run_drive(&mock, &server, &input_key("run-1"));
     first.unwrap();
     second.unwrap();
     for output in [first_output, second_output] {
@@ -711,7 +726,11 @@ fn a_repeated_session_request_gets_the_runs_one_session() {
         .filter(|request| request.method == "POST" && request.path == "session/events")
         .filter_map(|request| request.idempotency_key)
         .collect::<Vec<_>>();
-    assert_eq!(keys, ["run-1-implement-input-1", "run-1-implement-input-2"]);
+    assert_eq!(
+        keys,
+        ["run-1-input", "run-1-input"],
+        "the run's one key, again"
+    );
 }
 
 #[test]
@@ -875,16 +894,10 @@ fn server_sent_events_parse_multi_line_data_and_ignore_comments() {
 }
 
 #[test]
-fn input_keys_are_stable_per_attempt_and_distinct_across_attempts() {
-    assert_eq!(
-        input_key("run-1", "implement", 1),
-        input_key("run-1", "implement", 1)
-    );
-    assert_ne!(
-        input_key("run-1", "implement", 1),
-        input_key("run-1", "implement", 2)
-    );
-    assert_eq!(input_key("r", "ci repair/1", 3), "r-ci-repair-1-input-3");
+fn the_input_key_is_the_runs_alone() {
+    assert_eq!(input_key("run-1"), input_key("run-1"));
+    assert_ne!(input_key("run-1"), input_key("run-2"));
+    assert_eq!(input_key("r"), "r-input");
 }
 
 /// The order a live probe against OpenAI observed (RUSTGRID-200,
@@ -984,61 +997,293 @@ fn needs_a_person(code: &str) -> AgentExitCause {
     exit.cause
 }
 
-/// A second attempt in a reused session: the session's newest root turn is
-/// the first attempt's, already completed. Neither its streamed events nor
-/// the turn list make it this attempt's turn.
+fn commands(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|line| line["item"]["type"] == "command_execution")
+        .map(|line| {
+            line["item"]["command"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect()
+}
+
+/// June's review: once the root turn is known, an older turn's command and
+/// an unbound `turn.completed` count for nothing; the attempt ends on the
+/// real root's completion, with its own message and usage.
 #[test]
-fn an_older_completed_turn_in_a_reused_session_is_never_taken_as_this_attempts() {
+fn only_events_naming_the_root_turn_count() {
+    let root_turn = root("turn_root");
     let old = root("turn_old");
     let mut script = Script::new(vec![vec![
-        json!({"type": "agent.session.turn.created", "turn": old}),
-        json!({"type": "agent.session.turn.output_text.done", "turn": old, "text": "old answer"}),
+        json!({"type": "agent.session.turn.created", "turn": root_turn}),
+        json!({"type": "agent.session.turn.item.done", "turn": old, "item": {"id": "c_old", "type": "command_execution", "command": "cargo test old", "exit_code": 0}}),
+        json!({"type": "agent.session.turn.item.done", "item": {"id": "c_unbound", "type": "command_execution", "command": "cargo test unbound", "exit_code": 0}}),
+        json!({"type": "agent.session.turn.output_text.done", "turn": old, "text": "old text"}),
+        json!({"type": "agent.session.turn.output_text.done", "text": "stray text"}),
+        json!({"type": "agent.session.turn.completed"}),
         json!({"type": "agent.session.turn.completed", "turn": old}),
+        json!({"type": "agent.session.turn.output_text.done", "turn": root_turn, "text": "real answer"}),
+        json!({"type": "agent.session.turn.completed", "turn": root_turn}),
     ]]);
-    script.turn_list = VecDeque::from([json!({"data": [
-        {"id": "turn_old", "subagent_id": null, "status": "completed"},
-    ]})]);
+    let real_usage = json!({"input_tokens": 9, "output_tokens": 1, "total_tokens": 10});
+    script.turns = VecDeque::from([
+        json!({"status": "in_progress"}),
+        json!({"status": "completed", "usage": real_usage}),
+    ]);
+    let Some(mock) = Mock::start(script) else {
+        return;
+    };
+    let server = FakeExecServer::new(false);
+    let (result, output) = run_drive(&mock, &server, "k");
+    assert!(result.is_ok(), "{result:?} {output}");
+    assert!(commands(&output).is_empty(), "{output}");
+    assert!(
+        !output.contains("old text") && !output.contains("stray text"),
+        "{output}"
+    );
+    assert!(output.contains(r#""text":"real answer""#), "{output}");
+    assert_eq!(
+        output.lines().last().unwrap(),
+        r#"{"type":"turn.completed","usage":{"input_tokens":9,"output_tokens":1,"total_tokens":10}}"#
+    );
+    assert_eq!(
+        mock.count("GET", "session/turns/turn_root"),
+        2,
+        "the unbound completion is checked against the root turn, then usage is read"
+    );
+    assert_eq!(mock.count("GET", "session/turns/turn_old"), 0);
+}
+
+#[test]
+fn an_unbound_turn_end_ends_the_attempt_only_through_the_root_turns_resource() {
+    let mut script = Script::new(vec![vec![
+        root_turn_created(),
+        json!({"type": "agent.session.turn.completed"}),
+    ]]);
     script.items = json!({"data": [
-        {"id": "m_old", "turn_id": "turn_old", "type": "message", "role": "assistant",
-         "content": [{"type": "output_text", "text": "old answer"}]},
+        {"id": "m", "turn_id": "turn_root", "type": "message", "role": "assistant",
+         "content": [{"type": "output_text", "text": "read back"}]},
     ]});
     let Some(mock) = Mock::start(script) else {
         return;
     };
     let server = FakeExecServer::new(false);
     let (result, output) = run_drive(&mock, &server, "k");
-    assert_eq!(failure_code(&result), TURN_NOT_FOUND);
-    assert!(!output.contains("old answer"), "{output}");
-    assert!(!output.contains("turn.completed"), "no pretend success");
-    assert!(!output.contains("turn.started"), "{output}");
-    assert_eq!(mock.count("GET", "session/turns/turn_old"), 0);
-    assert_eq!(input_sends(&mock).len(), 1);
-    assert!(
-        mock.requests()
-            .iter()
-            .any(|request| request.idempotency_key.as_deref() == Some("k-cancel")),
-        "the unresolved attempt is cancelled"
-    );
+    assert!(result.is_ok(), "{result:?}");
+    assert!(output.contains(r#""text":"read back""#), "{output}");
+    assert!(output.contains(r#""type":"turn.completed""#));
+}
+
+/// The regression June asked for. The first attempt's input is taken but
+/// its answer is lost, and its turn stays hidden past that attempt and past
+/// the second attempt's look at the session. The second attempt sends no
+/// input under a new key; the old turn then appears, then another root
+/// turn: nothing is reported as success or evidence, and the run stops for
+/// a person.
+#[test]
+fn a_hidden_first_input_is_never_followed_by_a_second() {
+    let old = root("turn_old");
+    let new = root("turn_new");
+    let mut script = Script::new(vec![
+        vec![],
+        vec![
+            json!({"type": "agent.session.turn.created", "turn": old}),
+            json!({"type": "agent.session.turn.created", "turn": new}),
+            json!({"type": "agent.session.turn.item.done", "turn": new, "item": {"id": "c", "type": "command_execution", "command": "cargo test", "exit_code": 0}}),
+            json!({"type": "agent.session.turn.output_text.done", "turn": new, "text": "new text"}),
+            json!({"type": "agent.session.turn.completed", "turn": new}),
+        ],
+    ]);
+    script.input = VecDeque::from(vec![
+        (
+            503,
+            json!({"code": "server_error", "message": "lost"})
+        );
+        3
+    ]);
+    let Some(mock) = Mock::start(script) else {
+        return;
+    };
+    let server = FakeExecServer::new(false);
+    let key = input_key("run-1");
+
+    let (first, first_output) = run_drive(&mock, &server, &key);
+    assert_eq!(failure_code(&first), SESSION_UNRESOLVED);
+    assert!(!first_output.contains("turn.completed"));
     assert_eq!(
-        needs_a_person(TURN_NOT_FOUND),
+        needs_a_person(SESSION_UNRESOLVED),
         AgentExitCause::AgentsApiUnverified
+    );
+
+    let (second, second_output) = run_drive(&mock, &server, &key);
+    assert_eq!(failure_code(&second), TURN_AMBIGUOUS);
+    assert!(!second_output.contains("turn.completed"), "{second_output}");
+    assert!(!second_output.contains("new text"), "{second_output}");
+    assert!(commands(&second_output).is_empty(), "{second_output}");
+    assert_eq!(
+        needs_a_person(TURN_AMBIGUOUS),
+        AgentExitCause::AgentsApiUnverified
+    );
+
+    let keys = input_sends(&mock)
+        .into_iter()
+        .filter_map(|send| send.idempotency_key)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        keys.into_iter().collect::<Vec<_>>(),
+        std::slice::from_ref(&key),
+        "never an input under another key"
+    );
+    let cancels = mock
+        .requests()
+        .into_iter()
+        .filter(|request| request.body.contains("agent.session.input.cancel"))
+        .count();
+    assert_eq!(cancels, 2, "each attempt cancels before it stops");
+}
+
+#[test]
+fn a_restarted_worker_adopts_the_sessions_one_root_turn() {
+    let root_turn = root("turn_root");
+    let mut script = Script::new(vec![vec![
+        json!({"type": "agent.session.turn.output_text.done", "turn": root_turn, "text": "resumed"}),
+        json!({"type": "agent.session.turn.completed", "turn": root_turn}),
+    ]]);
+    script.turn_list = VecDeque::from([json!({"data": [
+        {"id": "turn_root", "subagent_id": null, "status": "in_progress"},
+        {"id": "turn_sub", "subagent_id": "sub_1", "status": "completed"},
+    ]})]);
+    script.turns = VecDeque::from([
+        json!({"status": "in_progress"}),
+        json!({"status": "completed", "usage": usage()}),
+    ]);
+    script.accepted_key = Some(input_key("run-1"));
+    let Some(mock) = Mock::start(script) else {
+        return;
+    };
+    let server = FakeExecServer::new(false);
+    let (result, output) = run_drive(&mock, &server, &input_key("run-1"));
+    assert!(result.is_ok(), "{result:?} {output}");
+    assert!(output.contains(r#""text":"resumed""#), "{output}");
+    assert!(
+        output
+            .lines()
+            .last()
+            .unwrap()
+            .contains(r#""total_tokens":1500"#)
+    );
+    let sends = input_sends(&mock);
+    assert_eq!(sends.len(), 1, "the same input, sent again");
+    assert_eq!(sends[0].idempotency_key.as_deref(), Some("run-1-input"));
+}
+
+#[test]
+fn another_keys_input_is_refused_and_ends_the_run_for_a_person() {
+    let mut script = Script::new(vec![]);
+    script.accepted_key = Some("run-1-implement-input-1".into());
+    let Some(mock) = Mock::start(script) else {
+        return;
+    };
+    let server = FakeExecServer::new(false);
+    let (result, output) = run_drive(&mock, &server, &input_key("run-1"));
+    let code = failure_code(&result);
+    assert_eq!(code, "codex_agents_api_input_already_sent");
+    assert_eq!(needs_a_person(&code), AgentExitCause::AgentsApiUnverified);
+    assert!(!output.contains("turn.completed"));
+    assert_eq!(input_sends(&mock).len(), 1, "no further input");
+
+    let line = turn_failed_line("codex_agents_api_input_already_sent (conflict)", "?");
+    assert!(line.contains(INPUT_ALREADY_SENT));
+}
+
+#[test]
+fn an_uncertain_send_is_cancelled_and_stops_without_another_input() {
+    let mut script = Script::new(vec![]);
+    script.input = VecDeque::from(vec![
+        (
+            503,
+            json!({"code": "server_error", "message": "try later"})
+        );
+        3
+    ]);
+    let Some(mock) = Mock::start(script) else {
+        return;
+    };
+    let server = FakeExecServer::new(false);
+    let (result, output) = run_drive(&mock, &server, "k");
+    assert_eq!(failure_code(&result), SESSION_UNRESOLVED);
+    assert!(!output.contains("turn.completed"));
+    let requests = mock.requests();
+    let sends = input_sends(&mock);
+    assert_eq!(sends.len(), 3, "the same input, retried");
+    assert!(
+        sends
+            .iter()
+            .all(|send| send.idempotency_key.as_deref() == Some("k"))
+    );
+    let cancel = requests
+        .iter()
+        .position(|request| request.body.contains("agent.session.input.cancel"))
+        .expect("the input's work is cancelled");
+    assert_eq!(
+        requests[cancel].idempotency_key.as_deref(),
+        Some("k-cancel")
+    );
+    assert!(
+        requests[cancel + 1..]
+            .iter()
+            .all(|request| !request.body.contains("agent.session.input.message")),
+        "no input after the cancel"
     );
 }
 
-/// The stream drops before the new turn exists; it appears in the turn list
-/// later and completes. It is adopted, with its own final message and usage.
+#[test]
+fn an_uncertain_send_whose_one_turn_is_seen_to_end_reports_that_turn() {
+    let mut script = Script::new(vec![]);
+    script.input = VecDeque::from(vec![(503, json!({"code": "server_error"})); 3]);
+    script.turn_list = VecDeque::from([
+        json!({"data": []}),
+        json!({"data": [{"id": "turn_root", "subagent_id": null, "status": "completed"}]}),
+    ]);
+    script.items = json!({"data": [
+        {"id": "m", "turn_id": "turn_root", "type": "message", "role": "assistant",
+         "content": [{"type": "output_text", "text": "it finished"}]},
+    ]});
+    let Some(mock) = Mock::start(script) else {
+        return;
+    };
+    let server = FakeExecServer::new(false);
+    let (result, output) = run_drive(&mock, &server, "k");
+    assert!(result.is_ok(), "{result:?}");
+    assert!(output.contains(r#""text":"it finished""#), "{output}");
+    assert!(
+        output
+            .lines()
+            .last()
+            .unwrap()
+            .contains(r#""total_tokens":1500"#)
+    );
+    assert!(
+        !mock
+            .requests()
+            .iter()
+            .any(|request| request.body.contains("agent.session.input.cancel")),
+        "an ended turn needs no cancel"
+    );
+}
+
 #[test]
 fn a_turn_that_appears_late_after_a_drop_is_adopted_with_its_own_message_and_usage() {
-    let before = json!({"data": [{"id": "turn_old", "subagent_id": null, "status": "completed"}]});
     let mut script = Script::new(vec![vec![], vec![]]);
     script.turn_list = VecDeque::from([
-        before.clone(),
-        before.clone(),
-        before,
-        json!({"data": [
-            {"id": "turn_new", "subagent_id": null, "status": "in_progress"},
-            {"id": "turn_old", "subagent_id": null, "status": "completed"},
-        ]}),
+        json!({"data": []}),
+        json!({"data": []}),
+        json!({"data": []}),
+        json!({"data": [{"id": "turn_new", "subagent_id": null, "status": "in_progress"}]}),
     ]);
     let new_usage = json!({"input_tokens": 40, "output_tokens": 2, "total_tokens": 42});
     script.turns = VecDeque::from([
@@ -1046,8 +1291,8 @@ fn a_turn_that_appears_late_after_a_drop_is_adopted_with_its_own_message_and_usa
         json!({"status": "completed", "usage": new_usage}),
     ]);
     script.items = json!({"data": [
-        {"id": "m_old", "turn_id": "turn_old", "type": "message", "role": "assistant",
-         "content": [{"type": "output_text", "text": "old answer"}]},
+        {"id": "m_other", "turn_id": "turn_other", "type": "message", "role": "assistant",
+         "content": [{"type": "output_text", "text": "other answer"}]},
         {"id": "m_new", "turn_id": "turn_new", "type": "message", "role": "assistant",
          "content": [{"type": "output_text", "text": "new answer"}]},
     ]});
@@ -1058,13 +1303,25 @@ fn a_turn_that_appears_late_after_a_drop_is_adopted_with_its_own_message_and_usa
     let (result, output) = run_drive(&mock, &server, "k");
     assert!(result.is_ok(), "{result:?} {output}");
     assert!(output.contains(r#""text":"new answer""#), "{output}");
-    assert!(!output.contains("old answer"), "{output}");
+    assert!(!output.contains("other answer"), "{output}");
     assert_eq!(
         output.lines().last().unwrap(),
         r#"{"type":"turn.completed","usage":{"input_tokens":40,"output_tokens":2,"total_tokens":42}}"#
     );
-    assert_eq!(mock.count("GET", "session/turns/turn_old"), 0);
     assert_eq!(input_sends(&mock).len(), 1, "the input is sent once");
+}
+
+#[test]
+fn a_turn_that_never_appears_after_a_drop_stops_for_a_person() {
+    let script = Script::new(vec![vec![]]);
+    let Some(mock) = Mock::start(script) else {
+        return;
+    };
+    let server = FakeExecServer::new(false);
+    let (result, output) = run_drive(&mock, &server, "k");
+    assert_eq!(failure_code(&result), SESSION_UNRESOLVED);
+    assert!(!output.contains("turn.completed"));
+    assert_eq!(input_sends(&mock).len(), 1);
 }
 
 #[test]
@@ -1102,13 +1359,13 @@ fn turns_without_ids_are_never_adopted() {
     };
     let server = FakeExecServer::new(false);
     let (result, output) = run_drive(&mock, &server, "k");
-    assert_eq!(failure_code(&result), TURN_NOT_FOUND);
+    assert_eq!(failure_code(&result), TURN_AMBIGUOUS);
     assert!(!output.contains("turn.started"), "{output}");
     assert!(!output.contains("turn.completed"), "{output}");
 }
 
 #[test]
-fn the_turn_boundary_reads_every_page() {
+fn two_root_turns_on_any_page_stop_before_any_input() {
     let mut script = Script::new(vec![vec![]]);
     script.turn_list = VecDeque::from([
         json!({"data": [{"id": "turn_a", "subagent_id": null, "status": "completed"}],
@@ -1120,139 +1377,10 @@ fn the_turn_boundary_reads_every_page() {
         return;
     };
     let server = FakeExecServer::new(false);
-    let (result, _) = run_drive(&mock, &server, "k");
-    assert_eq!(
-        failure_code(&result),
-        TURN_NOT_FOUND,
-        "turn_b, on the second page, was there before the input"
-    );
-    assert_eq!(mock.count("GET", "session/turns/turn_b"), 0);
-}
-
-#[test]
-fn an_uncertain_send_is_cancelled_and_settled_before_anything_else() {
-    let mut script = Script::new(vec![]);
-    script.input = VecDeque::from(vec![
-        (
-            503,
-            json!({"code": "server_error", "message": "try later"})
-        );
-        3
-    ]);
-    script.session = VecDeque::from([
-        json!({"status": "idle"}),
-        json!({"status": "in_progress"}),
-        json!({"status": "in_progress"}),
-        json!({"status": "idle"}),
-    ]);
-    let Some(mock) = Mock::start(script) else {
-        return;
-    };
-    let server = FakeExecServer::new(false);
     let (result, output) = run_drive(&mock, &server, "k");
-    assert_eq!(failure_code(&result), "server_error");
+    assert_eq!(failure_code(&result), TURN_AMBIGUOUS);
+    assert_eq!(input_sends(&mock).len(), 0, "no input");
     assert!(!output.contains("turn.completed"));
-    let requests = mock.requests();
-    let sends = input_sends(&mock);
-    assert_eq!(sends.len(), 3, "the same input, retried");
-    assert!(
-        sends
-            .iter()
-            .all(|send| send.idempotency_key.as_deref() == Some("k")),
-        "never a second input"
-    );
-    let cancel = requests
-        .iter()
-        .position(|request| request.body.contains("agent.session.input.cancel"))
-        .expect("the uncertain input's work is cancelled");
-    assert_eq!(
-        requests[cancel].idempotency_key.as_deref(),
-        Some("k-cancel")
-    );
-    let last_send = requests
-        .iter()
-        .rposition(|request| request.body.contains("agent.session.input.message"))
-        .unwrap();
-    assert!(last_send < cancel);
-    assert!(
-        requests[cancel + 1..]
-            .iter()
-            .all(|request| request.method == "GET"),
-        "only reads after the cancel, until the session settles"
-    );
-    assert!(
-        requests[cancel + 1..]
-            .iter()
-            .any(|request| request.path == "session"),
-        "the session is read until it settles"
-    );
-}
-
-#[test]
-fn a_session_that_will_not_settle_ends_the_run_for_a_person() {
-    let mut script = Script::new(vec![]);
-    script.input = VecDeque::from([(502, json!({"code": "bad_gateway", "message": "?"}))]);
-    script.input.extend(std::iter::repeat_n(
-        (502, json!({"code": "bad_gateway", "message": "?"})),
-        2,
-    ));
-    script.session = VecDeque::from([json!({"status": "idle"}), json!({"status": "in_progress"})]);
-    let Some(mock) = Mock::start(script) else {
-        return;
-    };
-    let server = FakeExecServer::new(false);
-    let (result, _) = run_drive(&mock, &server, "k");
-    assert_eq!(failure_code(&result), SESSION_UNSETTLED);
-    assert_eq!(
-        needs_a_person(SESSION_UNSETTLED),
-        AgentExitCause::AgentsApiUnverified
-    );
-
-    // Earlier work that will not stop: no input at all.
-    let mut script = Script::new(vec![]);
-    script.session = VecDeque::from([json!({"status": "in_progress"})]);
-    let Some(mock) = Mock::start(script) else {
-        return;
-    };
-    let (result, _) = run_drive(&mock, &server, "k2");
-    assert_eq!(failure_code(&result), SESSION_UNSETTLED);
-    assert_eq!(
-        input_sends(&mock).len(),
-        0,
-        "no input while work is running"
-    );
-}
-
-#[test]
-fn earlier_running_work_is_settled_before_the_input() {
-    let new = root("turn_new");
-    let mut script = Script::new(vec![vec![
-        json!({"type": "agent.session.turn.created", "turn": new}),
-        json!({"type": "agent.session.turn.output_text.done", "turn": new, "text": "done"}),
-        json!({"type": "agent.session.turn.completed", "turn": new}),
-    ]]);
-    script.turn_list = VecDeque::from([
-        json!({"data": [{"id": "turn_old", "subagent_id": null, "status": "in_progress"}]}),
-        json!({"data": [{"id": "turn_old", "subagent_id": null, "status": "cancelled"}]}),
-    ]);
-    script.session = VecDeque::from([json!({"status": "in_progress"}), json!({"status": "idle"})]);
-    let Some(mock) = Mock::start(script) else {
-        return;
-    };
-    let server = FakeExecServer::new(false);
-    let (result, output) = run_drive(&mock, &server, "k");
-    assert!(result.is_ok(), "{result:?}");
-    assert!(output.contains(r#""text":"done""#));
-    let requests = mock.requests();
-    let settle = requests
-        .iter()
-        .position(|request| request.idempotency_key.as_deref() == Some("k-settle"))
-        .expect("the earlier work is cancelled");
-    let send = requests
-        .iter()
-        .position(|request| request.body.contains("agent.session.input.message"))
-        .unwrap();
-    assert!(settle < send, "cancelled and settled before the input");
 }
 
 #[test]
@@ -1275,9 +1403,15 @@ fn rustgrids_agents_api_stops_end_the_run_for_a_person() {
             AgentExitCause::AgentsApiUnverified,
         ),
         (
+            "codex_agents_api_input_already_sent",
+            AgentExitCause::AgentsApiUnverified,
+        ),
+        (
             "codex_agents_api_spend_cap_reached",
             AgentExitCause::SpendLimitReached,
         ),
+        (SESSION_UNRESOLVED, AgentExitCause::AgentsApiUnverified),
+        (TURN_NOT_FOUND, AgentExitCause::AgentsApiUnverified),
         (TURN_AMBIGUOUS, AgentExitCause::AgentsApiUnverified),
         (
             TURN_BOUNDARY_UNAVAILABLE,

@@ -19,7 +19,6 @@
 //! session when the run ends; RustGrid tears it down server-side as well.
 
 use std::{
-    collections::HashSet,
     io::{BufRead, BufReader, Read, Write},
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
@@ -80,24 +79,9 @@ const TICK: Duration = Duration::from_millis(50);
 const ROOT_TURN_WAIT: Duration = Duration::from_secs(300);
 #[cfg(test)]
 const ROOT_TURN_WAIT: Duration = Duration::from_secs(2);
-/// Settling: how long to wait for the session to stop running, how often to
-/// look, and how long it must stay settled.
-#[cfg(not(test))]
-const SETTLE_WAIT: Duration = Duration::from_secs(90);
-#[cfg(test)]
-const SETTLE_WAIT: Duration = Duration::from_millis(800);
-#[cfg(not(test))]
-const SETTLE_POLL: Duration = Duration::from_secs(1);
-#[cfg(test)]
-const SETTLE_POLL: Duration = Duration::from_millis(20);
-#[cfg(not(test))]
-const SETTLE_QUIET: Duration = Duration::from_secs(5);
-#[cfg(test)]
-const SETTLE_QUIET: Duration = Duration::from_millis(100);
-
 /// The worker's own codes for an Agents API session it could not bring to a
 /// known state; each ends the run for a person.
-pub(crate) const SESSION_UNSETTLED: &str = "agents_api_session_unsettled";
+pub(crate) const SESSION_UNRESOLVED: &str = "agents_api_session_unresolved";
 pub(crate) const TURN_NOT_FOUND: &str = "agents_api_turn_not_found";
 pub(crate) const TURN_AMBIGUOUS: &str = "agents_api_turn_ambiguous";
 pub(crate) const TURN_BOUNDARY_UNAVAILABLE: &str = "agents_api_turn_boundary_unavailable";
@@ -131,15 +115,13 @@ pub(crate) fn session_args() -> Result<Vec<String>> {
     ])
 }
 
-/// One attempt's input key: stable for the attempt, so a retried send is
-/// deduplicated by OpenAI, and new for each attempt, so a follow-up turn is
-/// not mistaken for a replay.
-pub(crate) fn input_key(run_id: &str, step_id: &str, attempt: u32) -> String {
-    let step = step_id
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect::<String>();
-    format!("{run_id}-{step}-input-{attempt}")
+/// The run's one input key. A session takes exactly one input, ever: RustGrid
+/// forwards the same key again (a retry, a restarted worker, a later
+/// attempt), which OpenAI deduplicates, and refuses any other key with
+/// `codex_agents_api_input_already_sent`. So the key is the run's, stable
+/// across attempts and worker restarts.
+pub(crate) fn input_key(run_id: &str) -> String {
+    format!("{run_id}-input")
 }
 
 /// Deletes the run's session when the run ends. Best effort, and logged:
@@ -619,25 +601,21 @@ pub(crate) enum TurnEnd {
 
 /// Turns Agents API events into Codex `--json` lines and tracks the root turn.
 ///
-/// `prior_turns` holds every turn the session had before this attempt's
-/// input: none of them is ever this attempt's turn, so their events end
-/// nothing and report nothing.
+/// A session takes one input, so it has one root turn. Text, commands,
+/// usage and the turn's end count only from an event that names that turn
+/// exactly. An event with no turn id is never attributed: an unbound turn
+/// end only sets `check_root`, so the loop reads the root turn itself, and
+/// unbound text and items are dropped.
 #[derive(Default)]
 pub(crate) struct Translator {
     pub root_turn: Option<String>,
-    pub prior_turns: HashSet<String>,
+    /// Set by an unbound turn end: read the root turn's resource.
+    pub check_root: bool,
     message_count: u32,
     last_activity: Option<Instant>,
 }
 
 impl Translator {
-    pub(crate) fn fenced(prior_turns: HashSet<String>) -> Self {
-        Self {
-            prior_turns,
-            ..Self::default()
-        }
-    }
-
     /// The Codex lines for one event, and the root turn's end if it ended.
     pub(crate) fn translate(
         &mut self,
@@ -651,23 +629,29 @@ impl Translator {
             .or_else(|| event["turn_id"].as_str())
             .map(str::to_owned);
         let subagent = !turn["subagent_id"].is_null() || event["subagent_id"].as_str().is_some();
-        // Only this attempt's root turn counts, once it is known. An event
-        // with no turn id is taken as the root turn's then: work from before
-        // the input was settled before it was sent.
         let is_root = !subagent
-            && match (&self.root_turn, &turn_id) {
-                (Some(root), Some(id)) => root == id,
-                (Some(_), None) => true,
-                (None, _) => false,
-            };
+            && matches!((&self.root_turn, &turn_id), (Some(root), Some(id)) if root == id);
+        let unbound = !subagent && turn_id.is_none();
         let mut lines = Vec::new();
         match kind {
-            "agent.session.turn.created" if !subagent && self.root_turn.is_none() => {
-                if let Some(id) = turn_id.filter(|id| !self.prior_turns.contains(id)) {
+            "agent.session.turn.created" if !subagent => match (&self.root_turn, turn_id) {
+                (None, Some(id)) => {
                     self.root_turn = Some(id);
                     lines.push(json!({"type": "turn.started"}).to_string());
                 }
-            }
+                (Some(root), Some(id)) if *root != id => {
+                    return (
+                        lines,
+                        Some(TurnEnd::Failed {
+                            code: TURN_AMBIGUOUS.into(),
+                            message:
+                                "a second root turn appeared in a session that takes one input"
+                                    .into(),
+                        }),
+                    );
+                }
+                _ => {}
+            },
             "agent.session.turn.output_text.done" if is_root => {
                 if let Some(text) = event["text"]
                     .as_str()
@@ -685,13 +669,13 @@ impl Translator {
                 }
             }
             // A command is reported when it starts and again, with its exit
-            // code, when it is done.
-            "agent.session.turn.item.added" | "agent.session.turn.item.done" => {
+            // code, when it is done: only the root turn's.
+            "agent.session.turn.item.added" | "agent.session.turn.item.done" if is_root => {
                 if let Some(line) = command_item(&event["item"]) {
                     lines.push(line);
                 }
             }
-            "agent.session.turn.completed" if is_root && self.root_turn.is_some() => {
+            "agent.session.turn.completed" if is_root => {
                 return (
                     lines,
                     Some(TurnEnd::Completed {
@@ -706,6 +690,13 @@ impl Translator {
                     "turn_failed"
                 };
                 return (lines, Some(failure(event, fallback)));
+            }
+            "agent.session.turn.completed"
+            | "agent.session.turn.failed"
+            | "agent.session.turn.cancelled"
+                if unbound && self.root_turn.is_some() =>
+            {
+                self.check_root = true;
             }
             "agent.session.failed" => return (lines, Some(failure(event, "session_failed"))),
             "agent.session.budget_reached" => {
@@ -982,17 +973,50 @@ pub(crate) fn drive(
     let (sender, events) = mpsc::channel();
     gateway.open_stream(0, sender.clone());
     wait_for_open(&events, 0)?;
-    let prior_turns = prepare_input(gateway, input_key)?;
-    if let Err(error) = gateway.send_input(input_key, prompt) {
-        if error.uncertain() {
-            // The input may have been accepted: stop whatever it started
-            // before anything else may send input to this session.
-            return Err(settle_after(gateway, input_key, error.into()));
+
+    // The session's one root turn, if an earlier attempt or a restarted
+    // worker already sent the input; more than one is never resolved here.
+    let mut translator = Translator::default();
+    match session_root(gateway).map_err(unverified)? {
+        Root::None => {}
+        Root::One(id) => translator.root_turn = Some(id),
+        Root::Ambiguous(message) => {
+            return Err(stop(gateway, input_key, TURN_AMBIGUOUS, &message));
         }
-        return Err(error.into());
+    }
+    // Always the run's one key: a session that already has its input
+    // deduplicates it.
+    if let Err(error) = gateway.send_input(input_key, prompt) {
+        if error.status == Some(409) || error.code == INPUT_ALREADY_SENT {
+            // Another key's input is the session's: nothing more is sent.
+            return Err(GatewayError {
+                code: if error.code == INPUT_ALREADY_SENT {
+                    error.code
+                } else {
+                    format!("{INPUT_ALREADY_SENT} ({})", error.code)
+                },
+                ..error
+            }
+            .into());
+        }
+        if translator.root_turn.is_none() {
+            if error.uncertain() {
+                // The input may have been accepted: report its turn only if
+                // it is seen to have ended, otherwise stop for a person.
+                return resolve_or_stop(
+                    gateway,
+                    &mut translator,
+                    input_key,
+                    &error.to_string(),
+                    out,
+                );
+            }
+            return Err(error.into());
+        }
+        // The session took this key's input before; its turn is followed.
+        eprintln!("[agents-api] the input was sent before ({error}); following its turn");
     }
 
-    let mut translator = Translator::fenced(prior_turns);
     let end = match follow_turn(
         gateway,
         &mut server,
@@ -1002,22 +1026,47 @@ pub(crate) fn drive(
         input_key,
         out,
     ) {
+        Ok(TurnEnd::Failed { code, message }) if code == TURN_AMBIGUOUS => {
+            return Err(stop(gateway, input_key, TURN_AMBIGUOUS, &message));
+        }
         Ok(TurnEnd::Failed { code, message })
-            if [STREAM_LOST, TURN_NOT_FOUND, TURN_AMBIGUOUS].contains(&code.as_str()) =>
+            if [STREAM_LOST, TURN_NOT_FOUND].contains(&code.as_str()) =>
         {
-            return Err(settle_after(
+            return resolve_or_stop(
                 gateway,
+                &mut translator,
                 input_key,
-                GatewayError::new(&code, message).into(),
-            ));
+                &format!("{code}: {message}"),
+                out,
+            );
         }
         Ok(end) => end,
-        Err(error) => return Err(settle_after(gateway, input_key, error)),
+        Err(error) => {
+            return resolve_or_stop(
+                gateway,
+                &mut translator,
+                input_key,
+                &format!("{error:#}"),
+                out,
+            );
+        }
     };
+    report(gateway, &translator, end, out)
+}
+
+const STREAM_LOST: &str = "stream_lost";
+const INPUT_ALREADY_SENT: &str = "codex_agents_api_input_already_sent";
+
+/// Writes the root turn's end: `turn.completed` with the turn resource's
+/// usage (the event's is a fallback), or the failure.
+fn report(
+    gateway: &Gateway,
+    translator: &Translator,
+    end: TurnEnd,
+    out: &mut dyn Write,
+) -> Result<()> {
     match end {
         TurnEnd::Completed { usage } => {
-            // The turn resource carries the settled usage; the event's is a
-            // fallback.
             let usage = translator
                 .root_turn
                 .as_deref()
@@ -1032,9 +1081,53 @@ pub(crate) fn drive(
     }
 }
 
-const STREAM_LOST: &str = "stream_lost";
+/// The attempt cannot follow its turn any further. If the session's one
+/// root turn is seen, from its resource, to have ended, that end is
+/// reported; otherwise the turn is cancelled and the run stops for a person
+/// ([`SESSION_UNRESOLVED`]). No other input is ever sent.
+fn resolve_or_stop(
+    gateway: &Gateway,
+    translator: &mut Translator,
+    input_key: &str,
+    why: &str,
+    out: &mut dyn Write,
+) -> Result<()> {
+    if translator.root_turn.is_none()
+        && let Ok(Root::One(id)) = session_root(gateway)
+    {
+        translator.root_turn = Some(id);
+    }
+    if let Some(end) = root_end(gateway, translator).ok().flatten() {
+        let end = finish_recovered(gateway, translator, end, out)?;
+        return report(gateway, translator, end, out);
+    }
+    Err(stop(gateway, input_key, SESSION_UNRESOLVED, why))
+}
 
-/// Follows the stream until this attempt's root turn, or the session, ends.
+/// Cancels the session's work, keyed, and ends the run for a person.
+fn stop(gateway: &Gateway, input_key: &str, code: &str, why: &str) -> anyhow::Error {
+    if let Err(error) = gateway.cancel(&format!("{input_key}-cancel")) {
+        eprintln!("[agents-api] cancel failed ({error})");
+    }
+    GatewayError::new(
+        code,
+        format!("{why}; the Agents API turn was cancelled and no further input is sent"),
+    )
+    .into()
+}
+
+fn unverified(error: GatewayError) -> GatewayError {
+    if error.code == TURN_BOUNDARY_UNAVAILABLE {
+        error
+    } else {
+        GatewayError::new(
+            TURN_BOUNDARY_UNAVAILABLE,
+            format!("could not read the session's turns before the input ({error})"),
+        )
+    }
+}
+
+/// Follows the stream until the root turn, or the session, ends.
 fn follow_turn(
     gateway: &Gateway,
     server: &mut ExecServer,
@@ -1047,6 +1140,13 @@ fn follow_turn(
     let mut generation = 0u32;
     let mut reconnects = 0u32;
     let sent = Instant::now();
+    // A root turn adopted from the session (a restart) may already have
+    // ended: its resource says so.
+    if translator.root_turn.is_some()
+        && let Some(end) = root_end(gateway, translator)?
+    {
+        return finish_recovered(gateway, translator, end, out);
+    }
     // Set once a drop may have hidden `turn.created`: the turn is then
     // looked for in the turn list until it appears.
     let mut searching = false;
@@ -1058,6 +1158,11 @@ fn follow_turn(
                 code: "environment_connection_failed".into(),
                 message: format!("codex exec-server exited ({status}) before the turn ended"),
             });
+        }
+        if std::mem::take(&mut translator.check_root)
+            && let Some(end) = root_end(gateway, translator)?
+        {
+            return finish_recovered(gateway, translator, end, out);
         }
         if searching && translator.root_turn.is_none() && last_search.elapsed() >= TICK {
             last_search = Instant::now();
@@ -1123,7 +1228,7 @@ fn follow_turn(
     }
 }
 
-/// After a drop hid `turn.created`: [`TURN_NOT_FOUND`] once this input's
+/// After a drop hid `turn.created`: [`TURN_NOT_FOUND`] once the input's
 /// turn has not appeared within [`ROOT_TURN_WAIT`] of the send.
 fn turn_overdue(translator: &Translator, sent: Instant) -> Option<TurnEnd> {
     (translator.root_turn.is_none() && sent.elapsed() > ROOT_TURN_WAIT).then(|| TurnEnd::Failed {
@@ -1134,7 +1239,7 @@ fn turn_overdue(translator: &Translator, sent: Instant) -> Option<TurnEnd> {
     })
 }
 
-/// A turn end read back after a drop. A completion gets the root turn's
+/// A turn end read back from the API. A completion gets the root turn's
 /// final message, which may have streamed while the stream was down: the
 /// completion check needs it.
 fn finish_recovered(
@@ -1152,95 +1257,32 @@ fn finish_recovered(
     Ok(end)
 }
 
-fn is_terminal(turn: &Value) -> bool {
-    matches!(
-        turn["status"].as_str(),
-        Some("completed" | "failed" | "cancelled")
-    )
+/// The session's root turns, from every page.
+enum Root {
+    None,
+    One(String),
+    Ambiguous(String),
 }
 
-/// Before the input: every turn the session already has, which this
-/// attempt's turn can never be. Work still running from an earlier attempt
-/// is cancelled and settled first; if it cannot be, no input is sent.
-fn prepare_input(
-    gateway: &Gateway,
-    input_key: &str,
-) -> std::result::Result<HashSet<String>, GatewayError> {
-    let mut turns = gateway.all_turns()?;
-    let running = gateway.get_session()?["status"] == "in_progress"
-        || turns.iter().any(|turn| !is_terminal(turn));
-    if running {
-        eprintln!(
-            "[agents-api] the session is still running earlier work; cancelling it before the input"
-        );
-        settle(gateway, &format!("{input_key}-settle"))?;
-        turns = gateway.all_turns()?;
-    }
-    Ok(turns
+fn session_root(gateway: &Gateway) -> std::result::Result<Root, GatewayError> {
+    let turns = gateway.all_turns()?;
+    let roots = turns
+        .iter()
+        .filter(|turn| turn["subagent_id"].is_null())
+        .collect::<Vec<_>>();
+    let ids = roots
         .iter()
         .filter_map(|turn| turn["id"].as_str())
         .map(str::to_owned)
-        .collect())
-}
-
-/// Cancels the session's work and waits until it has stopped: the session
-/// idle, failed or out of budget (or gone), and every turn on the newest
-/// page ended, for [`SETTLE_QUIET`] in a row. A session that does not
-/// settle within [`SETTLE_WAIT`] is [`SESSION_UNSETTLED`].
-fn settle(gateway: &Gateway, cancel_key: &str) -> std::result::Result<(), GatewayError> {
-    if let Err(error) = gateway.cancel(cancel_key) {
-        eprintln!("[agents-api] cancel failed ({error}); waiting for the session to stop");
-    }
-    let deadline = Instant::now() + SETTLE_WAIT;
-    let mut quiet_since: Option<Instant> = None;
-    loop {
-        if settled(gateway) {
-            let since = *quiet_since.get_or_insert_with(Instant::now);
-            if since.elapsed() >= SETTLE_QUIET {
-                return Ok(());
-            }
-        } else {
-            quiet_since = None;
-        }
-        if Instant::now() >= deadline {
-            return Err(GatewayError::new(
-                SESSION_UNSETTLED,
-                format!(
-                    "the Agents API session did not stop within {SETTLE_WAIT:?} of a cancel; no further input is sent"
-                ),
-            ));
-        }
-        thread::sleep(SETTLE_POLL);
-    }
-}
-
-fn settled(gateway: &Gateway) -> bool {
-    let status = match gateway.get_session() {
-        Ok(session) => session["status"].as_str().map(str::to_owned),
-        Err(error) if error.status == Some(404) => return true,
-        Err(_) => return false,
-    };
-    matches!(
-        status.as_deref(),
-        Some("idle" | "failed" | "budget_reached")
-    ) && gateway.list_turns(None).is_ok_and(|page| {
-        page["data"]
-            .as_array()
-            .is_some_and(|turns| turns.iter().all(is_terminal))
+        .collect::<Vec<_>>();
+    Ok(match (roots.len(), ids.as_slice()) {
+        (0, _) => Root::None,
+        (1, [only]) => Root::One(only.clone()),
+        (count, _) if ids.len() < count => Root::Ambiguous(format!(
+            "the session lists a root turn without an id ({count} root turns)"
+        )),
+        (count, _) => Root::Ambiguous(format!("the session has {count} root turns for one input")),
     })
-}
-
-/// The attempt failed while its input may have started work: settle the
-/// session, then report the failure, or [`SESSION_UNSETTLED`] if it would
-/// not settle.
-fn settle_after(gateway: &Gateway, input_key: &str, error: anyhow::Error) -> anyhow::Error {
-    match settle(gateway, &format!("{input_key}-cancel")) {
-        Ok(()) => error,
-        Err(unsettled) => {
-            eprintln!("[agents-api] {error:#}");
-            unsettled.into()
-        }
-    }
 }
 
 fn wait_for_open(events: &Receiver<StreamMessage>, generation: u32) -> Result<()> {
@@ -1285,37 +1327,26 @@ fn recovered_end(gateway: &Gateway, translator: &mut Translator) -> Result<Optio
             message: "the Agents API session reached the run's spend limit".into(),
         }));
     }
-    // The drop may have hidden `turn.created`: this attempt's turn is the
-    // one root turn that was not in the session before its input. None yet
-    // means it has not appeared; it is looked for again.
+    // The drop may have hidden `turn.created`: the session's one root turn
+    // is the input's. None yet means it has not appeared; it is looked for
+    // again.
     if translator.root_turn.is_none() {
-        let page = gateway.list_turns(None)?;
-        let new = page["data"]
-            .as_array()
-            .map(|turns| {
-                turns
-                    .iter()
-                    .filter(|turn| turn["subagent_id"].is_null())
-                    .filter_map(|turn| turn["id"].as_str())
-                    .filter(|id| !translator.prior_turns.contains(*id))
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        match new.as_slice() {
-            [] => return Ok(None),
-            [only] => translator.root_turn = Some(only.clone()),
-            _ => {
+        match session_root(gateway)? {
+            Root::None => return Ok(None),
+            Root::One(id) => translator.root_turn = Some(id),
+            Root::Ambiguous(message) => {
                 return Ok(Some(TurnEnd::Failed {
                     code: TURN_AMBIGUOUS.into(),
-                    message: format!(
-                        "{} new root turns appeared for one input; none is taken as this attempt's",
-                        new.len()
-                    ),
+                    message,
                 }));
             }
         }
     }
+    root_end(gateway, translator)
+}
+
+/// The root turn's end, from its resource; `None` while it runs.
+fn root_end(gateway: &Gateway, translator: &Translator) -> Result<Option<TurnEnd>> {
     let Some(turn_id) = translator.root_turn.as_deref() else {
         return Ok(None);
     };
