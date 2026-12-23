@@ -40,6 +40,8 @@ struct Script {
     /// `GET session/turns` (the list) and `GET session/items`.
     turn_list: Value,
     items: Value,
+    /// How many session requests answer 409 pending before the real answer.
+    create_pending: u32,
     /// When set, event streams wait for this file (the fake exec-server's
     /// record) before sending: the environment connects before its turn runs.
     connected: Option<PathBuf>,
@@ -64,6 +66,7 @@ impl Script {
             session: json!({"status": "active"}),
             turn_list: json!({"data": []}),
             items: json!({"data": []}),
+            create_pending: 0,
             connected: None,
             deleted: false,
         }
@@ -139,6 +142,13 @@ fn serve(mut stream: TcpStream, recorded: &Mutex<Vec<Recorded>>, script: &Mutex<
     });
     let mut script = script.lock().unwrap();
     let (status, body) = match (request.method.as_str(), path.as_str()) {
+        ("POST", "session") if script.create_pending > 0 => {
+            script.create_pending -= 1;
+            (
+                409,
+                json!({"code": "codex_agents_api_session_pending", "message": "being created"}),
+            )
+        }
         ("POST", "session") => script.create.clone(),
         ("GET", "session/events") => {
             let events = script.streams.pop_front().unwrap_or_default();
@@ -733,7 +743,7 @@ fn cancel_and_delete_reach_the_runs_session_and_dropping_stops_the_exec_server()
     );
 
     let server = FakeExecServer::new(false);
-    let session = gateway.session().unwrap();
+    let session = gateway.session("/srv/run/workspace").unwrap();
     let process =
         ExecServer::start(&server.command(), &session, vec![ENVIRONMENT_KEY.into()]).unwrap();
     #[cfg(unix)]
@@ -769,8 +779,28 @@ fn an_incomplete_or_insecure_session_answer_is_refused() {
     let Some(mock) = Mock::start(script) else {
         return;
     };
-    let error = mock.gateway().session().unwrap_err();
+    let error = mock.gateway().session("/srv/run/workspace").unwrap_err();
     assert_eq!(error.code, "invalid_gateway_response");
+}
+
+#[test]
+fn a_session_request_names_the_workspace_and_waits_out_a_concurrent_create() {
+    let mut script = Script::new(vec![]);
+    script.create_pending = 2;
+    let Some(mock) = Mock::start(script) else {
+        return;
+    };
+    let session = mock.gateway().session("/srv/run/workspace").unwrap();
+    assert_eq!(session.session_id, "sess_123");
+    let creates = mock
+        .requests()
+        .into_iter()
+        .filter(|request| request.method == "POST" && request.path == "session")
+        .collect::<Vec<_>>();
+    assert_eq!(creates.len(), 3, "two pending answers, then the session");
+    let body: Value = serde_json::from_str(&creates[0].body).unwrap();
+    assert_eq!(body["workspace_directory"], "/srv/run/workspace");
+    assert_eq!(body["instructions"], INSTRUCTIONS);
 }
 
 #[test]

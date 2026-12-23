@@ -57,6 +57,10 @@ const MAX_STREAM_RECONNECTS: u32 = 8;
 const STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 const INPUT_ATTEMPTS: u32 = 3;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
+/// How long a session request waits for a concurrent one creating the
+/// run's session, and how often it asks again.
+const SESSION_PENDING_WAIT: Duration = Duration::from_secs(45);
+const SESSION_PENDING_POLL: Duration = Duration::from_secs(1);
 /// How often a quiet session reports activity, so the idle watchdog only
 /// trips when OpenAI stops sending events.
 const ACTIVITY_INTERVAL: Duration = Duration::from_secs(15);
@@ -209,12 +213,33 @@ impl Gateway {
         decode(response)
     }
 
-    /// Creates or finds the run's session.
-    pub(crate) fn session(&self) -> std::result::Result<Session, GatewayError> {
-        let body = self.send(
-            self.request(&self.http, reqwest::Method::POST, "session")
-                .json(&json!({"instructions": INSTRUCTIONS})),
-        )?;
+    /// Creates or finds the run's session. `workspace_directory` is where
+    /// the exec-server runs: the run's checkout on this machine. While
+    /// another request is still creating the run's session, RustGrid answers
+    /// `codex_agents_api_session_pending`; that is waited out, briefly.
+    pub(crate) fn session(
+        &self,
+        workspace_directory: &str,
+    ) -> std::result::Result<Session, GatewayError> {
+        let mut waited = Duration::ZERO;
+        let body = loop {
+            match self.send(
+                self.request(&self.http, reqwest::Method::POST, "session")
+                    .json(&json!({
+                        "instructions": INSTRUCTIONS,
+                        "workspace_directory": workspace_directory,
+                    })),
+            ) {
+                Err(error)
+                    if error.code == "codex_agents_api_session_pending"
+                        && waited < SESSION_PENDING_WAIT =>
+                {
+                    thread::sleep(SESSION_PENDING_POLL);
+                    waited += SESSION_PENDING_POLL;
+                }
+                result => break result?,
+            }
+        };
         let text = |name: &str| {
             body[name]
                 .as_str()
@@ -827,7 +852,13 @@ pub(crate) fn drive(
     prompt: &str,
     out: &mut dyn Write,
 ) -> Result<()> {
-    let session = gateway.session()?;
+    let workspace = std::env::current_dir()
+        .and_then(std::fs::canonicalize)
+        .context("could not read the workspace directory")?;
+    let workspace = workspace
+        .to_str()
+        .context("the workspace directory is not valid UTF-8")?;
+    let session = gateway.session(workspace)?;
     let mut server = ExecServer::start(
         exec_server_command,
         &session,

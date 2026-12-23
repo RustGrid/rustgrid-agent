@@ -43,9 +43,12 @@ stdin and these variables (set by the worker, never by a policy):
 
 It then:
 
-1. `POST session`: RustGrid creates or finds the run's one session and
-   returns its environment id, remote URL and the workspace's Agents
-   environment key. A refusal (`codex_agents_api_ineligible`, a credit or
+1. `POST session` with the standing instructions and `workspace_directory`
+   (the run's checkout, where the exec-server runs): RustGrid creates or
+   finds the run's one session and returns its environment id, remote URL
+   and the workspace's Agents environment key. While a concurrent request is
+   still creating it (409 `codex_agents_api_session_pending`) the worker
+   asks again each second, for at most 45 seconds. A refusal (`codex_agents_api_ineligible`, a credit or
    budget code) ends the attempt before anything starts.
 2. Starts the exec-server in the workspace with `CODEX_API_KEY` set to the
    environment key and every `RUSTGRID_*` variable removed. Its stderr is
