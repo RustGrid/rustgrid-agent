@@ -452,10 +452,20 @@ What the image contains:
   `/opt/rustgrid/sandbox-playwright.json` records both versions.
 - The base may be Docker's Codex template (the default below) or its Claude
   template, which is also Ubuntu 26.04. The Claude template installs Node.js
-  and npm as Ubuntu's `nodejs` and `npm` packages; those stay and are updated
-  by the apt upgrade, and the two replacements below apply only to a Node.js
-  that the base copied into `/usr/local` outside apt. The build stops on any
-  other layout. Either base's agent CLI (`codex` or `claude`) must start.
+  and npm as Ubuntu's `nodejs` and `npm` packages, whose npm 9.2.0 brings
+  `node-*` packages with fixable vulnerabilities. Those are purged first:
+  `nodejs`, `npm`, `libnode`, the `node-*` packages and the JavaScript tools
+  that depend on `nodejs` (`eslint`, `handlebars`, `terser`, `webpack`,
+  `libjs-util`). The build stops if the purge removes any other package. The
+  Node.js and npm replacements below then apply on either base. The Claude
+  template's `/usr/bin/pebble`, Canonical's Pebble installed outside apt as a
+  Go binary that nothing starts, is removed. Either base's agent CLI (`codex`
+  or `claude`) must start.
+- Not yet publishable (24 Dec 2026): on both bases, the Docker and GitHub CLI
+  apt packages (`containerd`, `runc`, `ctr`, `docker`, `gh`) are built with
+  Go releases older than 1.27.5 and an older `golang.org/x/net`, which the
+  scan blocks as fixable. The fix is upstream rebuilds; rerun validation once
+  those packages are newer.
 - Node.js 22.24.0 from `https://nodejs.org/dist/`, in place of the base's
   Node.js 22.23.4 and its npm. The tarball for each platform is checked with `sha256sum -c` against
   the SHA-256 that release's `SHASUMS256.txt` lists, pinned in the

@@ -756,22 +756,36 @@ class ImageTest(unittest.TestCase):
         self.assertIn("cc_version: execFileSync('cc', ['--version']", script)
         self.assertIn("pkg_config_version: execFileSync('pkg-config', ['--version']", script)
 
-    def test_ubuntu_node_and_npm_are_kept_only_when_apt_installed_them(self):
-        # Docker's Claude template installs Node.js and npm as Ubuntu
-        # packages; those stay and the apt upgrade updates them. Any other
-        # Node.js is replaced as before, and an unknown layout stops the build.
-        node = self.text[self.text.index("RUN set -eu; \\\n    if [ \"$(command -v node)\" != /usr/local/bin/node ]"):]
-        node = node[:node.index("node_version=")]
-        self.assertIn("test \"$(command -v node)\" = /usr/bin/node;", node)
+    def test_ubuntu_node_is_purged_and_replaced_like_any_other(self):
+        # Docker's Claude template installs Node.js and npm as Ubuntu packages;
+        # Ubuntu's npm 9.2.0 brings node-* packages that validation run
+        # 51646887492 flagged. They are purged, exactly the listed set, and
+        # the pinned release is installed on either base.
+        node = self.text[self.text.index("    ubuntu_node=; \\\n"):self.text.index("node_version=")]
         self.assertIn("dpkg -S /usr/bin/node | grep -q '^nodejs: '", node)
-        self.assertIn("exit 0;", node)
-        npm = self.text[self.text.index("if [ ! -d /usr/local/lib/node_modules/npm ]; then"):]
-        npm = npm[:npm.index("npm_version=")]
-        self.assertIn("test \"$(command -v npm)\" = /usr/bin/npm;", npm)
-        self.assertIn("dpkg -S /usr/bin/npm | grep -q '^npm: '", npm)
-        self.assertIn("exit 0;", npm)
+        purge = re.search(r"grep -E '\^\(([^)]+)\)\(:\[a-z0-9\]\+\)\?\$'", node).group(1).split("|")
+        self.assertEqual(purge, ["nodejs", "npm", "node-.+", "libnode[0-9]+", "libnode-dev", "libjs-util",
+                                 "eslint", "handlebars", "terser", "webpack"])
+        self.assertIn('apt-get -y purge $(cat "${packages}/purge");', node)
+        self.assertIn('comm -23 "${packages}/before" "${packages}/after" | cmp -s - "${packages}/purge"', node)
+        self.assertNotIn("autoremove", self.text)
+        self.assertIn("if command -v node || command -v npm || command -v npx; then", node)
+        # Nothing keeps Ubuntu's Node.js or skips the pinned installs.
+        self.assertNotIn("exit 0", self.text)
+        self.assertLess(self.text.index("ubuntu_node=1;"), self.text.index('tar -xzf "${download}/${node_tarball}"'))
         # Either base's agent CLI must start before anything is installed.
         self.assertIn("if command -v codex > /dev/null; then codex --version; else claude --version; fi;", self.text)
+
+    def test_pebble_is_removed(self):
+        # Docker's Claude template carries Canonical's Pebble outside apt, a
+        # Go binary the same validation run flagged, and nothing starts it.
+        removal = self.text[self.text.index("if [ -e /usr/bin/pebble ]; then"):]
+        removal = removal[:removal.index("\n\n")]
+        self.assertIn("rm -f /usr/bin/pebble;", removal)
+        self.assertIn("if dpkg -S /usr/bin/pebble > /dev/null 2>&1; then", removal)
+        self.assertIn("if command -v pebble; then", removal)
+        self.assertIn("grep -rlsF pebble /etc/sandbox-persistent.sh", removal)
+        self.assertLess(self.text.index("rm -f /usr/bin/pebble;"), self.text.index("USER agent"))
 
     def test_the_labels_record_what_was_built(self):
         labels = self.text[self.text.index("\nLABEL "):]

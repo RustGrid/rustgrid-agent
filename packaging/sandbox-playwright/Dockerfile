@@ -8,11 +8,11 @@
 # toolchain. The base may be Docker's Codex template or its Claude template. The base's own apt packages are brought up to
 # date from its configured apt sources, so the image does not carry security
 # fixes that were published after the base was built. Two things the base
-# copied in outside apt change as well: its Go toolchain and its
-# clipboard-bridge are removed, and a Node.js copied in outside apt is
-# replaced by a checksum-pinned official release, and that release's npm by a
-# newer, integrity-pinned npm. A Node.js and npm that came from Ubuntu's own
-# nodejs and npm packages stay, and the apt upgrade brings them up to date.
+# copied in outside apt change as well: its Go toolchain, its
+# clipboard-bridge and (on the Claude template) its pebble are removed, its
+# Node.js is replaced by a checksum-pinned official release (on the Claude
+# template, Ubuntu's nodejs and npm packages are purged first), and that
+# release's npm by a newer, integrity-pinned npm.
 # Nothing else in the base changes. Built and published
 # only by .github/workflows/sandbox-template.yml; see docs/operations.md.
 #
@@ -90,23 +90,53 @@ RUN set -eu; \
       echo "a shell start-up file above still names clipboard-bridge" >&2; exit 1; \
     fi
 
+# Docker's Claude template also carries /usr/bin/pebble, Canonical's Pebble
+# service manager, installed outside apt as one Go binary built with a Go
+# release that has fixable vulnerabilities. Nothing in that base starts it or
+# names it (its first process is a plain `sh -c ... sleep infinity`), so it
+# goes the same way. The Codex template has no pebble.
+RUN set -eu; \
+    if [ -e /usr/bin/pebble ]; then \
+      if dpkg -S /usr/bin/pebble > /dev/null 2>&1; then echo "/usr/bin/pebble belongs to an apt package" >&2; exit 1; fi; \
+      rm -f /usr/bin/pebble; \
+    fi; \
+    if command -v pebble; then echo "pebble is still on PATH" >&2; exit 1; fi; \
+    if grep -rlsF pebble /etc/sandbox-persistent.sh /etc/profile /etc/profile.d /etc/bash.bashrc \
+         /etc/environment /home/agent/.bashrc /home/agent/.profile; then \
+      echo "a shell start-up file above still names pebble" >&2; exit 1; \
+    fi
+
 # The base's Node.js (22.23.4, copied in outside apt with the npm it bundles)
 # is replaced, not shadowed, by an official Node.js release from
 # nodejs.org/dist, checked against the SHA-256 that release's SHASUMS256.txt
 # lists for each tarball. The hashes are pinned here, never fetched while
 # building, so a different file fails the build. The base installs no global
 # npm packages (the Codex CLI is a standalone binary in ~/.codex), so nothing
-# has to be reinstalled; the build stops if that is no longer true. A base
-# whose Node.js is Ubuntu's nodejs package (Docker's Claude template) keeps
-# it: that package and the many node-* packages that depend on it are
-# updated by the apt upgrade below, like every other apt package.
+# has to be reinstalled; the build stops if that is no longer true.
+# Docker's Claude template instead installs Node.js and npm as Ubuntu's
+# nodejs and npm packages, whose npm 9.2.0 brings node-* packages with
+# fixable vulnerabilities (handlebars, pacote, @babel/traverse, fast-uri and
+# others, in /usr/share/nodejs). Those are purged first: nodejs, npm, libnode,
+# the node-* packages, and the five JavaScript tools that depend on nodejs
+# (eslint, handlebars, terser, webpack, libjs-util). The build stops if the
+# purge removes anything else, so a new dependent in a newer base is seen.
+# The same pinned release is then installed on either base.
 RUN set -eu; \
-    if [ "$(command -v node)" != /usr/local/bin/node ]; then \
-      test "$(command -v node)" = /usr/bin/node; \
+    ubuntu_node=; \
+    if [ "$(command -v node)" = /usr/bin/node ]; then \
       dpkg -S /usr/bin/node | grep -q '^nodejs: ' \
         || { echo "the base's /usr/bin/node is not Ubuntu's nodejs package" >&2; exit 1; }; \
-      echo "keeping the base's Ubuntu nodejs package: the apt upgrade below updates it"; \
-      exit 0; \
+      ubuntu_node=1; \
+      packages="$(mktemp -d)"; \
+      dpkg-query -W -f '${binary:Package}\n' | sort > "${packages}/before"; \
+      grep -E '^(nodejs|npm|node-.+|libnode[0-9]+|libnode-dev|libjs-util|eslint|handlebars|terser|webpack)(:[a-z0-9]+)?$' "${packages}/before" > "${packages}/purge"; \
+      DEBIAN_FRONTEND=noninteractive apt-get -y purge $(cat "${packages}/purge"); \
+      dpkg-query -W -f '${binary:Package}\n' | sort > "${packages}/after"; \
+      comm -23 "${packages}/before" "${packages}/after" | cmp -s - "${packages}/purge" \
+        || { echo "purging Ubuntu's Node.js did not remove exactly the Node.js packages listed above" >&2; exit 1; }; \
+      rm -rf "${packages}"; \
+      if command -v node || command -v npm || command -v npx; then echo "Ubuntu's Node.js is still on PATH" >&2; exit 1; fi; \
+      rm -rf /var/lib/apt/lists/*; \
     fi; \
     node_version=22.24.0; \
     case "${TARGETARCH}" in \
@@ -114,13 +144,16 @@ RUN set -eu; \
       arm64) node_arch=arm64; node_sha256=c43161714546e5d65752727747aa2cec49248b03429bc26d406a8c1b097cee85 ;; \
     esac; \
     node_tarball="node-v${node_version}-linux-${node_arch}.tar.gz"; \
-    test "$(command -v node)" = /usr/local/bin/node; \
-    test "$(readlink /usr/local/bin/npm)" = ../lib/node_modules/npm/bin/npm-cli.js; \
-    test "$(readlink /usr/local/bin/npx)" = ../lib/node_modules/npm/bin/npx-cli.js; \
+    if [ -z "${ubuntu_node}" ]; then \
+      test "$(command -v node)" = /usr/local/bin/node; \
+      test "$(readlink /usr/local/bin/npm)" = ../lib/node_modules/npm/bin/npm-cli.js; \
+      test "$(readlink /usr/local/bin/npx)" = ../lib/node_modules/npm/bin/npx-cli.js; \
+    fi; \
     for global in /usr/local/lib/node_modules/*; do \
+      [ -e "${global}" ] || continue; \
       case "${global##*/}" in npm|corepack) ;; *) echo "the base installs ${global} with npm" >&2; exit 1 ;; esac; \
     done; \
-    test -z "$(ls -A /usr/local/share/npm-global)" \
+    test -z "$(find /usr/local/share/npm-global -mindepth 1 ! -type d)" \
       || { echo "the base installs global npm packages in /usr/local/share/npm-global" >&2; exit 1; }; \
     download="$(mktemp -d)"; \
     curl -fsSL --proto '=https' --tlsv1.2 -o "${download}/${node_tarball}" \
@@ -138,7 +171,7 @@ RUN set -eu; \
         || { echo "expected only /usr/local/bin/${tool} on PATH, found: ${found}" >&2; exit 1; }; \
     done; \
     test "$(node --version)" = "v${node_version}"; \
-    test "$(/usr/local/bin/nodejs --version)" = "v${node_version}"; \
+    [ -n "${ubuntu_node}" ] || test "$(/usr/local/bin/nodejs --version)" = "v${node_version}"; \
     test "$(node -p process.execPath)" = /usr/local/bin/node; \
     test "$(npm --version)" = "$(node -p "require('/usr/local/lib/node_modules/npm/package.json').version")"; \
     npx --version > /dev/null
@@ -151,15 +184,7 @@ RUN set -eu; \
 # before anything is replaced; a different file fails the build. npm 11 runs
 # on Node.js 22.9.0 or newer. npm 12 also does, but turns off git and remote
 # tarball dependencies by default, which repositories in a sandbox may use.
-# A base that kept Ubuntu's nodejs above keeps Ubuntu's npm package with it.
 RUN set -eu; \
-    if [ ! -d /usr/local/lib/node_modules/npm ]; then \
-      test "$(command -v npm)" = /usr/bin/npm; \
-      dpkg -S /usr/bin/npm | grep -q '^npm: ' \
-        || { echo "the base's /usr/bin/npm is not Ubuntu's npm package" >&2; exit 1; }; \
-      echo "keeping the base's Ubuntu npm package: the apt upgrade below updates it"; \
-      exit 0; \
-    fi; \
     npm_version=11.21.3; \
     npm_integrity=sha512-5Cf+jE+XctbhH/zjOOqXC+ity7eec/Tkk4Ql38tf6w+1htp2wYPHmE4c1R1Es3DY227Ac14+SLrlYJwkBicbTg==; \
     npm_tarball="npm-${npm_version}.tgz"; \
