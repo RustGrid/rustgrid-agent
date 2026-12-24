@@ -855,12 +855,15 @@ fn run_as_user(
 /// In a Docker Sandbox, as on a disposable VM, the sandbox user's own Cargo
 /// `bin` directory goes first on `PATH`: the worker installs Rust there, and
 /// a template's `PATH` need not contain it. `sbx exec` runs commands with the
-/// template's `PATH`, which the run's environment file never overrides, so
-/// the directory is added unless it is already there.
-const SANDBOX_RUN: &str = "cargo=\"${CARGO_HOME:-$HOME/.cargo}/bin\"; case \":${PATH:-}:\" in *\":$cargo:\"*) ;; *) PATH=\"$cargo${PATH:+:$PATH}\" ;; esac; export PATH; exec \"$@\"";
+/// template's `PATH`, which the run's environment file never overrides. The
+/// directory is moved to the front if the template already lists it later,
+/// so a template's own `cargo` or `rustc` never shadows the installed
+/// toolchain; empty entries, which would mean the current directory, are
+/// dropped.
+const SANDBOX_RUN: &str = "cargo=\"${CARGO_HOME:-$HOME/.cargo}/bin\"; rest=; set -f; IFS=:; for entry in ${PATH:-}; do [ -n \"$entry\" ] && [ \"$entry\" != \"$cargo\" ] || continue; rest=\"${rest:+$rest:}$entry\"; done; unset IFS; set +f; PATH=\"$cargo${rest:+:$rest}\"; export PATH; exec \"$@\"";
 /// As `SANDBOX_RUN`, after exporting the run's environment file `$1`, so a
 /// `CARGO_HOME` it sets is the one used.
-const SANDBOX_RUN_WITH_ENV: &str = "set -a; . \"$1\"; set +a; shift; cargo=\"${CARGO_HOME:-$HOME/.cargo}/bin\"; case \":${PATH:-}:\" in *\":$cargo:\"*) ;; *) PATH=\"$cargo${PATH:+:$PATH}\" ;; esac; export PATH; exec \"$@\"";
+const SANDBOX_RUN_WITH_ENV: &str = "set -a; . \"$1\"; set +a; shift; cargo=\"${CARGO_HOME:-$HOME/.cargo}/bin\"; rest=; set -f; IFS=:; for entry in ${PATH:-}; do [ -n \"$entry\" ] && [ \"$entry\" != \"$cargo\" ] || continue; rest=\"${rest:+$rest:}$entry\"; done; unset IFS; set +f; PATH=\"$cargo${rest:+:$rest}\"; export PATH; exec \"$@\"";
 
 /// The run user's own Cargo `bin` directory goes first on `PATH`: the worker
 /// installs Rust there, and sudo's `secure_path` does not contain it.
@@ -2116,15 +2119,25 @@ esac
             ),
             "/home/agent/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
         );
-        // Not added twice, and never with an empty entry.
+        // Moved ahead of a template's own Rust, listed once, and never with
+        // an empty entry (the current directory).
         assert_eq!(
             run(
                 SANDBOX_RUN,
                 &["rustgrid-run"],
-                "/usr/bin:/home/agent/.cargo/bin",
+                "/usr/local/bin:/usr/bin:/home/agent/.cargo/bin",
                 None
             ),
-            "/usr/bin:/home/agent/.cargo/bin"
+            "/home/agent/.cargo/bin:/usr/local/bin:/usr/bin"
+        );
+        assert_eq!(
+            run(
+                SANDBOX_RUN,
+                &["rustgrid-run"],
+                "::/home/agent/.cargo/bin:/usr/bin::/home/agent/.cargo/bin:",
+                None
+            ),
+            "/home/agent/.cargo/bin:/usr/bin"
         );
         assert_eq!(
             run(SANDBOX_RUN, &["rustgrid-run"], "", None),
