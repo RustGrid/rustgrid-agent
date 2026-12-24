@@ -149,14 +149,32 @@ install and no extra network access.
   time of the run. A repository that names no channel gets Rust `1.100.1`. If
   both toolchain files exist, `rust-toolchain` is used, as rustup does.
 - **Install.** A missing `rustup` is installed at a version pinned in the
-  worker and refused unless it matches its pinned SHA-256. If `cc` or
-  `pkg-config` is missing, `build-essential` and `pkg-config` are installed
-  with `apt-get`, which needs passwordless `sudo`. A run stops only if `cc` is
-  still missing.
-- **Path.** Plain `cargo` and `rustc`, also in a login shell, are checked to be
-  that toolchain. On cloud VMs the run user's Cargo `bin` directory is on
-  every command's `PATH`; where that is not enough, rustup's commands are
-  linked into `/usr/local/bin`.
+  worker and refused unless it matches its pinned SHA-256. It goes into the
+  run user's own home (`CARGO_HOME` and `RUSTUP_HOME`, by default `~/.cargo`
+  and `~/.rustup`), as do the toolchain and the crates. The worker installs no
+  system packages, uses no `sudo`, and writes nothing to `/usr/local/bin` or
+  any other system directory.
+- **Executor image.** The executor image must provide `cc` and `pkg-config`
+  (on Debian and Ubuntu, the `build-essential` and `pkg-config` packages).
+  The worker checks for both first: if either is missing, the run stops
+  before anything is downloaded and before the agent starts, with a reason
+  that names the missing tool. Neither image is defined in this repository:
+  the cloud VM image is provisioned by RustGrid's hosted-agent setup, and
+  Docker Sandboxes use the configured `sandbox.template` (Docker's own, by
+  default). Check that a new image or template provides both before a worker
+  uses it for Rust repositories.
+- **Validation.** Channels, profiles, components and targets must look like
+  the ones rustup names: a channel is `stable`, `beta`, `nightly`, `X.Y` or
+  `X.Y.Z`, optionally dated `-YYYY-MM-DD`, optionally followed by a host
+  triple; a profile is `minimal`, `default` or `complete`; a component is
+  lowercase letters, digits, `-` and `_`; a target is a target triple. No
+  value may start with `-`. A toolchain file with any other value stops the
+  run before any install, with the value and the reason.
+- **Path.** Plain `cargo` and `rustc`, also in a login shell (`sh -l`), are
+  checked to be that toolchain, and the run stops with the reason if they
+  are not. The run user's Cargo `bin` directory is first on every command's
+  `PATH`, after a gate's own tool directory; empty `PATH` entries are dropped.
+  A login shell gets it from the profile entry the rustup installer writes.
 - **Network.** A Docker Sandbox may additionally reach
   `static.rust-lang.org`, `index.crates.io` and `static.crates.io` on port 443.
   The rule covers that sandbox only and disappears with it.
@@ -171,7 +189,12 @@ install and no extra network access.
   `rustup` or system packages on the host. It uses the host's `rustup` for a
   pinned toolchain and otherwise tells the agent that Rust is unavailable.
 
-The real installation can be checked on a Linux machine, in a temporary home:
+The real installation can be checked on a Linux machine with `cc`,
+`pkg-config` and `curl` in `/usr/bin`. The test keeps `HOME`, `CARGO_HOME`,
+`RUSTUP_HOME` and `TMPDIR` inside one temporary directory, puts neither Rust,
+`sudo` nor `ln` on `PATH`, and fails if `/usr/local/bin`, `/usr/bin`,
+`/etc/profile.d` or the real home's Cargo directory and shell profiles
+changed:
 
 ```sh
 cargo test --locked --lib installs_real_toolchains -- --ignored

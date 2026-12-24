@@ -853,11 +853,12 @@ fn run_as_user(
 
 /// The run user's own Cargo `bin` directory goes first on `PATH`: the worker
 /// installs Rust there, and sudo's `secure_path` does not contain it.
-const RUN_AS_USER: &str =
-    "umask 002; PATH=\"${CARGO_HOME:-$HOME/.cargo}/bin:$PATH\"; export PATH; exec \"$@\"";
+const RUN_AS_USER: &str = "umask 002; cargo=\"${CARGO_HOME:-$HOME/.cargo}/bin\"; PATH=\"$cargo${PATH:+:$PATH}\"; export PATH; exec \"$@\"";
 /// As `RUN_AS_USER`, with `$1` as `PATH`. Its first entry, the gate's own tool
-/// directory, stays ahead of the Cargo `bin` directory.
-const RUN_AS_USER_WITH_PATH: &str = "umask 002; PATH=\"${1%%:*}:${CARGO_HOME:-$HOME/.cargo}/bin:${1#*:}\"; export PATH; shift; exec \"$@\"";
+/// directory, stays ahead of the Cargo `bin` directory. Empty entries, which
+/// would mean the current directory, are dropped, and the Cargo `bin`
+/// directory appears once.
+const RUN_AS_USER_WITH_PATH: &str = "umask 002; cargo=\"${CARGO_HOME:-$HOME/.cargo}/bin\"; path=; set -f; IFS=:; for entry in $1; do [ -n \"$entry\" ] && [ \"$entry\" != \"$cargo\" ] || continue; if [ -z \"$path\" ]; then path=\"$entry:$cargo\"; else path=\"$path:$entry\"; fi; done; unset IFS; set +f; PATH=\"${path:-$cargo}\"; export PATH; shift; exec \"$@\"";
 
 /// Variables that describe the worker's own account. `sudo -H` gives the run
 /// user its own; carrying the worker's across would point npm, git and the
@@ -1994,6 +1995,51 @@ esac
             String::from_utf8(output.stdout).unwrap().trim(),
             "/run/gate-tools/bin:/home/run/.cargo/bin:/usr/bin:/bin"
         );
+    }
+
+    #[test]
+    fn disposable_vm_never_puts_an_empty_entry_on_path() {
+        let path_for = |path: &str| {
+            let args = run_as_user(
+                "rustgrid-run",
+                &[
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf '%s' \"$PATH\"".into(),
+                ],
+                &[],
+                &[("PATH".into(), path.into())],
+            );
+            let script = args.iter().position(|arg| arg == "-c").unwrap();
+            let output = std::process::Command::new("/bin/sh")
+                .args(&args[script..])
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", "/home/run")
+                .env_remove("CARGO_HOME")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{path:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let cargo = "/home/run/.cargo/bin";
+        for (given, expected) in [
+            ("", cargo.to_owned()),
+            (":", cargo.to_owned()),
+            ("/tools", format!("/tools:{cargo}")),
+            ("/tools:", format!("/tools:{cargo}")),
+            (":/tools", format!("/tools:{cargo}")),
+            ("/tools::/usr/bin:", format!("/tools:{cargo}:/usr/bin")),
+            (cargo, cargo.to_owned()),
+            (
+                &format!("/tools:{cargo}:/usr/bin"),
+                format!("/tools:{cargo}:/usr/bin"),
+            ),
+            ("/a*:/usr/bin", format!("/a*:{cargo}:/usr/bin")),
+        ] {
+            let path = path_for(given);
+            assert_eq!(path, expected, "{given:?}");
+            assert!(path.split(':').all(|entry| !entry.is_empty()), "{path}");
+        }
     }
 
     #[test]
