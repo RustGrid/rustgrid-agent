@@ -3,6 +3,16 @@
 All notable changes to rustgrid-agent are documented here. The project follows
 Semantic Versioning.
 
+## Unreleased
+
+### Changed
+
+- The worker container and the Playwright sandbox template install Codex CLI
+  0.180.0, new enough for GPT-6.3 Astra and GPT-6.2 Sol. The default
+  `executor.template` and `codex_version` are unchanged until a template with
+  that version is published: Docker Sandbox workers on the defaults still run
+  Codex 0.142.4. (AGENT-108)
+
 ## 1.27.0 - 2026-12-24
 
 ### Added
