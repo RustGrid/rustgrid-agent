@@ -11,7 +11,9 @@ Semantic Versioning.
   `rust-toolchain.toml`) get a working toolchain before the agent starts, with
   the same steps on cloud VMs and in local Docker Sandboxes: a
   checksum-verified `rustup` if missing, the pinned toolchain with its
-  components and targets, and locked crates, all in the run user's own home.
+  components and targets, and locked crates, under the run's `CARGO_HOME` and
+  `RUSTUP_HOME` (the isolated `/opt/rust` on hosted VMs, otherwise the run
+  user's own home).
   No system package is installed and nothing is written to `/usr/local/bin`:
   the executor image must provide `cc` and `pkg-config`, and a run without
   them stops before the agent starts, naming the missing tool. A repository
