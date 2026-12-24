@@ -7457,6 +7457,8 @@ case "$0" in
         if [ "$1" = sh ] && [ "$4" = rustgrid-env ]; then
             set -a; . "$5"; set +a
             shift 5
+        elif [ "$1" = sh ] && [ "$4" = rustgrid-run ]; then
+            shift 4
         fi
         case "$1" in
             codex) echo "codex-cli 1.2.3" ;;
