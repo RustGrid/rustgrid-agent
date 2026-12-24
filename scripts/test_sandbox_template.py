@@ -737,6 +737,42 @@ class ImageTest(unittest.TestCase):
         self.assertLess(self.text.index("codex --version"), self.text.index("npm ci --ignore-scripts"))
         self.assertIn("node_version: process.version", (CONTEXT / "smoke.cjs").read_text())
 
+    def test_rust_build_prerequisites_are_installed_and_proven_offline(self):
+        # The worker installs no system packages when it prepares a Rust
+        # toolchain (AGENT-106), so the template must carry what rustc links
+        # through: Docker's Claude template ships cc but not pkg-config.
+        install = self.text.index("apt-get install -y --no-install-recommends \\\n      build-essential pkg-config;")
+        self.assertLess(self.text.index("USER agent"), install)
+        self.assertLess(self.text.index("sudo apt-get update;"), install)
+        self.assertLess(install, self.text.index("Dpkg::Options::=--force-confold upgrade;"))
+        smoke = self.text[self.text.index("RUN --network=none"):]
+        smoke = smoke[:smoke.index("\n\n")]
+        # A C program is compiled, linked and run, and pkg-config runs, with
+        # no network, before Chromium's smoke test.
+        compile_ = smoke.index('cc -o "${check}/main" "${check}/main.c";')
+        self.assertLess(compile_, smoke.index('"${check}/main";'))
+        self.assertLess(smoke.index("pkg-config --version;"), smoke.index("node smoke.cjs"))
+        script = (CONTEXT / "smoke.cjs").read_text()
+        self.assertIn("cc_version: execFileSync('cc', ['--version']", script)
+        self.assertIn("pkg_config_version: execFileSync('pkg-config', ['--version']", script)
+
+    def test_ubuntu_node_and_npm_are_kept_only_when_apt_installed_them(self):
+        # Docker's Claude template installs Node.js and npm as Ubuntu
+        # packages; those stay and the apt upgrade updates them. Any other
+        # Node.js is replaced as before, and an unknown layout stops the build.
+        node = self.text[self.text.index("RUN set -eu; \\\n    if [ \"$(command -v node)\" != /usr/local/bin/node ]"):]
+        node = node[:node.index("node_version=")]
+        self.assertIn("test \"$(command -v node)\" = /usr/bin/node;", node)
+        self.assertIn("dpkg -S /usr/bin/node | grep -q '^nodejs: '", node)
+        self.assertIn("exit 0;", node)
+        npm = self.text[self.text.index("if [ ! -d /usr/local/lib/node_modules/npm ]; then"):]
+        npm = npm[:npm.index("npm_version=")]
+        self.assertIn("test \"$(command -v npm)\" = /usr/bin/npm;", npm)
+        self.assertIn("dpkg -S /usr/bin/npm | grep -q '^npm: '", npm)
+        self.assertIn("exit 0;", npm)
+        # Either base's agent CLI must start before anything is installed.
+        self.assertIn("if command -v codex > /dev/null; then codex --version; else claude --version; fi;", self.text)
+
     def test_the_labels_record_what_was_built(self):
         labels = self.text[self.text.index("\nLABEL "):]
         self.assertIn('com.rustgrid.sandbox.platform="${TARGETOS}/${TARGETARCH}"', labels)

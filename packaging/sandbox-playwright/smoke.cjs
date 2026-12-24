@@ -47,6 +47,9 @@ async function launch(options) {
     platform: env.GUEST_PLATFORM,
     node_version: process.version,
     npm_version: execFileSync('npm', ['--version'], { encoding: 'utf8' }).trim(),
+    // What Rust builds link through; the Dockerfile has already proven both run.
+    cc_version: execFileSync('cc', ['--version'], { encoding: 'utf8' }).split('\n')[0].trim(),
+    pkg_config_version: execFileSync('pkg-config', ['--version'], { encoding: 'utf8' }).trim(),
     started: { headless_shell: headlessShell, chromium: chromiumBrowser },
   };
   for (const [name, value] of Object.entries(record)) {

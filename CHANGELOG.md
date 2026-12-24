@@ -3,6 +3,18 @@
 All notable changes to rustgrid-agent are documented here. The project follows
 Semantic Versioning.
 
+## Unreleased
+
+### Changed
+
+- The sandbox template image (`packaging/sandbox-playwright/`) now carries
+  Ubuntu's `build-essential` and `pkg-config`, which Rust builds link through,
+  and proves offline that `cc` links a program and `pkg-config` runs. It also
+  builds on Docker's Claude template, keeping that base's Ubuntu `nodejs` and
+  `npm` packages, which the apt upgrade updates. Docker's Claude template has
+  no `pkg-config`, so without this a local Claude run on a Rust repository
+  stops before the agent starts (AGENT-106).
+
 ## 1.27.0 - 2026-12-24
 
 ### Added

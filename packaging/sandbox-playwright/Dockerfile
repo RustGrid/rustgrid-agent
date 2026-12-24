@@ -2,12 +2,17 @@
 #
 # Docker's sandbox template plus the Chromium that PLAYWRIGHT_VERSION pins
 # and the OS packages it needs, so a Docker Sandbox created from this image
-# does not download a browser. The base's own apt packages are brought up to
+# does not download a browser. It also carries the C toolchain and pkg-config
+# that Rust builds link through (Ubuntu's build-essential and pkg-config),
+# because the worker installs no system packages when it prepares a Rust
+# toolchain. The base may be Docker's Codex template or its Claude template. The base's own apt packages are brought up to
 # date from its configured apt sources, so the image does not carry security
 # fixes that were published after the base was built. Two things the base
 # copied in outside apt change as well: its Go toolchain and its
-# clipboard-bridge are removed, its Node.js is replaced by a checksum-pinned
-# official release, and that release's npm by a newer, integrity-pinned npm.
+# clipboard-bridge are removed, and a Node.js copied in outside apt is
+# replaced by a checksum-pinned official release, and that release's npm by a
+# newer, integrity-pinned npm. A Node.js and npm that came from Ubuntu's own
+# nodejs and npm packages stay, and the apt upgrade brings them up to date.
 # Nothing else in the base changes. Built and published
 # only by .github/workflows/sandbox-template.yml; see docs/operations.md.
 #
@@ -91,8 +96,18 @@ RUN set -eu; \
 # lists for each tarball. The hashes are pinned here, never fetched while
 # building, so a different file fails the build. The base installs no global
 # npm packages (the Codex CLI is a standalone binary in ~/.codex), so nothing
-# has to be reinstalled; the build stops if that is no longer true.
+# has to be reinstalled; the build stops if that is no longer true. A base
+# whose Node.js is Ubuntu's nodejs package (Docker's Claude template) keeps
+# it: that package and the many node-* packages that depend on it are
+# updated by the apt upgrade below, like every other apt package.
 RUN set -eu; \
+    if [ "$(command -v node)" != /usr/local/bin/node ]; then \
+      test "$(command -v node)" = /usr/bin/node; \
+      dpkg -S /usr/bin/node | grep -q '^nodejs: ' \
+        || { echo "the base's /usr/bin/node is not Ubuntu's nodejs package" >&2; exit 1; }; \
+      echo "keeping the base's Ubuntu nodejs package: the apt upgrade below updates it"; \
+      exit 0; \
+    fi; \
     node_version=22.24.0; \
     case "${TARGETARCH}" in \
       amd64) node_arch=x64; node_sha256=041b90ba23e6cdf953295aa9eb437e4eba1e161eb492d52b63c1860ae428a463 ;; \
@@ -136,7 +151,15 @@ RUN set -eu; \
 # before anything is replaced; a different file fails the build. npm 11 runs
 # on Node.js 22.9.0 or newer. npm 12 also does, but turns off git and remote
 # tarball dependencies by default, which repositories in a sandbox may use.
+# A base that kept Ubuntu's nodejs above keeps Ubuntu's npm package with it.
 RUN set -eu; \
+    if [ ! -d /usr/local/lib/node_modules/npm ]; then \
+      test "$(command -v npm)" = /usr/bin/npm; \
+      dpkg -S /usr/bin/npm | grep -q '^npm: ' \
+        || { echo "the base's /usr/bin/npm is not Ubuntu's npm package" >&2; exit 1; }; \
+      echo "keeping the base's Ubuntu npm package: the apt upgrade below updates it"; \
+      exit 0; \
+    fi; \
     npm_version=11.21.3; \
     npm_integrity=sha512-5Cf+jE+XctbhH/zjOOqXC+ity7eec/Tkk4Ql38tf6w+1htp2wYPHmE4c1R1Es3DY227Ac14+SLrlYJwkBicbTg==; \
     npm_tarball="npm-${npm_version}.tgz"; \
@@ -160,20 +183,24 @@ RUN set -eu; \
 COPY --chown=agent:agent versions/${PLAYWRIGHT_VERSION}/package.json versions/${PLAYWRIGHT_VERSION}/package-lock.json smoke.cjs ${INSTALLER}/
 
 # Installed by the image's non-root user with Playwright's own installer,
-# which uses the template's passwordless sudo for the OS packages. Then the
-# packages already installed get the fixes released since the base was built
-# (`apt-get upgrade` installs and removes nothing, and keeps the base's
-# configuration files); the smoke test below runs on the result.
+# which uses the template's passwordless sudo for the OS packages. Then
+# build-essential and pkg-config are installed for Rust builds, without
+# recommended packages, and the packages already installed get the fixes
+# released since the base was built (`apt-get upgrade` installs and removes
+# nothing, and keeps the base's configuration files); the smoke test below
+# runs on the result. The base's agent CLI (codex or claude) must start.
 USER agent
 RUN set -eu; \
     cd "${INSTALLER}"; \
-    codex --version; \
+    if command -v codex > /dev/null; then codex --version; else claude --version; fi; \
     npm ci --ignore-scripts --no-audit --no-fund; \
     test "$(node -p "require('playwright/package.json').version")" = "${PLAYWRIGHT_VERSION}"; \
     test "$(node -p "require('playwright-core/package.json').version")" = "${PLAYWRIGHT_VERSION}"; \
     PLAYWRIGHT_BROWSERS_PATH="${BROWSERS_PATH}" DEBIAN_FRONTEND=noninteractive \
       ./node_modules/.bin/playwright install --with-deps chromium; \
     sudo apt-get update; \
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      build-essential pkg-config; \
     sudo DEBIAN_FRONTEND=noninteractive apt-get -y \
       -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade; \
     test -d "${BROWSERS_PATH}/${CHROMIUM_REVISION_DIR}"; \
@@ -184,12 +211,19 @@ RUN set -eu; \
     sudo rm -rf /var/lib/apt/lists/*; \
     rm -rf "${HOME}/.npm"
 
-# The smoke test: Chromium starts headless and renders a page, with the
-# network taken away, or the image is not built. It leaves a record of what
+# The smoke test, with the network taken away, or the image is not built:
+# cc compiles and links a C program that then runs, pkg-config runs, and
+# Chromium starts headless and renders a page. It leaves a record of what
 # the image holds in /opt/rustgrid/sandbox-playwright.json. The installer
 # goes afterwards: it was only needed to install and to prove the launch, and
 # a repository's own Playwright of the same version starts these browsers.
 RUN --network=none set -eu; \
+    check="$(mktemp -d)"; \
+    printf 'int main(void) { return 0; }\n' > "${check}/main.c"; \
+    cc -o "${check}/main" "${check}/main.c"; \
+    "${check}/main"; \
+    rm -rf "${check}"; \
+    pkg-config --version; \
     cd "${INSTALLER}"; \
     SANDBOX_TEMPLATE="${SANDBOX_TEMPLATE}" PLAYWRIGHT_VERSION="${PLAYWRIGHT_VERSION}" \
     CHROMIUM_REVISION_DIR="${CHROMIUM_REVISION_DIR}" BASE_OS="${BASE_OS}" \
@@ -200,7 +234,7 @@ RUN --network=none set -eu; \
     rm -rf "${INSTALLER}"
 
 LABEL org.opencontainers.image.title="rustgrid-agent-sandbox-playwright" \
-      org.opencontainers.image.description="Docker sandbox template with one Playwright version's Chromium installed" \
+      org.opencontainers.image.description="Docker sandbox template with one Playwright version's Chromium, a C toolchain and pkg-config installed" \
       com.rustgrid.sandbox.base-template="${SANDBOX_TEMPLATE}" \
       com.rustgrid.sandbox.base-os="${BASE_OS}" \
       com.rustgrid.sandbox.platform="${TARGETOS}/${TARGETARCH}" \

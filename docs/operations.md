@@ -162,7 +162,12 @@ install and no extra network access.
   the cloud VM image is provisioned by RustGrid's hosted-agent setup, and
   Docker Sandboxes use the configured `sandbox.template` (Docker's own, by
   default). Check that a new image or template provides both before a worker
-  uses it for Rust repositories.
+  uses it for Rust repositories. Docker's Claude template
+  (`docker.io/docker/sandbox-templates@sha256:4a94d9144a70df744fd9247e0c365a14cfb97024afab8db7597c8ba3e0637642`)
+  ships `cc` but not `pkg-config`, so a Claude run on a Rust repository stops
+  there. The RustGrid sandbox template below provides both, on either of
+  Docker's bases; a worker pins its digest as `sandbox.claude_template` (or
+  `sandbox.template` for Codex).
 - **Validation.** Channels, profiles, components and targets must look like
   the ones rustup names: a channel is `stable`, `beta`, `nightly`, `X.Y` or
   `X.Y.Z`, optionally dated `-YYYY-MM-DD`, optionally followed by a host
@@ -440,6 +445,17 @@ What the image contains:
   (`go test`, `go build`) therefore do not run in a sandbox from this image;
   the base's Go programs installed as apt packages (Docker, containerd, the
   GitHub CLI) stay and are upgraded with the rest.
+- Ubuntu's `build-essential` and `pkg-config`, installed without recommended
+  packages, so Rust builds can link: the worker installs no system packages
+  when it prepares a Rust toolchain. With the network taken away, the build
+  compiles, links and runs a C program and runs `pkg-config --version`, and
+  `/opt/rustgrid/sandbox-playwright.json` records both versions.
+- The base may be Docker's Codex template (the default below) or its Claude
+  template, which is also Ubuntu 26.04. The Claude template installs Node.js
+  and npm as Ubuntu's `nodejs` and `npm` packages; those stay and are updated
+  by the apt upgrade, and the two replacements below apply only to a Node.js
+  that the base copied into `/usr/local` outside apt. The build stops on any
+  other layout. Either base's agent CLI (`codex` or `claude`) must start.
 - Node.js 22.24.0 from `https://nodejs.org/dist/`, in place of the base's
   Node.js 22.23.4 and its npm. The tarball for each platform is checked with `sha256sum -c` against
   the SHA-256 that release's `SHASUMS256.txt` lists, pinned in the
