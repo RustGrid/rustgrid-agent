@@ -682,6 +682,27 @@ impl Executor {
         }
     }
 
+    /// Allows exactly `hosts` for this handle's sandbox. The rule disappears
+    /// with the sandbox. Other executors have no network policy of their own.
+    pub(crate) fn allow_hosts(
+        &self,
+        handle: &ExecutionHandle,
+        hosts: &[&str],
+        cwd: &Path,
+        running: &AtomicBool,
+    ) -> Result<()> {
+        let (Self::DockerSandbox { command, .. }, ExecutionHandle::DockerSandbox { name, .. }) =
+            (self, handle)
+        else {
+            return Ok(());
+        };
+        let hosts = hosts
+            .iter()
+            .map(|host| (*host).to_owned())
+            .collect::<Vec<_>>();
+        add_sandbox_allow_rule(command, name, &hosts, cwd, running)
+    }
+
     pub(crate) fn destroy(&self, handle: &ExecutionHandle, cwd: &Path) -> Result<()> {
         let (Self::DockerSandbox { command, .. }, ExecutionHandle::DockerSandbox { name, .. }) =
             (self, handle)
@@ -830,9 +851,13 @@ fn run_as_user(
     wrapped
 }
 
-const RUN_AS_USER: &str = "umask 002; exec \"$@\"";
-/// As `RUN_AS_USER`, with `$1` as `PATH`.
-const RUN_AS_USER_WITH_PATH: &str = "umask 002; PATH=$1; export PATH; shift; exec \"$@\"";
+/// The run user's own Cargo `bin` directory goes first on `PATH`: the worker
+/// installs Rust there, and sudo's `secure_path` does not contain it.
+const RUN_AS_USER: &str =
+    "umask 002; PATH=\"${CARGO_HOME:-$HOME/.cargo}/bin:$PATH\"; export PATH; exec \"$@\"";
+/// As `RUN_AS_USER`, with `$1` as `PATH`. Its first entry, the gate's own tool
+/// directory, stays ahead of the Cargo `bin` directory.
+const RUN_AS_USER_WITH_PATH: &str = "umask 002; PATH=\"${1%%:*}:${CARGO_HOME:-$HOME/.cargo}/bin:${1#*:}\"; export PATH; shift; exec \"$@\"";
 
 /// Variables that describe the worker's own account. `sudo -H` gives the run
 /// user its own; carrying the worker's across would point npm, git and the
@@ -1059,7 +1084,7 @@ pub(crate) fn check_claude_template(
     result
 }
 
-/// Adds sandbox-scoped allow rules. Re-adding an existing rule is a no-op.
+/// Allows `hosts` and the browser installation hosts for one sandbox.
 fn allow_sandbox_hosts(
     command: &str,
     name: &str,
@@ -1073,6 +1098,17 @@ fn allow_sandbox_hosts(
             hosts.push((*host).to_owned());
         }
     }
+    add_sandbox_allow_rule(command, name, &hosts, workspace, running)
+}
+
+/// Adds sandbox-scoped allow rules. Re-adding an existing rule is a no-op.
+fn add_sandbox_allow_rule(
+    command: &str,
+    name: &str,
+    hosts: &[String],
+    workspace: &Path,
+    running: &AtomicBool,
+) -> Result<()> {
     let args = [
         "policy".to_owned(),
         "allow".to_owned(),
@@ -1764,6 +1800,40 @@ esac
 
     #[cfg(unix)]
     #[test]
+    fn extra_hosts_are_allowed_exactly_and_only_for_the_runs_sandbox() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path();
+        write_sandbox_fixture(workspace, "printf '%s\\n' \"$0 $*\" >> calls\n");
+        let executor = Executor::DockerSandbox {
+            command: "/bin/sh".into(),
+            template: "pinned-template".into(),
+            codex_version: "1.2.3".into(),
+            claude_template: None,
+            claude_version: None,
+            gemini_template: None,
+            gemini_version: None,
+            cpus: 1,
+            memory: "1g".into(),
+        };
+        let handle = ExecutionHandle::retained_sandbox("rustgrid-one");
+        let running = AtomicBool::new(true);
+        let hosts = crate::rust_toolchain::DOWNLOAD_HOSTS;
+        executor
+            .allow_hosts(&handle, hosts, workspace, &running)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(workspace.join("calls")).unwrap(),
+            "policy allow network --sandbox rustgrid-one static.rust-lang.org:443,index.crates.io:443,static.crates.io:443\n"
+        );
+        assert!(
+            !BROWSER_INSTALL_HOSTS
+                .iter()
+                .any(|host| hosts.contains(host))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn browser_policy_failure_preserves_retained_sandbox_and_prevents_execution() {
         let directory = tempfile::tempdir().unwrap();
         let workspace = directory.path();
@@ -1860,7 +1930,7 @@ esac
                 "--",
                 "/bin/sh",
                 "-c",
-                "umask 002; exec \"$@\"",
+                RUN_AS_USER,
                 "rustgrid-run",
                 "claude",
                 "--print",
@@ -1882,7 +1952,13 @@ esac
             )],
         );
         assert!(args.contains(&"--preserve-env=PATH".to_owned()), "{args:?}");
-        assert!(!args.iter().any(|arg| arg.contains("HOME")), "{args:?}");
+        // The shell script itself reads the run user's own HOME.
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg != RUN_AS_USER && arg.contains("HOME")),
+            "{args:?}"
+        );
     }
 
     #[test]
@@ -1909,15 +1985,37 @@ esac
         let output = std::process::Command::new("/bin/sh")
             .args(&args[script - 1..])
             .env("PATH", "/usr/bin:/bin")
+            .env("HOME", "/home/run")
+            .env_remove("CARGO_HOME")
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         assert_eq!(
             String::from_utf8(output.stdout).unwrap().trim(),
-            "/run/gate-tools/bin:/usr/bin:/bin"
+            "/run/gate-tools/bin:/home/run/.cargo/bin:/usr/bin:/bin"
         );
-        let without = run_as_user("rustgrid-run", &["true".into()], &[], &[]);
-        assert!(without.contains(&RUN_AS_USER.to_owned()));
+    }
+
+    #[test]
+    fn disposable_vm_puts_the_run_users_cargo_on_path() {
+        let args = run_as_user(
+            "rustgrid-run",
+            &["printenv".into(), "PATH".into()],
+            &[],
+            &[],
+        );
+        let script = args.iter().position(|arg| arg == "-c").unwrap();
+        let output = std::process::Command::new("/bin/sh")
+            .args(&args[script..])
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", "/home/run")
+            .env_remove("CARGO_HOME")
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim(),
+            "/home/run/.cargo/bin:/usr/bin:/bin"
+        );
     }
 
     #[test]

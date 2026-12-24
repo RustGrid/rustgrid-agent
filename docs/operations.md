@@ -134,6 +134,54 @@ a timed-out install or launch check starts again, and whether the launch
 check passes for a working Chromium. Validate on a disposable worker before
 relying on this.
 
+### Rust toolchains for runs
+
+When a repository has a root `Cargo.toml`, `rust-toolchain` or
+`rust-toolchain.toml`, the worker makes its Rust toolchain ready before the
+coding agent starts. RustGrid cloud VMs and local Docker Sandboxes run the
+same steps, whatever the quality gates are. Other repositories get no Rust
+install and no extra network access.
+
+- **Version.** The toolchain file's `channel` is installed with its `profile`,
+  `components` and `targets`; rustfmt and clippy are added when the toolchain
+  ships them. A full version such as `1.94.0` gives exactly that version. A
+  floating channel such as `1.94` or `stable` gives its newest release at the
+  time of the run. A repository that names no channel gets Rust `1.100.1`. If
+  both toolchain files exist, `rust-toolchain` is used, as rustup does.
+- **Install.** A missing `rustup` is installed at a version pinned in the
+  worker and refused unless it matches its pinned SHA-256. If `cc` or
+  `pkg-config` is missing, `build-essential` and `pkg-config` are installed
+  with `apt-get`, which needs passwordless `sudo`. A run stops only if `cc` is
+  still missing.
+- **Path.** Plain `cargo` and `rustc`, also in a login shell, are checked to be
+  that toolchain. On cloud VMs the run user's Cargo `bin` directory is on
+  every command's `PATH`; where that is not enough, rustup's commands are
+  linked into `/usr/local/bin`.
+- **Network.** A Docker Sandbox may additionally reach
+  `static.rust-lang.org`, `index.crates.io` and `static.crates.io` on port 443.
+  The rule covers that sandbox only and disappears with it.
+- **Report.** The `rust_toolchain` step gives the installed version as
+  `toolchain_version`.
+- **Failure.** Each step is tried three times. If the toolchain is still not
+  ready, or its file names none the worker can install (such as a local
+  `path`), the run stops before the agent starts and gives the reason. If only
+  `cargo fetch --locked` fails, for example on an outdated `Cargo.lock`, the
+  `rust_crates` step fails, the agent is told, and the run continues.
+- **Local executor.** The development-only `local` executor never installs
+  `rustup` or system packages on the host. It uses the host's `rustup` for a
+  pinned toolchain and otherwise tells the agent that Rust is unavailable.
+
+The real installation can be checked on a Linux machine, in a temporary home:
+
+```sh
+cargo test --locked --lib installs_real_toolchains -- --ignored
+```
+
+That does not cover a sandbox's network rules or a whole run. To certify a
+worker, run a ticket in a small Rust repository on a cloud worker and on a
+local `docker_sandbox` worker, and compare `toolchain_version` in their
+`rust_toolchain` steps.
+
 ### Chromium from a digest-pinned sandbox template
 
 Off unless configured. `playwright_templates` lists sandbox templates that,

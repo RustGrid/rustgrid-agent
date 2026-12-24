@@ -5,6 +5,24 @@ Semantic Versioning.
 
 ## Unreleased
 
+### Added
+
+- Runs on Rust repositories (a root `Cargo.toml`, `rust-toolchain` or
+  `rust-toolchain.toml`) get a working toolchain before the agent starts, with
+  the same steps on cloud VMs and in local Docker Sandboxes: a
+  checksum-verified `rustup` if missing, a C linker if missing, the pinned
+  toolchain with its components and targets, and locked crates. A repository
+  that pins none gets Rust 1.100.1. Three Rust download hosts are allowed for
+  that sandbox only. (AGENT-106)
+
+### Changed
+
+- A Rust toolchain that cannot be installed now stops a cloud or Docker
+  Sandbox run before the agent starts, with the reason, instead of letting the
+  agent write code nobody compiled. (AGENT-106)
+- When both toolchain files exist, `rust-toolchain` is used, as rustup does.
+  The worker previously read `rust-toolchain.toml`. (AGENT-106)
+
 ## 1.26.0 - 2026-12-23
 
 ### Security
