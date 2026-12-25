@@ -5,6 +5,8 @@ Semantic Versioning.
 
 ## Unreleased
 
+## 1.29.0 - 2026-12-25
+
 ### Added
 
 - A gateway Codex run whose signed policy names a Codex CLI version
@@ -19,10 +21,11 @@ Semantic Versioning.
 ### Fixed
 
 - The worker container keeps a Codex CLI that runs on xAI: Codex 0.144.4 is on
-  `PATH` again, and the build's `CODEX_VERSION` (0.180.0) is installed beside
-  it under `/opt/codex-openai` for runs pinned to it. Both are the npm
-  registry's tarballs checked against pinned sha512 integrity, and no npm
-  install script runs. (AGENT-108)
+  `PATH` again (`CODEX_PATH_VERSION`), and the build's `CODEX_VERSION`
+  (0.180.0 by default) is installed beside it under `/opt/codex-openai` for
+  runs pinned to it. When the two are equal only the `PATH` CLI is installed.
+  Both are the npm registry's tarballs checked against pinned sha512
+  integrity, and no npm install script runs. (AGENT-108)
 
 ## 1.28.0 - 2026-12-25
 
