@@ -1843,7 +1843,12 @@ fn run_agent_session(
     let blocked_action = RefCell::new(None);
     let escalation_signal = RefCell::new(None);
     let session_tree = session_start_tree(kind, &context.repo.root)?;
-    let agent_args = policy.agent_args(externally_isolated, image_paths);
+    let mut agent_args = policy.agent_args(externally_isolated, image_paths);
+    // The Codex CLI the policy pins for this run's route (AGENT-108); a run
+    // without one runs its command as it is.
+    if let Some(program) = context.executor.pinned_codex_program(&policy)? {
+        agent_args[0] = program;
+    }
     let agents_api = provider == AgentProvider::Codex && policy.uses_agents_api();
     if agents_api {
         agents_api_session_allowed(kind, 1, prompt, prompt)?;
@@ -8528,3 +8533,7 @@ done
         assert!(environment_for_agent_and_gates(&app, &run).is_empty());
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "execution_pinned_codex_tests.rs"]
+mod pinned_codex_tests;

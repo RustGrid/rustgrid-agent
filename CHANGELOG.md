@@ -5,6 +5,25 @@ Semantic Versioning.
 
 ## Unreleased
 
+### Added
+
+- A gateway Codex run whose signed policy names a Codex CLI version
+  (`agent.codex_version`, which RustGrid sets for hosted runs) runs a Codex
+  reporting exactly that version, from `PATH` or from the absolute paths in
+  `RUSTGRID_CODEX_EXECUTABLES`, and is stopped for human intervention before
+  the agent starts when there is none. A Docker Sandbox takes only a pin equal
+  to `executor.codex_version`. Runs without the field are unchanged.
+  RustGrid refuses a hosted VM's agent older than this release when the
+  run's route needs a Codex CLI other than the one on `PATH`. (AGENT-108)
+
+### Fixed
+
+- The worker container keeps a Codex CLI that runs on xAI: Codex 0.144.4 is on
+  `PATH` again, and the build's `CODEX_VERSION` (0.180.0) is installed beside
+  it under `/opt/codex-openai` for runs pinned to it. Both are the npm
+  registry's tarballs checked against pinned sha512 integrity, and no npm
+  install script runs. (AGENT-108)
+
 ## 1.28.0 - 2026-12-25
 
 ### Changed
