@@ -5,6 +5,14 @@ Semantic Versioning.
 
 ## Unreleased
 
+### Fixed
+
+- Docker Sandbox runs on Rust repositories no longer stop with "a plain shell
+  runs rustc 'not found'" after the toolchain installs. Every command the
+  worker runs in a sandbox now has the sandbox user's Cargo `bin` directory
+  first on `PATH`, as on hosted VMs; a template's own `PATH` (Docker's Claude
+  template, for one) need not contain it (AGENT-106).
+
 ## 1.29.0 - 2026-12-25
 
 ### Added

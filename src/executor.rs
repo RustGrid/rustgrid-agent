@@ -811,14 +811,15 @@ impl Executor {
                 wrapped.extend(["-w".into(), cwd.display().to_string()]);
                 wrapped.push(name.clone());
                 let env_file = TemporaryEnvFile::create(cwd, allowlist, extra_environment)?;
+                wrapped.extend(["sh".into(), "-c".into()]);
                 if let Some(file) = &env_file {
                     wrapped.extend([
-                        "sh".into(),
-                        "-c".into(),
-                        "set -a; . \"$1\"; set +a; shift; exec \"$@\"".into(),
+                        SANDBOX_RUN_WITH_ENV.into(),
                         "rustgrid-env".into(),
                         file.path.display().to_string(),
                     ]);
+                } else {
+                    wrapped.extend([SANDBOX_RUN.into(), "rustgrid-run".into()]);
                 }
                 wrapped.extend_from_slice(args);
                 Ok(PreparedCommand {
@@ -881,6 +882,19 @@ fn run_as_user(
     wrapped.extend_from_slice(args);
     wrapped
 }
+
+/// In a Docker Sandbox, as on a disposable VM, the sandbox user's own Cargo
+/// `bin` directory goes first on `PATH`: the worker installs Rust there, and
+/// a template's `PATH` need not contain it. `sbx exec` runs commands with the
+/// template's `PATH`, which the run's environment file never overrides. The
+/// directory is moved to the front if the template already lists it later,
+/// so a template's own `cargo` or `rustc` never shadows the installed
+/// toolchain; empty entries, which would mean the current directory, are
+/// dropped.
+const SANDBOX_RUN: &str = "cargo=\"${CARGO_HOME:-$HOME/.cargo}/bin\"; rest=; set -f; IFS=:; for entry in ${PATH:-}; do [ -n \"$entry\" ] && [ \"$entry\" != \"$cargo\" ] || continue; rest=\"${rest:+$rest:}$entry\"; done; unset IFS; set +f; PATH=\"$cargo${rest:+:$rest}\"; export PATH; exec \"$@\"";
+/// As `SANDBOX_RUN`, after exporting the run's environment file `$1`, so a
+/// `CARGO_HOME` it sets is the one used.
+const SANDBOX_RUN_WITH_ENV: &str = "set -a; . \"$1\"; set +a; shift; cargo=\"${CARGO_HOME:-$HOME/.cargo}/bin\"; rest=; set -f; IFS=:; for entry in ${PATH:-}; do [ -n \"$entry\" ] && [ \"$entry\" != \"$cargo\" ] || continue; rest=\"${rest:+$rest:}$entry\"; done; unset IFS; set +f; PATH=\"$cargo${rest:+:$rest}\"; export PATH; exec \"$@\"";
 
 /// The run user's own Cargo `bin` directory goes first on `PATH`: the worker
 /// installs Rust there, and sudo's `secure_path` does not contain it.
@@ -1826,7 +1840,18 @@ mod tests {
             command.args[0..4],
             ["sbx", "exec", "-w", workspace.to_str().unwrap()]
         );
-        assert_eq!(command.args[4..], ["rustgrid-test", "cargo", "test"]);
+        assert_eq!(
+            command.args[4..],
+            [
+                "rustgrid-test",
+                "sh",
+                "-c",
+                SANDBOX_RUN,
+                "rustgrid-run",
+                "cargo",
+                "test"
+            ]
+        );
 
         let interactive = executor
             .wrap(
@@ -2215,6 +2240,84 @@ esac
         assert_eq!(
             String::from_utf8(output.stdout).unwrap().trim(),
             "/home/run/.cargo/bin:/usr/bin:/bin"
+        );
+    }
+
+    #[test]
+    fn sandbox_commands_put_the_sandbox_users_cargo_on_path() {
+        // AGENT-106: Docker's Claude template has no Cargo `bin` on `PATH`,
+        // so the toolchain the worker installed was not found.
+        let run = |script: &str, extra: &[&str], path: &str, cargo_home: Option<&str>| {
+            let mut command = std::process::Command::new("/bin/sh");
+            command
+                .args(["-c", script])
+                .args(extra)
+                .args(["/bin/sh", "-c", "printf '%s' \"$PATH\""])
+                .env("PATH", path)
+                .env("HOME", "/home/agent")
+                .env_remove("CARGO_HOME");
+            if let Some(cargo_home) = cargo_home {
+                command.env("CARGO_HOME", cargo_home);
+            }
+            String::from_utf8(command.output().unwrap().stdout)
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+        assert_eq!(
+            run(
+                SANDBOX_RUN,
+                &["rustgrid-run"],
+                "/usr/local/bin:/usr/bin:/bin",
+                None
+            ),
+            "/home/agent/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+        );
+        // Moved ahead of a template's own Rust, listed once, and never with
+        // an empty entry (the current directory).
+        assert_eq!(
+            run(
+                SANDBOX_RUN,
+                &["rustgrid-run"],
+                "/usr/local/bin:/usr/bin:/home/agent/.cargo/bin",
+                None
+            ),
+            "/home/agent/.cargo/bin:/usr/local/bin:/usr/bin"
+        );
+        assert_eq!(
+            run(
+                SANDBOX_RUN,
+                &["rustgrid-run"],
+                "::/home/agent/.cargo/bin:/usr/bin::/home/agent/.cargo/bin:",
+                None
+            ),
+            "/home/agent/.cargo/bin:/usr/bin"
+        );
+        assert_eq!(
+            run(SANDBOX_RUN, &["rustgrid-run"], "", None),
+            "/home/agent/.cargo/bin"
+        );
+        assert_eq!(
+            run(
+                SANDBOX_RUN,
+                &["rustgrid-run"],
+                "/usr/bin",
+                Some("/opt/cargo")
+            ),
+            "/opt/cargo/bin:/usr/bin"
+        );
+        // A CARGO_HOME from the run's environment file is the one used.
+        let directory = tempfile::tempdir().unwrap();
+        let env_file = directory.path().join("env");
+        fs::write(&env_file, "CARGO_HOME='/run/cargo'\n").unwrap();
+        assert_eq!(
+            run(
+                SANDBOX_RUN_WITH_ENV,
+                &["rustgrid-env", env_file.to_str().unwrap()],
+                "/usr/bin",
+                None
+            ),
+            "/run/cargo/bin:/usr/bin"
         );
     }
 
