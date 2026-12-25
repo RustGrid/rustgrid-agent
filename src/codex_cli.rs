@@ -46,6 +46,11 @@ pub(crate) fn is_exact_version(value: &str) -> bool {
 /// version. The error is the refusal a person reads.
 pub(crate) fn pinned_codex(version: &str, program: &str) -> Result<PathBuf, String> {
     let path = std::env::var_os("PATH");
+    #[cfg(test)]
+    let extra = test_support::EXTRA_EXECUTABLES
+        .with(|extra| extra.borrow().clone())
+        .or_else(|| std::env::var_os(CODEX_EXECUTABLES_ENV));
+    #[cfg(not(test))]
     let extra = std::env::var_os(CODEX_EXECUTABLES_ENV);
     let candidates = candidates(program, path.as_deref(), extra.as_deref());
     resolve(version, &candidates, reported_version)
@@ -146,6 +151,18 @@ pub(crate) fn reported_version(program: &Path) -> Result<String, String> {
         return Err(format!("--version exited with {status}"));
     }
     Ok(stdout.trim().to_owned())
+}
+
+/// Tests name the extra Codex CLIs per thread: the process environment is
+/// shared by tests running in parallel.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::{cell::RefCell, ffi::OsString};
+
+    thread_local! {
+        /// Stands in for [`super::CODEX_EXECUTABLES_ENV`] on this thread.
+        pub(crate) static EXTRA_EXECUTABLES: RefCell<Option<OsString>> = const { RefCell::new(None) };
+    }
 }
 
 #[cfg(all(test, unix))]

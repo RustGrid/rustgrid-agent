@@ -8533,3 +8533,7 @@ done
         assert!(environment_for_agent_and_gates(&app, &run).is_empty());
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "execution_pinned_codex_tests.rs"]
+mod pinned_codex_tests;

@@ -13,7 +13,8 @@ Semantic Versioning.
   `RUSTGRID_CODEX_EXECUTABLES`, and is stopped for human intervention before
   the agent starts when there is none. A Docker Sandbox takes only a pin equal
   to `executor.codex_version`. Runs without the field are unchanged.
-  (AGENT-108)
+  RustGrid refuses a hosted VM's agent older than this release when the
+  run's route needs a Codex CLI other than the one on `PATH`. (AGENT-108)
 
 ### Fixed
 
