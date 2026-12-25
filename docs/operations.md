@@ -428,10 +428,15 @@ What the image contains:
   workflow's default is
   `docker.io/docker/sandbox-templates@sha256:982f4518e7e5544e92a23e7fb7eaca9cd5ce9c7178782155a628c92ed723d9de`,
   the `codex-docker-0.11.0` (and, when it was pinned, `codex-docker`) tag on
-  Ubuntu 26.04. It is newer than the template `sandbox.template` defaults to,
-  so its embedded Codex CLI may differ from the default `codex_version`:
-  a worker that uses the image sets `codex_version` to the Codex CLI the image
-  holds, as for any template.
+  Ubuntu 26.04.
+- Codex CLI 0.180.0 in place of the base's 0.165.0, which is too old for
+  GPT-6.3 Astra (0.177.1 with a ChatGPT sign-in) and GPT-6.2 Sol (0.166.0).
+  The tarball for each platform comes from
+  `https://registry.npmjs.org/@openai/codex/` and is checked with
+  `sha512sum -c` against the `sha512` integrity the registry lists for it,
+  pinned in the Dockerfile. It is newer than the default `codex_version`,
+  which matches the default `executor.template`: a worker that uses this image
+  sets `template` to its digest and `codex_version` to `0.180.0` together.
 - The base's installed apt packages, upgraded from the base's own apt sources
   (Ubuntu, Docker and GitHub CLI) with `apt-get upgrade`, which installs and
   removes nothing.
@@ -447,7 +452,7 @@ What the image contains:
   `npx` and `corepack` are removed before the release is unpacked into
   `/usr/local`, and the build checks that the new `node`, `npm` and `npx` are
   the only ones on `PATH`. The base installs no global npm packages (its Codex
-  CLI is a standalone binary), so none is reinstalled.
+  CLI is a standalone binary, replaced as above), so none is reinstalled.
 - npm 11.21.3 in place of the npm 10.9.9 that Node.js 22.24.0 bundles, whose
   own dependencies had fixable vulnerabilities. The tarball comes from
   `https://registry.npmjs.org/npm/-/npm-11.21.3.tgz` and is checked with
@@ -476,7 +481,8 @@ What the image contains:
   build fails if the base or the running Node disagrees with it.
 - No repository code, no credential and no `PLAYWRIGHT_BROWSERS_PATH`
   setting: a sandbox started from the image behaves like one from the base
-  (with newer apt packages, the newer Node.js and no Go toolchain) until
+  (with newer apt packages, the newer Node.js and Codex CLI, and no Go
+  toolchain) until
   something points Playwright at the browsers path.
 
 The build fails unless Chromium starts headless and renders a page with the
