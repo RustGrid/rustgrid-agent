@@ -32,6 +32,27 @@ configuration error; update the version and template digest together. Claude
 Code runs follow the same rule with `claude_template` and `claude_version`; a
 worker without them stops Claude runs for human intervention. Gemini CLI runs
 follow it with `gemini_template` and `gemini_version`.
+
+### Codex CLI pinned per gateway route
+
+RustGrid can name, in a gateway Codex run's signed policy, the exact Codex CLI
+that run needs (`agent.codex_version`, AGENT-108). It does so for hosted runs,
+whose VMs install one Codex per route: the OpenAI key's newest models need a
+newer Codex than xAI accepts, since Codex 0.180.0 sends `namespace` tools xAI
+refuses. The worker then runs a Codex that reports exactly
+`codex-cli <version>` and stops the run for human intervention, before the
+agent starts, when none does. It looks at the policy's program on `PATH`, then
+each absolute path in `RUSTGRID_CODEX_EXECUTABLES` (separated like `PATH`). A
+Docker Sandbox runs only its template's Codex, so a pin other than
+`executor.codex_version` is refused the same way. A policy without the field
+runs its command as before, whatever is installed.
+
+The worker container puts Codex 0.144.4 on `PATH` (`CODEX_PATH_VERSION`), the
+version that runs on both routes, and the build's `CODEX_VERSION` (0.180.0)
+under `/opt/codex-openai`, named in `RUSTGRID_CODEX_EXECUTABLES`. Each is the
+npm registry's platform tarball checked against its sha512 integrity, pinned
+in the Dockerfile; a version without a pinned integrity fails the build. With
+both set to the same version only one is installed.
 JavaScript workspaces always receive registry admission, including when signed
 gates invoke npm indirectly.
 Before Codex starts, a detected npm, pnpm, Yarn, or Bun lockfile is hydrated

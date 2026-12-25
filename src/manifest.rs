@@ -170,6 +170,12 @@ pub struct AgentPolicy {
     /// `--remote` and `--environment-id`, which the worker adds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec_server_command: Option<Vec<String>>,
+    /// The exact Codex CLI a gateway Codex run needs for its route
+    /// (AGENT-108). The worker runs a Codex reporting exactly this version
+    /// or refuses the run before the agent starts; absent, it runs the
+    /// command as before. See [`crate::codex_cli`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_version: Option<String>,
 }
 
 /// Where a signed Codex policy runs its model. `Cli` runs `codex exec` on the
@@ -214,6 +220,7 @@ impl TryFrom<WireExecutionPolicy> for ExecutionPolicy {
                 idle_timeout_seconds: codex.idle_timeout_seconds,
                 runtime: None,
                 exec_server_command: None,
+                codex_version: None,
             },
             (2, None, Some(agent)) => agent,
             (1 | 2, _, _) => {
@@ -628,6 +635,7 @@ impl ExecutionPolicy {
             bail!("execution policy contains an empty command, gate id, or timeout");
         }
         self.validate_runtime()?;
+        self.validate_codex_version()?;
         match agent.provider {
             AgentProvider::Codex => {
                 validate_codex_command(&agent.command)?;
@@ -676,6 +684,31 @@ impl ExecutionPolicy {
     /// self-hosted `codex exec-server` instead of running `codex exec`.
     pub fn uses_agents_api(&self) -> bool {
         self.agent.runtime == Some(AgentRuntime::AgentsApiSelfHosted)
+    }
+
+    /// The Codex CLI version this run's policy pins (AGENT-108), if any.
+    pub fn pinned_codex_version(&self) -> Option<&str> {
+        self.agent.codex_version.as_deref()
+    }
+
+    /// A pinned Codex CLI is an exact version on a version 2 Codex policy on
+    /// the CLI runtime: the only policy that runs `codex exec` through the
+    /// model gateway. Anything else fails the policy rather than run
+    /// another CLI than the one named.
+    fn validate_codex_version(&self) -> Result<()> {
+        let Some(version) = self.pinned_codex_version() else {
+            return Ok(());
+        };
+        if self.agent.provider != AgentProvider::Codex
+            || !self.uses_model_gateway()
+            || self.uses_agents_api()
+            || !crate::codex_cli::is_exact_version(version)
+        {
+            bail!(
+                "execution policy codex_version must be an exact Codex CLI version on a gateway Codex CLI policy"
+            );
+        }
+        Ok(())
     }
 
     /// The Agents API runtime is a version 2 Codex policy with an
@@ -1818,6 +1851,58 @@ mod tests {
             "environment_allowlist": ["PATH", "HOME"]
         });
         serde_json::from_value(value).unwrap()
+    }
+
+    /// AGENT-108: a pinned Codex CLI is an exact version on a gateway Codex
+    /// policy on the CLI runtime, and survives the policy's round trip.
+    #[test]
+    fn only_a_gateway_codex_cli_policy_pins_a_codex_version() {
+        let mut value = claude_policy();
+        value["agent"] = serde_json::json!({
+            "provider": "codex",
+            "command": ["codex", "exec", "--json"],
+            "environment_allowlist": ["PATH", "HOME"],
+            "codex_version": "0.180.0"
+        });
+        let pinned: ExecutionPolicy = serde_json::from_value(value.clone()).unwrap();
+        pinned.validate().unwrap();
+        assert_eq!(pinned.pinned_codex_version(), Some("0.180.0"));
+        assert_eq!(serde_json::to_value(&pinned).unwrap(), value);
+        // Unpinned policies keep their JSON, so their hashes do not change.
+        let unpinned = gateway_codex_policy(&["codex", "exec", "--json"]);
+        assert_eq!(unpinned.pinned_codex_version(), None);
+        assert!(
+            serde_json::to_value(&unpinned).unwrap()["agent"]
+                .get("codex_version")
+                .is_none()
+        );
+
+        for version in ["0.180", "latest", "0.180.0-alpha.1", " 0.180.0", ""] {
+            let mut bad = value.clone();
+            bad["agent"]["codex_version"] = version.into();
+            let bad: ExecutionPolicy = serde_json::from_value(bad).unwrap();
+            assert!(bad.validate().is_err(), "{version:?}");
+        }
+        let mut claude = claude_policy();
+        claude["agent"]["codex_version"] = "0.180.0".into();
+        let claude: ExecutionPolicy = serde_json::from_value(claude).unwrap();
+        assert!(claude.validate().is_err());
+        let mut agents_api = agents_api_policy(serde_json::json!({}));
+        agents_api["agent"]["codex_version"] = "0.180.0".into();
+        let agents_api: ExecutionPolicy = serde_json::from_value(agents_api).unwrap();
+        assert!(
+            agents_api
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("codex_version")
+        );
+        // A version 1 policy has nowhere to put one: its `codex` block
+        // drops unknown fields, so worker-login Codex is never pinned.
+        let mut legacy = manifest().execution_policy;
+        legacy["codex"]["codex_version"] = "0.180.0".into();
+        let legacy: ExecutionPolicy = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.pinned_codex_version(), None);
     }
 
     #[test]
