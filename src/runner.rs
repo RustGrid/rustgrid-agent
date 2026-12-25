@@ -503,6 +503,22 @@ fn execute_claimed(
             "Creating and validating the isolated execution sandbox",
             Some(json!({"timeout_seconds": SANDBOX_PREPARE_TIMEOUT_SECONDS})),
         )?;
+        // A run pinned to a Codex CLI this worker does not have is refused
+        // before a sandbox exists or the agent starts (AGENT-108).
+        if let Some(program) = executor.pinned_codex_program(&execution_policy)? {
+            reporter.step(
+                "codex_cli_pinned",
+                StepStatus::Completed,
+                &format!(
+                    "Codex CLI {} for this run's model gateway route is {program}",
+                    execution_policy.pinned_codex_version().unwrap_or_default()
+                ),
+                Some(json!({
+                    "codex_version": execution_policy.pinned_codex_version(),
+                    "program": program
+                })),
+            )?;
+        }
         let handle = executor.prepare(
             execution_policy.agent.provider,
             &model_gateway_hosts(execution_policy.uses_model_gateway(), &context.api_url),

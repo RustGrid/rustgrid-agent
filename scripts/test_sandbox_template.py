@@ -628,12 +628,13 @@ class ImageTest(unittest.TestCase):
         for word in ("--mount=type=secret", "--mount=type=ssh", "TOKEN", "PASSWORD", "wget "):
             self.assertNotIn(word, self.text)
         # The only downloads are the pinned Node.js release, from nodejs.org,
-        # and the pinned npm release, from the npm registry.
-        self.assertEqual(self.text.count("curl "), 2)
+        # and the pinned npm and Codex releases, from the npm registry.
+        self.assertEqual(self.text.count("curl "), 3)
         self.assertIn('"https://nodejs.org/dist/v${node_version}/${node_tarball}"', self.text)
         self.assertIn('"https://registry.npmjs.org/npm/-/${npm_tarball}"', self.text)
+        self.assertIn('"https://registry.npmjs.org/@openai/codex/-/${codex_tarball}"', self.text)
         self.assertEqual(re.findall(r"https://[^/\"$]+", self.text),
-                         ["https://nodejs.org", "https://registry.npmjs.org"])
+                         ["https://nodejs.org", "https://registry.npmjs.org", "https://registry.npmjs.org"])
         self.assertEqual(sorted(path.name for path in CONTEXT.iterdir()),
                          ["Dockerfile", "smoke.cjs", "versions"])
 
@@ -703,6 +704,32 @@ class ImageTest(unittest.TestCase):
         self.assertLess(self.text.index('test "$(node --version)" = "v${node_version}"'), start)
         self.assertLess(start, self.text.index("USER agent"))
         self.assertIn("npm_version: execFileSync('npm', ['--version']", (CONTEXT / "smoke.cjs").read_text())
+
+    def test_codex_is_replaced_by_the_release_the_worker_pins(self):
+        start = self.text.index("codex_version=")
+        replace = self.text[start:self.text.index("\nRUN ", start)]
+        version = re.search(r"codex_version=(\d+\.\d+\.\d+);", replace).group(1)
+        # GPT-6.3 Astra needs 0.177.1 with a ChatGPT sign-in, GPT-6.2 Sol 0.166.0.
+        self.assertGreaterEqual(tuple(map(int, version.split("."))), (0, 177, 1))
+        # One version: the worker's container and the one CI builds.
+        self.assertIn(f"\nARG CODEX_VERSION={version}\n", (ROOT / "Dockerfile").read_text())
+        self.assertIn(f"\n          CODEX_VERSION: {version}\n",
+                      (ROOT / ".github/workflows/ci.yml").read_text())
+        hashes = dict(re.findall(
+            r"(amd64|arm64)\) codex_arch=\w+; codex_target=[\w-]+; codex_integrity=(sha512-[A-Za-z0-9+/]{86}==) ;;",
+            replace))
+        self.assertEqual(sorted(hashes), ["amd64", "arm64"])
+        self.assertNotEqual(hashes["amd64"], hashes["arm64"])
+        self.assertIn("amd64) codex_arch=x64; codex_target=x86_64-unknown-linux-musl;", replace)
+        self.assertIn("arm64) codex_arch=arm64; codex_target=aarch64-unknown-linux-musl;", replace)
+        # Checked against the pinned integrity before the base's release goes.
+        check = replace.index("| sha512sum -c -);")
+        self.assertLess(replace.index("curl "), check)
+        self.assertLess(check, replace.index('rm -rf "${codex_home}/current"'))
+        self.assertLess(check, replace.index("tar -xzf "))
+        self.assertIn('test "$(codex --version)" = "codex-cli ${codex_version}"', replace)
+        # Installed as the user that runs it.
+        self.assertLess(self.text.index("USER agent"), start)
 
     def test_node_is_replaced_by_a_checksum_pinned_release(self):
         replace = self.text[self.text.index("node_version="):self.text.index("npm_version=")]

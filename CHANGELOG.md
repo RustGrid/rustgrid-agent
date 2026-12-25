@@ -13,6 +13,39 @@ Semantic Versioning.
   first on `PATH`, as on hosted VMs; a template's own `PATH` (Docker's Claude
   template, for one) need not contain it (AGENT-106).
 
+## 1.29.0 - 2026-12-25
+
+### Added
+
+- A gateway Codex run whose signed policy names a Codex CLI version
+  (`agent.codex_version`, which RustGrid sets for hosted runs) runs a Codex
+  reporting exactly that version, from `PATH` or from the absolute paths in
+  `RUSTGRID_CODEX_EXECUTABLES`, and is stopped for human intervention before
+  the agent starts when there is none. A Docker Sandbox takes only a pin equal
+  to `executor.codex_version`. Runs without the field are unchanged.
+  RustGrid refuses a hosted VM's agent older than this release when the
+  run's route needs a Codex CLI other than the one on `PATH`. (AGENT-108)
+
+### Fixed
+
+- The worker container keeps a Codex CLI that runs on xAI: Codex 0.144.4 is on
+  `PATH` again (`CODEX_PATH_VERSION`), and the build's `CODEX_VERSION`
+  (0.180.0 by default) is installed beside it under `/opt/codex-openai` for
+  runs pinned to it. When the two are equal only the `PATH` CLI is installed.
+  Both are the npm registry's tarballs checked against pinned sha512
+  integrity, and no npm install script runs. (AGENT-108)
+
+## 1.28.0 - 2026-12-25
+
+### Changed
+
+- The worker container and the Playwright sandbox template install Codex CLI
+  0.180.0, at or above the minimums OpenAI gives for GPT-6.3 Astra and GPT-6.2
+  Sol with a ChatGPT sign-in. The default `executor.template` and
+  `codex_version` are unchanged until a template with
+  that version is published: Docker Sandbox workers on the defaults still run
+  Codex 0.142.4. (AGENT-108)
+
 ## 1.27.0 - 2026-12-24
 
 ### Added

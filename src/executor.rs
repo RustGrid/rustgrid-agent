@@ -182,6 +182,37 @@ impl Executor {
         false
     }
 
+    /// The Codex to run for a policy that pins a Codex CLI version
+    /// (AGENT-108), checked before the agent starts. On the host it is the
+    /// first Codex reporting exactly that version (see
+    /// [`crate::codex_cli`]); a Docker Sandbox runs the template's Codex,
+    /// verified against `codex_version` when the sandbox is prepared, so it
+    /// must be that version. None runs the policy's command as it is; an
+    /// error is the run's refusal.
+    pub(crate) fn pinned_codex_program(
+        &self,
+        policy: &crate::manifest::ExecutionPolicy,
+    ) -> Result<Option<String>> {
+        let Some(version) = policy.pinned_codex_version() else {
+            return Ok(None);
+        };
+        match self {
+            Self::DockerSandbox { codex_version, .. } if codex_version == version => Ok(None),
+            Self::DockerSandbox { codex_version, .. } => Err(RunFailure::HumanIntervention {
+                action: format!(
+                    "This run's policy pins Codex CLI {version} for its model gateway route, and this worker's Docker Sandbox template has Codex {codex_version} (executor.codex_version). Set executor.template to a digest-pinned template with Codex {version} and executor.codex_version to {version} together, restart the worker, then retry"
+                ),
+            }
+            .into()),
+            Self::Local | Self::DisposableVm { .. } => {
+                let program = policy.agent.command.first().map_or("codex", String::as_str);
+                crate::codex_cli::pinned_codex(version, program)
+                    .map(|path| Some(path.display().to_string()))
+                    .map_err(|action| RunFailure::HumanIntervention { action }.into())
+            }
+        }
+    }
+
     pub(crate) fn sandbox_name_for_run(run_id: &str) -> String {
         sandbox_name(run_id)
     }
@@ -1521,6 +1552,129 @@ mod tests {
                 "127.0.0.1:4318"
             );
         }
+    }
+
+    fn codex_policy(
+        program: &str,
+        codex_version: Option<&str>,
+    ) -> crate::manifest::ExecutionPolicy {
+        let mut agent = serde_json::json!({
+            "provider": "codex",
+            "command": [program, "exec", "--json"],
+            "environment_allowlist": ["PATH"]
+        });
+        if let Some(version) = codex_version {
+            agent["codex_version"] = version.into();
+        }
+        serde_json::from_value(serde_json::json!({
+            "policy_version": 2,
+            "agent": agent,
+            "quality_gates": [],
+            "timeout_seconds": 3600,
+            "sandbox": {"mode":"workspace_write","network_access":true,"writable_roots":["."],"approval_policy":"never"}
+        }))
+        .unwrap()
+    }
+
+    fn sandbox_executor(codex_version: &str) -> Executor {
+        Executor::DockerSandbox {
+            command: "sbx".into(),
+            template: "default".into(),
+            codex_version: codex_version.into(),
+            claude_template: None,
+            claude_version: None,
+            gemini_template: None,
+            gemini_version: None,
+            cpus: 4,
+            memory: "8g".into(),
+        }
+    }
+
+    /// A script named `codex` that reports `line`, in its own directory.
+    #[cfg(unix)]
+    fn fake_codex(dir: &Path, line: &str) -> String {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join("codex");
+        std::fs::write(&path, format!("#!/bin/sh\necho '{line}'\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.display().to_string()
+    }
+
+    /// AGENT-108: a run pinned to a Codex CLI runs exactly that one on the
+    /// host, or is refused before the agent starts; a run from a RustGrid
+    /// release without pins runs its command as before.
+    #[cfg(unix)]
+    #[test]
+    fn a_pinned_codex_runs_only_if_this_host_has_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let openai = fake_codex(&dir.path().join("openai"), "codex-cli 0.180.0");
+        for executor in [
+            Executor::Local,
+            Executor::DisposableVm {
+                run_as: "rustgrid-run".into(),
+            },
+        ] {
+            assert_eq!(
+                executor
+                    .pinned_codex_program(&codex_policy(&openai, Some("0.180.0")))
+                    .unwrap(),
+                Some(openai.clone())
+            );
+            let refused = executor
+                .pinned_codex_program(&codex_policy(&openai, Some("0.144.4")))
+                .unwrap_err();
+            let failure = refused
+                .downcast_ref::<RunFailure>()
+                .expect("a typed refusal");
+            assert!(
+                matches!(failure, RunFailure::HumanIntervention { action }
+                    if action.contains("pins Codex CLI 0.144.4")
+                        && action.contains("reports \"codex-cli 0.180.0\"")),
+                "{failure}"
+            );
+            let missing = dir.path().join("missing/codex").display().to_string();
+            let refused = executor
+                .pinned_codex_program(&codex_policy(&missing, Some("0.180.0")))
+                .unwrap_err();
+            assert!(refused.to_string().contains("not found"), "{refused:#}");
+            // No pin: the command runs as signed, whatever is installed.
+            assert_eq!(
+                executor
+                    .pinned_codex_program(&codex_policy(&missing, None))
+                    .unwrap(),
+                None
+            );
+        }
+    }
+
+    /// A Docker Sandbox runs its template's Codex, which preparation
+    /// verifies against `codex_version`; a run pinned to another is
+    /// refused, and the defaults are not changed for it.
+    #[test]
+    fn a_docker_sandbox_takes_only_a_run_pinned_to_its_template_codex() {
+        let executor = sandbox_executor("0.144.4");
+        assert_eq!(
+            executor
+                .pinned_codex_program(&codex_policy("codex", Some("0.144.4")))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            executor
+                .pinned_codex_program(&codex_policy("codex", None))
+                .unwrap(),
+            None
+        );
+        let refused = executor
+            .pinned_codex_program(&codex_policy("codex", Some("0.180.0")))
+            .unwrap_err();
+        assert!(
+            matches!(refused.downcast_ref::<RunFailure>(),
+                Some(RunFailure::HumanIntervention { action })
+                    if action.contains("0.180.0") && action.contains("executor.codex_version")),
+            "{refused:#}"
+        );
     }
 
     #[test]

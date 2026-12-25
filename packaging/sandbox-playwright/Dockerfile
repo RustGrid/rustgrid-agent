@@ -4,10 +4,11 @@
 # and the OS packages it needs, so a Docker Sandbox created from this image
 # does not download a browser. The base's own apt packages are brought up to
 # date from its configured apt sources, so the image does not carry security
-# fixes that were published after the base was built. Two things the base
-# copied in outside apt change as well: its Go toolchain and its
-# clipboard-bridge are removed, its Node.js is replaced by a checksum-pinned
-# official release, and that release's npm by a newer, integrity-pinned npm.
+# fixes that were published after the base was built. What the base copied in
+# outside apt changes as well: its Go toolchain and its clipboard-bridge are
+# removed, its Node.js is replaced by a checksum-pinned official release, that
+# release's npm by a newer, integrity-pinned npm, and its Codex CLI by the
+# integrity-pinned release the worker pins.
 # Nothing else in the base changes. Built and published
 # only by .github/workflows/sandbox-template.yml; see docs/operations.md.
 #
@@ -159,12 +160,46 @@ RUN set -eu; \
 # The installer, pinned by npm integrity hashes in the lockfile.
 COPY --chown=agent:agent versions/${PLAYWRIGHT_VERSION}/package.json versions/${PLAYWRIGHT_VERSION}/package-lock.json smoke.cjs ${INSTALLER}/
 
+# The base's Codex CLI (0.165.0) is too old for GPT-6.3 Astra and GPT-6.2 Sol.
+# It is a standalone release in the agent user's ~/.codex, and OpenAI's npm
+# package for each platform holds the same files in the same layout, so the
+# new release takes its place there. Each tarball is checked against the
+# sha512 integrity the npm registry lists for it, pinned here and never
+# fetched while building. The version is the CODEX_VERSION of the worker's own
+# Dockerfile; change both, and both hashes, together.
+USER agent
+RUN set -eu; \
+    codex_version=0.180.0; \
+    case "${TARGETARCH}" in \
+      amd64) codex_arch=x64; codex_target=x86_64-unknown-linux-musl; codex_integrity=sha512-J4NDVus5omTCK+onN+a8KFUcXmP2ddc3FB/FPikrGQfIU5eJyMZ/5gu5bvp49+9pbbvx2YwO6VDMqmT+arcyQg== ;; \
+      arm64) codex_arch=arm64; codex_target=aarch64-unknown-linux-musl; codex_integrity=sha512-8biBqj5XLrjfB1PKB5/WlZjKUGhQ8koRBVi5CIRwg97ZXlcd039vizJ3gOfr/3z/0sUaI+9Rx8GVEtS+fsQ5sA== ;; \
+    esac; \
+    codex_home=/home/agent/.codex/packages/standalone; \
+    codex_release="${codex_version}-${codex_target}"; \
+    codex_tarball="codex-${codex_version}-linux-${codex_arch}.tgz"; \
+    test "$(command -v codex)" = /home/agent/.local/bin/codex; \
+    test "$(readlink /home/agent/.local/bin/codex)" = "${codex_home}/current/bin/codex"; \
+    codex_sha512="$(printf '%s' "${codex_integrity#sha512-}" | base64 -d | od -An -v -tx1 | tr -d ' \n')"; \
+    test "${#codex_sha512}" -eq 128; \
+    download="$(mktemp -d)"; \
+    curl -fsSL --proto '=https' --tlsv1.2 -o "${download}/${codex_tarball}" \
+      "https://registry.npmjs.org/@openai/codex/-/${codex_tarball}"; \
+    (cd "${download}" && printf '%s  %s\n' "${codex_sha512}" "${codex_tarball}" | sha512sum -c -); \
+    rm -rf "${codex_home}/current" "${codex_home}/releases"; \
+    install -d -m 0755 "${codex_home}/releases/${codex_release}"; \
+    tar -xzf "${download}/${codex_tarball}" -C "${codex_home}/releases/${codex_release}" \
+      --strip-components=3 --no-same-owner "package/vendor/${codex_target}"; \
+    ln -s bin/codex "${codex_home}/releases/${codex_release}/codex"; \
+    ln -s "${codex_home}/releases/${codex_release}" "${codex_home}/current"; \
+    printf '%s' "${codex_release}" > "${codex_home}/auto-update-version"; \
+    rm -rf "${download}"; \
+    test "$(codex --version)" = "codex-cli ${codex_version}"
+
 # Installed by the image's non-root user with Playwright's own installer,
 # which uses the template's passwordless sudo for the OS packages. Then the
 # packages already installed get the fixes released since the base was built
 # (`apt-get upgrade` installs and removes nothing, and keeps the base's
 # configuration files); the smoke test below runs on the result.
-USER agent
 RUN set -eu; \
     cd "${INSTALLER}"; \
     codex --version; \
