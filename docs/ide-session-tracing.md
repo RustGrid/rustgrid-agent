@@ -61,6 +61,13 @@ rustgrid-agent api POST /tickets/ADD-354/assign --input body.json --if-match-fro
 rustgrid-agent api PATCH /tickets/ADD-354 --input status.json --if-match-from /tickets/ADD-354
 ```
 
+A small body can be given on the command line instead of in a file, in single
+quotes so the shell passes it on unchanged:
+
+```sh
+rustgrid-agent api POST /tickets/ADD-354/comments --json '{"body":"Done."}'
+```
+
 If the ticket changed in between, RustGrid answers 412 and the command exits
 with a `conflict:` error instead of retrying, so Claude re-reads the ticket
 and decides again.
@@ -315,6 +322,40 @@ recognises is let through.
   assignment that may point at another program (`GIT_SSH_COMMAND`, `PATH`,
   `PAGER`), any program or tool the hook does not recognise, and any call
   without a declared class.
+
+A `ticket_comment` cycle covers one comment, and the hook holds every other
+way of writing one. The comment passes only when all of this holds:
+
+- the cycle declared the kind `ticket_comment` (a `ticket_mutation` cycle has
+  the same class and covers no comment);
+- the Bash command is this one call and nothing else, written literally, with
+  the JSON in single quotes so the shell passes it on unchanged:
+
+  ```sh
+  rustgrid-agent api POST /tickets/ADD-354/comments --json '{"body":"The gate is green."}'
+  ```
+
+  A body from a file (`--input`) or a pipe, double quotes, a variable, a
+  redirection, another option or a second command cannot be checked and is
+  held. No file is written under the cycle, so the comment needs none;
+- the path is the comments of the session's own ticket, by key or id;
+- the JSON is an object with the one member `body`, a string;
+- that string is quoted in the cycle's instruction: the whole of a passage
+  between double quotes (`"…"` or `“…”`) or in a ` ``` ` block without a
+  language tag. Runs of white space compare equal; nothing else may differ.
+  Part of a quoted passage, or words the instruction does not quote, are held.
+
+So the person who opens the cycle writes the comment's text in the
+instruction, for example `Post this comment: "The gate is green."`, and that
+is what is confirmed and posted. To have Claude draft the text, open a
+`recommend` cycle first and quote its draft in the next instruction. Known
+limits: the hook keeps no count, so the same comment can be posted more than
+once in the turn; and `action_digest` is still not sent, so RustGrid's
+confirmation is bound to the instruction, not to a digest of the body.
+
+While RustGrid holds a cycle's action for confirmation
+(`awaiting_confirmation`), the hook also holds a write of that action's class,
+so the action cannot run before a person confirmed it.
 
 Commands are read through `sh -c`, `eval`, `env` and other wrappers, command
 substitutions, here-documents and `git`'s global options. The hook reads only

@@ -186,6 +186,8 @@ pub struct ApiRequest<'a> {
     pub path: &'a str,
     /// A JSON body file, or `-` for stdin.
     pub input: Option<&'a Path>,
+    /// The JSON body itself, given on the command line.
+    pub json: Option<&'a str>,
     pub idempotency_key: Option<&'a str>,
     /// An `If-Match` value sent as given, such as an `ETag` printed by
     /// `--show-etag`.
@@ -212,6 +214,7 @@ pub(crate) fn read_json(context: &AppContext, path: &str) -> Result<(Value, Opti
         method: "GET",
         path,
         input: None,
+        json: None,
         idempotency_key: None,
         if_match: None,
         if_match_from: None,
@@ -242,6 +245,7 @@ pub(crate) fn mcp_request(
         method,
         path,
         input: None,
+        json: None,
         idempotency_key,
         if_match,
         if_match_from: None,
@@ -262,9 +266,13 @@ pub fn call(context: &AppContext, request: ApiRequest<'_>) -> Result<()> {
         (Some(key), _) => Zeroizing::new(key),
         (None, _) => bail!("{NO_KEY_STORED}"),
     };
-    let body = match request.input {
-        Some(path) => Some(read_body(path)?),
-        None => None,
+    let body = match (request.input, request.json) {
+        (Some(_), Some(_)) => {
+            bail!("give the request body with either --input or --json, not both")
+        }
+        (Some(path), None) => Some(read_body(path)?),
+        (None, Some(text)) => Some(inline_body(text)?),
+        (None, None) => None,
     };
     let response = send(&context.api_url, key.trim(), &request, body)?;
     if request.show_etag {
@@ -415,6 +423,11 @@ fn read_body(path: &Path) -> Result<Value> {
     serde_json::from_str(&text).context("the request body must be JSON")
 }
 
+/// A request body given on the command line (`--json`).
+fn inline_body(text: &str) -> Result<Value> {
+    serde_json::from_str(text).context("the --json request body must be JSON")
+}
+
 fn pretty(text: &str) -> String {
     match serde_json::from_str::<Value>(text) {
         Ok(value) => serde_json::to_string_pretty(&value).unwrap_or_else(|_| text.to_owned()),
@@ -539,6 +552,7 @@ pub(crate) mod tests {
             method,
             path,
             input: None,
+            json: None,
             idempotency_key: None,
             if_match: None,
             if_match_from: None,
@@ -569,6 +583,18 @@ pub(crate) mod tests {
         assert!(seen.contains("idempotency-key: retry-1"));
         assert!(seen.contains(r#"{"body":"hi"}"#));
         assert!(output.body.contains("\"id\": \"c-1\""));
+    }
+
+    #[test]
+    fn an_inline_body_is_json_or_nothing_is_sent() {
+        assert_eq!(
+            inline_body(r#"{"body":"It's `done`\n$(x)"}"#).unwrap(),
+            serde_json::json!({"body": "It's `done`\n$(x)"})
+        );
+        for text in ["", "done", "{\"body\":", "{'body':'x'}"] {
+            let error = inline_body(text).unwrap_err();
+            assert_eq!(error.to_string(), "the --json request body must be JSON");
+        }
     }
 
     #[test]

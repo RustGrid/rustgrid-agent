@@ -676,6 +676,118 @@ fn api_calls_use_the_stored_personal_key_without_printing_it() {
     assert!(String::from_utf8_lossy(&status.stdout).contains("No RustGrid API key"));
 }
 
+/// `--json` sends the body given on the command line, with no file and no
+/// pipe, and is refused beside `--input` or when it is not JSON.
+#[test]
+fn api_sends_an_inline_json_body() {
+    let directory = tempfile::tempdir().expect("temporary directory should be created");
+    let config = directory.path().join("agent.json");
+    let credentials = directory.path().join("credentials");
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return,
+        Err(error) => panic!("API server should bind: {error}"),
+    };
+    let address = listener.local_addr().unwrap();
+    let key = "test-personal-api-key";
+    fs::write(directory.path().join("body.json"), r#"{"body":"file"}"#).unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_http_request(&mut stream);
+        let body = r#"{"id":"c-1"}"#;
+        write!(
+            stream,
+            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        // Nothing else arrives: the refused calls send nothing.
+        listener.set_nonblocking(true).unwrap();
+        thread::sleep(std::time::Duration::from_millis(200));
+        assert!(listener.accept().is_err(), "a refused call was sent");
+        request
+    });
+    let agent = |args: &[&str], stdin: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rustgrid-agent"));
+        command
+            .current_dir(directory.path())
+            .env("RUSTGRID_API_URL", format!("http://{address}"))
+            .env("RUSTGRID_CREDENTIAL_STORE", "file")
+            .env("RUSTGRID_CREDENTIALS_DIR", &credentials)
+            .arg("--config")
+            .arg(&config)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = command.spawn().expect("rustgrid-agent should run");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.unwrap_or_default().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let set = agent(&["api-key", "set"], Some(&format!("{key}\n")));
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+
+    let comment = r#"{"body":"It's `done`: $(not run)\nline two"}"#;
+    let both = agent(
+        &[
+            "api",
+            "POST",
+            "/tickets/t-1/comments",
+            "--json",
+            comment,
+            "--input",
+            "body.json",
+        ],
+        None,
+    );
+    assert!(!both.status.success());
+    assert!(
+        String::from_utf8_lossy(&both.stderr).contains("cannot be used with"),
+        "{}",
+        String::from_utf8_lossy(&both.stderr)
+    );
+    let malformed = agent(
+        &["api", "POST", "/tickets/t-1/comments", "--json", "done"],
+        None,
+    );
+    assert!(!malformed.status.success());
+    assert!(
+        String::from_utf8_lossy(&malformed.stderr).contains("the --json request body must be JSON")
+    );
+
+    let posted = agent(
+        &["api", "POST", "/tickets/t-1/comments", "--json", comment],
+        None,
+    );
+    assert!(
+        posted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&posted.stderr)
+    );
+    assert!(String::from_utf8_lossy(&posted.stdout).contains("\"id\": \"c-1\""));
+    let request = server.join().unwrap();
+    assert!(
+        request.starts_with("POST /api/v1/tickets/t-1/comments "),
+        "{request}"
+    );
+    assert!(request.contains("idempotency-key: "), "{request}");
+    let sent: serde_json::Value =
+        serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(
+        sent,
+        serde_json::json!({"body": "It's `done`: $(not run)\nline two"})
+    );
+}
+
 #[test]
 fn api_updates_send_if_match_and_report_conflicts() {
     let directory = tempfile::tempdir().expect("temporary directory should be created");

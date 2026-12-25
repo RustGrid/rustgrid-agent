@@ -485,6 +485,7 @@ cannot be turned off; see [IDE session tracing](docs/ide-session-tracing.md).
 rustgrid-agent api-key set                      # store your key (trace install asks for it once)
 rustgrid-agent api GET /tickets/ADD-1           # call RustGrid with it
 rustgrid-agent api POST /tickets/ADD-1/comments --input body.json
+rustgrid-agent api POST /tickets/ADD-1/comments --json '{"body":"Done."}'   # body on the command line
 rustgrid-agent api POST /tickets/ADD-1/assign --input body.json --if-match-from /tickets/ADD-1
 rustgrid-agent api PATCH /tickets/ADD-1 --input status.json --if-match-from /tickets/ADD-1
 rustgrid-agent api-key status                   # is a key stored? (never prints it)

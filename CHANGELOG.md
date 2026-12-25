@@ -5,6 +5,11 @@ Semantic Versioning.
 
 ## Unreleased
 
+### Added
+
+- `rustgrid-agent api` takes a JSON request body on the command line with
+  `--json '<JSON>'`, as an alternative to `--input <file>` (AGENT-101).
+
 ### Changed
 
 - The worker container and the Playwright sandbox template install Codex CLI
@@ -219,6 +224,18 @@ Semantic Versioning.
   totals and cursor included, reaches the caller. The worker, agent-run and health tools are
   no longer offered over HTTP; they stay available over local STDIO, which is
   unchanged.
+- The L1 `PreToolUse` gate lets a `ticket_comment` cycle post its comment
+  without a file, and holds every other comment (AGENT-101). The comment
+  passes only as the one literal call
+  `rustgrid-agent api POST /tickets/<ticket>/comments --json '{"body":"…"}'`,
+  alone in its Bash command, on the session's own ticket, with a text the
+  cycle's instruction quotes (between double quotes or in a ``` block).
+  A comment posted with `--input`, from a pipe, beside another command, on
+  another ticket, with another text, or under a cycle of another kind
+  (`ticket_mutation` included) is held; before, any `POST …/comments` passed
+  under a `write_ticket` cycle, and a file write chained before it passed with
+  it. While RustGrid holds a cycle's action for confirmation, a write of that
+  action's class is held as well.
 
 ### Fixed
 
