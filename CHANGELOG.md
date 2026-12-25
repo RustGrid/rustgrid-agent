@@ -5,6 +5,8 @@ Semantic Versioning.
 
 ## Unreleased
 
+## 1.28.0 - 2026-12-25
+
 ### Changed
 
 - The worker container and the Playwright sandbox template install Codex CLI
