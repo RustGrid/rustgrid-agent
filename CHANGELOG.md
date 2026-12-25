@@ -5,11 +5,14 @@ Semantic Versioning.
 
 ## Unreleased
 
+## 1.28.0 - 2026-12-25
+
 ### Changed
 
 - The worker container and the Playwright sandbox template install Codex CLI
-  0.180.0, new enough for GPT-6.3 Astra and GPT-6.2 Sol. The default
-  `executor.template` and `codex_version` are unchanged until a template with
+  0.180.0, at or above the minimums OpenAI gives for GPT-6.3 Astra and GPT-6.2
+  Sol with a ChatGPT sign-in. The default `executor.template` and
+  `codex_version` are unchanged until a template with
   that version is published: Docker Sandbox workers on the defaults still run
   Codex 0.142.4. (AGENT-108)
 
