@@ -54,20 +54,15 @@ fn checkout() -> tempfile::TempDir {
     let directory = tempfile::tempdir().unwrap();
     let git = |args: &[&str]| command::checked("git", args, directory.path()).unwrap();
     git(&["init", "--quiet"]);
+    // The worker commits the agent's change with `user.useConfigOnly`, so
+    // the checkout needs its own identity: a CI runner has none, and must
+    // not depend on the developer's global one.
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "commit.gpgsign", "false"]);
     std::fs::write(directory.path().join("tracked.txt"), "one\n").unwrap();
     git(&["add", "tracked.txt"]);
-    git(&[
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.com",
-        "-c",
-        "commit.gpgsign=false",
-        "commit",
-        "--quiet",
-        "-m",
-        "base",
-    ]);
+    git(&["commit", "--quiet", "-m", "base"]);
     directory
 }
 
