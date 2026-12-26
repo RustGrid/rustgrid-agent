@@ -45,6 +45,14 @@ pub enum RunFailure {
         attempts: u32,
         diagnostics: String,
     },
+    /// Validation failed (worker gates, or a required GitHub check) on a
+    /// route that takes one prompt per run, the OpenAI Agents API, so the
+    /// coding agent cannot be asked to repair it. The failure is reported as
+    /// it is instead of as a refused repair prompt.
+    RepairNeedsAnotherPrompt {
+        source: String,
+        diagnostics: String,
+    },
     /// A required quality gate was killed for lack of memory, and again on
     /// the retry with fewer build jobs, or that retry ran out of time or had
     /// no time to start.
@@ -150,6 +158,13 @@ impl std::fmt::Display for RunFailure {
             } => write!(
                 formatter,
                 "validation is still failing after {attempts} coding agent attempt(s):\n{diagnostics}"
+            ),
+            Self::RepairNeedsAnotherPrompt {
+                source,
+                diagnostics,
+            } => write!(
+                formatter,
+                "{source} failed, and this run's route (the OpenAI Agents API) takes one prompt per run, so the coding agent could not be asked to repair it:\n{diagnostics}"
             ),
             Self::GateOutOfMemory {
                 gate_id,
@@ -263,6 +278,7 @@ pub fn classify(error: &anyhow::Error) -> RunErrorKind {
             RunFailure::RequiredCheckNeedsAttention { .. } => RunErrorKind::HumanBlocked,
             RunFailure::CiRepairDeclinedCodeFailure { .. } => RunErrorKind::HumanBlocked,
             RunFailure::ValidationRepairsExhausted { .. } => RunErrorKind::HumanBlocked,
+            RunFailure::RepairNeedsAnotherPrompt { .. } => RunErrorKind::HumanBlocked,
             RunFailure::GateOutOfMemory { .. } => RunErrorKind::HumanBlocked,
             RunFailure::GateEnvironmentMissing { .. } => RunErrorKind::HumanBlocked,
             RunFailure::ValidationRepairDeclinedChange { .. } => RunErrorKind::HumanBlocked,

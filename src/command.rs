@@ -162,6 +162,7 @@ pub fn capture_cancellable_with_environment(
         timeout,
         max_output_bytes,
         environment_allowlist,
+        &[],
         limits,
         None,
         &mut |_| {},
@@ -169,9 +170,10 @@ pub fn capture_cancellable_with_environment(
     )
 }
 
-/// Like [`capture_cancellable_with_environment`], calling `on_tick` about
-/// four times a second while the command runs. Time spent in `on_tick`
-/// counts against `timeout`.
+/// Like [`capture_cancellable_with_environment`], setting
+/// `extra_environment` on the command after the allowlist, as
+/// [`streaming_args`] does, and calling `on_tick` about four times a second
+/// while the command runs. Time spent in `on_tick` counts against `timeout`.
 #[allow(clippy::too_many_arguments)]
 pub fn capture_cancellable_with_tick(
     command: &str,
@@ -180,6 +182,7 @@ pub fn capture_cancellable_with_tick(
     timeout: Duration,
     max_output_bytes: usize,
     environment_allowlist: Option<&[String]>,
+    extra_environment: &[(String, String)],
     limits: Option<ChildLimits>,
     on_tick: Option<&dyn Fn()>,
 ) -> Result<CommandOutput> {
@@ -190,6 +193,7 @@ pub fn capture_cancellable_with_tick(
         timeout,
         max_output_bytes,
         environment_allowlist,
+        extra_environment,
         limits,
         None,
         &mut |_| {},
@@ -205,6 +209,7 @@ fn capture_cancellable_observed(
     timeout: Duration,
     max_output_bytes: usize,
     environment_allowlist: Option<&[String]>,
+    extra_environment: &[(String, String)],
     limits: Option<ChildLimits>,
     inactivity_timeout: Option<Duration>,
     on_activity: &mut dyn FnMut(CommandActivity),
@@ -226,6 +231,7 @@ fn capture_cancellable_observed(
     if let Some(allowlist) = environment_allowlist {
         apply_environment_allowlist(&mut command, allowlist);
     }
+    command.envs(extra_environment.iter().map(|(name, value)| (name, value)));
     configure_child(&mut command, limits);
     let mut child = command
         .spawn()
@@ -1290,6 +1296,7 @@ mod tests {
             Duration::from_secs(2),
             64 * 1024,
             None,
+            &[],
             None,
             None,
             &mut |observation| activity.push(observation),

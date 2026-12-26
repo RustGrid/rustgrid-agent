@@ -755,9 +755,9 @@ impl ExecutionFailure {
                     retryable: true,
                 })
             }
-            AgentExitCause::ProviderAccountRestricted | AgentExitCause::AgentsApiUnverified => {
-                ExecutionFailureKind::HumanBlocked
-            }
+            AgentExitCause::ProviderAccountRestricted
+            | AgentExitCause::AgentsApiUnverified
+            | AgentExitCause::AgentsApiOnePromptOnly => ExecutionFailureKind::HumanBlocked,
             AgentExitCause::KilledBySandbox => {
                 ExecutionFailureKind::Infrastructure(InfrastructureError {
                     component: "sandbox".into(),
@@ -933,6 +933,7 @@ impl ExecutionFailure {
                     })
                 }
                 RunFailure::ValidationRepairsExhausted { .. }
+                | RunFailure::RepairNeedsAnotherPrompt { .. }
                 | RunFailure::RequiredCheckNeedsAttention { .. }
                 | RunFailure::CiRepairDeclinedCodeFailure { .. }
                 | RunFailure::ValidationRepairDeclinedChange { .. }
