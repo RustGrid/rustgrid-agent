@@ -1112,7 +1112,8 @@ pub(crate) struct CiGatePostgres<'a> {
     environment_allowlist: &'a [String],
     executor: &'a Executor,
     executor_handle: &'a ExecutionHandle,
-    container: String,
+    /// [`gate_tools::PostgresPlan::stop_command`] for this run's Postgres.
+    stop: String,
 }
 
 impl Drop for CiGatePostgres<'_> {
@@ -1123,7 +1124,7 @@ impl Drop for CiGatePostgres<'_> {
             self.environment_allowlist,
             self.executor,
             self.executor_handle,
-            &self.container,
+            &self.stop,
         );
     }
 }
@@ -1154,6 +1155,20 @@ pub(crate) fn preparation_timeout(
     now: Instant,
 ) -> Option<Duration> {
     step_timeout(limit, deadline, now).filter(|timeout| *timeout >= limit.min(MIN_PREPARATION_STEP))
+}
+
+/// The CPU limit of a preparation step that leaves a server running for the
+/// gate: the processes it starts inherit the step's limit, so the limit
+/// covers the rest of the run (to its `deadline`), never less than the
+/// step's own `cpu_seconds`. A single-threaded process cannot use more CPU
+/// time than the wall time it lives.
+fn outliving_cpu_seconds(cpu_seconds: u64, deadline: Instant, now: Instant) -> u64 {
+    cpu_seconds.max(
+        deadline
+            .saturating_duration_since(now)
+            .as_secs()
+            .saturating_add(1),
+    )
 }
 
 /// An agent session's timeout: the run's `limit`, capped at the time left
@@ -1309,46 +1324,58 @@ pub(crate) fn prepare_ci_gate<'a>(
         preparation.environment.push(("PATH".to_owned(), path));
     }
     // `None` when the step no longer fits before the run's deadline.
-    let run = |script: &str, environment: &[(String, String)], limit: Duration| {
-        let Some(timeout) = preparation_timeout(limit, deadline, Instant::now()) else {
-            return Ok(None);
-        };
-        let output = executor.captured(
-            executor_handle,
-            &gate_tools::shell(script),
-            RunCommand {
-                args: &[],
-                cwd: &repo.root,
-                stdin_text: None,
-                running,
-                timeout,
-                idle_timeout: None,
-                output_is_activity: None,
-                max_output_bytes: app.config.max_command_output_bytes as usize,
-                environment_allowlist,
-                extra_environment: environment,
-                limits: Some(child_limits(app, timeout)),
-                max_workspace_bytes: app.config.max_workspace_bytes,
-                on_quiet: None,
-            },
-        );
-        Ok(Some(match output {
-            Ok(output) => (
-                output.status.success(),
-                output.status.code(),
-                combine_output(&output.stdout, &output.stderr),
-            ),
-            Err(error)
-                if preparation_error_is_fatal(
-                    executor.runs_on_host(),
-                    !running.load(Ordering::SeqCst),
-                    &error,
-                ) =>
-            {
-                return Err(error.context("could not prepare the backend gate's tools"));
+    // `outlives` is for a step that leaves a server running for the gate (a
+    // native Postgres): its processes inherit the step's CPU limit, so that
+    // limit covers the rest of the run instead of the step's own timeout.
+    let run_step =
+        |script: &str, environment: &[(String, String)], limit: Duration, outlives: bool| {
+            let now = Instant::now();
+            let Some(timeout) = preparation_timeout(limit, deadline, now) else {
+                return Ok(None);
+            };
+            let mut limits = child_limits(app, timeout);
+            if outlives {
+                limits.cpu_seconds = outliving_cpu_seconds(limits.cpu_seconds, deadline, now);
             }
-            Err(error) => (false, None, format!("{error:#}")),
-        }))
+            let output = executor.captured(
+                executor_handle,
+                &gate_tools::shell(script),
+                RunCommand {
+                    args: &[],
+                    cwd: &repo.root,
+                    stdin_text: None,
+                    running,
+                    timeout,
+                    idle_timeout: None,
+                    output_is_activity: None,
+                    max_output_bytes: app.config.max_command_output_bytes as usize,
+                    environment_allowlist,
+                    extra_environment: environment,
+                    limits: Some(limits),
+                    max_workspace_bytes: app.config.max_workspace_bytes,
+                    on_quiet: None,
+                },
+            );
+            Ok(Some(match output {
+                Ok(output) => (
+                    output.status.success(),
+                    output.status.code(),
+                    combine_output(&output.stdout, &output.stderr),
+                ),
+                Err(error)
+                    if preparation_error_is_fatal(
+                        executor.runs_on_host(),
+                        !running.load(Ordering::SeqCst),
+                        &error,
+                    ) =>
+                {
+                    return Err(error.context("could not prepare the backend gate's tools"));
+                }
+                Err(error) => (false, None, format!("{error:#}")),
+            }))
+        };
+    let run = |script: &str, environment: &[(String, String)], limit: Duration| {
+        run_step(script, environment, limit, false)
     };
     let last_line = |output: &str| {
         crate::optimization::strip_ansi(output)
@@ -1436,6 +1463,8 @@ pub(crate) fn prepare_ci_gate<'a>(
     }
 
     let mut environment = std::mem::take(&mut preparation.environment);
+    // The Docker image or native server version that ran, for the step.
+    let mut postgres_server = None;
     match &plan.postgres {
         None => {}
         Some(Err(reason)) => unprepared(&mut preparation, "Postgres", reason),
@@ -1448,22 +1477,26 @@ pub(crate) fn prepare_ci_gate<'a>(
                 environment_allowlist,
                 executor,
                 executor_handle,
-                container: container.clone(),
+                stop: postgres.stop_command(&container),
             };
-            let started = run(
+            let started = run_step(
                 &postgres.start_command(&container),
                 &tool_environment,
                 POSTGRES_START_TIMEOUT,
+                true,
             )?;
             let port = match started {
                 None => Err(NO_TIME.to_owned()),
-                Some((true, _, output)) => gate_tools::published_port(&output).ok_or_else(|| {
-                    format!(
-                        "{} did not report its port: {}",
-                        postgres.image,
-                        last_line(&output)
-                    )
-                }),
+                Some((true, _, output)) => {
+                    postgres_server = gate_tools::started_server(&output);
+                    gate_tools::published_port(&output).ok_or_else(|| {
+                        format!(
+                            "{} did not report its port: {}",
+                            postgres.image,
+                            last_line(&output)
+                        )
+                    })
+                }
                 Some((false, _, output)) => Err(format!(
                     "{} could not start: {}",
                     postgres.image,
@@ -1526,6 +1559,7 @@ pub(crate) fn prepare_ci_gate<'a>(
         Some(json!({
             "unprepared": preparation.unprepared,
             "postgres": postgres,
+            "postgres_server": postgres_server,
             "migrations_failed": preparation.migration_failure.is_some(),
             "duration_ms": started.elapsed().as_millis()
         })),
@@ -1574,12 +1608,12 @@ fn stop_ci_gate_postgres(
     environment_allowlist: &[String],
     executor: &Executor,
     executor_handle: &ExecutionHandle,
-    container: &str,
+    stop: &str,
 ) {
     let running = AtomicBool::new(true);
     let _ = executor.captured(
         executor_handle,
-        &gate_tools::shell(&gate_tools::PostgresPlan::stop_command(container)),
+        &gate_tools::shell(stop),
         RunCommand {
             args: &[],
             cwd: &repo.root,
@@ -6007,6 +6041,19 @@ AGENT_EVENTS
         let gate = GateRun::failed("error: migration 3 failed".to_owned());
         assert!(!gate.success && !gate.out_of_time);
         assert!(gate.stderr.contains("migration 3 failed"));
+    }
+
+    #[test]
+    fn a_server_left_running_for_the_gate_may_use_cpu_until_the_deadline() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(3_600);
+        // The native Postgres outlives its 300-second start step.
+        assert_eq!(outliving_cpu_seconds(301, deadline, now), 3_601);
+        // Never less than the step's own limit, even past the deadline.
+        assert_eq!(
+            outliving_cpu_seconds(301, now, now + Duration::from_secs(5)),
+            301
+        );
     }
 
     #[test]

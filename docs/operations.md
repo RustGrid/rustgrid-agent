@@ -1164,7 +1164,21 @@ sandbox the way the repository's CI does before each run of the gate:
   `TEST_DB_PER_PROCESS=1` for the gate. The port is read only from a marker
   line the start script prints, so `docker pull` output is never mistaken
   for it. The container is removed after each run
-  of the gate, also when the gate errors or the run is cancelled;
+  of the gate, also when the gate errors or the run is cancelled.
+  Where Docker is not installed or its daemon does not answer, as on
+  RustGrid-hosted VMs, the worker runs the image tag's major version natively
+  instead: only `/usr/lib/postgresql/<major>/bin` (where Debian, Ubuntu and
+  PGDG packages install it, root-owned) is used, never a `pg_ctl` found on
+  `PATH`, and the server must report that major version. It runs as the
+  user the gate runs as, from a 0700 directory of its own under `$TMPDIR`
+  (`/tmp` by default), with password (SCRAM) logins, listening on
+  `127.0.0.1` only, on a random port, with no Unix socket; it is stopped and
+  its directory removed when the container would be. The step's
+  `postgres_server` names what ran: `docker <image>`, or the native server's
+  `postgres --version`. A native server matches the pinned image's major
+  version, not its exact build: the image digest pins the build only where
+  Docker runs it. An image pinned by digest with no version in its tag runs
+  only in Docker;
 - it sets CI's `NEXTEST_TEST_THREADS=4`, `NEXTEST_PROFILE=ci` and
   `TEST_DB_MAX_CONNECTIONS=20`.
 - it gets the workflow's top-level `env:`, as CI's jobs do: its Cargo

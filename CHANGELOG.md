@@ -7,6 +7,15 @@ Semantic Versioning.
 
 ### Fixed
 
+- The backend gate's Postgres now starts on RustGrid-hosted VMs, which have
+  no Docker. Where Docker is missing or its daemon does not answer, the
+  worker runs the pinned image's major version natively from the root-owned
+  `/usr/lib/postgresql/<major>/bin` that the VM's bootstrap installs from
+  PGDG: as the gate's own user, in a private directory, on a random loopback
+  port with password logins and no Unix socket. The gate's preparation step
+  reports which server ran. Before this change, hosted runs skipped every
+  part of `cargo xtask ci-gate` that needs Postgres ("sh: docker: not found").
+
 - Docker Sandbox runs on Rust repositories no longer stop with "a plain shell
   runs rustc 'not found'" after the toolchain installs. Every command the
   worker runs in a sandbox now has the sandbox user's Cargo `bin` directory
