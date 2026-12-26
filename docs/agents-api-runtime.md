@@ -140,15 +140,22 @@ running.
 - **No completion handoff.** Other routes restart a session once, with a
   compact handoff, when it exits cleanly without complete delivery evidence.
   This route cannot, so the worker decides from the evidence it has:
-  - The agent's last completion message has a committable diff and
+  - The agent's latest completion message (a later one always replaces an
+    earlier one, whatever it says) has a committable diff and
     `RUSTGRID_IMPLEMENTATION_COMPLETE: YES`, and lacks only current focused
-    validation: the worker defers validation to its own quality gates, as if
-    the agent had sent `RUSTGRID_FOCUSED_VALIDATION: DEFERRED_TO_WORKER`
-    (step `codex_validation_deferred_to_gates`, `deferred_by: worker`). The
-    gates still decide whether anything is published, and changed paths no
-    gate covers get the usual "Not validated" note.
+    validation: the worker's own quality gates must validate the change
+    (step `codex_validation_deferred_to_gates`, `deferred_by: worker`). After
+    the gates and before the commit, at least one gate must have run its
+    command in full and passed on the final tree, and those gates must cover
+    every changed path that needs a particular kind of gate (a Rust file
+    needs a `cargo` gate). A gate that did not apply, was satisfied by a
+    reused dependency bootstrap, was unavailable, skipped parts, or was
+    optional and failed validates nothing. Otherwise nothing is committed
+    and the run ends for a person (step `worker_gate_validation`).
   - Anything else is missing: the run ends for a person, naming what was
-    missing, with the workspace retained. No second prompt is attempted.
+    missing. No second prompt is attempted. Either way nothing is committed or
+    published; only a worker that keeps its workspace still has the work,
+    and a disposable hosted VM is destroyed with it when the run ends.
 - Runs only where the executor runs commands on the host: hosted VMs and the
   local executor. A Docker Sandbox executor refuses the run.
 - The exec-server and the commands it runs share the coding-agent user, so

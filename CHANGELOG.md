@@ -13,7 +13,10 @@ Semantic Versioning.
   "the Agents API session's spend cap or state could not be verified". When
   the agent left a diff and declared the implementation complete, and only
   its focused validation is missing, the worker's quality gates now validate
-  the change. Otherwise the run ends for a person, naming what was missing.
+  the change. It is committed only if a gate ran in full and passed on the
+  final tree and those gates cover every changed path; otherwise, or when the
+  agent's latest completion message is incomplete, the run ends for a person
+  and nothing is committed.
 
 ## 1.29.1 - 2026-12-26
 

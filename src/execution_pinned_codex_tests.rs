@@ -188,6 +188,7 @@ fn run_pinned_session(
 fn outcome(session: &Result<AgentSession>) -> String {
     match session {
         Ok(AgentSession::Delivered(_)) => "delivered".into(),
+        Ok(AgentSession::DeliveredForWorkerGates) => "delivered for worker gates".into(),
         Ok(AgentSession::NoChangeNeeded { summary }) => format!("no change: {summary}"),
         Err(error) => format!("{error:#}"),
     }
