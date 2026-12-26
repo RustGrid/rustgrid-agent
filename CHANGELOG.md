@@ -5,6 +5,16 @@ Semantic Versioning.
 
 ## Unreleased
 
+### Fixed
+
+- On the OpenAI Agents API route, a session that ended cleanly without
+  complete delivery evidence no longer tries a completion handoff, which that
+  route refuses (it takes one prompt per run). The run used to end with
+  "the Agents API session's spend cap or state could not be verified". When
+  the agent left a diff and declared the implementation complete, and only
+  its focused validation is missing, the worker's quality gates now validate
+  the change. Otherwise the run ends for a person, naming what was missing.
+
 ## 1.29.1 - 2026-12-26
 
 ### Fixed

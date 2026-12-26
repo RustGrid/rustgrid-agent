@@ -137,6 +137,18 @@ running.
   evidence of the earlier turn is reported for it. Only the same prompt
   again (a retry after an idle timeout, or a restarted worker) is the same
   input.
+- **No completion handoff.** Other routes restart a session once, with a
+  compact handoff, when it exits cleanly without complete delivery evidence.
+  This route cannot, so the worker decides from the evidence it has:
+  - The agent's last completion message has a committable diff and
+    `RUSTGRID_IMPLEMENTATION_COMPLETE: YES`, and lacks only current focused
+    validation: the worker defers validation to its own quality gates, as if
+    the agent had sent `RUSTGRID_FOCUSED_VALIDATION: DEFERRED_TO_WORKER`
+    (step `codex_validation_deferred_to_gates`, `deferred_by: worker`). The
+    gates still decide whether anything is published, and changed paths no
+    gate covers get the usual "Not validated" note.
+  - Anything else is missing: the run ends for a person, naming what was
+    missing, with the workspace retained. No second prompt is attempted.
 - Runs only where the executor runs commands on the host: hosted VMs and the
   local executor. A Docker Sandbox executor refuses the run.
 - The exec-server and the commands it runs share the coding-agent user, so

@@ -2462,12 +2462,27 @@ fn run_agent_session(
             )
             .ready)
         };
+        // The Agents API takes one prompt per run, so there a clean exit
+        // without complete evidence cannot get a compact restart.
+        let missing_now = if agents_api && result.is_ok() {
+            missing_completion_evidence(
+                last_completion_message.borrow().as_deref(),
+                &context.repo.new_agent_paths(context.baseline)?,
+                &source_tree_hash(&context.repo.root)?,
+                &code_tree_hash(&context.repo.root)?,
+                &focused_validation.borrow(),
+            )
+        } else {
+            None
+        };
         match result {
             Ok(exit) => match exited_session_action(
                 exit.status.success(),
                 completion_holds(exit.status.success())?,
                 escalation_signal.borrow().is_some(),
                 completion_restarts,
+                !agents_api,
+                only_validation_missing(missing_now.as_deref()),
             ) {
                 ExitedSessionAction::ProceedToGates => break true,
                 ExitedSessionAction::ProceedDespiteFailedExit => {
@@ -2495,6 +2510,35 @@ fn run_agent_session(
                         })),
                     )?;
                     break true;
+                }
+                ExitedSessionAction::DeferValidationToGates => {
+                    deferred_validation_reason
+                        .replace(Some(WORKER_DEFERRED_VALIDATION_REASON.to_owned()));
+                    context.reporter.step(
+                        &format!("{step_id}_validation_deferred_to_gates"),
+                        StepStatus::Completed,
+                        &format!("{agent_name} declared the implementation complete without current focused validation; this route takes one prompt per run, so the worker's quality gates validate the change"),
+                        Some(json!({
+                            "validation_mode": "deferred_to_worker",
+                            "deferred_by": "worker",
+                            "missing": missing_now,
+                            "changed_paths": context.repo.new_agent_paths(context.baseline)?,
+                            "action": "worker_gates"
+                        })),
+                    )?;
+                    break true;
+                }
+                ExitedSessionAction::EndWithoutFollowUp => {
+                    let missing = missing_now
+                        .as_deref()
+                        .map(|missing| missing.join(", "))
+                        .unwrap_or_else(|| "a completion message with committable_diff and implementation_complete_declaration".to_owned());
+                    return Err(RunFailure::HumanIntervention {
+                        action: format!(
+                            "{agent_name} ended its session without complete delivery evidence (missing: {missing}). This route (the OpenAI Agents API) takes one prompt per run, so the worker cannot ask it again. The retained workspace holds its work: review it, or run the ticket again"
+                        ),
+                    }
+                    .into());
                 }
                 ExitedSessionAction::RestartForEvidence => {
                     completion_restarts = completion_restarts.saturating_add(1);
@@ -3203,24 +3247,71 @@ enum ExitedSessionAction {
     ProceedDespiteFailedExit,
     /// A clean exit without complete evidence gets one compact restart.
     RestartForEvidence,
+    /// On a route that takes one prompt per run (the Agents API), a clean
+    /// exit with a committable diff and a completion declaration, missing
+    /// only its focused validation: the worker's quality gates validate it,
+    /// as when the agent defers validation to the worker itself.
+    DeferValidationToGates,
+    /// On a route that takes one prompt per run, a clean exit missing other
+    /// evidence: no follow-up prompt can be sent, so a person decides.
+    EndWithoutFollowUp,
     Fail,
 }
 
-/// What to do after an agent session's process exited.
+/// What to do after an agent session's process exited. `follow_up_allowed`
+/// is false on a route that takes one prompt per run (the Agents API);
+/// `only_validation_missing` is whether the last completion message, checked
+/// against the tree as it is now, lacks nothing but focused validation.
 fn exited_session_action(
     exit_succeeded: bool,
     completion_ready: bool,
     escalation_requested: bool,
     completion_restarts: u32,
+    follow_up_allowed: bool,
+    only_validation_missing: bool,
 ) -> ExitedSessionAction {
     match (exit_succeeded, completion_ready) {
         (true, true) => ExitedSessionAction::ProceedToGates,
         (false, true) => ExitedSessionAction::ProceedDespiteFailedExit,
         (true, false) if escalation_requested => ExitedSessionAction::ProceedToGates,
+        (true, false) if !follow_up_allowed && only_validation_missing => {
+            ExitedSessionAction::DeferValidationToGates
+        }
+        (true, false) if !follow_up_allowed => ExitedSessionAction::EndWithoutFollowUp,
         (true, false) if completion_restarts < 1 => ExitedSessionAction::RestartForEvidence,
         _ => ExitedSessionAction::Fail,
     }
 }
+
+/// The evidence missing from `message`, the agent's last completion message,
+/// checked against the tree as it is now; `None` without such a message.
+fn missing_completion_evidence(
+    message: Option<&str>,
+    changed_paths: &[String],
+    source_tree_hash: &str,
+    code_tree_hash: &str,
+    focused_validation: &[FocusedValidationEvidence],
+) -> Option<Vec<&'static str>> {
+    message.map(|message| {
+        completion_readiness(
+            message,
+            changed_paths,
+            source_tree_hash,
+            code_tree_hash,
+            focused_validation,
+        )
+        .missing
+    })
+}
+
+/// Whether `missing` names focused validation and nothing else.
+fn only_validation_missing(missing: Option<&[&str]>) -> bool {
+    missing == Some(&["current_focused_validation_or_not_applicable_reason"][..])
+}
+
+/// The reason recorded when the worker's gates take over focused validation
+/// on a route that cannot send the agent a follow-up prompt.
+const WORKER_DEFERRED_VALIDATION_REASON: &str = "the agent declared the implementation complete without current focused validation evidence, and this route (the OpenAI Agents API) takes one prompt per run, so the worker's quality gates validate the change";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SilentSessionAction {
@@ -7294,39 +7385,127 @@ AGENT_EVENTS
     }
 
     #[test]
+    fn on_a_one_prompt_route_a_clean_exit_never_restarts_for_evidence() {
+        // RUSTGRID-198 run fc9c143d: Codex left a diff and declared the
+        // implementation complete, but no current focused validation. The
+        // Agents API takes one prompt per run, so the restart was refused.
+        // Now the worker's gates validate the change instead.
+        assert_eq!(
+            exited_session_action(true, false, false, 0, false, true),
+            ExitedSessionAction::DeferValidationToGates
+        );
+        // Anything else missing: no follow-up prompt, a person decides.
+        assert_eq!(
+            exited_session_action(true, false, false, 0, false, false),
+            ExitedSessionAction::EndWithoutFollowUp
+        );
+        // Neither depends on a restart having been used.
+        assert_eq!(
+            exited_session_action(true, false, false, 1, false, true),
+            ExitedSessionAction::DeferValidationToGates
+        );
+        // Unchanged on that route: complete evidence, an escalation, and a
+        // failing exit.
+        assert_eq!(
+            exited_session_action(true, true, false, 0, false, false),
+            ExitedSessionAction::ProceedToGates
+        );
+        assert_eq!(
+            exited_session_action(true, false, true, 0, false, false),
+            ExitedSessionAction::ProceedToGates
+        );
+        assert_eq!(
+            exited_session_action(false, true, false, 0, false, false),
+            ExitedSessionAction::ProceedDespiteFailedExit
+        );
+        assert_eq!(
+            exited_session_action(false, false, false, 0, false, true),
+            ExitedSessionAction::Fail
+        );
+        // Routes that take follow-up prompts keep their one restart, even
+        // when only validation is missing.
+        assert_eq!(
+            exited_session_action(true, false, false, 0, true, true),
+            ExitedSessionAction::RestartForEvidence
+        );
+    }
+
+    #[test]
+    fn only_a_completion_message_missing_just_its_validation_is_deferred_to_the_gates() {
+        let changed = ["crates/ticket-db/src/adapters/ticket_repo/labels.rs".to_owned()];
+        let evidence = |tree: &str| {
+            vec![FocusedValidationEvidence {
+                command: "cargo test -p ticket-db labels".into(),
+                source_tree_hash: tree.into(),
+                code_tree_hash: tree.into(),
+            }]
+        };
+        let missing = |message: Option<&str>, changed: &[String], tree: &str| {
+            missing_completion_evidence(message, changed, tree, tree, &evidence("tree-1"))
+        };
+        // Declared complete and validated, then edited: the validation is no
+        // longer current, and that is all that is missing.
+        let validated = "RUSTGRID_IMPLEMENTATION_COMPLETE: YES\nRUSTGRID_FOCUSED_VALIDATION: PASSED\nRUSTGRID_AGENT_STATUS: COMPLETED";
+        assert!(only_validation_missing(
+            missing(Some(validated), &changed, "tree-2").as_deref()
+        ));
+        // Declared complete with no validation line at all.
+        let undeclared = "RUSTGRID_IMPLEMENTATION_COMPLETE: YES\nRUSTGRID_AGENT_STATUS: COMPLETED";
+        assert!(only_validation_missing(
+            missing(Some(undeclared), &changed, "tree-1").as_deref()
+        ));
+        // Not declared complete, no diff, or no completion message: more
+        // than validation is missing, so the run goes to a person.
+        let incomplete = "RUSTGRID_FOCUSED_VALIDATION: PASSED\nRUSTGRID_AGENT_STATUS: COMPLETED";
+        assert!(!only_validation_missing(
+            missing(Some(incomplete), &changed, "tree-2").as_deref()
+        ));
+        assert!(!only_validation_missing(
+            missing(Some(undeclared), &[], "tree-1").as_deref()
+        ));
+        assert!(!only_validation_missing(
+            missing(None, &changed, "tree-1").as_deref()
+        ));
+        // Complete evidence is not "only validation missing".
+        assert!(!only_validation_missing(
+            missing(Some(validated), &changed, "tree-1").as_deref()
+        ));
+    }
+
+    #[test]
     fn a_completed_agent_that_exits_non_zero_continues_to_the_gates() {
         assert_eq!(
-            exited_session_action(true, true, false, 0),
+            exited_session_action(true, true, false, 0, true, false),
             ExitedSessionAction::ProceedToGates
         );
         // ADD-567: complete evidence, then a failing exit.
         assert_eq!(
-            exited_session_action(false, true, false, 0),
+            exited_session_action(false, true, false, 0, true, false),
             ExitedSessionAction::ProceedDespiteFailedExit
         );
         assert_eq!(
-            exited_session_action(false, true, false, 1),
+            exited_session_action(false, true, false, 1, true, false),
             ExitedSessionAction::ProceedDespiteFailedExit
         );
         // Without completion evidence a failing exit still fails the run.
         assert_eq!(
-            exited_session_action(false, false, false, 0),
+            exited_session_action(false, false, false, 0, true, false),
             ExitedSessionAction::Fail
         );
         assert_eq!(
-            exited_session_action(false, false, true, 0),
+            exited_session_action(false, false, true, 0, true, false),
             ExitedSessionAction::Fail
         );
         assert_eq!(
-            exited_session_action(true, false, true, 1),
+            exited_session_action(true, false, true, 1, true, false),
             ExitedSessionAction::ProceedToGates
         );
         assert_eq!(
-            exited_session_action(true, false, false, 0),
+            exited_session_action(true, false, false, 0, true, false),
             ExitedSessionAction::RestartForEvidence
         );
         assert_eq!(
-            exited_session_action(true, false, false, 1),
+            exited_session_action(true, false, false, 1, true, false),
             ExitedSessionAction::Fail
         );
     }
@@ -7438,7 +7617,7 @@ AGENT_EVENTS
         // restarts once for evidence.
         let mut restarts = 0;
         assert_eq!(
-            exited_session_action(true, false, false, restarts),
+            exited_session_action(true, false, false, restarts, true, false),
             ExitedSessionAction::RestartForEvidence
         );
         restarts += 1;
@@ -7446,7 +7625,7 @@ AGENT_EVENTS
         restarts = restarts_after_ownership_interrupt(restarts, true);
         // The session after that still gets its chance to hand in evidence.
         assert_eq!(
-            exited_session_action(true, false, false, restarts),
+            exited_session_action(true, false, false, restarts, true, false),
             ExitedSessionAction::RestartForEvidence
         );
         // Outside a handoff an ownership interrupt changes nothing.
