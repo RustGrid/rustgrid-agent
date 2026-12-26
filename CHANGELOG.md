@@ -5,6 +5,8 @@ Semantic Versioning.
 
 ## Unreleased
 
+## 1.29.2 - 2026-12-26
+
 ### Fixed
 
 - On the OpenAI Agents API route an idle timeout no longer tries a compact
