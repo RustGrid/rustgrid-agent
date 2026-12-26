@@ -2494,8 +2494,14 @@ fn run_agent_session(
         };
         // The Agents API takes one prompt per run, so there a clean exit
         // without complete evidence cannot get a compact restart.
+        // An idle timeout there cannot be retried either: the worker cancels
+        // the session's one turn when it kills the attempt.
         let one_prompt = one_prompt_route(agents_api);
-        let missing_now = if one_prompt && result.is_ok() {
+        let missing_now = if one_prompt
+            && result
+                .as_ref()
+                .map_or_else(command::is_idle_timeout, |_| true)
+        {
             missing_completion_evidence(
                 latest_completion_message.borrow().as_deref(),
                 &context.repo.new_agent_paths(context.baseline)?,
@@ -2642,6 +2648,76 @@ fn run_agent_session(
                 if !command::is_idle_timeout(&error) {
                     return Err(error);
                 }
+                if one_prompt {
+                    let idle_seconds = policy.agent_idle_timeout().as_secs();
+                    match one_prompt_silent_action(missing_now.as_deref()) {
+                        OnePromptSilentAction::Deliver => {
+                            // The latest completion decides whether the agent
+                            // itself deferred validation to the worker.
+                            let latest = latest_completion_message
+                                .borrow()
+                                .clone()
+                                .unwrap_or_default();
+                            let readiness = completion_readiness(
+                                &latest,
+                                &context.repo.new_agent_paths(context.baseline)?,
+                                &source_tree_hash(&context.repo.root)?,
+                                &code_tree_hash(&context.repo.root)?,
+                                &focused_validation.borrow(),
+                            );
+                            deferred_validation_reason.replace(
+                                (readiness.validation_mode == "deferred_to_worker")
+                                    .then(|| validation_reason(&latest))
+                                    .flatten(),
+                            );
+                            context.reporter.step(
+                                &format!("{step_id}_silent_after_completion"),
+                                StepStatus::Completed,
+                                &format!("{agent_name} supplied complete delivery evidence, then produced no output; continuing with runner-owned quality gates"),
+                                Some(json!({
+                                    "idle_timeout_seconds": idle_seconds,
+                                    "action": "worker_gates"
+                                })),
+                            )?;
+                            break true;
+                        }
+                        OnePromptSilentAction::WorkerGates => {
+                            worker_gates_validate.set(true);
+                            context.reporter.step(
+                                &format!("{step_id}_validation_deferred_to_gates"),
+                                StepStatus::Completed,
+                                &format!("{agent_name} declared the implementation complete without current focused validation, then produced no output; this route takes one prompt per run, so the worker's quality gates validate the change"),
+                                Some(json!({
+                                    "validation_mode": "deferred_to_worker",
+                                    "deferred_by": "worker",
+                                    "missing": missing_now,
+                                    "idle_timeout_seconds": idle_seconds,
+                                    "changed_paths": context.repo.new_agent_paths(context.baseline)?,
+                                    "action": "worker_gates"
+                                })),
+                            )?;
+                            break true;
+                        }
+                        OnePromptSilentAction::EndForPerson(missing) => {
+                            return Err(RunFailure::HumanIntervention {
+                                action: format!(
+                                    "{agent_name} produced no output for {idle_seconds} seconds, and its latest completion message lacked {}. This route (the OpenAI Agents API) takes one prompt per run and its turn was cancelled, so the worker cannot restart it. Nothing was committed or published. Only a worker that keeps its workspace (a local or retained sandbox) still has the work; a disposable hosted VM is destroyed with it when the run ends. Review it there if it exists, or run the ticket again",
+                                    missing.join(", ")
+                                ),
+                            }
+                            .into());
+                        }
+                        OnePromptSilentAction::Fail => {
+                            context.reporter.step(
+                                &format!("{step_id}_idle_not_retried"),
+                                StepStatus::Failed,
+                                &format!("{agent_name} produced no output for {idle_seconds} seconds before any completion message; this route takes one prompt per run and its turn was cancelled, so it is not retried"),
+                                Some(json!({"idle_timeout_seconds": idle_seconds})),
+                            )?;
+                            return Err(error);
+                        }
+                    }
+                }
                 // A silent handoff may go no further than a handoff that exits
                 // cleanly: the agent's last completion message must pass the same
                 // readiness check against the tree as it is now. Ordinary coding
@@ -2720,7 +2796,7 @@ fn run_agent_session(
                     SilentSessionAction::RetainCompletedWork => {
                         return Err(RunFailure::HumanIntervention {
                             action: format!(
-                                "{agent_name} declared the implementation complete, but its completion handoff produced no output for {} seconds and no current focused validation covers the change. The retained workspace holds the completed work: review it and recover it from there, or run the ticket again with metadata.resume_from_run_id",
+                                "{agent_name} declared the implementation complete, but its completion handoff produced no output for {} seconds and no current focused validation covers the change. Nothing was committed or published. Only a worker that keeps its workspace (a local or retained sandbox) still has the completed work; a disposable hosted VM is destroyed with it when the run ends. Review and recover it there if it exists, or run the ticket again with metadata.resume_from_run_id",
                                 policy.agent_idle_timeout().as_secs()
                             ),
                         }
@@ -2962,8 +3038,8 @@ fn model_gateway_session(
 }
 
 /// On the OpenAI Agents API route a run sends one prompt: its
-/// implementation session's first, or that same prompt again (a retry after
-/// an idle timeout). A repair session, or a later attempt with another
+/// implementation session's first, or that same prompt again (a restarted
+/// worker; an idle timeout is never retried there). A repair session, or a later attempt with another
 /// prompt, ends the run for a person before anything reaches the gateway.
 fn agents_api_session_allowed(
     kind: AgentSessionKind,
@@ -3437,6 +3513,34 @@ enum SilentSessionAction {
     /// stop for a person and keep the workspace.
     RetainCompletedWork,
     Fail,
+}
+
+/// What to do when a session on a one-prompt route produced no output for the
+/// idle timeout. Its turn was cancelled, and the route takes no other prompt,
+/// so it is never retried: the worker decides from the agent's latest
+/// completion message (`missing`, as [`missing_completion_evidence`] gives it).
+#[derive(Debug, PartialEq, Eq)]
+enum OnePromptSilentAction {
+    /// The evidence is complete: on to the gates, as after a clean exit.
+    Deliver,
+    /// Only focused validation is missing: the worker's gates must validate
+    /// the change ([`worker_gates_validated`]).
+    WorkerGates,
+    /// Something else is missing: a person decides.
+    EndForPerson(Vec<&'static str>),
+    /// No completion message: the idle timeout ends the run.
+    Fail,
+}
+
+fn one_prompt_silent_action(missing: Option<&[&'static str]>) -> OnePromptSilentAction {
+    match missing {
+        None => OnePromptSilentAction::Fail,
+        Some([]) => OnePromptSilentAction::Deliver,
+        Some(missing) if only_validation_missing(Some(missing)) => {
+            OnePromptSilentAction::WorkerGates
+        }
+        Some(missing) => OnePromptSilentAction::EndForPerson(missing.to_vec()),
+    }
 }
 
 /// What to do after a session produced no output for the idle timeout.

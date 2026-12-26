@@ -17,8 +17,9 @@ const NOT_COMPLETE: &str =
     "Still unfinished.\nRUSTGRID_IMPLEMENTATION_COMPLETE: NO\nRUSTGRID_AGENT_STATUS: COMPLETED";
 
 /// A stub `codex` that runs `edit` in the checkout, then reports each of
-/// `messages` as an agent message, in order, and exits cleanly.
-fn stub_codex(directory: &Path, edit: &str, messages: &[&str]) -> PathBuf {
+/// `messages` as an agent message, in order, and exits cleanly, or, when
+/// `silent`, goes quiet until the worker's idle watchdog kills it.
+fn stub_codex(directory: &Path, edit: &str, messages: &[&str], silent: bool) -> PathBuf {
     std::fs::create_dir_all(directory).unwrap();
     let path = directory.join("codex");
     let events = messages
@@ -36,13 +37,18 @@ fn stub_codex(directory: &Path, edit: &str, messages: &[&str]) -> PathBuf {
     std::fs::write(
         &path,
         format!(
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.0.0'; exit 0; fi\ncat >/dev/null\n{edit}\ncat <<'AGENT_EVENTS'\n{events}\nAGENT_EVENTS\n"
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.0.0'; exit 0; fi\ncat >/dev/null\necho session >> .git/stub-sessions\n{edit}\ncat <<'AGENT_EVENTS'\n{events}\nAGENT_EVENTS\n{quiet}",
+            quiet = if silent { QUIET } else { "" }
         ),
     )
     .unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     path
 }
+
+/// The stub's ending when it goes silent: long past the fixture's idle
+/// timeout, never reached in a passing test.
+const QUIET: &str = "sleep 60\n";
 
 fn checkout() -> tempfile::TempDir {
     let directory = tempfile::tempdir().unwrap();
@@ -73,12 +79,29 @@ enum Ending {
     /// The run stopped for a person (`RunFailure::HumanIntervention`) with
     /// this message, and nothing was committed.
     Stopped(String),
+    /// The run failed otherwise, with this message, and nothing was committed.
+    Failed(String),
 }
 
 /// Runs `implement_and_commit` with the stub on a one-prompt route and
 /// `gates` (policy JSON): the real session loop, worker gates, the check
 /// before the commit and the commit.
 fn run_one_prompt(edit: &str, messages: &[&str], gates: serde_json::Value) -> Ending {
+    run_one_prompt_ending(edit, messages, gates, false)
+}
+
+/// As [`run_one_prompt`], but the stub goes silent after its messages and the
+/// policy's idle timeout is one second.
+fn run_one_prompt_silent(edit: &str, messages: &[&str], gates: serde_json::Value) -> Ending {
+    run_one_prompt_ending(edit, messages, gates, true)
+}
+
+fn run_one_prompt_ending(
+    edit: &str,
+    messages: &[&str],
+    gates: serde_json::Value,
+    silent: bool,
+) -> Ending {
     use crate::{
         api::test_support::run_server,
         credentials::{CredentialSource, CredentialStore},
@@ -91,7 +114,7 @@ fn run_one_prompt(edit: &str, messages: &[&str], gates: serde_json::Value) -> En
     let repo = Repo {
         root: checkout.path().to_path_buf(),
     };
-    let program = stub_codex(&tools.path().join("bin"), edit, messages);
+    let program = stub_codex(&tools.path().join("bin"), edit, messages, silent);
     let local = "http://127.0.0.1:9".to_owned();
     let app = AppContext {
         config: serde_json::from_value(json!({})).unwrap(),
@@ -159,7 +182,8 @@ fn run_one_prompt(edit: &str, messages: &[&str], gates: serde_json::Value) -> En
             "agent": {
                 "provider": "codex",
                 "command": [program, "exec", "--json", "--model", "gpt-6.3-astra", "-"],
-                "environment_allowlist": ["PATH"]
+                "environment_allowlist": ["PATH"],
+                "idle_timeout_seconds": if silent { 1 } else { 600 }
             },
             "quality_gates": gates,
             "timeout_seconds": 600,
@@ -189,6 +213,10 @@ fn run_one_prompt(edit: &str, messages: &[&str], gates: serde_json::Value) -> En
         executor_handle: &ExecutionHandle::Local,
     });
     TEST_ONE_PROMPT_ROUTE.with(|route| route.set(false));
+    // One prompt per run: the agent ran exactly once, whatever happened.
+    let sessions =
+        std::fs::read_to_string(repo.root.join(".git/stub-sessions")).unwrap_or_default();
+    assert_eq!(sessions.lines().count(), 1, "agent sessions");
     match result {
         Ok(ImplementationResult::Committed(commit, _)) => {
             assert_ne!(head(), base);
@@ -199,16 +227,16 @@ fn run_one_prompt(edit: &str, messages: &[&str], gates: serde_json::Value) -> En
             panic!("the stub always changes or declares")
         }
         Err(error) => {
-            assert!(
-                matches!(
-                    error.downcast_ref::<RunFailure>(),
-                    Some(RunFailure::HumanIntervention { .. })
-                ),
-                "{error:#}"
-            );
             // Nothing was committed.
             assert_eq!(head(), base);
-            Ending::Stopped(format!("{error:#}"))
+            if matches!(
+                error.downcast_ref::<RunFailure>(),
+                Some(RunFailure::HumanIntervention { .. })
+            ) {
+                Ending::Stopped(format!("{error:#}"))
+            } else {
+                Ending::Failed(format!("{error:#}"))
+            }
         }
     }
 }
@@ -325,4 +353,90 @@ fn a_gate_validates_only_a_full_available_pass_on_its_tree() {
     assert_eq!(history.validated_on("tree-1"), ["full"]);
     assert_eq!(history.validated_on("tree-0"), ["earlier"]);
     assert!(history.validated_on("tree-2").is_empty());
+}
+
+#[test]
+fn a_silent_session_after_complete_evidence_but_no_validation_goes_to_the_worker_gates_once() {
+    // An idle timeout on a one-prompt route is never retried: the session's
+    // turn was cancelled. The latest completion decides.
+    let ending = run_one_prompt_silent(
+        EDIT,
+        &[COMPLETE_WITHOUT_VALIDATION],
+        json!([gate("check", "grep -q implemented tracked.txt", true)]),
+    );
+    assert!(matches!(ending, Ending::Committed), "{ending:?}");
+}
+
+#[test]
+fn a_silent_session_whose_gates_validate_nothing_commits_nothing() {
+    let ending = run_one_prompt_silent(EDIT, &[COMPLETE_WITHOUT_VALIDATION], json!([]));
+    let Ending::Stopped(error) = ending else {
+        panic!("no gate ran: {ending:?}");
+    };
+    assert!(
+        error.contains("no worker quality gate ran in full and passed on the final tree"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_silent_session_after_an_incomplete_declaration_ends_for_a_person() {
+    let ending = run_one_prompt_silent(
+        EDIT,
+        &[COMPLETE_WITHOUT_VALIDATION, NOT_COMPLETE],
+        json!([gate("check", "true", true)]),
+    );
+    let Ending::Stopped(error) = ending else {
+        panic!("the latest declaration decides: {ending:?}");
+    };
+    assert!(
+        error.contains("produced no output for 1 seconds"),
+        "{error}"
+    );
+    assert!(
+        error.contains("implementation_complete_declaration"),
+        "{error}"
+    );
+    assert!(
+        !error.contains(crate::agents_api::REPAIR_UNSUPPORTED),
+        "{error}"
+    );
+    assert!(!error.contains("retained workspace holds"), "{error}");
+}
+
+#[test]
+fn a_silent_session_before_any_completion_fails_without_a_refused_retry() {
+    let ending = run_one_prompt_silent(EDIT, &[], json!([gate("check", "true", true)]));
+    let Ending::Failed(error) = ending else {
+        panic!("an idle timeout with no completion fails the run: {ending:?}");
+    };
+    assert!(
+        !error.contains(crate::agents_api::REPAIR_UNSUPPORTED),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_one_prompt_idle_timeout_decides_from_the_latest_completion() {
+    assert_eq!(one_prompt_silent_action(None), OnePromptSilentAction::Fail);
+    assert_eq!(
+        one_prompt_silent_action(Some(&[])),
+        OnePromptSilentAction::Deliver
+    );
+    assert_eq!(
+        one_prompt_silent_action(Some(&[
+            "current_focused_validation_or_not_applicable_reason"
+        ])),
+        OnePromptSilentAction::WorkerGates
+    );
+    assert_eq!(
+        one_prompt_silent_action(Some(&[
+            "implementation_complete_declaration",
+            "current_focused_validation_or_not_applicable_reason"
+        ])),
+        OnePromptSilentAction::EndForPerson(vec![
+            "implementation_complete_declaration",
+            "current_focused_validation_or_not_applicable_reason"
+        ])
+    );
 }

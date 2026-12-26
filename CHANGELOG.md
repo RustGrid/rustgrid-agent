@@ -7,6 +7,13 @@ Semantic Versioning.
 
 ### Fixed
 
+- On the OpenAI Agents API route an idle timeout no longer tries a compact
+  handoff prompt, which the route refuses (`agents_api_repair_unsupported`).
+  The worker decides from the agent's latest completion message, as after a
+  clean exit; with none, the idle timeout fails the run. Silent-handoff
+  messages on every route no longer promise that a retained workspace holds
+  the work.
+
 - On the OpenAI Agents API route, a session that ended cleanly without
   complete delivery evidence no longer tries a completion handoff, which that
   route refuses (it takes one prompt per run). The run used to end with
