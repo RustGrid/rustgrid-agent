@@ -5,6 +5,8 @@ Semantic Versioning.
 
 ## Unreleased
 
+## 1.29.1 - 2026-12-26
+
 ### Fixed
 
 - The backend gate's Postgres now starts on RustGrid-hosted VMs, which have
