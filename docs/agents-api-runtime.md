@@ -135,8 +135,17 @@ running.
   (`agents_api_repair_unsupported`) before anything reaches RustGrid's
   gateway or OpenAI: no input is sent, and no output, usage, message or
   evidence of the earlier turn is reported for it. Only the same prompt
-  again (a retry after an idle timeout, or a restarted worker) is the same
-  input.
+  again (a restarted worker) is the same input.
+- **No idle retry.** Other routes restart a session that produced no output
+  for the idle timeout, with a compact handoff. Here the worker cancels the
+  session's one turn when it kills the attempt, so nothing is retried, and
+  the agent's latest completion message decides, as after a clean exit:
+  complete evidence goes on to the gates (step
+  `codex_silent_after_completion`); only focused validation missing goes to
+  the worker gates under the rules below (step
+  `codex_validation_deferred_to_gates`); anything else missing ends the run
+  for a person; and no completion message at all fails the run on the idle
+  timeout (step `codex_idle_not_retried`).
 - **No completion handoff.** Other routes restart a session once, with a
   compact handoff, when it exits cleanly without complete delivery evidence.
   This route cannot, so the worker decides from the evidence it has:
