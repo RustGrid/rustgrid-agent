@@ -1212,11 +1212,16 @@ On `disposable_vm` the worker clones and writes the repository as its own
 user, and every gate runs as the run user, which edits those files through
 the shared group but cannot set their times. Before each gate the run user
 therefore takes over every regular file outside `.git` and `target` that it
-does not own: it copies the file (content, mode and times kept) and renames
-the copy over it. Without that, `cargo sqlx prepare`'s minimal recompile
-fails to set `src/lib.rs`'s mtime, cleans the whole target directory and
-rebuilds the workspace from scratch. A file it cannot take over is reported
-in a `worktree_ownership` step, and the gate runs anyway.
+does not own: it copies the file (content, mode and times kept) to a
+temporary sibling that `mktemp` creates exclusively, and renames the copy
+over it. No existing file is overwritten, and a failed step removes only the
+temporary file it created. Without that, `cargo sqlx prepare`'s minimal
+recompile fails to set `src/lib.rs`'s mtime, cleans the whole target
+directory and rebuilds the workspace from scratch. A file it cannot take
+over is a fault of the VM's setup, not of the change: a failed
+`worktree_ownership` step (`classification: infrastructure`) ends the run
+as an infrastructure failure, without running the gate or spending a
+repair attempt on it.
 
 Every preparation step and every attempt of the gate ends before the run's own
 deadline, less two minutes for reporting and cleanup. A step that no longer

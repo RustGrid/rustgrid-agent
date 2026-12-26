@@ -21,7 +21,9 @@ Semantic Versioning.
   repository as its own user and the gate runs as the run user, which could
   edit those files but not set their times. Before each gate, the run user
   now takes over the checkout files it does not own (outside `.git` and
-  `target`), keeping their content, mode and times.
+  `target`), keeping their content, mode and times. Each copy goes to an
+  exclusively created temporary file. A file it cannot take over ends the
+  run as an infrastructure failure, not a repair attempt.
 - A failed gate's step records the signal that ended it (`signal`), so a gate
   stopped by SIGTERM is told apart from one the OOM killer ended.
 

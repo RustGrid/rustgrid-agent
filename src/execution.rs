@@ -1167,11 +1167,18 @@ pub(crate) fn preparation_timeout(
 /// target directory and rebuilds the workspace from scratch. The run user
 /// gains nothing it could not already do: it can rewrite those files, and
 /// the worker keeps reading and writing them through the shared group.
+/// Each copy goes to a temporary sibling that `mktemp` creates exclusively
+/// (`O_EXCL`), so no existing file is overwritten, and only that file is
+/// removed when a step fails. In the shared setgid workspace the copy gets
+/// the workspace group, and `cp -p` keeps the original's mode and times.
 /// A file it cannot take over is named on stderr and left as it is.
-pub(crate) const TAKE_OVER_WORKTREE_FILES: &str = "find . \\( -path ./.git -o -path ./target \\) -prune -o -type f ! -user \"$(id -u)\" -exec sh -c 'for f do t=\"$f.rustgrid-take-over\"; if cp -p -- \"$f\" \"$t\" && mv -f -- \"$t\" \"$f\"; then :; else rm -f -- \"$t\"; echo \"could not take over $f\" >&2; fi; done' sh {} +";
+pub(crate) const TAKE_OVER_WORKTREE_FILES: &str = "find . \\( -path ./.git -o -path ./target \\) -prune -o -type f ! -user \"$(id -u)\" -exec sh -c 'for f do if t=$(mktemp \"${f%/*}/.rustgrid-take-over.XXXXXXXXXX\"); then if cp -p -- \"$f\" \"$t\" && mv -f -- \"$t\" \"$f\"; then :; else rm -f -- \"$t\"; echo \"could not take over $f\" >&2; fi; else echo \"could not take over $f: no temporary file\" >&2; fi; done' sh {} +";
 
-/// Runs [`TAKE_OVER_WORKTREE_FILES`] as the run user before a gate. Best
-/// effort: a failure is logged and the gate runs anyway.
+/// Runs [`TAKE_OVER_WORKTREE_FILES`] as the run user before a gate. A file
+/// it cannot take over is a problem of the VM's setup, not of the change:
+/// it is reported as an infrastructure failure, and the run ends without
+/// running the gate or spending a repair attempt on it.
+#[allow(clippy::too_many_arguments)]
 fn take_over_worktree_files(
     app: &AppContext,
     reporter: &dyn PreparationLog,
@@ -1180,11 +1187,12 @@ fn take_over_worktree_files(
     environment_allowlist: &[String],
     executor: &Executor,
     executor_handle: &ExecutionHandle,
+    script: &str,
 ) -> Result<()> {
     let timeout = Duration::from_secs(300);
     let output = executor.captured(
         executor_handle,
-        &gate_tools::shell(TAKE_OVER_WORKTREE_FILES),
+        &gate_tools::shell(script),
         RunCommand {
             args: &[],
             cwd: &repo.root,
@@ -1215,15 +1223,23 @@ fn take_over_worktree_files(
         }
         Err(error) => Some(format!("{error:#}")),
     };
-    if let Some(problem) = problem {
-        reporter.step(
-            "worktree_ownership",
-            StepStatus::Failed,
-            "The run user could not take over every checkout file; tools that set file times (cargo sqlx prepare) may rebuild from scratch",
-            Some(json!({"output": truncate_text(problem.trim(), 2_000)})),
-        )?;
-    }
-    Ok(())
+    let Some(problem) = problem else {
+        return Ok(());
+    };
+    let detail = format!(
+        "The run user could not take over every checkout file before the quality gate: {}. This is an infrastructure failure, not a code failure; the gate was not run",
+        truncate_text(problem.trim(), 2_000)
+    );
+    reporter.step(
+        "worktree_ownership",
+        StepStatus::Failed,
+        &detail,
+        Some(json!({
+            "classification": "infrastructure",
+            "cause": "worktree_ownership",
+        })),
+    )?;
+    Err(RunFailure::InfrastructureTransient { detail }.into())
 }
 
 /// The CPU limit of a preparation step that leaves a server running for the
@@ -4034,6 +4050,7 @@ fn run_quality_gates(
                 &policy.agent.environment_allowlist,
                 executor,
                 executor_handle,
+                TAKE_OVER_WORKTREE_FILES,
             )?;
         }
         // Playwright's browser cache and, for Rust repositories, SQLX_OFFLINE.
@@ -6140,6 +6157,9 @@ AGENT_EVENTS
             "src/with space.rs",
             ".git/index",
             "target/debug/out",
+            // An unrelated file named as an earlier scheme named its
+            // temporary copy of src/lib.rs: it must survive.
+            "src/lib.rs.rustgrid-take-over",
         ] {
             std::fs::write(path(file), file).unwrap();
         }
@@ -6203,10 +6223,24 @@ AGENT_EVENTS
         assert_eq!(lib.permissions().mode() & 0o777, 0o664);
         assert_eq!(lib.modified().unwrap(), old);
         assert_eq!(
+            std::fs::read_to_string(path("src/lib.rs")).unwrap(),
+            "src/lib.rs"
+        );
+        assert_eq!(
             std::fs::read_to_string(path("src/with space.rs")).unwrap(),
             "src/with space.rs"
         );
-        let leftovers = std::fs::read_dir(path("src"))
+        assert_eq!(
+            std::fs::read_to_string(path("src/lib.rs.rustgrid-take-over")).unwrap(),
+            "src/lib.rs.rustgrid-take-over"
+        );
+        assert_eq!(temporary_copies(&path("src")), 0);
+    }
+
+    /// The temporary copies the takeover left in `dir`.
+    #[cfg(unix)]
+    pub(super) fn temporary_copies(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
             .unwrap()
             .filter(|entry| {
                 entry
@@ -6214,10 +6248,148 @@ AGENT_EVENTS
                     .unwrap()
                     .file_name()
                     .to_string_lossy()
-                    .contains("rustgrid-take-over")
+                    .starts_with(".rustgrid-take-over.")
             })
-            .count();
-        assert_eq!(leftovers, 0);
+            .count()
+    }
+
+    /// The real case on a disposable VM: two users in a shared group, a
+    /// setgid workspace and umask 002, set up as the VM's boot script does.
+    /// The worker writes the checkout; the run user takes it over and can
+    /// then set file times, as `cargo sqlx prepare` does; the worker can
+    /// still write the files through the group. It creates system users,
+    /// so it needs root on Linux and runs only with
+    /// `RUSTGRID_TEST_TWO_USERS=1`, in a throwaway container or VM:
+    /// `RUSTGRID_TEST_TWO_USERS=1 cargo test --lib -- --exact
+    /// execution::tests::two_real_users_share_a_checkout_the_run_user_takes_over`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn two_real_users_share_a_checkout_the_run_user_takes_over() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if std::env::var_os("RUSTGRID_TEST_TWO_USERS").is_none() {
+            eprintln!(
+                "skipped: set RUSTGRID_TEST_TWO_USERS=1 and run as root in a throwaway Linux machine"
+            );
+            return;
+        }
+        // SAFETY: geteuid has no preconditions.
+        assert_eq!(
+            unsafe { libc::geteuid() },
+            0,
+            "RUSTGRID_TEST_TWO_USERS needs root"
+        );
+        let suffix = std::process::id();
+        let group = format!("rgt-work-{suffix}");
+        let worker = format!("rgt-agent-{suffix}");
+        let runner = format!("rgt-run-{suffix}");
+        let root_run = |program: &str, args: &[&str]| {
+            let output = std::process::Command::new(program)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{program} {args:?}: {output:?}");
+            output
+        };
+        struct Cleanup(Vec<String>, String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for user in &self.0 {
+                    let _ = std::process::Command::new("userdel").arg(user).status();
+                }
+                let _ = std::process::Command::new("groupdel").arg(&self.1).status();
+            }
+        }
+        root_run("groupadd", &["--system", &group]);
+        let _cleanup = Cleanup(vec![worker.clone(), runner.clone()], group.clone());
+        for user in [&worker, &runner] {
+            root_run(
+                "useradd",
+                &[
+                    "--system",
+                    "--no-create-home",
+                    "--shell",
+                    "/bin/sh",
+                    "--groups",
+                    &group,
+                    user,
+                ],
+            );
+        }
+        let scratch = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let workspace = scratch.path().join("workspace");
+        let workspace_text = workspace.to_str().unwrap();
+        root_run(
+            "install",
+            &[
+                "-d",
+                "-o",
+                &worker,
+                "-g",
+                &group,
+                "-m",
+                "2770",
+                workspace_text,
+            ],
+        );
+        let as_user = |user: &str, script: &str| {
+            std::process::Command::new("runuser")
+                .args([
+                    "-u",
+                    user,
+                    "--",
+                    "sh",
+                    "-c",
+                    &format!("umask 002; cd \"$0\" && {script}"),
+                    workspace_text,
+                ])
+                .output()
+                .unwrap()
+        };
+        // The worker clones: its files, in the workspace group, mode 0664.
+        let cloned = as_user(
+            &worker,
+            "mkdir -p repo/src repo/.git && cd repo && printf lib > src/lib.rs && printf old > src/lib.rs.rustgrid-take-over && printf head > .git/HEAD && touch -d @1700000000 src/lib.rs",
+        );
+        assert!(cloned.status.success(), "{cloned:?}");
+        let repo = workspace.join("repo");
+        let lib = repo.join("src/lib.rs");
+        let worker_uid = std::fs::metadata(&lib).unwrap().uid();
+        // Before: the run user cannot set the file's time (EPERM), the
+        // failure that made sqlx clean the whole target directory.
+        let touch = "touch -d @1700000100 src/lib.rs";
+        let refused = as_user(&runner, &format!("cd repo && {touch}"));
+        assert!(!refused.status.success(), "{refused:?}");
+
+        let taken = as_user(&runner, &format!("cd repo && {TAKE_OVER_WORKTREE_FILES}"));
+        assert!(taken.status.success(), "{taken:?}");
+        assert!(taken.stderr.is_empty(), "{taken:?}");
+
+        let group_id = std::fs::metadata(&workspace).unwrap().gid();
+        let metadata = std::fs::metadata(&lib).unwrap();
+        assert_ne!(metadata.uid(), worker_uid);
+        assert_eq!(metadata.gid(), group_id);
+        assert_eq!(metadata.permissions().mode() & 0o7777, 0o664);
+        assert_eq!(metadata.mtime(), 1_700_000_000);
+        assert_eq!(std::fs::read_to_string(&lib).unwrap(), "lib");
+        // The unrelated file with the old temporary name keeps its content,
+        // .git stays the worker's, and no temporary copy is left.
+        assert_eq!(
+            std::fs::read_to_string(repo.join("src/lib.rs.rustgrid-take-over")).unwrap(),
+            "old"
+        );
+        assert_eq!(
+            std::fs::metadata(repo.join(".git/HEAD")).unwrap().uid(),
+            worker_uid
+        );
+        assert_eq!(temporary_copies(&repo.join("src")), 0);
+        // After: the run user sets the time, and the worker still writes.
+        let touched = as_user(&runner, &format!("cd repo && {touch}"));
+        assert!(touched.status.success(), "{touched:?}");
+        assert_eq!(std::fs::metadata(&lib).unwrap().mtime(), 1_700_000_100);
+        let written = as_user(&worker, "printf ' edited' >> repo/src/lib.rs");
+        assert!(written.status.success(), "{written:?}");
+        assert_eq!(std::fs::read_to_string(&lib).unwrap(), "lib edited");
     }
 
     #[test]
@@ -8757,6 +8929,85 @@ done
             "the recovery journal refused the step"
         );
         assert!(environment_for_agent_and_gates(&app, &run).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_the_run_user_cannot_take_over_ends_the_run_as_infrastructure_without_the_gate() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root reads any file");
+            return;
+        }
+        let workspaces = tempfile::tempdir().unwrap();
+        let app = app(workspaces.path());
+        let root = workspaces.path().join("repo");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "lib").unwrap();
+        std::fs::write(root.join("src/secret.rs"), "secret").unwrap();
+        std::fs::set_permissions(
+            root.join("src/secret.rs"),
+            std::fs::Permissions::from_mode(0o0),
+        )
+        .unwrap();
+        let steps = Steps::default();
+        let running = AtomicBool::new(true);
+        // As if the worker owned every file.
+        let as_foreign = TAKE_OVER_WORKTREE_FILES.replace("! -user", "-user");
+
+        let error = take_over_worktree_files(
+            &app,
+            &steps,
+            &Repo { root: root.clone() },
+            &running,
+            &[],
+            &Executor::Local,
+            &ExecutionHandle::Local,
+            &as_foreign,
+        )
+        .unwrap_err();
+
+        let Some(RunFailure::InfrastructureTransient { detail }) =
+            error.downcast_ref::<RunFailure>()
+        else {
+            panic!("a takeover failure is an infrastructure failure: {error:#}");
+        };
+        assert!(
+            detail.contains("could not take over ./src/secret.rs"),
+            "{detail}"
+        );
+        assert!(
+            detail.ends_with(
+                "This is an infrastructure failure, not a code failure; the gate was not run"
+            ),
+            "{detail}"
+        );
+        // Classified as infrastructure, never as a code failure to repair.
+        assert!(matches!(
+            crate::run_error::classify(&error),
+            crate::run_error::RunErrorKind::Transient
+        ));
+        let (status, message, details) = steps.last();
+        assert_eq!(status, "failed");
+        assert_eq!(&message, detail);
+        assert_eq!(details["classification"], "infrastructure");
+        assert_eq!(details["cause"], "worktree_ownership");
+        // The other file was taken over; the unreadable one is left as it
+        // was, and no temporary copy remains.
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+            "lib"
+        );
+        assert_eq!(
+            std::fs::metadata(root.join("src/secret.rs"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0
+        );
+        assert_eq!(super::tests::temporary_copies(&root.join("src")), 0);
     }
 }
 
