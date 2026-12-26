@@ -15,6 +15,15 @@ Semantic Versioning.
   port with password logins and no Unix socket. The gate's preparation step
   reports which server ran. Before this change, hosted runs skipped every
   part of `cargo xtask ci-gate` that needs Postgres ("sh: docker: not found").
+- On hosted VMs, `cargo sqlx prepare` in the gate no longer cleans the whole
+  target directory and rebuilds the workspace from scratch ("Failed minimal
+  recompile setup … Failed to update mtime"). The worker clones the
+  repository as its own user and the gate runs as the run user, which could
+  edit those files but not set their times. Before each gate, the run user
+  now takes over the checkout files it does not own (outside `.git` and
+  `target`), keeping their content, mode and times.
+- A failed gate's step records the signal that ended it (`signal`), so a gate
+  stopped by SIGTERM is told apart from one the OOM killer ended.
 
 - Docker Sandbox runs on Rust repositories no longer stop with "a plain shell
   runs rustc 'not found'" after the toolchain installs. Every command the

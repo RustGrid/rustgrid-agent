@@ -1157,6 +1157,75 @@ pub(crate) fn preparation_timeout(
     step_timeout(limit, deadline, now).filter(|timeout| *timeout >= limit.min(MIN_PREPARATION_STEP))
 }
 
+/// Gives the run user ownership of every regular file in the checkout outside
+/// `.git` and `target` that it does not own yet, by copying it (mode and
+/// times kept) and renaming the copy over it. On a disposable VM the worker
+/// clones and writes the repository as its own user while the gate runs as
+/// the run user. Group write lets that user edit those files, but setting a
+/// file's mtime to a given time needs its owner: `cargo sqlx prepare`'s
+/// minimal recompile then fails ("Failed to update mtime"), cleans the whole
+/// target directory and rebuilds the workspace from scratch. The run user
+/// gains nothing it could not already do: it can rewrite those files, and
+/// the worker keeps reading and writing them through the shared group.
+/// A file it cannot take over is named on stderr and left as it is.
+pub(crate) const TAKE_OVER_WORKTREE_FILES: &str = "find . \\( -path ./.git -o -path ./target \\) -prune -o -type f ! -user \"$(id -u)\" -exec sh -c 'for f do t=\"$f.rustgrid-take-over\"; if cp -p -- \"$f\" \"$t\" && mv -f -- \"$t\" \"$f\"; then :; else rm -f -- \"$t\"; echo \"could not take over $f\" >&2; fi; done' sh {} +";
+
+/// Runs [`TAKE_OVER_WORKTREE_FILES`] as the run user before a gate. Best
+/// effort: a failure is logged and the gate runs anyway.
+fn take_over_worktree_files(
+    app: &AppContext,
+    reporter: &dyn PreparationLog,
+    repo: &Repo,
+    running: &AtomicBool,
+    environment_allowlist: &[String],
+    executor: &Executor,
+    executor_handle: &ExecutionHandle,
+) -> Result<()> {
+    let timeout = Duration::from_secs(300);
+    let output = executor.captured(
+        executor_handle,
+        &gate_tools::shell(TAKE_OVER_WORKTREE_FILES),
+        RunCommand {
+            args: &[],
+            cwd: &repo.root,
+            stdin_text: None,
+            running,
+            timeout,
+            idle_timeout: None,
+            output_is_activity: None,
+            max_output_bytes: app.config.max_command_output_bytes as usize,
+            environment_allowlist,
+            extra_environment: &[],
+            limits: Some(child_limits(app, timeout)),
+            max_workspace_bytes: app.config.max_workspace_bytes,
+            on_quiet: None,
+        },
+    );
+    let problem = match output {
+        Ok(output) if output.status.success() && output.stderr.trim().is_empty() => None,
+        Ok(output) => Some(combine_output(&output.stdout, &output.stderr)),
+        Err(error)
+            if preparation_error_is_fatal(
+                executor.runs_on_host(),
+                !running.load(Ordering::SeqCst),
+                &error,
+            ) =>
+        {
+            return Err(error.context("could not give the run user its checkout's files"));
+        }
+        Err(error) => Some(format!("{error:#}")),
+    };
+    if let Some(problem) = problem {
+        reporter.step(
+            "worktree_ownership",
+            StepStatus::Failed,
+            "The run user could not take over every checkout file; tools that set file times (cargo sqlx prepare) may rebuild from scratch",
+            Some(json!({"output": truncate_text(problem.trim(), 2_000)})),
+        )?;
+    }
+    Ok(())
+}
+
 /// The CPU limit of a preparation step that leaves a server running for the
 /// gate: the processes it starts inherit the step's limit, so the limit
 /// covers the rest of the run (to its `deadline`), never less than the
@@ -3956,6 +4025,17 @@ fn run_quality_gates(
             )?;
             continue;
         }
+        if matches!(executor, Executor::DisposableVm { .. }) {
+            take_over_worktree_files(
+                app,
+                reporter,
+                repo,
+                running,
+                &policy.agent.environment_allowlist,
+                executor,
+                executor_handle,
+            )?;
+        }
         // Playwright's browser cache and, for Rust repositories, SQLX_OFFLINE.
         let mut gate_environment =
             playwright_environment(app, executor, executor_handle, &repo.root);
@@ -4235,6 +4315,9 @@ fn run_quality_gates(
             Some(json!({
                 "gate_id": gate_policy.id,
                 "exit_code": gate.code,
+                // The signal that ended it, when one did: SIGTERM from a
+                // stopping service is not SIGKILL from the OOM killer.
+                "signal": gate.signal,
                 "source_tree_hash": source_tree_hash,
                 "raw_output_location": processed.raw_output_location,
                 "original_characters": processed.original_characters,
@@ -6041,6 +6124,100 @@ AGENT_EVENTS
         let gate = GateRun::failed("error: migration 3 failed".to_owned());
         assert!(!gate.success && !gate.out_of_time);
         assert!(gate.stderr.contains("migration 3 failed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_run_user_takes_over_checkout_files_it_does_not_own_with_their_mode_and_times() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        let path = |name: &str| root.path().join(name);
+        for dir in ["src", ".git", "target/debug"] {
+            std::fs::create_dir_all(path(dir)).unwrap();
+        }
+        for file in [
+            "src/lib.rs",
+            "src/with space.rs",
+            ".git/index",
+            "target/debug/out",
+        ] {
+            std::fs::write(path(file), file).unwrap();
+        }
+        std::fs::set_permissions(path("src/lib.rs"), std::fs::Permissions::from_mode(0o664))
+            .unwrap();
+        let old = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(path("src/lib.rs"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let inode = |name: &str| std::fs::metadata(path(name)).unwrap().ino();
+        let before = [
+            "src/lib.rs",
+            "src/with space.rs",
+            ".git/index",
+            "target/debug/out",
+        ]
+        .map(inode);
+        let run = |script: &str| {
+            std::process::Command::new("sh")
+                .args(["-c", script])
+                .current_dir(root.path())
+                .output()
+                .unwrap()
+        };
+        // Files this user already owns are left alone.
+        let unchanged = run(TAKE_OVER_WORKTREE_FILES);
+        assert!(unchanged.status.success());
+        assert!(unchanged.stderr.is_empty());
+        assert_eq!(
+            [
+                "src/lib.rs",
+                "src/with space.rs",
+                ".git/index",
+                "target/debug/out"
+            ]
+            .map(inode),
+            before
+        );
+        // As if another user (the worker) owned them all: each is replaced
+        // by a copy this user owns, keeping content, mode and mtime, except
+        // under .git and target.
+        let as_foreign = TAKE_OVER_WORKTREE_FILES.replace("! -user", "-user");
+        assert_ne!(as_foreign, TAKE_OVER_WORKTREE_FILES);
+        let taken = run(&as_foreign);
+        assert!(taken.status.success(), "{taken:?}");
+        assert!(taken.stderr.is_empty(), "{taken:?}");
+        let after = [
+            "src/lib.rs",
+            "src/with space.rs",
+            ".git/index",
+            "target/debug/out",
+        ]
+        .map(inode);
+        assert_ne!(after[0], before[0]);
+        assert_ne!(after[1], before[1]);
+        assert_eq!(after[2..], before[2..]);
+        let lib = std::fs::metadata(path("src/lib.rs")).unwrap();
+        assert_eq!(lib.permissions().mode() & 0o777, 0o664);
+        assert_eq!(lib.modified().unwrap(), old);
+        assert_eq!(
+            std::fs::read_to_string(path("src/with space.rs")).unwrap(),
+            "src/with space.rs"
+        );
+        let leftovers = std::fs::read_dir(path("src"))
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("rustgrid-take-over")
+            })
+            .count();
+        assert_eq!(leftovers, 0);
     }
 
     #[test]

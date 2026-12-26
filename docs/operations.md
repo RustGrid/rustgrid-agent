@@ -1208,6 +1208,16 @@ it. The cache and `bin` directories are writable only by the worker, except
 on `disposable_vm`, where the worker's group (the run user's) can write them
 too. The gate itself is not told where the cache is.
 
+On `disposable_vm` the worker clones and writes the repository as its own
+user, and every gate runs as the run user, which edits those files through
+the shared group but cannot set their times. Before each gate the run user
+therefore takes over every regular file outside `.git` and `target` that it
+does not own: it copies the file (content, mode and times kept) and renames
+the copy over it. Without that, `cargo sqlx prepare`'s minimal recompile
+fails to set `src/lib.rs`'s mtime, cleans the whole target directory and
+rebuilds the workspace from scratch. A file it cannot take over is reported
+in a `worktree_ownership` step, and the gate runs anyway.
+
 Every preparation step and every attempt of the gate ends before the run's own
 deadline, less two minutes for reporting and cleanup. A step that no longer
 fits is reported as not prepared, and a gate that no longer fits as not run,
