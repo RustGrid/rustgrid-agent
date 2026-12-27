@@ -5,6 +5,26 @@ Semantic Versioning.
 
 ## Unreleased
 
+## 1.30.0 - 2026-12-27
+
+### Added
+
+- The worker applies a repository's approved quality gate policy and reports
+  the `quality_gate_policy` capability. It runs exactly the approved gates,
+  checks the approved tooling (`rust`, `node`, `python`, `go`, `postgres`)
+  before the first prompt, and reports each result with the policy's version
+  and hash and the tree it tested. A gate that never started is reported as
+  `not_run`. With an approved policy the run timeout is a hard limit that the
+  elastic time budget doesn't extend, and a gate starts only if its whole
+  approved timeout fits. Runs without an approved policy choose their gates
+  as before.
+
+### Security
+
+- `keyring` is replaced by `keyring-core` and its platform stores, which moves
+  the Linux Secret Service adapter to zbus 6 and clears RUSTSEC-2026-0724.
+  Credentials keep their service and account names.
+
 ### Fixed
 
 - On a disposable hosted VM, stopping or timing out a command now works. The
