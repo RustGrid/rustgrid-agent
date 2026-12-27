@@ -32,6 +32,9 @@ pub const HISTORY_LIMIT: usize = 20;
 /// Multiplier on a gate step's configured limit when it has no history yet,
 /// so a cold build cache is not cut off at the flat limit.
 pub const COLD_CACHE_FACTOR: u32 = 3;
+/// Passing runs of a gate step before its history replaces the cold-cache
+/// allowance: one or two durations say little about the next run.
+pub const HISTORY_MIN_SAMPLES: usize = 3;
 /// Version 2 holds only passing runs. Version 1 (`duration-history.json`)
 /// also held failures that ended a gate early, which made a full gate look
 /// overdue, so it is not read.
@@ -264,6 +267,8 @@ pub struct ProgressSample {
     /// on a cold cache with no history).
     pub gate_elapsed: Option<Duration>,
     pub gate_expected: Option<Duration>,
+    /// The running gate step's own command limit, which ends it.
+    pub gate_limit: Option<Duration>,
     pub total_tokens: u64,
     pub agent_estimate: Option<AgentEstimate>,
 }
@@ -285,18 +290,26 @@ impl ProgressSample {
         }
     }
 
-    /// A running gate is not a stall while it is within 1.5× its usual
-    /// duration, or while it has no measured duration yet (a cold cache): its
-    /// own per-command limit bounds it then.
+    /// A running gate is the run's remaining work, never a stall, while it is
+    /// within its own command limit. A step with no known limit counts while
+    /// it is within 1.5× its usual duration or has none measured yet.
     fn gate_running_healthy(&self) -> bool {
-        self.gate_within_usual() || (self.gate_elapsed.is_some() && self.gate_expected.is_none())
+        match (self.gate_elapsed, self.gate_limit) {
+            (Some(elapsed), Some(limit)) => elapsed <= limit,
+            (Some(_), None) => self.gate_expected.is_none() || self.gate_within_usual(),
+            (None, _) => false,
+        }
     }
 
+    /// How long the running gate may still take: up to 1.5× its usual
+    /// duration, or up to its limit once it is past that or has no history.
     fn gate_remaining(&self) -> Option<Duration> {
-        match (self.gate_elapsed, self.gate_expected) {
-            (Some(elapsed), Some(expected)) => Some(scaled(expected, 1.5).saturating_sub(elapsed)),
-            _ => None,
-        }
+        let elapsed = self.gate_elapsed?;
+        self.gate_expected
+            .map(|expected| scaled(expected, 1.5))
+            .filter(|usual| *usual > elapsed)
+            .or(self.gate_limit)
+            .map(|end| end.saturating_sub(elapsed))
     }
 }
 
@@ -380,6 +393,7 @@ pub struct Extension {
     pub at: Duration,
     pub by: Duration,
     pub reason: String,
+    /// The agent's remaining estimate then; none while a gate was running.
     estimate: Option<Duration>,
 }
 
@@ -388,7 +402,8 @@ pub struct BudgetHandler {
     rules: RuleConfig,
     deadline: Duration,
     extensions: Vec<Extension>,
-    non_shrinking_extensions: u32,
+    /// Extensions in a row at which the agent's estimate had grown.
+    growing_extensions: u32,
     last_work: Option<((u64, u64, u64, u64), Duration)>,
     /// Latest error signature with the attempt count it was seen at, and how
     /// many attempts in a row failed with it.
@@ -404,7 +419,7 @@ impl BudgetHandler {
             rules,
             deadline: budget.soft,
             extensions: Vec::new(),
-            non_shrinking_extensions: 0,
+            growing_extensions: 0,
             last_work: None,
             last_error: None,
             error_repeats: 0,
@@ -498,10 +513,13 @@ impl BudgetHandler {
         grew || sample.gate_running_healthy()
     }
 
+    /// The agent's estimate of its remaining work. It says nothing about a
+    /// gate the worker is running, which is then what remains.
     fn remaining_estimate(sample: &ProgressSample) -> Option<Duration> {
-        sample
-            .gate_remaining()
-            .or_else(|| sample.agent_estimate.as_ref()?.remaining())
+        if sample.gate_running_healthy() {
+            return None;
+        }
+        sample.agent_estimate.as_ref()?.remaining()
     }
 
     /// Counts attempts in a row that failed with the same error signature.
@@ -573,23 +591,31 @@ impl BudgetHandler {
         }
         let estimate = Self::remaining_estimate(sample);
         let previous_estimate = self.extensions.last().and_then(|last| last.estimate);
-        let shrinking = match (previous_estimate, estimate) {
-            (Some(previous), Some(current)) => current < previous,
-            _ => true,
-        };
-        let non_shrinking = if shrinking {
-            0
+        // Growing means a larger estimate than at the last extension. One
+        // that stays the same, such as 0 once the agent is done, is not.
+        let growing = matches!(
+            (previous_estimate, estimate),
+            (Some(previous), Some(current)) if current > previous
+        );
+        self.growing_extensions = if growing {
+            self.growing_extensions + 1
         } else {
-            self.non_shrinking_extensions + 1
+            0
         };
-        if non_shrinking >= 2 {
+        if self.growing_extensions >= 2 {
             return wind_down(WindDownReason::EstimateGrowing);
         }
-        self.non_shrinking_extensions = non_shrinking;
-        let wanted = estimate
-            .map(|remaining| scaled(remaining, 1.3).min(self.budget.step))
-            .unwrap_or(self.budget.step)
-            .max(Duration::from_secs(60));
+        // A progressing run gets at least a full step, and a running gate
+        // enough to finish in, so one extension covers it.
+        let wanted = sample
+            .gate_remaining()
+            .map(|remaining| {
+                now.saturating_add(remaining)
+                    .saturating_add(self.rules.near_deadline)
+                    .saturating_sub(self.deadline)
+            })
+            .unwrap_or_default()
+            .max(self.budget.step);
         let by = Duration::from_secs(wanted.min(room).as_secs());
         if by.is_zero() {
             return BudgetDecision::Continue;
@@ -744,16 +770,27 @@ impl DurationHistory {
         self.percentile(repository, step, 90)
     }
 
-    /// The usual duration of a gate step, its p90: what
-    /// [`ProgressSample::gate_expected`] takes. The extension rule allows a
-    /// gate 1.5× this before it stops counting as progress.
-    pub fn expected(&self, repository: &str, step: &str) -> Option<Duration> {
-        self.p90(repository, step)
+    /// Whether a step has enough durations for its history to be used.
+    fn measured(&self, repository: &str, step: &str) -> bool {
+        let name = |text: &str| text.chars().take(HISTORY_MAX_NAME).collect::<String>();
+        self.repositories
+            .get(&name(repository))
+            .and_then(|steps| steps.get(&name(step)))
+            .is_some_and(|durations| durations.len() >= HISTORY_MIN_SAMPLES)
     }
 
-    /// Elastic limit for a gate step: p90 × 1.5 from history, or the
-    /// configured limit × [`COLD_CACHE_FACTOR`] on the first run. Never below
-    /// the configured limit, and never above `ceiling`.
+    /// The usual duration of a gate step, its p90, once it has
+    /// [`HISTORY_MIN_SAMPLES`]: what [`ProgressSample::gate_expected`] takes.
+    pub fn expected(&self, repository: &str, step: &str) -> Option<Duration> {
+        self.measured(repository, step)
+            .then(|| self.p90(repository, step))
+            .flatten()
+    }
+
+    /// Elastic limit for a gate step: p90 × 1.5 from history, and at least
+    /// the configured limit × [`COLD_CACHE_FACTOR`] until the step has
+    /// [`HISTORY_MIN_SAMPLES`]. Never below the configured limit, and never
+    /// above `ceiling`.
     pub fn elastic_limit(
         &self,
         repository: &str,
@@ -761,10 +798,16 @@ impl DurationHistory {
         configured: Duration,
         ceiling: Duration,
     ) -> Duration {
+        let allowance = if self.measured(repository, step) {
+            Duration::ZERO
+        } else {
+            configured.saturating_mul(COLD_CACHE_FACTOR)
+        };
         let elastic = self
             .p90(repository, step)
             .map(|p90| scaled(p90, 1.5))
-            .unwrap_or_else(|| configured.saturating_mul(COLD_CACHE_FACTOR));
+            .unwrap_or_default()
+            .max(allowance);
         elastic.min(ceiling.max(configured)).max(configured)
     }
 }
@@ -1317,7 +1360,7 @@ mod tests {
     }
 
     #[test]
-    fn extensions_are_sized_by_the_remaining_estimate() {
+    fn a_progressing_run_is_never_extended_by_less_than_a_step() {
         let mut handler = BudgetHandler::new(budget(60, 180), RuleConfig::default());
         handler.observe(sample(40, 100));
         let mut near = sample(46, 200);
@@ -1330,9 +1373,110 @@ mod tests {
         let record = handler.observe(near);
         assert!(matches!(
             record.decision,
-            BudgetDecision::Extend { by, .. } if by == Duration::from_secs(390)
+            BudgetDecision::Extend { by, .. } if by == minutes(15)
         ));
-        assert_eq!(record.deadline, minutes(60) + Duration::from_secs(390));
+        assert_eq!(record.deadline, minutes(75));
+    }
+
+    fn agent_done(mut sample: ProgressSample) -> ProgressSample {
+        sample.agent_estimate = parse_agent_estimate(
+            r#"RUSTGRID_PROGRESS: {"phase":"validating","done_percent":100,"remaining_minutes":0,"blockers":[]}"#,
+        );
+        assert!(sample.agent_estimate.is_some());
+        sample
+    }
+
+    #[test]
+    fn an_estimate_flat_at_zero_is_not_growing() {
+        let mut handler = BudgetHandler::new(budget(60, 240), RuleConfig::default());
+        for at in 40..=200 {
+            let record = handler.observe(agent_done(sample(at, at * 10)));
+            assert!(
+                !matches!(record.decision, BudgetDecision::WindDown { .. }),
+                "{record:?}"
+            );
+        }
+        assert!(handler.extensions().len() >= 3);
+        assert!(handler.extensions().iter().all(|e| e.by >= minutes(15)));
+    }
+
+    /// Observes a gate from minute `start` for `length` minutes, sampled
+    /// every minute after the agent said it had nothing left to do.
+    fn observe_gate(
+        handler: &mut BudgetHandler,
+        start: u64,
+        length: u64,
+        expected: Option<Duration>,
+        limit: Duration,
+    ) {
+        for at in 0..start {
+            handler.observe(sample(at, at.min(5) * 10 + at / 9));
+        }
+        for at in start..=start + length {
+            assert!(minutes(at) < handler.deadline(), "stopped at {at} min");
+            let mut gate = agent_done(sample(at, 60));
+            gate.phase = Some(RunPhase::Gate);
+            gate.gate_elapsed = Some(minutes(at - start));
+            gate.gate_expected = expected;
+            gate.gate_limit = Some(limit);
+            let record = handler.observe(gate);
+            assert!(
+                !matches!(record.decision, BudgetDecision::WindDown { .. }),
+                "{record:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_extension_covers_a_cold_gate_that_starts_near_the_deadline() {
+        // A 35-minute cold gate from minute 55 of a 75-minute deadline.
+        let mut handler = BudgetHandler::new(budget(75, 180), RuleConfig::default());
+        observe_gate(&mut handler, 55, 35, None, minutes(135));
+        assert_eq!(handler.extensions().len(), 1, "{:?}", handler.extensions());
+        assert!(handler.deadline() <= minutes(180));
+    }
+
+    #[test]
+    fn the_gate_of_run_1096101e_is_extended_instead_of_wound_down() {
+        // RUSTGRID-198: the agent finished at minute 2 with 0 min left and
+        // the backend gate ran from minute 5 on a server with no history. It
+        // used to get two 1-minute extensions and then a wind-down.
+        let mut handler = BudgetHandler::new(budget(60, 180), RuleConfig::default());
+        observe_gate(&mut handler, 5, 100, None, minutes(135));
+        assert_eq!(handler.extensions().len(), 1, "{:?}", handler.extensions());
+    }
+
+    #[test]
+    fn the_gate_of_rustgrid_104_is_extended_instead_of_wound_down() {
+        // A gate at 18 and 22 times its usual 30 seconds, but inside its own
+        // limit, decided on twice within a second.
+        let mut handler = BudgetHandler::new(budget(60, 180), RuleConfig::default());
+        for (at, diff) in [(40, 100), (50, 200)] {
+            handler.observe(sample(at, diff));
+        }
+        for seconds in [3_600, 3_601, 3_602, 3_660] {
+            let mut gate = agent_done(sample(60, 300));
+            gate.at = Duration::from_secs(seconds);
+            gate.gate_elapsed = Some(Duration::from_secs(seconds - 3_062));
+            gate.gate_expected = Some(Duration::from_secs(30));
+            gate.gate_limit = Some(minutes(45));
+            let record = handler.observe(gate);
+            assert!(
+                !matches!(record.decision, BudgetDecision::WindDown { .. }),
+                "{record:?}"
+            );
+        }
+        let last = handler.extensions().last().unwrap();
+        assert!(last.by >= minutes(15), "{last:?}");
+        assert!(handler.deadline() >= minutes(51 + 45));
+    }
+
+    #[test]
+    fn a_gate_past_its_own_limit_no_longer_counts_as_progress() {
+        let mut gate = sample(50, 100);
+        gate.gate_elapsed = Some(minutes(46));
+        gate.gate_limit = Some(minutes(45));
+        assert!(!gate.gate_running_healthy());
     }
 
     #[test]
@@ -1413,7 +1557,19 @@ mod tests {
             Duration::from_secs(1500)
         );
         let mut fast = DurationHistory::default();
-        fast.record("o/r", "fmt", Duration::from_secs(5));
+        for runs in 1..=HISTORY_MIN_SAMPLES {
+            assert_eq!(
+                fast.elastic_limit("o/r", "fmt", configured, ceiling),
+                Duration::from_secs(2700),
+                "the cold-cache allowance holds until there are enough samples"
+            );
+            assert_eq!(fast.expected("o/r", "fmt"), None);
+            fast.record("o/r", "fmt", Duration::from_secs(5));
+            assert_eq!(fast.repositories["o/r"]["fmt"].len(), runs);
+        }
+        assert_eq!(fast.expected("o/r", "fmt"), Some(Duration::from_secs(5)));
+        assert_eq!(fast.expected("other/repo", "fmt"), None);
+        assert_eq!(fast.expected("o/r", "cargo test"), None);
         assert_eq!(
             fast.elastic_limit("o/r", "fmt", configured, ceiling),
             configured,

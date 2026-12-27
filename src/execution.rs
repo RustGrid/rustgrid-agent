@@ -4479,7 +4479,9 @@ fn run_quality_gates(
                         extra_environment,
                         limits: Some(child_limits(app, timeout)),
                         max_workspace_bytes: app.config.max_workspace_bytes,
-                        on_quiet: None,
+                        // A gate can run for hours: what the time budget
+                        // decides meanwhile shows in the run's activity then.
+                        on_quiet: Some(&|| reporter.publish_time_budget_decisions()),
                     },
                 )?;
                 let output = combine_output(&gate.stdout, &gate.stderr);
@@ -4519,7 +4521,7 @@ fn run_quality_gates(
             GateRun::out_of_time()
         } else {
             if let Some(budget) = reporter.time_budget() {
-                budget.gate_started(&gate_policy.id);
+                budget.gate_started(&gate_policy.id, gate_limit);
             }
             let checked = run_gate_with_memory_retry(
                 reporter,

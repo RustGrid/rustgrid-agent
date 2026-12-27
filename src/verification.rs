@@ -37,6 +37,7 @@ use crate::{
     rust_toolchain, shutdown,
     supervisor::{
         LeaseControlPlane, LeaseRenewalError, RunDeadline, RunSupervisor, RunSupervisorConfig,
+        StopGrace,
     },
     trace::redact::redact,
     workspace::{directory_size, git_hooks_disabled, validate_run_id},
@@ -556,6 +557,7 @@ fn read_only_git_cancellable(
             environment_allowlist: None,
             extra_environment: &extra_environment,
             limits: None,
+            owner: command::ProcessOwner::Worker,
             on_quiet: None,
         },
         |line| {
@@ -843,6 +845,8 @@ pub(crate) fn execute_assignment(
             heartbeat_interval: Duration::from_secs(context.config.heartbeat_interval_seconds),
             lease_seconds: remaining,
             deadline: RunDeadline::fixed(timeout),
+            // The claim has a fixed deadline and reports its own result.
+            stop_grace: StopGrace::default(),
         },
     );
     let head_sha = assignment
