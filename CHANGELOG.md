@@ -5,6 +5,15 @@ Semantic Versioning.
 
 ## Unreleased
 
+### Added
+
+- A run that ends on a failed quality gate saves its code first (AGENT-112).
+  The changes are pushed to the run's branch and kept in a draft pull request
+  that says it is not ready to merge and shows the failed gate's output. The
+  run still ends failed. Until now the code stayed on the machine, and a
+  hosted run lost it. See [saving the code when a gate
+  fails](docs/operations.md#saving-the-code-when-a-gate-fails).
+
 ## 1.30.0 - 2026-12-27
 
 ### Added

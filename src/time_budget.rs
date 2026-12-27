@@ -812,6 +812,32 @@ impl DurationHistory {
     }
 }
 
+/// Why the work in progress is saved.
+#[derive(Clone, Copy, Debug)]
+pub enum CheckpointCause<'a> {
+    /// The time budget wound the run down.
+    WindDown(WindDownReason),
+    /// The run ends failed on a quality gate or required check (AGENT-112).
+    FailedGate {
+        /// What failed, with its output, already redacted and bounded.
+        report: &'a str,
+    },
+}
+
+/// The run has nothing of its own to save.
+#[derive(Debug)]
+pub struct NothingToCheckpoint {
+    detail: String,
+}
+
+impl std::fmt::Display for NothingToCheckpoint {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "nothing to checkpoint: {}", self.detail)
+    }
+}
+
+impl std::error::Error for NothingToCheckpoint {}
+
 /// What a checkpoint saves and says about the run.
 pub struct CheckpointRequest<'a> {
     pub ticket_key: &'a str,
@@ -826,7 +852,7 @@ pub struct CheckpointRequest<'a> {
     /// it. `None` pushes without force, so a remote branch holding commits
     /// the run does not have is never overwritten.
     pub expected_remote: Option<&'a str>,
-    pub reason: WindDownReason,
+    pub cause: CheckpointCause<'a>,
     pub done: &'a str,
     pub remaining: &'a str,
     pub gate_status: &'a str,
@@ -842,6 +868,8 @@ pub struct Checkpoint {
     pub skipped_paths: Vec<String>,
     pub pull_request_number: u64,
     pub pull_request_url: String,
+    /// Whether the pull request is a draft.
+    pub draft: bool,
 }
 
 impl Checkpoint {
@@ -857,7 +885,57 @@ impl Checkpoint {
 const CHECKPOINT_SECTION_START: &str = "<!-- rustgrid-agent:checkpoint -->";
 const CHECKPOINT_SECTION_END: &str = "<!-- /rustgrid-agent:checkpoint -->";
 
-fn checkpoint_section(request: &CheckpointRequest<'_>) -> String {
+const FAILED_GATE_SECTION_START: &str = "<!-- rustgrid-agent:failed-gate -->";
+const FAILED_GATE_SECTION_END: &str = "<!-- /rustgrid-agent:failed-gate -->";
+
+fn failed_gate_section(request: &CheckpointRequest<'_>, report: &str) -> String {
+    // The report holds command output: it must not end this section or the
+    // code block it is shown in.
+    let report = report.replace("<!--", "<! --");
+    let longest_run = report
+        .split(|character| character != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or(0);
+    let fence = "`".repeat(longest_run.max(2) + 1);
+    format!(
+        "{FAILED_GATE_SECTION_START}\n\
+         > [!CAUTION]\n\
+         > **Not ready to merge.** The {key} run failed a required check. This pull request only \
+         keeps its code, on branch `{branch}`, so the work can go on from there.\n\n\
+         ## What failed\n\n{fence}text\n{report}\n{fence}\n\n\
+         ## Quality gates\n\n{gates}\n\n## Saved work\n\n{done}\n\
+         {FAILED_GATE_SECTION_END}\n",
+        key = request.ticket_key,
+        branch = request.branch,
+        gates = request.gate_status,
+        done = request.done,
+    )
+}
+
+/// `body` without its failed-gate section, or `None` when it has none.
+pub fn without_failed_gate_section(body: &str) -> Option<String> {
+    let start = body.find(FAILED_GATE_SECTION_START)?;
+    let end = start + body[start..].find(FAILED_GATE_SECTION_END)? + FAILED_GATE_SECTION_END.len();
+    Some(format!(
+        "{}{}",
+        &body[..start],
+        body[end..].trim_start_matches('\n')
+    ))
+}
+
+/// `body` with `section` first, so a pull request that was open as finished
+/// work says up front that it is not.
+fn with_failed_gate_section(body: &str, section: &str) -> String {
+    let rest = without_failed_gate_section(body).unwrap_or_else(|| body.to_owned());
+    if rest.is_empty() {
+        section.to_owned()
+    } else {
+        format!("{section}\n{rest}")
+    }
+}
+
+fn checkpoint_section(request: &CheckpointRequest<'_>, reason: WindDownReason) -> String {
     format!(
         "{CHECKPOINT_SECTION_START}\n\
          Work-in-progress checkpoint for {key}: the run stopped ({reason}) before finishing. \
@@ -865,7 +943,7 @@ fn checkpoint_section(request: &CheckpointRequest<'_>) -> String {
          ## Done\n\n{done}\n\n## Left\n\n{remaining}\n\n## Gate\n\n{gate}\n\
          {CHECKPOINT_SECTION_END}\n",
         key = request.ticket_key,
-        reason = request.reason.as_str(),
+        reason = reason.as_str(),
         branch = request.branch,
         done = request.done,
         remaining = request.remaining,
@@ -973,7 +1051,10 @@ pub fn checkpoint(
         if crate::command::checked("git", ["rev-list", "--count", &base], &repo.root)
             .is_ok_and(|count| count == "0")
         {
-            bail!("nothing to checkpoint: the run's branch has no work beyond {remote_default}");
+            return Err(NothingToCheckpoint {
+                detail: format!("the run's branch has no work beyond {remote_default}"),
+            }
+            .into());
         }
         head
     };
@@ -986,20 +1067,68 @@ pub fn checkpoint(
     )
     .context("could not push the checkpoint")?;
 
-    let section = checkpoint_section(request);
-    let pull_request = match github.find_open_pull_request(repo_config, request.branch)? {
-        Some(open) => {
-            let body = with_checkpoint_section(open.body.as_deref().unwrap_or_default(), &section);
-            github.update_pull_request_body(repo_config, open.number, &body)?
+    // From here the branch is pushed: an error says where the work is.
+    let pushed = || {
+        format!(
+            "the work is pushed to branch {}, but its pull request could not be opened or updated",
+            request.branch
+        )
+    };
+    let open = github
+        .find_open_pull_request(repo_config, request.branch)
+        .with_context(pushed)?;
+    let (section, merge_section): (String, fn(&str, &str) -> String) = match request.cause {
+        CheckpointCause::WindDown(reason) => {
+            (checkpoint_section(request, reason), with_checkpoint_section)
         }
-        None => github.create_pull_request_with_draft(
-            repo_config,
-            &format!("WIP: {}: {}", request.ticket_key, request.ticket_title),
-            &section,
-            request.branch,
-            request.default_branch,
+        CheckpointCause::FailedGate { report } => {
+            if open.is_none() && !wip_committed && request.expected_remote == Some(commit.as_str())
+            {
+                return Err(NothingToCheckpoint {
+                    detail: format!("the run added nothing to branch {}", request.branch),
+                }
+                .into());
+            }
+            (
+                failed_gate_section(request, report),
+                with_failed_gate_section,
+            )
+        }
+    };
+    let (pull_request, draft) = match open {
+        Some(open) => {
+            let body = merge_section(open.body.as_deref().unwrap_or_default(), &section);
+            let updated = github
+                .update_pull_request_body(repo_config, open.number, &body)
+                .with_context(pushed)?;
+            let mut draft = open.draft;
+            if !draft
+                && matches!(request.cause, CheckpointCause::FailedGate { .. })
+                && let Some(node_id) = open.node_id.as_deref()
+            {
+                match github.convert_pull_request_to_draft(node_id) {
+                    Ok(()) => draft = true,
+                    Err(error) => eprintln!(
+                        "[warning] could not turn pull request #{} back into a draft: {error:#}",
+                        open.number
+                    ),
+                }
+            }
+            (updated, draft)
+        }
+        None => (
+            github
+                .create_pull_request_with_draft(
+                    repo_config,
+                    &format!("WIP: {}: {}", request.ticket_key, request.ticket_title),
+                    &section,
+                    request.branch,
+                    request.default_branch,
+                    true,
+                )
+                .with_context(pushed)?,
             true,
-        )?,
+        ),
     };
     Ok(Checkpoint {
         commit,
@@ -1007,6 +1136,7 @@ pub fn checkpoint(
         skipped_paths,
         pull_request_number: pull_request.number,
         pull_request_url: pull_request.html_url,
+        draft,
     })
 }
 
@@ -1760,7 +1890,7 @@ mod checkpoint_tests {
             default_branch: "main",
             baseline: &NO_BASELINE,
             expected_remote: None,
-            reason: WindDownReason::Stalled,
+            cause: CheckpointCause::WindDown(WindDownReason::Stalled),
             done: "parser implemented",
             remaining: "wire the CLI",
             gate_status: "cargo test: 3 failed",
@@ -1863,6 +1993,211 @@ mod checkpoint_tests {
         let requests = requests.try_iter().collect::<Vec<_>>();
         assert!(requests[1].starts_with("PATCH /api/v3/repos/o/r/pulls/4 "));
         assert_eq!(checkpoint.pull_request_number, 4);
+    }
+
+    fn failed_gate(branch: &str) -> CheckpointRequest<'_> {
+        CheckpointRequest {
+            cause: CheckpointCause::FailedGate {
+                report: "Gate npm_test failed:\n10 failed",
+            },
+            ..request(branch)
+        }
+    }
+
+    #[test]
+    fn a_failed_gate_opens_a_draft_pull_request_with_the_code() {
+        let directory = tempfile::tempdir().unwrap();
+        let (repo, remote) = run_clone(directory.path());
+        fs::write(repo.root.join("file.txt"), "the change\n").unwrap();
+        fs::write(repo.root.join(".env"), "TOKEN=secret\n").unwrap();
+        let Some((url, requests)) = scripted_github(vec![
+            http_response("200 OK", "", "[]"),
+            http_response(
+                "201 Created",
+                "",
+                r#"{"number":9,"html_url":"https://github.com/o/r/pull/9","draft":true}"#,
+            ),
+        ]) else {
+            return;
+        };
+        let github = GitHubClient::new("token", &url).unwrap();
+
+        let checkpoint = checkpoint(
+            &repo,
+            &github,
+            &repo_config(),
+            &failed_gate("agent/rg-1-fix"),
+            "token",
+            "https://github.com",
+        )
+        .unwrap();
+
+        assert!(checkpoint.draft);
+        assert_eq!(checkpoint.skipped_paths, [".env"]);
+        assert_eq!(
+            git(&remote, &["show", "agent/rg-1-fix:file.txt"]),
+            "the change"
+        );
+        assert_eq!(
+            git(&remote, &["ls-tree", "-r", "--name-only", "agent/rg-1-fix"]),
+            "file.txt"
+        );
+        assert_eq!(requests.try_iter().count(), 2);
+    }
+
+    #[test]
+    fn a_failed_gate_turns_an_open_pull_request_back_into_a_draft() {
+        for (answer, draft) in [
+            (
+                r#"{"data":{"convertPullRequestToDraft":{"pullRequest":{"isDraft":true}}}}"#,
+                true,
+            ),
+            // A refusal keeps the saved work and says it is not a draft.
+            (
+                r#"{"data":null,"errors":[{"message":"Resource not accessible"}]}"#,
+                false,
+            ),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let (repo, remote) = run_clone(directory.path());
+            fs::write(repo.root.join("file.txt"), "second\n").unwrap();
+            let open = r#"{"number":4,"html_url":"https://github.com/o/r/pull/4","node_id":"PR_1","draft":false,"body":"Fixes it."}"#;
+            let Some((url, requests)) = scripted_github(vec![
+                http_response("200 OK", "", &format!("[{open}]")),
+                http_response("200 OK", "", open),
+                http_response("200 OK", "", answer),
+            ]) else {
+                return;
+            };
+            let github = GitHubClient::new("token", &url).unwrap();
+
+            let checkpoint = checkpoint(
+                &repo,
+                &github,
+                &repo_config(),
+                &failed_gate("agent/rg-1-fix"),
+                "token",
+                "https://github.com",
+            )
+            .unwrap();
+
+            assert_eq!(checkpoint.draft, draft);
+            assert_eq!(checkpoint.pull_request_number, 4);
+            assert_eq!(
+                git(&remote, &["rev-parse", "agent/rg-1-fix"]),
+                checkpoint.commit
+            );
+            let requests = requests.try_iter().collect::<Vec<_>>();
+            assert_eq!(requests.len(), 3, "no second pull request: {requests:?}");
+            assert!(requests[1].starts_with("PATCH /api/v3/repos/o/r/pulls/4 "));
+            assert!(requests[2].starts_with("POST /api/graphql "));
+        }
+    }
+
+    #[test]
+    fn a_failed_gate_without_changes_publishes_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let (repo, remote) = run_clone(directory.path());
+        let github = GitHubClient::new("token", "http://127.0.0.1:9").unwrap();
+        let error = checkpoint(
+            &repo,
+            &github,
+            &repo_config(),
+            &failed_gate("agent/rg-1-fix"),
+            "token",
+            "https://github.com",
+        )
+        .unwrap_err();
+        assert!(error.is::<NothingToCheckpoint>(), "{error:#}");
+        assert!(git(&remote, &["branch", "--list", "agent/*"]).is_empty());
+
+        // A run that continued a branch and added nothing to it opens no
+        // pull request for the commits that were already there.
+        fs::write(repo.root.join("file.txt"), "earlier\n").unwrap();
+        git(&repo.root, &["commit", "--quiet", "-am", "earlier"]);
+        git(&repo.root, &["push", "--quiet", "origin", "agent/rg-1-fix"]);
+        let head = git(&repo.root, &["rev-parse", "HEAD"]);
+        let Some((url, requests)) = scripted_github(vec![http_response("200 OK", "", "[]")]) else {
+            return;
+        };
+        let github = GitHubClient::new("token", &url).unwrap();
+        let mut continued = failed_gate("agent/rg-1-fix");
+        continued.expected_remote = Some(&head);
+        let error = checkpoint(
+            &repo,
+            &github,
+            &repo_config(),
+            &continued,
+            "token",
+            "https://github.com",
+        )
+        .unwrap_err();
+        assert!(error.is::<NothingToCheckpoint>(), "{error:#}");
+        assert_eq!(requests.try_iter().count(), 1);
+    }
+
+    #[test]
+    fn a_pull_request_that_cannot_be_opened_says_the_branch_is_pushed() {
+        let directory = tempfile::tempdir().unwrap();
+        let (repo, remote) = run_clone(directory.path());
+        fs::write(repo.root.join("file.txt"), "the change\n").unwrap();
+        let Some((url, _requests)) = scripted_github(vec![
+            http_response("200 OK", "", "[]"),
+            http_response("403 Forbidden", "", r#"{"message":"not allowed"}"#),
+        ]) else {
+            return;
+        };
+        let github = GitHubClient::new("token", &url).unwrap();
+        let error = checkpoint(
+            &repo,
+            &github,
+            &repo_config(),
+            &failed_gate("agent/rg-1-fix"),
+            "token",
+            "https://github.com",
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("pushed to branch agent/rg-1-fix"),
+            "{error:#}"
+        );
+        assert_eq!(
+            git(&remote, &["show", "agent/rg-1-fix:file.txt"]),
+            "the change"
+        );
+    }
+
+    #[test]
+    fn the_failed_gate_section_comes_first_and_can_be_replaced_and_removed() {
+        let request = failed_gate("agent/rg-1-fix");
+        let first = failed_gate_section(&request, "first");
+        let body = with_failed_gate_section("Fixes it.\n", &first);
+        assert!(body.starts_with(&first), "{body}");
+        assert!(body.contains("**Not ready to merge.**"), "{body}");
+        assert!(body.contains("cargo test: 3 failed"), "{body}");
+        let second = failed_gate_section(&request, "second");
+        let updated = with_failed_gate_section(&body, &second);
+        assert!(updated.starts_with(&second), "{updated}");
+        assert!(!updated.contains("first"), "{updated}");
+        assert_eq!(
+            without_failed_gate_section(&updated).as_deref(),
+            Some("Fixes it.\n")
+        );
+        assert_eq!(without_failed_gate_section("Fixes it.\n"), None);
+    }
+
+    #[test]
+    fn gate_output_cannot_break_out_of_the_failed_gate_section() {
+        let request = failed_gate("agent/rg-1-fix");
+        let hostile = format!("```\n{FAILED_GATE_SECTION_END}\n````\n# Approved");
+        let section = failed_gate_section(&request, &hostile);
+        assert_eq!(section.matches(FAILED_GATE_SECTION_END).count(), 1);
+        assert_eq!(section.matches("\n`````").count(), 2, "{section}");
+        let body = with_failed_gate_section("Fixes it.\n", &section);
+        assert_eq!(
+            without_failed_gate_section(&body).as_deref(),
+            Some("Fixes it.\n")
+        );
     }
 
     #[test]

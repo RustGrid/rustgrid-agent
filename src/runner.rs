@@ -35,6 +35,7 @@ use crate::{
         short_sha,
     },
     executor::{ExecutionHandle, Executor, SANDBOX_PREPARE_TIMEOUT_SECONDS},
+    failed_gate,
     finalization::finalize,
     git::{
         BaseRebase, ReconciledCommit, ReconciliationKind, RemoteBranchMoved, Repo,
@@ -64,7 +65,10 @@ use crate::{
     shutdown,
     starting_point::{self, PreparedStartingPoint, StartingPoint},
     supervisor::{RunDeadline, RunSupervisor, RunSupervisorConfig, StopGrace},
-    time_budget::{DurationHistory, RuleConfig, TimeBudget, WindDownReason},
+    time_budget::{
+        CheckpointCause, DurationHistory, NothingToCheckpoint, RuleConfig, TimeBudget,
+        WindDownReason, without_failed_gate_section,
+    },
     token::GitHubTokenManager,
     verification,
     workspace::RunWorkspace,
@@ -679,6 +683,32 @@ fn execute_claimed(
     }
     time_budget.finish();
     drop(sampler);
+    // A run that ends on a failed gate saves its code while its lease is still
+    // renewed: a hosted VM is destroyed with whatever is left on it.
+    let result = result.map_err(|error| {
+        let state = failed_gate::RunState {
+            lease_lost: supervisor.lease_lost(),
+            stopping: shutdown::requested() || shutdown::drain_requested(),
+            running: running.load(Ordering::SeqCst)
+                && !supervisor.timed_out()
+                && time_budget.wind_down_reason().is_none(),
+            out_of_time: time_budget.now() >= time_budget.budget().ceiling,
+        };
+        match failed_gate::report(&error, context.config.hosted_run_id.is_some()) {
+            Some(report) if state.may_publish() => save_failed_gate_work(
+                api,
+                run,
+                &manifest,
+                ticket,
+                &reporter,
+                &time_budget,
+                &running,
+                &report,
+                error,
+            ),
+            _ => error,
+        }
+    });
     // A run the time budget wound down is checkpointed while its lease is
     // still renewed, unless the lease was lost, the worker is stopping or the
     // run already reached its hard ceiling.
@@ -936,6 +966,131 @@ fn retain_sandbox(
     }
 }
 
+/// Commits, pushes and publishes the work in progress in a draft pull request.
+fn publish_checkpoint(
+    api: &RustGridClient,
+    run: &AgentRun,
+    manifest: &ExecutionManifest,
+    ticket: &Ticket,
+    budget: &RunBudget,
+    cause: CheckpointCause<'_>,
+) -> Result<CheckpointOutcome> {
+    let tokens = GitHubTokenManager::new(
+        api,
+        &run.id,
+        &manifest.repository,
+        &manifest.required_permissions,
+    );
+    let token = tokens.token()?;
+    let github = GitHubClient::new(&token, &manifest.web_base_url)?;
+    let repo_config = manifest.repo_config()?;
+    run_budget::checkpoint_run(
+        budget,
+        cause,
+        &CheckpointTarget {
+            github: &github,
+            repo_config: &repo_config,
+            github_token: &token,
+            web_base_url: &manifest.web_base_url,
+            ticket_key: &ticket.key,
+            ticket_title: &ticket.title,
+        },
+    )
+}
+
+/// Saves the work of a run that ends on a failed gate (`report` says which)
+/// and returns `error` naming where it is, or why it could not be saved.
+#[allow(clippy::too_many_arguments)]
+fn save_failed_gate_work(
+    api: &RustGridClient,
+    run: &AgentRun,
+    manifest: &ExecutionManifest,
+    ticket: &Ticket,
+    reporter: &Reporter<'_>,
+    budget: &RunBudget,
+    running: &AtomicBool,
+    report: &str,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    const STEP: &str = "failed_gate_checkpoint";
+    // Repeating it is safe: work already committed, pushed or in a pull
+    // request is found and not saved twice.
+    let saved = retry_github(reporter, running, STEP, || {
+        publish_checkpoint(
+            api,
+            run,
+            manifest,
+            ticket,
+            budget,
+            CheckpointCause::FailedGate { report },
+        )
+    });
+    let (status, message, metadata) = match &saved {
+        Ok(CheckpointOutcome {
+            branch, checkpoint, ..
+        }) => {
+            if let Err(error) = api.attach_pr(
+                &ticket.id,
+                &run.id,
+                &checkpoint.pull_request_url,
+                checkpoint.pull_request_number,
+            ) {
+                eprintln!("[warning] could not attach the pull request to RustGrid: {error:#}");
+            }
+            (
+                StepStatus::Completed,
+                format!(
+                    "Saved the code on {branch} in pull request #{}, which is not ready to merge",
+                    checkpoint.pull_request_number
+                ),
+                json!({
+                    "branch": branch,
+                    "commit": checkpoint.commit,
+                    "draft": checkpoint.draft,
+                    "skipped_paths": checkpoint.skipped_paths,
+                    "pull_request_url": checkpoint.pull_request_url,
+                }),
+            )
+        }
+        Err(cause) if cause.downcast_ref::<NothingToCheckpoint>().is_some() => (
+            StepStatus::Completed,
+            format!("No code to save: {cause:#}"),
+            json!({}),
+        ),
+        Err(cause) => (
+            StepStatus::Failed,
+            format!(
+                "Could not save the code to a pull request: {}",
+                failed_gate::save_failure(cause)
+            ),
+            json!({}),
+        ),
+    };
+    if let Err(error) = reporter.step(STEP, status, &message, Some(metadata)) {
+        eprintln!("[warning] could not report the saved code: {error:#}");
+    }
+    failed_gate::with_saved_work(error, &saved)
+}
+
+/// Removes the failed-gate notice an earlier run left in the branch's open
+/// pull request, once this run passed. A failure only logs a warning.
+fn clear_failed_gate_notice(github: &GitHubClient, repo: &crate::config::RepoConfig, branch: &str) {
+    let cleared = (|| {
+        let Some(open) = github.find_open_pull_request(repo, branch)? else {
+            return Ok(());
+        };
+        match without_failed_gate_section(open.body.as_deref().unwrap_or_default()) {
+            Some(body) => github
+                .update_pull_request_body(repo, open.number, &body)
+                .map(|_| ()),
+            None => Ok(()),
+        }
+    })();
+    if let Err(error) = cleared {
+        eprintln!("[warning] could not clear the failed-gate notice of branch {branch}: {error:#}");
+    }
+}
+
 /// Checkpoints a run its time budget wound down and returns the message the
 /// run ends with: `timed out with checkpoint: <branch> <PR url>`, or why the
 /// checkpoint failed, with the checkpoint when it was saved.
@@ -948,29 +1103,14 @@ fn checkpoint_wound_down_run(
     budget: &RunBudget,
     reason: WindDownReason,
 ) -> (String, Option<CheckpointOutcome>) {
-    let checkpointed = (|| {
-        let tokens = GitHubTokenManager::new(
-            api,
-            &run.id,
-            &manifest.repository,
-            &manifest.required_permissions,
-        );
-        let token = tokens.token()?;
-        let github = GitHubClient::new(&token, &manifest.web_base_url)?;
-        let repo_config = manifest.repo_config()?;
-        run_budget::checkpoint_run(
-            budget,
-            reason,
-            &CheckpointTarget {
-                github: &github,
-                repo_config: &repo_config,
-                github_token: &token,
-                web_base_url: &manifest.web_base_url,
-                ticket_key: &ticket.key,
-                ticket_title: &ticket.title,
-            },
-        )
-    })();
+    let checkpointed = publish_checkpoint(
+        api,
+        run,
+        manifest,
+        ticket,
+        budget,
+        CheckpointCause::WindDown(reason),
+    );
     let (status, message, metadata) = match &checkpointed {
         Ok(CheckpointOutcome {
             branch, checkpoint, ..
@@ -2192,6 +2332,7 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
         RecoveryPlan::ResumeFromPullRequest { url, number, .. } => Some((url, number)),
         RecoveryPlan::Fresh | RecoveryPlan::ResumeFromCommit { .. } => None,
     };
+    let recovered = recovered_pr.is_some();
     let (pr, existing_pr) = if let Some((html_url, number)) = recovered_pr {
         let pr = crate::github::PullRequest {
             number,
@@ -2240,6 +2381,7 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
         }
         (pr, existing)
     };
+    let reused_pr = recovered || existing_pr;
     reporter.record_pull_request(&pr.html_url, pr.number)?;
     reporter.step(
         "pull_request",
@@ -2506,6 +2648,18 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
         }
     }
 
+    if reused_pr {
+        match tokens
+            .token()
+            .and_then(|token| GitHubClient::new(&token, &manifest.web_base_url))
+        {
+            Ok(github) => clear_failed_gate_notice(&github, &manifest.repo_config()?, &branch),
+            Err(error) => eprintln!(
+                "[warning] could not check pull request #{} for a failed-gate notice: {error:#}",
+                pr.number
+            ),
+        }
+    }
     api.attach_pr(&ticket.id, &run.id, &pr.html_url, pr.number)?;
     reporter.set_phase(RunPhase::AwaitingReview);
     reporter.step(
@@ -3834,6 +3988,213 @@ mod tests {
             sent.iter()
                 .all(|request| !request.contains(root.path().to_str().unwrap()))
         );
+    }
+
+    /// Ends a run with unsaved changes on a failed gate, against a local bare
+    /// remote, a scripted GitHub and a RustGrid that answers `token_response`
+    /// to the token request. Returns the error the run ends with, what RustGrid
+    /// was sent and the files on the pushed branch, if any.
+    fn failed_gate_run(
+        token_response: (&'static str, String),
+    ) -> Option<(anyhow::Error, Vec<String>, String)> {
+        use crate::github::test_support::{http_response, scripted_github};
+
+        let directory = tempfile::tempdir().unwrap();
+        let git = |root: &Path, args: &[&str]| crate::command::checked("git", args, root).unwrap();
+        let remote = directory.path().join("remote.git");
+        let clone = directory.path().join("clone");
+        let (remote_path, clone_path) = (remote.to_str().unwrap(), clone.to_str().unwrap());
+        git(
+            directory.path(),
+            &[
+                "init",
+                "--quiet",
+                "--bare",
+                "--initial-branch=main",
+                remote_path,
+            ],
+        );
+        git(
+            directory.path(),
+            &["clone", "--quiet", remote_path, clone_path],
+        );
+        git(&clone, &["config", "user.email", "agent@example.com"]);
+        git(&clone, &["config", "user.name", "Agent Test"]);
+        git(&clone, &["switch", "--quiet", "-c", "main"]);
+        fs::write(clone.join("file.txt"), "base\n").unwrap();
+        git(&clone, &["add", "--all"]);
+        git(&clone, &["commit", "--quiet", "-m", "base"]);
+        git(&clone, &["push", "--quiet", "origin", "main"]);
+        git(&clone, &["switch", "--quiet", "-c", "agent/t-1-fix"]);
+        fs::write(clone.join("change.txt"), "the change\n").unwrap();
+
+        let (github, _github_requests) = scripted_github(vec![
+            http_response("200 OK", "", "[]"),
+            http_response(
+                "201 Created",
+                "",
+                r#"{"number":9,"html_url":"https://github.com/o/r/pull/9","draft":true}"#,
+            ),
+        ])?;
+        let mut responses = vec![token_response];
+        responses.extend(vec![
+            ("200 OK", r#"{"sequence":1,"data":{}}"#.to_owned());
+            8
+        ]);
+        let (api, requests) = crate::api::test_support::run_server(responses);
+        let run = AgentRun {
+            id: "run-1".into(),
+            ticket_id: "t-1".into(),
+            row_version: 1,
+        };
+        let ticket: Ticket =
+            serde_json::from_value(json!({"id": "t-1", "key": "T-1", "title": "Fix"})).unwrap();
+        let manifest: ExecutionManifest = serde_json::from_value(json!({
+            "manifest_version": 1, "run": {"id": "run-1", "ticket_id": "t-1", "agent_name": "fixture", "input_prompt": "fixture", "metadata": {}},
+            "project_id": "p", "project_key": "T", "project_name": "T",
+            "ticket_id": "t-1", "ticket_key": "T-1", "ticket_title": "Fix",
+            "repository_id": 1, "repository": "o/r",
+            "clone_url": "https://example.invalid/o/r.git", "web_base_url": github,
+            "installation_id": 1, "execution_policy_sha256": "", "execution_policy": {}
+        }))
+        .unwrap();
+        let journal =
+            RunJournal::create(&directory.path().join("journal.json"), "run-1", "t-1").unwrap();
+        let reporter = Reporter::new(
+            &api,
+            "run-1",
+            Arc::new(AtomicI64::new(1)),
+            "t-1",
+            1,
+            journal,
+            directory.path(),
+        );
+        let budget = RunBudget::new(
+            Box::new(SystemClock::start()),
+            TimeBudget::resolve(Duration::from_secs(3600), None, None, None),
+            RuleConfig::default(),
+            Duration::from_secs(60),
+        );
+        budget.set_work(WorkTarget {
+            root: clone,
+            branch: "agent/t-1-fix".into(),
+            base_branch: "main".into(),
+            baseline: BTreeSet::new(),
+            expected_remote: None,
+        });
+
+        let error = save_failed_gate_work(
+            &api,
+            &run,
+            &manifest,
+            &ticket,
+            &reporter,
+            &budget,
+            &AtomicBool::new(true),
+            "Gate npm_test failed",
+            RunFailure::RepairNeedsAnotherPrompt {
+                source: "local quality gates".into(),
+                diagnostics: "10 failed".into(),
+            }
+            .into(),
+        );
+        let files = crate::command::capture(
+            "git",
+            ["ls-tree", "-r", "--name-only", "agent/t-1-fix"],
+            &remote,
+        )
+        .unwrap()
+        .stdout;
+        // The journal must not record the unvalidated commit: a recovery
+        // would publish it without running the gates again.
+        assert!(matches!(
+            reporter.recovery_plan().unwrap(),
+            RecoveryPlan::Fresh
+        ));
+        Some((error, requests.try_iter().collect(), files))
+    }
+
+    #[test]
+    fn a_run_that_ends_on_a_failed_gate_links_the_pull_request_with_its_code() {
+        let token = json!({
+            "token": "token", "expires_at": "2099-01-01T00:00:00Z", "repository": "o/r",
+            "permissions": {"contents": "write", "pull_requests": "write"}
+        });
+        let Some((error, sent, files)) = failed_gate_run(("200 OK", token.to_string())) else {
+            return;
+        };
+
+        assert_eq!(
+            files.lines().collect::<Vec<_>>(),
+            ["change.txt", "file.txt"]
+        );
+        assert_eq!(classify(&error), RunErrorKind::HumanBlocked);
+        assert!(
+            error.to_string().contains("https://github.com/o/r/pull/9"),
+            "{error:#}"
+        );
+        assert!(
+            sent.iter().any(
+                |request| request.starts_with("POST /tickets/t-1/external-links ")
+                    && request.contains("https://github.com/o/r/pull/9")
+            ),
+            "{sent:#?}"
+        );
+        let step = sent
+            .iter()
+            .find(|request| request.starts_with("POST /agent-runs/run-1/steps "))
+            .unwrap();
+        assert!(step.contains("failed-gate-checkpoint-completed"), "{step}");
+        assert!(step.contains(r#""status":"completed""#), "{step}");
+        // Saving never touches the ticket's status.
+        assert!(
+            !sent.iter().any(|request| request.starts_with("PATCH ")),
+            "{sent:#?}"
+        );
+    }
+
+    #[test]
+    fn a_run_that_cannot_save_its_code_still_reports_the_failed_gate() {
+        let refused = ("403 Forbidden", r#"{"code":"forbidden"}"#.to_owned());
+        let Some((error, sent, files)) = failed_gate_run(refused) else {
+            return;
+        };
+
+        assert_eq!(files, "");
+        assert_eq!(classify(&error), RunErrorKind::HumanBlocked);
+        let message = format!("{error:#}");
+        assert!(message.contains("could not be saved"), "{message}");
+        assert!(message.contains("10 failed"), "{message}");
+        assert!(
+            sent.iter()
+                .any(|request| request.contains("failed-gate-checkpoint-failed")
+                    && request.contains(r#""status":"failed""#)),
+            "{sent:#?}"
+        );
+    }
+
+    #[test]
+    fn a_later_passing_run_removes_only_the_failed_gate_notice() {
+        use crate::github::test_support::{http_response, scripted_github};
+
+        let repo = crate::config::RepoConfig {
+            owner: "o".into(),
+            name: "r".into(),
+        };
+        let notice = "<!-- rustgrid-agent:failed-gate -->\nfailed\n<!-- /rustgrid-agent:failed-gate -->\n\nFixes it.";
+        for (body, requests_expected) in [(notice, 2), ("Fixes it.", 1)] {
+            let open =
+                json!({"number": 4, "html_url": "https://github.com/o/r/pull/4", "body": body});
+            let Some((url, requests)) = scripted_github(vec![
+                http_response("200 OK", "", &json!([open]).to_string()),
+                http_response("200 OK", "", &open.to_string()),
+            ]) else {
+                return;
+            };
+            let github = GitHubClient::new("token", &url).unwrap();
+            clear_failed_gate_notice(&github, &repo, "agent/t-1-fix");
+            assert_eq!(requests.try_iter().count(), requests_expected, "{body}");
+        }
     }
 
     #[test]
