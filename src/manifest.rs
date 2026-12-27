@@ -552,10 +552,10 @@ impl ExecutionManifest {
             bail!("approved quality gate policy is for a different repository");
         }
         if let Some(pin) = self.run.metadata.get("quality_gate_policy_version")
-            && !policy
+            && policy
                 .quality_gate_policy
                 .as_ref()
-                .is_some_and(|approved| pin.as_i64() == Some(i64::from(approved.version)))
+                .is_none_or(|approved| pin.as_i64() != Some(i64::from(approved.version)))
         {
             bail!("run's pinned quality gate policy does not match signed provenance");
         }

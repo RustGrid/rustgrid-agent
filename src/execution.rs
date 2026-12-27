@@ -5007,7 +5007,7 @@ fn approved_gate_preparation_problem(
             ));
         }
     }
-    if needs_postgres && !preparation.is_some_and(|p| p.postgres.is_some()) {
+    if needs_postgres && preparation.is_none_or(|p| p.postgres.is_none()) {
         return Some("Approved policy needs a disposable Postgres, but the worker could not provision one from the base workflow".to_owned());
     }
     None
