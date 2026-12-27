@@ -142,6 +142,10 @@ fn default_attempt() -> u32 {
     1
 }
 
+/// Worker heartbeat capability for consuming approved repository policies
+/// and reporting their typed evidence (RUSTGRID-203 / AGENT-109).
+pub const QUALITY_GATE_POLICY_CAPABILITY: &str = "quality_gate_policy";
+
 /// The signed run policy. Version 1 names its agent block `codex`; version 2
 /// carries a provider-tagged `agent` block. Both normalize to [`AgentPolicy`].
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -150,6 +154,7 @@ pub struct ExecutionPolicy {
     pub policy_version: u32,
     pub agent: AgentPolicy,
     pub quality_gates: Vec<QualityGatePolicy>,
+    pub quality_gate_policy: Option<QualityGatePolicyProvenance>,
     pub timeout_seconds: u64,
     pub sandbox: SandboxPolicy,
 }
@@ -204,6 +209,8 @@ struct WireExecutionPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     agent: Option<AgentPolicy>,
     quality_gates: Vec<QualityGatePolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quality_gate_policy: Option<QualityGatePolicyProvenance>,
     timeout_seconds: u64,
     sandbox: SandboxPolicy,
 }
@@ -237,6 +244,7 @@ impl TryFrom<WireExecutionPolicy> for ExecutionPolicy {
             policy_version: wire.policy_version,
             agent,
             quality_gates: wire.quality_gates,
+            quality_gate_policy: wire.quality_gate_policy,
             timeout_seconds: wire.timeout_seconds,
             sandbox: wire.sandbox,
         })
@@ -263,9 +271,30 @@ impl From<ExecutionPolicy> for WireExecutionPolicy {
             codex,
             agent,
             quality_gates: policy.quality_gates,
+            quality_gate_policy: policy.quality_gate_policy,
             timeout_seconds: policy.timeout_seconds,
             sandbox: policy.sandbox,
         }
+    }
+}
+
+/// Repository policy provenance inside the hashed execution policy. The
+/// repository-specific approval version is distinct from the wire protocol.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct QualityGatePolicyProvenance {
+    pub source: String,
+    pub version: i32,
+    pub policy_sha256: String,
+    pub repository_id: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tooling: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_checks: Vec<String>,
+}
+
+impl QualityGatePolicyProvenance {
+    pub(crate) fn needs_postgres(&self) -> bool {
+        self.tooling.iter().any(|name| name == "postgres")
     }
 }
 
@@ -517,7 +546,44 @@ impl ExecutionManifest {
         if actual_hash != self.execution_policy_sha256 {
             bail!("execution policy hash does not match the manifest payload");
         }
-        self.policy()?.validate()?;
+        let policy = self.policy()?;
+        policy.validate()?;
+        if policy
+            .quality_gate_policy
+            .as_ref()
+            .is_some_and(|approved| approved.repository_id != self.repository_id)
+        {
+            bail!("approved quality gate policy is for a different repository");
+        }
+        // A hosted admission pins both the repository and version. Under
+        // legacy enforcement an older worker may have snapshotted legacy gates
+        // despite the admission pin. The signed snapshot is authoritative;
+        // never invent approved provenance for that legitimate legacy run.
+        let metadata_pin = |key| self.run.metadata.get(key).filter(|v| !v.is_null());
+        match (
+            metadata_pin("quality_gate_policy_version"),
+            metadata_pin("quality_gate_policy_repository_id"),
+        ) {
+            (None, None) => {}
+            (Some(version), Some(repository)) => {
+                let valid_version = version
+                    .as_i64()
+                    .and_then(|v| i32::try_from(v).ok())
+                    .filter(|v| *v > 0);
+                if valid_version.is_none()
+                    || repository.as_u64() != Some(self.repository_id)
+                    || policy
+                        .quality_gate_policy
+                        .as_ref()
+                        .is_some_and(|approved| Some(approved.version) != valid_version)
+                {
+                    bail!(
+                        "run's pinned quality gate policy does not match signed repository or provenance"
+                    );
+                }
+            }
+            _ => bail!("run's quality gate policy pin requires both version and repository"),
+        }
         self.start_commit()?;
         if let Some(architecture) = &self.architecture {
             architecture
@@ -633,6 +699,59 @@ impl ExecutionPolicy {
             })
         {
             bail!("execution policy contains an empty command, gate id, or timeout");
+        }
+        if let Some(approved) = &self.quality_gate_policy {
+            let mut ids = HashSet::new();
+            if approved.source != "approved"
+                || approved.version <= 0
+                || approved.repository_id == 0
+                || approved.policy_sha256.len() != 64
+                || !approved
+                    .policy_sha256
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                || self.timeout_seconds < 60
+                || self.quality_gates.len() > 20
+                || !self.quality_gates.iter().any(|gate| gate.required)
+                || self.quality_gates.iter().any(|gate| {
+                    gate.timeout_seconds < 30
+                        || gate.command.chars().count() > 1024
+                        || gate.command.chars().any(char::is_control)
+                        || gate.id.len() > 64
+                        || !gate
+                            .id
+                            .bytes()
+                            .next()
+                            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+                        || !gate.id.bytes().all(|byte| {
+                            byte.is_ascii_lowercase()
+                                || byte.is_ascii_digit()
+                                || matches!(byte, b'-' | b'_')
+                        })
+                        || !ids.insert(gate.id.as_str())
+                        || matches!(
+                            gate.id.as_str(),
+                            "repository_gate" | "repository_gate_partial"
+                        )
+                        || gate.timeout_seconds > self.timeout_seconds
+                        || (gate
+                            .command
+                            .contains(crate::repository_gate::CI_GATE_COMMAND)
+                            && gate.timeout_seconds < 2700)
+                })
+            {
+                bail!("invalid approved repository quality gate policy");
+            }
+            // Fail before dispatching the model if the worker has no known
+            // provisioning contract for an approved tooling requirement.
+            if approved.tooling.iter().any(|name| {
+                !matches!(
+                    name.as_str(),
+                    "rust" | "node" | "python" | "go" | "postgres"
+                )
+            }) {
+                bail!("approved quality gate policy requests unsupported worker tooling");
+            }
         }
         self.validate_runtime()?;
         self.validate_codex_version()?;
@@ -1257,6 +1376,107 @@ mod tests {
         let mut future = manifest();
         future.manifest_version = 3;
         assert!(future.validate("run-1", "ticket-1").is_err());
+    }
+
+    #[test]
+    fn approved_repository_policy_is_hashed_preserved_and_repository_bound() {
+        let mut run = manifest();
+        let approved = serde_json::json!({"source":"approved", "version":3,
+            "policy_sha256":"a".repeat(64), "repository_id":7,
+            "tooling":["rust", "postgres"], "required_checks":["CI"]});
+        run.execution_policy["quality_gate_policy"] = approved.clone();
+        let hash = |run: &mut ExecutionManifest| {
+            run.execution_policy_sha256 =
+                hex::encode(Sha256::digest(run.execution_policy.to_string().as_bytes()));
+        };
+        hash(&mut run);
+        assert!(run.validate("run-1", "ticket-1").is_ok());
+        run.run.metadata["quality_gate_policy_version"] = serde_json::json!(3);
+        run.run.metadata["quality_gate_policy_repository_id"] = serde_json::json!(7);
+        assert!(run.validate("run-1", "ticket-1").is_ok());
+        run.run.metadata["quality_gate_policy_version"] = serde_json::json!(2);
+        assert!(run.validate("run-1", "ticket-1").is_err());
+        run.run.metadata["quality_gate_policy_version"] = serde_json::json!(3);
+        let policy = run.policy().unwrap();
+        assert!(
+            policy
+                .quality_gate_policy
+                .as_ref()
+                .unwrap()
+                .needs_postgres()
+        );
+        assert_eq!(
+            serde_json::to_value(policy).unwrap()["quality_gate_policy"],
+            approved
+        );
+        // Changing approval after the hash was issued is not accepted.
+        run.execution_policy["quality_gate_policy"]["version"] = serde_json::json!(4);
+        assert!(run.validate("run-1", "ticket-1").is_err());
+        hash(&mut run);
+        run.run.metadata["quality_gate_policy_version"] = serde_json::json!(4);
+        assert!(run.validate("run-1", "ticket-1").is_ok());
+        run.repository_id = 8;
+        assert!(run.validate("run-1", "ticket-1").is_err());
+        let legacy = manifest().policy().unwrap();
+        assert!(
+            serde_json::to_value(legacy)
+                .unwrap()
+                .get("quality_gate_policy")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn backend_null_legacy_pin_and_complete_admission_pin_are_compatible() {
+        let mut run = manifest();
+        run.run.metadata = serde_json::json!({"quality_gate_policy_version": null});
+        run.execution_policy_sha256 =
+            hex::encode(Sha256::digest(run.execution_policy.to_string().as_bytes()));
+        assert!(run.validate("run-1", "ticket-1").is_ok());
+        assert!(run.policy().unwrap().quality_gate_policy.is_none());
+        // Backend may sign a legacy snapshot for an older worker under
+        // legacy enforcement even when the hosted admission pinned a policy.
+        run.run.metadata = serde_json::json!({"quality_gate_policy_version": 3, "quality_gate_policy_repository_id": 7});
+        assert!(run.validate("run-1", "ticket-1").is_ok());
+        assert!(run.policy().unwrap().quality_gate_policy.is_none());
+        run.run.metadata["quality_gate_policy_repository_id"] = serde_json::json!(8);
+        assert!(run.validate("run-1", "ticket-1").is_err());
+        run.run.metadata["quality_gate_policy_repository_id"] = serde_json::Value::Null;
+        for malformed_or_unmatched in [
+            serde_json::json!(1),
+            serde_json::json!(0),
+            serde_json::json!("1"),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+        ] {
+            run.run.metadata["quality_gate_policy_version"] = malformed_or_unmatched;
+            assert!(run.validate("run-1", "ticket-1").is_err());
+        }
+    }
+
+    #[test]
+    fn approved_policy_refuses_invalid_or_unsupported_prerequisites_and_budget() {
+        let mut run = manifest();
+        run.execution_policy["quality_gate_policy"] = serde_json::json!({
+            "source":"approved", "version":1, "policy_sha256":"a".repeat(64), "repository_id":7,
+            "tooling":["rust"]});
+        let valid = run.policy().unwrap();
+        assert!(valid.validate().is_ok());
+        let mut unsupported = valid.clone();
+        unsupported
+            .quality_gate_policy
+            .as_mut()
+            .unwrap()
+            .tooling
+            .push("unsupported-tool".to_owned());
+        assert!(unsupported.validate().is_err());
+        let mut gate = valid.clone();
+        gate.quality_gates[0].command = "cargo xtask ci-gate".to_owned();
+        assert!(gate.validate().is_err());
+        gate.quality_gates[0].timeout_seconds = 2700;
+        assert!(gate.validate().is_ok());
+        gate.quality_gates[0].required = false;
+        assert!(gate.validate().is_err());
     }
 
     #[test]
@@ -1929,6 +2149,23 @@ mod tests {
             }
         }
         value
+    }
+
+    #[test]
+    fn approved_policy_round_trips_with_agents_api_version_two_runtime() {
+        let mut run = manifest();
+        run.execution_policy = agents_api_policy(serde_json::json!({}));
+        run.execution_policy["quality_gate_policy"] = serde_json::json!({
+            "source": "approved", "version": 2, "policy_sha256": "a".repeat(64),
+            "repository_id": 7, "tooling": ["rust"]
+        });
+        run.run.metadata = serde_json::json!({"quality_gate_policy_version": 2, "quality_gate_policy_repository_id": 7});
+        run.execution_policy_sha256 =
+            hex::encode(Sha256::digest(run.execution_policy.to_string().as_bytes()));
+        run.validate("run-1", "ticket-1").unwrap();
+        let policy = run.policy().unwrap();
+        assert!(policy.uses_agents_api());
+        assert_eq!(serde_json::to_value(policy).unwrap(), run.execution_policy);
     }
 
     #[test]

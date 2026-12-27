@@ -263,6 +263,7 @@ fn default_capabilities() -> Vec<String> {
         VERIFICATION_CAPABILITY.to_owned(),
         crate::starting_point::CAPABILITY.to_owned(),
         crate::starting_point::START_COMMIT_CAPABILITY.to_owned(),
+        crate::manifest::QUALITY_GATE_POLICY_CAPABILITY.to_owned(),
     ]
 }
 
@@ -1707,7 +1708,29 @@ impl RustGridClient {
         name: &str,
         summary: &str,
     ) -> Result<()> {
-        let body = quality_gate_not_run_body(run_id, gate_id, name, summary);
+        let body = quality_gate_not_run_body(run_id, gate_id, name, summary, None);
+        let fingerprint = payload_fingerprint(&body);
+        self.send_empty(
+            Method::POST,
+            &format!("tickets/{ticket_id}/quality-gate-results"),
+            Some(body),
+            Some(&format!("gate-{run_id}-{fingerprint}")),
+        )
+    }
+
+    /// An approved incomplete result always carries policy provenance. A
+    /// wholly unstarted gate has no tree; a partially executed gate does.
+    /// Legacy servers keep the older representation above.
+    pub fn report_approved_gate_not_run(
+        &self,
+        ticket_id: &str,
+        run_id: &str,
+        gate_id: &str,
+        name: &str,
+        summary: &str,
+        evidence: (&crate::manifest::QualityGatePolicyProvenance, Option<&str>),
+    ) -> Result<()> {
+        let body = quality_gate_not_run_body(run_id, gate_id, name, summary, Some(evidence));
         let fingerprint = payload_fingerprint(&body);
         self.send_empty(
             Method::POST,
@@ -2994,25 +3017,46 @@ pub struct QualityGateReport<'a> {
     pub command: &'a str,
     pub passed: bool,
     pub output: &'a str,
+    pub policy_evidence: Option<(&'a crate::manifest::QualityGatePolicyProvenance, &'a str)>,
 }
 
 fn quality_gate_body(report: &QualityGateReport<'_>) -> Value {
     let status = if report.passed { "passed" } else { "failed" };
-    json!({
+    let mut body = json!({
         "run_id": report.run_id,
         "status": status,
         "checks": [{"id": report.gate_id, "name": report.command, "status": status, "summary": truncate(report.output, 16000)}],
         "summary": truncate(if report.passed { "Local quality gate passed" } else { report.output }, 5000)
-    })
+    });
+    if let Some((policy, tree)) = report.policy_evidence {
+        body["policy_version"] = json!(policy.version);
+        body["policy_sha256"] = json!(policy.policy_sha256);
+        body["tested_tree_sha"] = json!(tree);
+    }
+    body
 }
 
-fn quality_gate_not_run_body(run_id: &str, gate_id: &str, name: &str, summary: &str) -> Value {
-    json!({
+fn quality_gate_not_run_body(
+    run_id: &str,
+    gate_id: &str,
+    name: &str,
+    summary: &str,
+    approved: Option<(&crate::manifest::QualityGatePolicyProvenance, Option<&str>)>,
+) -> Value {
+    let mut body = json!({
         "run_id": run_id,
-        "status": "failed",
+        "status": if approved.is_some() { "not_run" } else { "failed" },
         "checks": [{"id": gate_id, "name": name, "status": "not_run", "summary": truncate(summary, 16000)}],
         "summary": truncate(summary, 5000)
-    })
+    });
+    if let Some((policy, tree)) = approved {
+        body["policy_version"] = json!(policy.version);
+        body["policy_sha256"] = json!(policy.policy_sha256);
+        if let Some(tree) = tree {
+            body["tested_tree_sha"] = json!(tree);
+        }
+    }
+    body
 }
 
 fn payload_fingerprint(value: &Value) -> String {
@@ -3231,6 +3275,7 @@ mod tests {
             command: "cargo test",
             passed: true,
             output: "ok",
+            policy_evidence: None,
         };
         let passed = quality_gate_body(&report);
         assert_eq!(passed["status"], "passed");
@@ -3245,7 +3290,7 @@ mod tests {
         assert_eq!(failed["status"], "failed");
         assert_eq!(failed["checks"][0]["status"], "failed");
         assert_eq!(failed["summary"], "1 test failed");
-        let not_run = quality_gate_not_run_body("run-1", "gate-1", "Gate", "Not run.");
+        let not_run = quality_gate_not_run_body("run-1", "gate-1", "Gate", "Not run.", None);
         // The worker cannot establish the commit a gate ran on, so no report
         // says one: not as a value, not as null.
         for body in [&passed, &failed, &not_run] {
@@ -3261,11 +3306,41 @@ mod tests {
             "focused_validation",
             "Focused validation",
             "Not validated: no browser.",
+            None,
         );
         assert_eq!(body["status"], "failed");
         assert_eq!(body["checks"][0]["status"], "not_run");
         assert_eq!(body["checks"][0]["id"], "focused_validation");
         assert_eq!(body["summary"], "Not validated: no browser.");
+    }
+
+    #[test]
+    fn approved_not_run_names_policy_but_no_tested_tree() {
+        let policy = crate::manifest::QualityGatePolicyProvenance {
+            source: "approved".into(),
+            version: 3,
+            policy_sha256: "a".repeat(64),
+            repository_id: 7,
+            tooling: vec![],
+            required_checks: vec![],
+        };
+        let body =
+            quality_gate_not_run_body("run-1", "gate-1", "true", "No tool", Some((&policy, None)));
+        assert_eq!(body["status"], "not_run");
+        assert_eq!(body["policy_version"], 3);
+        assert_eq!(body["policy_sha256"], policy.policy_sha256);
+        assert!(body.get("tested_tree_sha").is_none());
+        assert!(body.get("reported_commit_sha").is_none());
+        let tree = "b".repeat(40);
+        let partial = quality_gate_not_run_body(
+            "run-1",
+            "gate-1",
+            "true",
+            "Skipped database checks",
+            Some((&policy, Some(&tree))),
+        );
+        assert_eq!(partial["status"], "not_run");
+        assert_eq!(partial["tested_tree_sha"], tree);
     }
 
     #[test]
