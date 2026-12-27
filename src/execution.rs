@@ -223,12 +223,14 @@ pub(crate) fn implement_and_commit(
         )?;
     }
     if let Some(unvalidated) = &unvalidated {
-        api.report_quality_gate_not_run(
+        report_gate_not_run(
+            api,
             &ticket.id,
             &run.id,
             UnvalidatedChange::GATE_ID,
             "Focused validation",
             &unvalidated.note(),
+            manifest.policy()?.quality_gate_policy.as_ref(),
         )?;
     }
 
@@ -1911,12 +1913,13 @@ pub(crate) fn check_approved_gate_tooling(ctx: QualityGateContext<'_>) -> Result
     if !passed {
         let reason = format!("Approved gate tooling unavailable: {}", missing.join(", "));
         for gate in &policy.quality_gates {
-            ctx.api.report_quality_gate_not_run(
+            ctx.api.report_approved_gate_not_run(
                 &ctx.ticket.id,
                 &ctx.run.id,
                 &gate.id,
                 &gate.command,
                 &reason,
+                approved,
             )?;
         }
         return Err(approved_gate_environment_failure("approved_gate_tooling", &reason).into());
@@ -4422,6 +4425,45 @@ fn run_quality_gates(
     context: QualityGateContext<'_>,
     history: &mut GateHistory,
 ) -> Result<QualityGateOutcome> {
+    let mut attempted = HashSet::new();
+    let mut reported = HashSet::new();
+    let result = run_quality_gates_inner(context, history, &mut attempted, &mut reported);
+    // Do not turn an interrupted or failed report of an attempted command
+    // into "not_run". Gates the loop never reached (or prepared but did not
+    // launch) genuinely did not run. Keep the original error if posting
+    // that evidence also fails, rather than asking the model for a repair.
+    if result.is_err()
+        && let Ok(policy) = context.manifest.policy()
+        && let Some(approved) = &policy.quality_gate_policy
+    {
+        for gate in &policy.quality_gates {
+            if !attempted.contains(&gate.id)
+                && !reported.contains(&gate.id)
+                && let Err(error) = context.api.report_approved_gate_not_run(
+                    &context.ticket.id,
+                    &context.run.id,
+                    &gate.id,
+                    &gate.command,
+                    "The run stopped before this approved quality gate could start",
+                    approved,
+                )
+            {
+                eprintln!(
+                    "[warning] could not report unstarted approved gate {}: {error:#}",
+                    gate.id
+                );
+            }
+        }
+    }
+    result
+}
+
+fn run_quality_gates_inner(
+    context: QualityGateContext<'_>,
+    history: &mut GateHistory,
+    attempted: &mut HashSet<String>,
+    reported: &mut HashSet<String>,
+) -> Result<QualityGateOutcome> {
     let QualityGateContext {
         app,
         api,
@@ -4646,12 +4688,14 @@ fn run_quality_gates(
             && let Some(reason) =
                 approved_gate_preparation_problem(needs_postgres, ci_gate.as_ref())
         {
-            api.report_quality_gate_not_run(
+            report_gate_not_run(
+                api,
                 &ticket.id,
                 &run.id,
                 &gate_policy.id,
                 &gate_policy.command,
                 &reason,
+                approved,
             )?;
             reporter.step(
                 &gate_policy.id,
@@ -4663,11 +4707,16 @@ fn run_quality_gates(
                     "base_commit": base_commit, "not_run": true,
                 })),
             )?;
+            reported.insert(gate_policy.id.clone());
             if gate_policy.required {
                 return Err(approved_gate_environment_failure(&gate_policy.id, &reason).into());
             }
             continue;
         }
+        let tested_tree = approved
+            .map(|_| tested_worktree_sha(&repo.root))
+            .transpose()?;
+        let evidence = approved.zip(tested_tree.as_deref());
         // Set when a required gate was killed for lack of memory and no retry
         // with fewer build jobs passed: the run stops once it is reported.
         let mut out_of_memory = None;
@@ -4689,6 +4738,7 @@ fn run_quality_gates(
             if let Some(budget) = reporter.time_budget() {
                 budget.gate_started(&gate_policy.id, gate_limit);
             }
+            attempted.insert(gate_policy.id.clone());
             let checked = run_gate_with_memory_retry(
                 reporter,
                 &gate_policy.id,
@@ -4723,6 +4773,7 @@ fn run_quality_gates(
                                 command: &gate_policy.command,
                                 passed: false,
                                 output: &reason,
+                                policy_evidence: evidence,
                             },
                         )?;
                         reporter.step(&gate_policy.id, StepStatus::Failed, &reason, Some(json!({
@@ -4730,6 +4781,7 @@ fn run_quality_gates(
                         "quality_gate_policy": approved, "source_tree_hash": source_tree_hash,
                         "base_commit": base_commit, "timed_out": true,
                     })))?;
+                        reported.insert(gate_policy.id.clone());
                         if gate_policy.required {
                             return Err(error);
                         }
@@ -4885,19 +4937,20 @@ fn run_quality_gates(
             gate_duration,
         )?;
         reporter.log(&processed.model_summary)?;
-        // The current result DTO lacks typed policy provenance; lifecycle
-        // metadata below preserves the signed policy and actual tree until the
-        // backend publishes that result contract. Do not claim a tested commit.
+        // A git tree names the committable snapshot, not an observed commit.
+        // Never attach a tested tree when the command did not run.
         let report_output = approved_problem
             .as_ref()
             .map(|reason| format!("{reason}\n{gate_output}"));
         if approved.is_some() && (gate.out_of_time || gate.status == "failed before the gate ran") {
-            api.report_quality_gate_not_run(
+            report_gate_not_run(
+                api,
                 &ticket.id,
                 &run.id,
                 &gate_policy.id,
                 &effective_command,
                 report_output.as_deref().unwrap_or(&gate_output),
+                approved,
             )?;
         } else {
             api.report_quality_gate(
@@ -4908,18 +4961,22 @@ fn run_quality_gates(
                     command: &effective_command,
                     passed,
                     output: report_output.as_deref().unwrap_or(&gate_output),
+                    policy_evidence: evidence,
                 },
             )?;
         }
+        reported.insert(gate_policy.id.clone());
         // Keep explicit partial checks non-green, even if the command exited
         // successfully. A failed gate result above is not a report of passes.
         if let Some(note) = repository_gate::skipped_note(&effective_command, &skips) {
-            api.report_quality_gate_not_run(
+            report_gate_not_run(
+                api,
                 &ticket.id,
                 &run.id,
                 repository_gate::PARTIAL_GATE_ID,
                 "Repository gate (parts not run)",
                 &note,
+                approved,
             )?;
         }
         reporter.step(
@@ -4956,6 +5013,7 @@ fn run_quality_gates(
                 "signal": gate.signal,
                 "source_tree_hash": source_tree_hash,
                 "source_tree_hash_after": after_tree,
+                "tested_tree_sha": tested_tree,
                 "base_commit": base_commit,
                 "quality_gate_policy": approved,
                 "incomplete": approved_incomplete,
@@ -5401,6 +5459,49 @@ fn documentation_exclude_pathspecs() -> impl Iterator<Item = String> {
                 .iter()
                 .map(|name| format!(":(exclude,icase,glob)**/{name}")),
         )
+}
+
+/// Git tree of committable source contents, including unstaged and untracked
+/// non-ignored changes. A private temporary index preserves the real index;
+/// HEAD alone is not the tree of the model's edited checkout.
+fn tested_worktree_sha(root: &std::path::Path) -> Result<String> {
+    let scratch = tempfile::tempdir()?;
+    let index = scratch.path().join("index");
+    let capture = |args: &[&str]| -> Result<String> {
+        let output =
+            command::capture_with_env("git", args, root, [("GIT_INDEX_FILE", index.as_os_str())])?;
+        if !output.status.success() {
+            bail!("could not snapshot the gate worktree: {}", output.stderr);
+        }
+        Ok(output.stdout)
+    };
+    capture(&["read-tree", "HEAD"])?;
+    capture(&["add", "-A", "--", "."])?;
+    let tree = capture(&["write-tree"])?;
+    let tree = tree.trim();
+    if !matches!(tree.len(), 40 | 64)
+        || !tree
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        bail!("git did not produce a valid worktree tree id");
+    }
+    Ok(tree.to_owned())
+}
+
+fn report_gate_not_run(
+    api: &RustGridClient,
+    ticket: &str,
+    run: &str,
+    id: &str,
+    command: &str,
+    summary: &str,
+    approved: Option<&crate::manifest::QualityGatePolicyProvenance>,
+) -> Result<()> {
+    match approved {
+        Some(policy) => api.report_approved_gate_not_run(ticket, run, id, command, summary, policy),
+        None => api.report_quality_gate_not_run(ticket, run, id, command, summary),
+    }
 }
 
 fn source_tree_hash(root: &std::path::Path) -> Result<String> {
@@ -6146,6 +6247,24 @@ mod tests {
         mutate_tree: bool,
         postgres_required: bool,
     ) -> (Result<Vec<String>>, usize, usize) {
+        run_policy_gate_fixture_with_suffix(
+            output,
+            approved,
+            exit_code,
+            mutate_tree,
+            postgres_required,
+            false,
+        )
+    }
+
+    fn run_policy_gate_fixture_with_suffix(
+        output: &str,
+        approved: bool,
+        exit_code: i32,
+        mutate_tree: bool,
+        postgres_required: bool,
+        second_gate: bool,
+    ) -> (Result<Vec<String>>, usize, usize) {
         use crate::{
             api::test_support::run_server,
             credentials::{CredentialSource, CredentialStore},
@@ -6259,6 +6378,15 @@ AGENT_EVENTS
                 "tooling": if postgres_required { vec!["postgres"] } else { vec![] },
             });
         }
+        if second_gate {
+            let mut gate = manifest.execution_policy["quality_gates"][0].clone();
+            gate["id"] = json!("suffix_gate");
+            gate["command"] = json!("true");
+            manifest.execution_policy["quality_gates"]
+                .as_array_mut()
+                .unwrap()
+                .push(gate);
+        }
         let running = AtomicBool::new(true);
         let gate_context = QualityGateContext {
             app: &app,
@@ -6303,7 +6431,17 @@ AGENT_EVENTS
                 })
                 .map(|request| serde_json::from_str(request.lines().last().unwrap()).unwrap())
                 .collect();
-            assert_eq!(reports.len(), 1, "exactly one worker gate report");
+            assert_eq!(
+                reports.len(),
+                if second_gate { 2 } else { 1 },
+                "one report per approved gate"
+            );
+            if second_gate {
+                assert_eq!(reports[1]["checks"][0]["id"], "suffix_gate");
+                assert_eq!(reports[1]["status"], "not_run");
+                assert_eq!(reports[1]["policy_version"], 3);
+                assert!(reports[1].get("tested_tree_sha").is_none());
+            }
             assert_eq!(reports[0]["checks"][0]["id"], "fixture_gate");
             let expected = if postgres_required {
                 "not_run"
@@ -6313,8 +6451,18 @@ AGENT_EVENTS
                 "failed"
             };
             assert_eq!(reports[0]["checks"][0]["status"], expected);
-            let outer_status = if result.is_ok() { "passed" } else { "failed" };
-            assert_eq!(reports[0]["status"], outer_status);
+            assert_eq!(reports[0]["status"], expected);
+            assert_eq!(reports[0]["policy_version"], 3);
+            assert_eq!(reports[0]["policy_sha256"], "a".repeat(64));
+            if postgres_required {
+                assert!(reports[0].get("tested_tree_sha").is_none());
+            } else {
+                assert!(
+                    reports[0]["tested_tree_sha"]
+                        .as_str()
+                        .is_some_and(|tree| tree.len() == 40 || tree.len() == 64)
+                );
+            }
             assert!(reports[0].get("reported_commit_sha").is_none());
         }
         let count = |path| match std::fs::read_to_string(repo.root.join(path)) {
@@ -6336,13 +6484,6 @@ AGENT_EVENTS
     /// endpoint are synthetic. Never call the model or the real API here.
     #[test]
     fn backend_emitted_gate_policy_survives_worker_decode_and_execution() {
-        use crate::{
-            api::test_support::run_server,
-            credentials::{CredentialSource, CredentialStore},
-            journal::RunJournal,
-        };
-        use std::sync::{Arc, atomic::AtomicI64};
-
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../tests/fixtures/rustgrid203-backend-policies.json"
         ))
@@ -6356,7 +6497,7 @@ AGENT_EVENTS
             serde_json::from_value(json!({
                 "manifest_version": 2,
                 "run": {"id": RUN, "ticket_id": TICKET, "input_prompt": "Synthetic gate fixture; no model dispatch",
-                    "metadata": {"quality_gate_policy_version": pin}},
+                    "metadata": {"quality_gate_policy_version": pin, "quality_gate_policy_repository_id": if pin.is_null() { serde_json::Value::Null } else { json!(repository_id) }}},
                 "project_id": "00000000-0000-4000-8000-000000000003",
                 "project_key": "FIXTURE", "project_name": "Synthetic backend wire fixture",
                 "ticket_id": TICKET, "ticket_key": "FIXTURE-1", "ticket_title": "Gate fixture",
@@ -6381,6 +6522,44 @@ AGENT_EVENTS
             fixture["approved"]["quality_gate_policy"]
         );
         assert!(legacy.policy().unwrap().quality_gate_policy.is_none());
+        exercise_actual_gate_manifest(&approved);
+    }
+
+    /// Opt-in, local-only fixture bridge. The actual manifest must come from
+    /// a disposable backend and approve just the fixed harmless `true` gate.
+    #[test]
+    #[ignore = "requires separately prepared disposable synthetic backend manifest"]
+    fn backend_http_fixture_manifest_reports_actual_gate_result() {
+        let path = std::env::var_os("RUSTGRID_SYNTHETIC_GATE_MANIFEST").expect("fixture path");
+        let output =
+            PathBuf::from(std::env::var_os("RUSTGRID_SYNTHETIC_GATE_REPORT").expect("report path"));
+        if let Some(path) = std::env::var_os("RUSTGRID_SYNTHETIC_LEGACY_MANIFEST") {
+            let legacy: ExecutionManifest =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            legacy.validate(&legacy.run.id, &legacy.ticket_id).unwrap();
+            assert!(legacy.policy().unwrap().quality_gate_policy.is_none());
+        }
+        let manifest: ExecutionManifest =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let result = exercise_actual_gate_manifest(&manifest);
+        let scratch = tempfile::NamedTempFile::new_in(output.parent().unwrap()).unwrap();
+        std::fs::write(scratch.path(), serde_json::to_vec_pretty(&result).unwrap()).unwrap();
+        scratch.persist_noclobber(output).unwrap();
+    }
+
+    fn exercise_actual_gate_manifest(approved: &ExecutionManifest) -> serde_json::Value {
+        use crate::{
+            api::test_support::run_server,
+            credentials::{CredentialSource, CredentialStore},
+            journal::RunJournal,
+        };
+        use std::sync::{Arc, atomic::AtomicI64};
+
+        let run_id = approved.run.id.as_str();
+        let ticket_id = approved.ticket_id.as_str();
+        approved.validate(run_id, ticket_id).unwrap();
+        let policy = approved.policy().unwrap();
+        let provenance = policy.quality_gate_policy.as_ref().unwrap();
         assert_eq!(policy.quality_gates.len(), 1);
         let gate = &policy.quality_gates[0];
         // Data read from a fixture is not authorization to execute arbitrary
@@ -6400,7 +6579,6 @@ AGENT_EVENTS
             r#"{"scripts":{"verify":"false"}}"#,
         )
         .unwrap();
-        assert!(repository_gate::for_policy(&repo.root, &legacy.policy().unwrap()).is_some());
         assert!(repository_gate::for_policy(&repo.root, &policy).is_none());
         let tree = source_tree_hash(&repo.root).unwrap();
         let local = "http://127.0.0.1:9".to_owned();
@@ -6424,12 +6602,13 @@ AGENT_EVENTS
             ("200 OK", r#"{"sequence":1,"data":{}}"#.to_owned());
             128
         ]);
-        let journal = RunJournal::create(&tools.path().join("journal.json"), RUN, TICKET).unwrap();
+        let journal =
+            RunJournal::create(&tools.path().join("journal.json"), run_id, ticket_id).unwrap();
         let reporter = Reporter::new(
             &api,
-            RUN,
+            run_id,
             Arc::new(AtomicI64::new(1)),
-            TICKET,
+            ticket_id,
             1,
             journal,
             tools.path(),
@@ -6437,12 +6616,12 @@ AGENT_EVENTS
         reporter.set_phase(RunPhase::Preparing);
         reporter.set_phase(RunPhase::Executing);
         let run = AgentRun {
-            id: RUN.into(),
-            ticket_id: TICKET.into(),
+            id: run_id.into(),
+            ticket_id: ticket_id.into(),
             row_version: 1,
         };
         let ticket: Ticket = serde_json::from_value(
-            json!({"id": TICKET, "key": "FIXTURE-1", "title": "Gate fixture"}),
+            json!({"id": ticket_id, "key": "FIXTURE-1", "title": "Gate fixture"}),
         )
         .unwrap();
         let running = AtomicBool::new(true);
@@ -6454,7 +6633,7 @@ AGENT_EVENTS
             reporter: &reporter,
             repo: &repo,
             running: &running,
-            manifest: &approved,
+            manifest: approved,
             executor: &Executor::Local,
             executor_handle: &ExecutionHandle::Local,
         };
@@ -6488,25 +6667,30 @@ AGENT_EVENTS
             }
         }
         assert_eq!(reports.len(), 1, "exactly one actual worker gate report");
-        assert_eq!(reports[0]["run_id"], RUN);
+        assert_eq!(reports[0]["run_id"], run_id);
         assert_eq!(reports[0]["status"], "passed");
         assert_eq!(reports[0]["checks"][0]["id"], gate.id);
         assert_eq!(reports[0]["checks"][0]["name"], "true");
         assert_eq!(reports[0]["checks"][0]["status"], "passed");
         assert!(reports[0].get("reported_commit_sha").is_none());
-        // Lifecycle metadata is a real worker event. It does not claim that
-        // the backend's current gate result schema records this provenance.
+        assert_eq!(reports[0]["policy_version"], provenance.version);
+        assert_eq!(reports[0]["policy_sha256"], provenance.policy_sha256);
+        assert_eq!(
+            reports[0]["tested_tree_sha"],
+            tested_worktree_sha(&repo.root).unwrap()
+        );
         assert_eq!(gate_steps.len(), 2, "running and completed gate step");
         for step in &gate_steps {
             assert_eq!(
                 step["metadata"]["quality_gate_policy"],
-                fixture["approved"]["quality_gate_policy"]
+                serde_json::to_value(provenance).unwrap()
             );
             assert_eq!(step["metadata"]["source_tree_hash"], tree);
         }
         assert_eq!(gate_steps[0]["status"], "running");
         assert_eq!(gate_steps[1]["status"], "completed");
         assert_eq!(gate_steps[1]["metadata"]["source_tree_hash_after"], tree);
+        reports.remove(0)
     }
 
     #[test]
@@ -6543,6 +6727,14 @@ AGENT_EVENTS
             ),
             "{error:#}"
         );
+        assert_eq!((gates, repairs), (1, 0));
+    }
+
+    #[test]
+    fn approved_required_infrastructure_failure_reports_unstarted_suffix() {
+        let (result, gates, repairs) =
+            run_policy_gate_fixture_with_suffix("must not publish", true, 0, true, false, true);
+        assert!(result.is_err());
         assert_eq!((gates, repairs), (1, 0));
     }
 
@@ -8743,6 +8935,33 @@ AGENT_EVENTS
         )
         .unwrap();
         directory
+    }
+
+    #[test]
+    fn tested_worktree_tree_tracks_edits_without_mutating_the_real_index() {
+        let directory = initialized_source_hash_repository();
+        let root = directory.path();
+        let head_tree = command::checked("git", ["rev-parse", "HEAD^{tree}"], root).unwrap();
+        assert_eq!(tested_worktree_sha(root).unwrap(), head_tree.trim());
+        std::fs::write(root.join("tracked.txt"), "staged\n").unwrap();
+        command::checked("git", ["add", "tracked.txt"], root).unwrap();
+        let real_index = command::checked("git", ["write-tree"], root).unwrap();
+        std::fs::write(root.join("tracked.txt"), "unstaged\n").unwrap();
+        std::fs::write(root.join("untracked.txt"), "new file\n").unwrap();
+        let actual = tested_worktree_sha(root).unwrap();
+        assert_ne!(actual, head_tree.trim());
+        assert_ne!(actual, real_index.trim());
+        assert_eq!(
+            command::checked("git", ["write-tree"], root).unwrap(),
+            real_index
+        );
+        command::checked("git", ["add", "-A"], root).unwrap();
+        assert_eq!(
+            actual,
+            command::checked("git", ["write-tree"], root)
+                .unwrap()
+                .trim()
+        );
     }
 
     /// Why a gate report names no commit (ADD-652): the checkout looks the

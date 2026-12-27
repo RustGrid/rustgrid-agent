@@ -551,15 +551,34 @@ impl ExecutionManifest {
         {
             bail!("approved quality gate policy is for a different repository");
         }
-        // Backend pinned_version treats explicit null exactly like absence.
-        if let Some(pin) = self.run.metadata.get("quality_gate_policy_version")
-            && !pin.is_null()
-            && policy
-                .quality_gate_policy
-                .as_ref()
-                .is_none_or(|approved| pin.as_i64() != Some(i64::from(approved.version)))
-        {
-            bail!("run's pinned quality gate policy does not match signed provenance");
+        // A hosted admission pins both the repository and version. Under
+        // legacy enforcement an older worker may have snapshotted legacy gates
+        // despite the admission pin. The signed snapshot is authoritative;
+        // never invent approved provenance for that legitimate legacy run.
+        let metadata_pin = |key| self.run.metadata.get(key).filter(|v| !v.is_null());
+        match (
+            metadata_pin("quality_gate_policy_version"),
+            metadata_pin("quality_gate_policy_repository_id"),
+        ) {
+            (None, None) => {}
+            (Some(version), Some(repository)) => {
+                let valid_version = version
+                    .as_i64()
+                    .and_then(|v| i32::try_from(v).ok())
+                    .filter(|v| *v > 0);
+                if valid_version.is_none()
+                    || repository.as_u64() != Some(self.repository_id)
+                    || policy
+                        .quality_gate_policy
+                        .as_ref()
+                        .is_some_and(|approved| Some(approved.version) != valid_version)
+                {
+                    bail!(
+                        "run's pinned quality gate policy does not match signed repository or provenance"
+                    );
+                }
+            }
+            _ => bail!("run's quality gate policy pin requires both version and repository"),
         }
         self.start_commit()?;
         if let Some(architecture) = &self.architecture {
@@ -1369,6 +1388,7 @@ mod tests {
         hash(&mut run);
         assert!(run.validate("run-1", "ticket-1").is_ok());
         run.run.metadata["quality_gate_policy_version"] = serde_json::json!(3);
+        run.run.metadata["quality_gate_policy_repository_id"] = serde_json::json!(7);
         assert!(run.validate("run-1", "ticket-1").is_ok());
         run.run.metadata["quality_gate_policy_version"] = serde_json::json!(2);
         assert!(run.validate("run-1", "ticket-1").is_err());
@@ -1403,13 +1423,21 @@ mod tests {
     }
 
     #[test]
-    fn backend_null_policy_pin_is_legacy_but_non_null_pin_requires_signed_provenance() {
+    fn backend_null_legacy_pin_and_complete_admission_pin_are_compatible() {
         let mut run = manifest();
         run.run.metadata = serde_json::json!({"quality_gate_policy_version": null});
         run.execution_policy_sha256 =
             hex::encode(Sha256::digest(run.execution_policy.to_string().as_bytes()));
         assert!(run.validate("run-1", "ticket-1").is_ok());
         assert!(run.policy().unwrap().quality_gate_policy.is_none());
+        // Backend may sign a legacy snapshot for an older worker under
+        // legacy enforcement even when the hosted admission pinned a policy.
+        run.run.metadata = serde_json::json!({"quality_gate_policy_version": 3, "quality_gate_policy_repository_id": 7});
+        assert!(run.validate("run-1", "ticket-1").is_ok());
+        assert!(run.policy().unwrap().quality_gate_policy.is_none());
+        run.run.metadata["quality_gate_policy_repository_id"] = serde_json::json!(8);
+        assert!(run.validate("run-1", "ticket-1").is_err());
+        run.run.metadata["quality_gate_policy_repository_id"] = serde_json::Value::Null;
         for malformed_or_unmatched in [
             serde_json::json!(1),
             serde_json::json!(0),
