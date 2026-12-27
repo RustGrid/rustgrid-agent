@@ -4575,12 +4575,15 @@ fn run_quality_gates_inner(
                 reporter.dependency_state().as_ref(),
             )?
         };
+        // Ties live progress to this run of the gate and to its result.
+        let invocation = uuid::Uuid::new_v4().to_string();
         reporter.step(
             &gate_policy.id,
             StepStatus::Running,
             &format!("Running quality gate: {effective_command}"),
             Some(json!({
                 "gate_id": gate_policy.id,
+                "gate_invocation": invocation,
                 "required": gate_policy.required,
                 "configured_command": gate_policy.command,
                 "effective_command": effective_command,
@@ -4599,7 +4602,10 @@ fn run_quality_gates_inner(
                 &gate_policy.id,
                 StepStatus::Completed,
                 "Quality gate satisfied by reusable dependency bootstrap state",
-                Some(json!({"gate_id": gate_policy.id, "source_tree_hash": source_tree_hash})),
+                Some(json!({
+                    "gate_id": gate_policy.id, "gate_invocation": invocation,
+                    "source_tree_hash": source_tree_hash,
+                })),
             )?;
             continue;
         }
@@ -4691,7 +4697,8 @@ fn run_quality_gates_inner(
                 StepStatus::Failed,
                 &reason,
                 Some(json!({
-                    "gate_id": gate_policy.id, "required": gate_policy.required,
+                    "gate_id": gate_policy.id, "gate_invocation": invocation,
+                    "required": gate_policy.required,
                     "quality_gate_policy": approved, "source_tree_hash": source_tree_hash,
                     "base_commit": base_commit, "not_run": true,
                 })),
@@ -4791,7 +4798,7 @@ fn run_quality_gates_inner(
                 budget.gate_started(&gate_policy.id, gate_limit);
             }
             attempted.insert(gate_policy.id.clone());
-            let timer = progress.start(api, &run.id, &gate_policy.id);
+            let live = progress.start(api, &run.id, &gate_policy.id, &invocation);
             let checked = run_gate_with_memory_retry(
                 reporter,
                 &gate_policy.id,
@@ -4803,7 +4810,7 @@ fn run_quality_gates_inner(
                 },
                 run_gate,
             );
-            drop(timer);
+            drop(live);
             if let Some(budget) = reporter.time_budget() {
                 match &checked {
                     Ok(checked) => budget.gate_finished(
@@ -4833,7 +4840,8 @@ fn run_quality_gates_inner(
                         )?;
                         let reason = format!("{reason} · {summary}");
                         reporter.step(&gate_policy.id, StepStatus::Failed, &reason, Some(json!({
-                        "gate_id": gate_policy.id, "required": gate_policy.required,
+                        "gate_id": gate_policy.id, "gate_invocation": invocation,
+                        "required": gate_policy.required,
                         "quality_gate_policy": approved, "source_tree_hash": source_tree_hash,
                         "base_commit": base_commit, "timed_out": true,
                     })))?;
@@ -4847,9 +4855,23 @@ fn run_quality_gates_inner(
                         continue;
                     }
                     Err(error) if command::is_timeout(&error) => {
+                        let message = format!("Gate timed out · {}", progress.message());
+                        // The run fails either way; this only ends the gate
+                        // in its activity.
+                        if let Err(error) = reporter.step(
+                            &gate_policy.id,
+                            StepStatus::Failed,
+                            &message,
+                            Some(json!({
+                                "gate_id": gate_policy.id, "gate_invocation": invocation,
+                                "required": gate_policy.required, "timed_out": true,
+                            })),
+                        ) {
+                            eprintln!("[warning] could not report the timed-out gate: {error:#}");
+                        }
                         return Err(error.context(crate::failed_gate::GateTimedOut {
                             gate_id: gate_policy.id.clone(),
-                            message: format!("Gate timed out · {}", progress.message()),
+                            message,
                         }));
                     }
                     result => result?,
@@ -5094,6 +5116,7 @@ fn run_quality_gates_inner(
             },
             Some(json!({
                 "gate_id": gate_policy.id,
+                "gate_invocation": invocation,
                 "exit_code": gate.code,
                 // The signal that ended it, when one did: SIGTERM from a
                 // stopping service is not SIGKILL from the OOM killer.
@@ -6526,9 +6549,33 @@ AGENT_EVENTS
         } else {
             run_gates_with_repairs(&agent_context, gate_context, "fixture")
         };
+        let requests: Vec<String> = requests.try_iter().collect();
+        // Every gate that starts also ends, under the same invocation: that
+        // is how the console tells late progress from current progress.
+        let mut invocations: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for step in requests
+            .iter()
+            .filter(|request| request.lines().next().unwrap().contains("/steps"))
+            .filter_map(|request| {
+                serde_json::from_str::<serde_json::Value>(request.lines().last()?).ok()
+            })
+        {
+            if let Some(invocation) = step["metadata"]["gate_invocation"].as_str() {
+                invocations
+                    .entry(invocation.to_owned())
+                    .or_default()
+                    .push(step["status"].as_str().unwrap().to_owned());
+            }
+        }
+        assert_eq!(invocations.is_empty(), postgres_required);
+        for statuses in invocations.values() {
+            assert_eq!(statuses.len(), 2, "{statuses:?}");
+            assert_eq!(statuses[0], "running");
+            assert!(matches!(statuses[1].as_str(), "completed" | "failed"));
+        }
         if approved {
             let reports: Vec<serde_json::Value> = requests
-                .try_iter()
+                .iter()
                 .filter(|request| {
                     request
                         .lines()

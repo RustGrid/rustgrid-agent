@@ -7,6 +7,14 @@ Semantic Versioning.
 
 ### Added
 
+- While a quality gate runs, the run's activity shows about once a minute how
+  long it has run, the attempt, the current stage, and test counts for
+  `cargo xtask ci-gate` (AGENT-111). Counts from a finished test stage are
+  marked as earlier. Every update carries the time it was observed and the ID
+  of its gate run, which the gate's result carries too, so an update that
+  arrives late can be told apart from current progress.
+- A quality gate stopped at its time limit without an approved policy is now
+  reported as failed in the run's activity.
 - A run that ends on a failed quality gate saves its code first (AGENT-112).
   The changes are pushed to a separate branch,
   `<branch>-failed-gate-<commit>`, with a draft pull request that says it is
