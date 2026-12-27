@@ -23,7 +23,8 @@ Semantic Versioning.
 
 - `keyring` is replaced by `keyring-core` and its platform stores, which moves
   the Linux Secret Service adapter to zbus 6 and clears RUSTSEC-2026-0724.
-  Credentials keep their service and account names.
+  Credentials keep their service and account names. Reading credentials saved
+  by an earlier version from a real store is not verified yet.
 
 ### Fixed
 
@@ -38,8 +39,8 @@ Semantic Versioning.
 - A run stopped at its deadline or by a shutdown keeps renewing its lease
   while the worker checkpoints and reports it. If the worker hasn't reported
   how the run ended after 5 minutes (1 minute on a shutdown), the supervisor
-  reports it with the reason, so the run no longer goes silent until its
-  lease expires.
+  tries to report it with the reason, instead of leaving the run silent until
+  its lease expires. That needs the VM alive and RustGrid reachable.
 
 - The elastic time budget no longer winds down a run whose gate is still
   running within its command limit. An extension is at least one full step
