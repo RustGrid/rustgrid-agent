@@ -5,6 +5,8 @@ Semantic Versioning.
 
 ## Unreleased
 
+## 1.31.0 - 2026-12-27
+
 ### Added
 
 - While a quality gate runs, the run's activity shows about once a minute how
