@@ -967,7 +967,8 @@ fn retain_sandbox(
 
 /// Saves the work of a run that ends on a failed gate (`report` says which)
 /// and returns `error` naming where it is, or why it could not be saved.
-/// `run_state` is read again before each change others can see.
+/// `run_state` is read again before each change others can see. That is best
+/// effort: a request already sent cannot be taken back.
 #[allow(clippy::too_many_arguments)]
 fn save_failed_gate_work(
     api: &RustGridClient,
@@ -1036,10 +1037,16 @@ fn save_failed_gate_work(
                 "skipped_paths": saved.skipped_paths,
             });
             match &saved.kept {
-                failed_gate::Kept::PullRequest { number, url, draft } => {
+                failed_gate::Kept::PullRequest {
+                    number,
+                    url,
+                    confirmed,
+                } => {
                     metadata["pull_request_url"] = json!(url);
-                    metadata["draft"] = json!(draft);
-                    if may_publish()
+                    metadata["draft_confirmed"] = json!(confirmed);
+                    // An unconfirmed one may show other code than was saved.
+                    if *confirmed
+                        && may_publish()
                         && let Err(error) = api.attach_pr(&ticket.id, &run.id, url, *number)
                     {
                         eprintln!(
@@ -1051,6 +1058,9 @@ fn save_failed_gate_work(
                     pull_request_url, ..
                 } => {
                     metadata["recovery_branch"] = json!(true);
+                    metadata["unchanged_pull_request_url"] = json!(pull_request_url);
+                }
+                failed_gate::Kept::AlreadyPublished { pull_request_url } => {
                     metadata["unchanged_pull_request_url"] = json!(pull_request_url);
                 }
             }
@@ -4018,11 +4028,13 @@ mod tests {
 
     /// Ends a run with unsaved changes on a failed gate, against a local bare
     /// remote, a scripted GitHub and a RustGrid that answers `token_response`
-    /// to the token request. The run may publish `allowed` times and then is as
+    /// to the token request. GitHub shows the new pull request as a draft if
+    /// `draft`. The run may publish `allowed` times and then is as
     /// `stopped` says. Returns the error the run ends with, what RustGrid was
     /// sent and the files on the pushed branch, if any.
     fn failed_gate_run(
         token_response: (&'static str, String),
+        draft: bool,
         allowed: usize,
         stopped: failed_gate::RunState,
     ) -> Option<(anyhow::Error, Vec<String>, String)> {
@@ -4057,12 +4069,23 @@ mod tests {
         git(&clone, &["switch", "--quiet", "-c", "agent/t-1-fix"]);
         fs::write(clone.join("change.txt"), "the change\n").unwrap();
 
+        // The commit is made here, as saving finds it, so its id is known.
+        git(&clone, &["add", "--all"]);
+        git(&clone, &["commit", "--quiet", "-m", "change"]);
+        let commit = git(&clone, &["rev-parse", "HEAD"]);
+        let recovery_branch = format!("agent/t-1-fix-failed-gate-{}", &commit[..12]);
         let (github, _github_requests) = scripted_github(vec![
+            http_response("200 OK", "", "[]"),
             http_response("200 OK", "", "[]"),
             http_response(
                 "201 Created",
                 "",
                 r#"{"number":9,"html_url":"https://github.com/o/r/pull/9","draft":true}"#,
+            ),
+            http_response(
+                "200 OK",
+                "",
+                &json!({"draft": draft, "head": {"sha": commit}}).to_string(),
             ),
         ])?;
         let mut responses = vec![token_response];
@@ -4137,7 +4160,7 @@ mod tests {
         );
         let files = crate::command::capture(
             "git",
-            ["ls-tree", "-r", "--name-only", "agent/t-1-fix"],
+            ["ls-tree", "-r", "--name-only", &recovery_branch],
             &remote,
         )
         .unwrap()
@@ -4191,7 +4214,8 @@ mod tests {
                 } else {
                     issued_token()
                 };
-                let Some((error, sent, files)) = failed_gate_run(first, allowed, stopped) else {
+                let Some((error, sent, files)) = failed_gate_run(first, true, allowed, stopped)
+                else {
                     return;
                 };
                 let case = format!("{stopped:?} after {allowed}: {error:#}\n{sent:#?}");
@@ -4199,7 +4223,9 @@ mod tests {
                 assert!(format!("{error:#}").contains("10 failed"), "{case}");
                 assert_eq!(files.contains("change.txt"), allowed == 2, "{case}");
                 assert_eq!(
-                    error.to_string().contains("on branch agent/t-1-fix"),
+                    error
+                        .to_string()
+                        .contains("on branch agent/t-1-fix-failed-gate-"),
                     allowed == 2,
                     "{case}"
                 );
@@ -4219,7 +4245,7 @@ mod tests {
                 assert_eq!(step.is_some(), !stopped.lease_lost, "{case}");
                 if let Some(step) = step {
                     assert_eq!(
-                        step.contains(r#""branch":"agent/t-1-fix""#),
+                        step.contains(r#""branch":"agent/t-1-fix-failed-gate-"#),
                         allowed == 2,
                         "{case}"
                     );
@@ -4230,7 +4256,8 @@ mod tests {
 
     #[test]
     fn a_run_that_ends_on_a_failed_gate_links_the_pull_request_with_its_code() {
-        let Some((error, sent, files)) = failed_gate_run(issued_token(), usize::MAX, GOING) else {
+        let Some((error, sent, files)) = failed_gate_run(issued_token(), true, usize::MAX, GOING)
+        else {
             return;
         };
 
@@ -4264,9 +4291,36 @@ mod tests {
     }
 
     #[test]
+    fn a_pull_request_not_confirmed_as_a_draft_is_reported_but_not_linked() {
+        let Some((error, sent, files)) = failed_gate_run(issued_token(), false, usize::MAX, GOING)
+        else {
+            return;
+        };
+
+        assert!(files.contains("change.txt"));
+        let message = error.to_string();
+        assert!(
+            message.contains("https://github.com/o/r/pull/9"),
+            "{message}"
+        );
+        assert!(message.contains("did not confirm"), "{message}");
+        assert!(
+            !sent
+                .iter()
+                .any(|request| request.contains("/external-links")),
+            "{sent:#?}"
+        );
+        assert!(
+            sent.iter()
+                .any(|request| request.contains(r#""draft_confirmed":false"#)),
+            "{sent:#?}"
+        );
+    }
+
+    #[test]
     fn a_run_that_cannot_save_its_code_still_reports_the_failed_gate() {
         let refused = ("403 Forbidden", r#"{"code":"forbidden"}"#.to_owned());
-        let Some((error, sent, files)) = failed_gate_run(refused, usize::MAX, GOING) else {
+        let Some((error, sent, files)) = failed_gate_run(refused, true, usize::MAX, GOING) else {
             return;
         };
 

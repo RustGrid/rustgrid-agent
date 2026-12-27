@@ -1,9 +1,13 @@
 //! Saving the work of a run that ends on a failed quality gate or required
 //! check (AGENT-112).
 //!
-//! The run still ends failed. Its changes are committed, pushed to its branch
-//! and kept in a draft pull request that says what failed, instead of staying
-//! on a machine that may be destroyed.
+//! The run still ends failed. Its changes are committed and pushed to a branch
+//! of their own, never to the run's branch: an open pull request there could be
+//! merged, and nothing makes a draft check and a push one step. A new draft
+//! pull request from that branch says what failed.
+//!
+//! Whether the run may still publish is asked before each change. That is best
+//! effort: a request already sent to GitHub cannot be taken back.
 
 use std::time::Duration;
 
@@ -14,7 +18,7 @@ use crate::{
     error::redact_diagnostic,
     execution::truncate_text,
     git::Repo,
-    github::{GitHubClient, PullRequest},
+    github::GitHubClient,
     github_retry::{GitHubUnavailable, is_transient},
     run_budget::WorkTarget,
     run_error::RunFailure,
@@ -146,45 +150,42 @@ pub(crate) struct SavedWork {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Kept {
-    /// In a pull request of the run's branch.
+    /// On a recovery branch with a pull request of its own.
     PullRequest {
         number: u64,
         url: String,
-        /// GitHub confirmed that it is a draft holding the saved commit.
-        draft: bool,
+        /// GitHub showed that it is a draft whose head is the saved commit.
+        confirmed: bool,
     },
-    /// Only on a recovery branch, because the run's branch has a pull request
-    /// that could not be confirmed as a draft. That pull request is unchanged.
+    /// Only on a recovery branch.
     RecoveryBranch {
-        /// The pull request left alone, when it is known.
+        /// The open pull request of the run's branch, which was left alone.
         pull_request_url: Option<String>,
         why: String,
     },
+    /// The run's own pull request held the code before its checks failed.
+    AlreadyPublished { pull_request_url: String },
 }
 
 impl SavedWork {
     pub(crate) fn describe(&self) -> String {
+        let place = format!("branch {}, commit {}", self.branch, self.commit);
         match &self.kept {
             Kept::PullRequest {
-                url, draft: true, ..
+                url,
+                confirmed: true,
+                ..
             } => format!(
-                "The code is saved in draft pull request {url} (branch {}) and is not ready to merge",
-                self.branch
+                "The code is saved in draft pull request {url} ({place}) and is not ready to merge"
             ),
             Kept::PullRequest { url, .. } => format!(
-                "The code is in pull request {url} (branch {}), which GitHub did not confirm as a draft. It failed its checks: do not merge it",
-                self.branch
+                "The code is saved ({place}) and is not ready to merge. Pull request {url} was opened for it, but GitHub did not confirm that it is a draft holding that commit: do not merge it"
             ),
-            Kept::RecoveryBranch {
-                pull_request_url,
-                why,
-            } => format!(
-                "The code is saved on branch {} without a pull request and is not ready to merge. {} was left unchanged: {why}",
-                self.branch,
-                pull_request_url.as_deref().map_or_else(
-                    || "The run's branch".to_owned(),
-                    |url| format!("Pull request {url}")
-                )
+            Kept::RecoveryBranch { why, .. } => format!(
+                "The code is saved without a pull request ({place}) and is not ready to merge: {why}"
+            ),
+            Kept::AlreadyPublished { pull_request_url } => format!(
+                "The code was already in pull request {pull_request_url} ({place}), which was left unchanged. It failed its checks: do not merge it"
             ),
         }
     }
@@ -224,7 +225,8 @@ impl std::fmt::Display for PushedTo {
 
 /// Fails unless the run may still publish. Asked again before every change
 /// others can see, since the run can lose its lease, be cancelled or reach its
-/// deadline while a request is under way.
+/// deadline while a request is under way. Best effort: a stop after this check
+/// does not take back the request that follows it.
 pub(crate) fn ensure_live(may_publish: &dyn Fn() -> bool, before: &'static str) -> Result<()> {
     if may_publish() {
         Ok(())
@@ -252,12 +254,14 @@ pub(crate) struct SaveRequest<'a> {
     pub may_publish: &'a dyn Fn() -> bool,
 }
 
-/// Commits the run's work and keeps it in a draft pull request.
+/// Commits the run's work and saves it on a recovery branch, with a draft pull
+/// request of its own.
 ///
-/// The code failed its checks, so it never reaches a pull request that may be
-/// merged: an open one is confirmed as a draft, with the notice in place,
-/// before the push. If that cannot be confirmed, the code goes to a recovery
-/// branch and the pull request keeps its head and body.
+/// The code failed its checks, so it never goes to the run's branch, whose
+/// pull request may be merged. Checking that pull request first would not be
+/// enough: it can be opened or marked ready between the check and the push.
+/// When the run's branch has an open pull request, no second one is opened and
+/// the open one keeps its head, body and state.
 ///
 /// Repeating it is safe: work already committed, pushed or in a pull request
 /// is found and not saved twice.
@@ -272,152 +276,107 @@ pub(crate) fn save(request: &SaveRequest<'_>) -> Result<SavedWork> {
         request.github_token,
         request.web_base_url,
     )?;
-    let unchanged = !committed.wip_committed
-        && work.expected_remote.as_deref() == Some(committed.commit.as_str());
+    let commit = committed.commit;
     let saved = |branch: &str, kept| SavedWork {
         branch: branch.to_owned(),
-        commit: committed.commit.clone(),
+        commit: commit.clone(),
         skipped_paths: committed.skipped_paths.clone(),
         kept,
     };
-    let open = match request
-        .github
-        .find_open_pull_request(request.repo_config, &work.branch)
-    {
-        Ok(open) => open,
-        Err(error) if is_transient(&error) || unchanged => return Err(error),
-        Err(error) => {
-            let why = format!("its pull requests could not be read: {error:#}");
-            return save_apart(request, &committed.commit, None, why, saved);
-        }
-    };
-    let section = notice(request);
-    let Some(open) = open else {
-        if unchanged {
-            return Err(NothingToCheckpoint {
-                detail: format!("the run added nothing to branch {}", work.branch),
-            }
-            .into());
-        }
-        push(
-            request,
-            &work.branch,
-            &committed.commit,
-            work.expected_remote.as_deref(),
-        )?;
-        let pushed = PushedTo {
-            branch: work.branch.clone(),
-            commit: committed.commit.clone(),
-        };
-        ensure_live(request.may_publish, "opening the pull request")
-            .with_context(|| pushed.clone())?;
-        let created = request
-            .github
-            .create_pull_request_with_draft(
-                request.repo_config,
-                &format!("WIP: {}: {}", request.ticket_key, request.ticket_title),
-                &section,
-                &work.branch,
-                &work.base_branch,
-                true,
-            )
-            .with_context(|| pushed.clone())?;
-        // Trust GitHub's answer, not the request.
-        let draft = created.draft
-            || confirm_draft(request, &created).unwrap_or_else(|error| {
-                eprintln!(
-                    "[warning] pull request #{} is not confirmed as a draft: {error:#}",
-                    created.number
-                );
-                false
-            });
-        return Ok(saved(
-            &work.branch,
-            Kept::PullRequest {
-                number: created.number,
-                url: created.html_url,
-                draft,
-            },
-        ));
-    };
-
-    // The branch has a pull request. Unvalidated code may only join it once
-    // GitHub confirms the draft, and after the notice is in place.
-    let prepared = confirm_draft(request, &open).and_then(|draft| {
-        if !draft {
-            return Ok(false);
-        }
-        ensure_live(request.may_publish, "updating the pull request")?;
-        let body = with_notice(open.body.as_deref().unwrap_or_default(), &section);
+    let open_pull_request = |branch: &str| {
         request
             .github
-            .update_pull_request_body(request.repo_config, open.number, &body)?;
-        Ok(true)
-    });
-    let refused = match prepared {
-        Ok(true) => None,
-        Ok(false) => Some("GitHub did not confirm it as a draft".to_owned()),
-        // A stopped run publishes nothing more, and an outage is retried.
-        Err(error) if error.is::<PublicationStopped>() || is_transient(&error) => {
-            return Err(error);
-        }
-        Err(error) => Some(format!("{error:#}")),
+            .find_open_pull_request(request.repo_config, branch)
     };
-    if let Some(why) = refused {
-        if unchanged {
-            // Its code is the published head already; there is nothing to keep.
-            return Ok(saved(
+    if !committed.wip_committed && work.expected_remote.as_deref() == Some(commit.as_str()) {
+        // The run's branch held this commit before the checks failed.
+        return match open_pull_request(&work.branch)? {
+            Some(open) => Ok(saved(
                 &work.branch,
-                Kept::PullRequest {
-                    number: open.number,
-                    url: open.html_url,
-                    draft: false,
+                Kept::AlreadyPublished {
+                    pull_request_url: open.html_url,
                 },
-            ));
+            )),
+            None => Err(NothingToCheckpoint {
+                detail: format!("the run added nothing to branch {}", work.branch),
+            }
+            .into()),
+        };
+    }
+
+    let branch = recovery_branch(&work.branch, &commit);
+    push(request, &branch, &commit)?;
+    let pushed = PushedTo {
+        branch: branch.clone(),
+        commit: commit.clone(),
+    };
+    let without_pull_request = |pull_request_url, why| {
+        Ok(saved(
+            &branch,
+            Kept::RecoveryBranch {
+                pull_request_url,
+                why,
+            },
+        ))
+    };
+    match open_pull_request(&work.branch) {
+        Ok(None) => {}
+        Ok(Some(open)) => {
+            let why = format!(
+                "pull request {} is open and was left unchanged",
+                open.html_url
+            );
+            return without_pull_request(Some(open.html_url), why);
         }
-        return save_apart(request, &committed.commit, Some(open.html_url), why, saved);
+        Err(error) if is_transient(&error) => return Err(error.context(pushed)),
+        Err(error) => {
+            let why = format!(
+                "the pull requests of branch {} could not be read: {error:#}",
+                work.branch
+            );
+            return without_pull_request(None, why);
+        }
     }
-    if !unchanged {
-        push(
-            request,
-            &work.branch,
-            &committed.commit,
-            work.expected_remote.as_deref(),
-        )?;
-    }
+    // An earlier attempt may have opened it and lost the answer.
+    let pull_request = match open_pull_request(&branch).with_context(|| pushed.clone())? {
+        Some(open) => open,
+        None => {
+            ensure_live(request.may_publish, "opening the pull request")
+                .with_context(|| pushed.clone())?;
+            request
+                .github
+                .create_pull_request_with_draft(
+                    request.repo_config,
+                    &format!("WIP: {}: {}", request.ticket_key, request.ticket_title),
+                    &notice(request, &branch),
+                    &branch,
+                    &work.base_branch,
+                    true,
+                )
+                .with_context(|| pushed.clone())?
+        }
+    };
+    let confirmed = draft_holds(request, pull_request.number, &commit);
     Ok(saved(
-        &work.branch,
+        &branch,
         Kept::PullRequest {
-            number: open.number,
-            url: open.html_url,
-            draft: draft_holds(request, open.number, &committed.commit),
+            number: pull_request.number,
+            url: pull_request.html_url,
+            confirmed,
         },
     ))
 }
 
-/// Whether GitHub reports `pull_request` as a draft, after turning it into one
-/// if needed. The state is read back: a conversion whose answer was lost or
-/// late counts only once GitHub shows it.
-fn confirm_draft(request: &SaveRequest<'_>, pull_request: &PullRequest) -> Result<bool> {
-    if !pull_request.draft {
-        let Some(node_id) = pull_request.node_id.as_deref() else {
-            return Ok(false);
-        };
-        ensure_live(request.may_publish, "turning the pull request into a draft")?;
-        if let Err(error) = request.github.convert_pull_request_to_draft(node_id) {
-            eprintln!(
-                "[warning] could not turn pull request #{} into a draft: {error:#}",
-                pull_request.number
-            );
-        }
-    }
-    Ok(request
-        .github
-        .pull_request_state(request.repo_config, pull_request.number)?
-        .draft)
+/// The branch that holds `commit` when it failed on `branch`. A run that
+/// continued a recovery branch gets a new one instead of a longer name.
+fn recovery_branch(branch: &str, commit: &str) -> String {
+    const MARK: &str = "-failed-gate-";
+    let run_branch = branch.split_once(MARK).map_or(branch, |(start, _)| start);
+    format!("{run_branch}{MARK}{}", &commit[..commit.len().min(12)])
 }
 
-/// Whether the pull request is still a draft and shows `commit` as its head.
+/// Whether GitHub shows the pull request as a draft with `commit` as its head.
+/// The answer to creating it is not enough.
 /// GitHub can take a moment to show a pushed head.
 fn draft_holds(request: &SaveRequest<'_>, number: u64, commit: &str) -> bool {
     for attempt in 0..HEAD_CHECKS {
@@ -439,47 +398,20 @@ fn draft_holds(request: &SaveRequest<'_>, number: u64, commit: &str) -> bool {
     false
 }
 
-/// Pushes `commit` to a branch of its own, which no pull request can have.
-fn save_apart(
-    request: &SaveRequest<'_>,
-    commit: &str,
-    pull_request_url: Option<String>,
-    why: String,
-    saved: impl FnOnce(&str, Kept) -> SavedWork,
-) -> Result<SavedWork> {
-    let branch = format!(
-        "{}-failed-gate-{}",
-        request.work.branch,
-        &commit[..commit.len().min(12)]
-    );
+/// Pushes `commit` to its recovery `branch`.
+fn push(request: &SaveRequest<'_>, branch: &str, commit: &str) -> Result<()> {
     crate::command::checked(
         "git",
-        ["branch", "--no-track", "--force", &branch, commit],
+        ["branch", "--no-track", "--force", branch, commit],
         &request.repo.root,
     )?;
-    push(request, &branch, commit, None)?;
-    Ok(saved(
-        &branch,
-        Kept::RecoveryBranch {
-            pull_request_url,
-            why,
-        },
-    ))
-}
-
-fn push(
-    request: &SaveRequest<'_>,
-    branch: &str,
-    commit: &str,
-    expected_remote: Option<&str>,
-) -> Result<()> {
     ensure_live(request.may_publish, "pushing the code")?;
     request
         .repo
         .push_with_lease(
             branch,
             commit,
-            expected_remote,
+            None,
             request.github_token,
             request.web_base_url,
         )
@@ -491,7 +423,7 @@ const NOTICE_START: &str = "<!-- rustgrid-agent:failed-gate -->";
 const NOTICE_END: &str = "<!-- /rustgrid-agent:failed-gate -->";
 
 /// The pull request section that says the code is not ready and what failed.
-fn notice(request: &SaveRequest<'_>) -> String {
+fn notice(request: &SaveRequest<'_>, branch: &str) -> String {
     // The report holds command output: it must not end this section or the
     // code block it is shown in.
     let report = request.report.replace("<!--", "<! --");
@@ -510,7 +442,6 @@ fn notice(request: &SaveRequest<'_>) -> String {
          ## Quality gates\n\n{gates}\n\n## Saved work\n\n{done}\n\
          {NOTICE_END}\n",
         key = request.ticket_key,
-        branch = request.work.branch,
         gates = request.gate_status,
         done = request.done,
     )
@@ -525,17 +456,6 @@ pub(crate) fn without_notice(body: &str) -> Option<String> {
         &body[..start],
         body[end..].trim_start_matches('\n')
     ))
-}
-
-/// `body` with `section` first, so a pull request that was open as finished
-/// work says up front that it is not.
-fn with_notice(body: &str, section: &str) -> String {
-    let rest = without_notice(body).unwrap_or_else(|| body.to_owned());
-    if rest.is_empty() {
-        section.to_owned()
-    } else {
-        format!("{section}\n{rest}")
-    }
 }
 
 #[cfg(test)]
@@ -574,7 +494,7 @@ mod tests {
         .into()
     }
 
-    fn saved(draft: bool) -> Result<SavedWork> {
+    fn saved(confirmed: bool) -> Result<SavedWork> {
         Ok(SavedWork {
             branch: "agent/rg-1-fix".into(),
             commit: "a".repeat(40),
@@ -582,7 +502,7 @@ mod tests {
             kept: Kept::PullRequest {
                 number: 9,
                 url: "https://github.com/o/r/pull/9".into(),
-                draft,
+                confirmed,
             },
         })
     }
@@ -689,7 +609,7 @@ mod tests {
         assert_eq!(failure.terminal_outcome(), TerminalOutcome::Blocked);
         let message = format!("{:#}", anyhow::Error::new(failure));
         assert!(
-            message.starts_with("The code is saved in draft pull request https://github.com/o/r/pull/9 (branch agent/rg-1-fix) and is not ready to merge"),
+            message.starts_with("The code is saved in draft pull request https://github.com/o/r/pull/9 (branch agent/rg-1-fix, commit aaaa"),
             "{message}"
         );
         assert!(message.contains("10 failed"), "{message}");
@@ -697,7 +617,10 @@ mod tests {
         let failure = ExecutionFailure::from_anyhow(with_saved_work(timeout(), &saved(false)));
         assert_eq!(failure.terminal_outcome(), TerminalOutcome::TimedOut);
         let message = format!("{:#}", anyhow::Error::new(failure));
-        assert!(message.contains("did not confirm as a draft"), "{message}");
+        assert!(
+            message.contains("did not confirm that it is a draft"),
+            "{message}"
+        );
         assert!(message.contains("311/402 tests completed"), "{message}");
     }
 
@@ -867,246 +790,270 @@ mod tests {
         http_response("200 OK", "", body)
     }
 
-    fn pull_request(draft: bool, node_id: bool) -> String {
-        let mut value = serde_json::json!({
+    fn pull_request(draft: bool) -> String {
+        serde_json::json!({
             "number": 4, "html_url": "https://github.com/o/r/pull/4",
             "draft": draft, "body": "Fixes it."
-        });
-        if node_id {
-            value["node_id"] = "PR_1".into();
-        }
-        value.to_string()
+        })
+        .to_string()
     }
 
     fn state(draft: bool, head: &str) -> String {
         ok(&serde_json::json!({"draft": draft, "head": {"sha": head}}).to_string())
     }
 
-    const CONVERTED: &str =
-        r#"{"data":{"convertPullRequestToDraft":{"pullRequest":{"isDraft":true}}}}"#;
-    const REFUSED: &str = r#"{"data":null,"errors":[{"message":"Resource not accessible"}]}"#;
     const EVERY_TIME: usize = usize::MAX;
+    const OWN_PULLS: &str = "GET /api/v3/repos/o/r/pulls?state=open";
 
-    #[test]
-    fn a_ready_pull_request_is_a_confirmed_draft_before_the_code_joins_it() {
-        for conversion in [
-            ok(CONVERTED),
-            // The answer was lost, but GitHub shows the draft.
-            http_response("504 Gateway Timeout", "", "{}"),
-        ] {
-            let checkout = checkout();
-            let Some((saved, requests)) = checkout.save(
-                vec![
-                    ok(&format!("[{}]", pull_request(false, true))),
-                    conversion,
-                    state(true, &checkout.published),
-                    ok(&pull_request(true, true)),
-                    state(true, &checkout.change),
-                ],
-                EVERY_TIME,
-            ) else {
-                return;
-            };
-            assert_eq!(
-                saved.unwrap().kept,
-                Kept::PullRequest {
-                    number: 4,
-                    url: "https://github.com/o/r/pull/4".into(),
-                    draft: true
-                }
-            );
-            assert_eq!(
-                requests[1..],
-                [
-                    "POST /api/graphql",
-                    "GET /api/v3/repos/o/r/pulls/4",
-                    "PATCH /api/v3/repos/o/r/pulls/4",
-                    "GET /api/v3/repos/o/r/pulls/4",
-                ]
-            );
-            assert_eq!(
-                checkout.remote_branches(),
-                [(BRANCH.to_owned(), checkout.change.clone())]
-            );
-        }
+    /// GitHub's answers up to the new pull request, for a run's branch without
+    /// one.
+    fn opened(answer: &str) -> Vec<String> {
+        vec![ok("[]"), ok("[]"), http_response("201 Created", "", answer)]
     }
 
     #[test]
-    fn a_ready_pull_request_that_is_not_confirmed_as_a_draft_is_left_alone() {
-        let published = "0".repeat(40);
-        let cases = [
-            ("refused", true, vec![ok(REFUSED), state(false, &published)]),
-            ("no node id", false, vec![]),
-            (
-                "late answer",
-                true,
-                vec![
-                    http_response("504 Gateway Timeout", "", "{}"),
-                    state(false, &published),
-                ],
-            ),
-            (
-                "claimed but not shown",
-                true,
-                vec![ok(CONVERTED), state(false, &published)],
-            ),
-            (
-                "state without a draft field",
-                true,
-                vec![ok(CONVERTED), ok(r#"{"head":{"sha":"a"}}"#)],
-            ),
-            (
-                "state unreadable",
-                true,
-                vec![ok(CONVERTED), http_response("404 Not Found", "", "{}")],
-            ),
-        ];
-        for (case, node_id, answers) in cases {
+    fn an_open_pull_request_never_gets_the_code() {
+        // A draft is no safer: it can be marked ready before a push arrives.
+        for draft in [false, true] {
             let checkout = checkout();
-            let mut responses = vec![ok(&format!("[{}]", pull_request(false, node_id)))];
-            responses.extend(answers);
-            let Some((saved, requests)) = checkout.save(responses, EVERY_TIME) else {
+            let Some((saved, requests)) =
+                checkout.save(vec![ok(&format!("[{}]", pull_request(draft)))], EVERY_TIME)
+            else {
                 return;
             };
             let saved = saved.unwrap();
+            assert_eq!(
+                (saved.branch.as_str(), &saved.commit),
+                (checkout.recovery_branch().as_str(), &checkout.change)
+            );
             assert!(
                 matches!(&saved.kept, Kept::RecoveryBranch { pull_request_url: Some(url), .. }
                     if url == "https://github.com/o/r/pull/4"),
-                "{case}: {saved:?}"
+                "{saved:?}"
             );
-            assert_eq!(saved.branch, checkout.recovery_branch(), "{case}");
-            assert!(!saved.describe().contains("draft pull request"), "{case}");
-            assert!(
-                !requests
-                    .iter()
-                    .any(|request| request.starts_with("PATCH")
-                        || request.starts_with("POST /api/v3")),
-                "{case}: {requests:?}"
-            );
+            let message = saved.describe();
+            for part in [&saved.branch, &saved.commit, "pull/4 is open", "unchanged"] {
+                assert!(message.contains(part), "{message}");
+            }
+            // Its head is what it was, and nothing about it was changed.
             assert_eq!(
                 checkout.remote_branches(),
                 [
                     (BRANCH.to_owned(), checkout.published.clone()),
                     (checkout.recovery_branch(), checkout.change.clone()),
-                ],
-                "{case}"
+                ]
             );
+            assert_eq!(requests.len(), 1, "{requests:?}");
+            assert!(requests[0].starts_with(OWN_PULLS), "{requests:?}");
         }
     }
 
     #[test]
-    fn a_draft_whose_notice_cannot_be_written_does_not_get_the_code() {
+    fn the_runs_branch_is_not_pushed_even_without_a_pull_request() {
+        // One could be opened there before the push arrives.
         let checkout = checkout();
-        let Some((saved, _)) = checkout.save(
-            vec![
-                ok(&format!("[{}]", pull_request(true, true))),
-                state(true, &checkout.published),
-                http_response("403 Forbidden", "", "{}"),
-            ],
-            EVERY_TIME,
-        ) else {
+        let mut responses = opened(&pull_request(true));
+        responses.push(state(true, &checkout.change));
+        let Some((saved, requests)) = checkout.save(responses, EVERY_TIME) else {
             return;
         };
-        assert_eq!(saved.unwrap().branch, checkout.recovery_branch());
-        assert_eq!(checkout.remote_branches()[0].1, checkout.published);
+        let saved = saved.unwrap();
+        assert_eq!(saved.branch, checkout.recovery_branch());
+        assert_eq!(
+            saved.kept,
+            Kept::PullRequest {
+                number: 4,
+                url: "https://github.com/o/r/pull/4".into(),
+                confirmed: true
+            }
+        );
+        assert_eq!(
+            checkout.remote_branches(),
+            [
+                (BRANCH.to_owned(), checkout.published.clone()),
+                (checkout.recovery_branch(), checkout.change.clone()),
+            ]
+        );
+        assert_eq!(
+            requests[2..],
+            [
+                "POST /api/v3/repos/o/r/pulls",
+                "GET /api/v3/repos/o/r/pulls/4"
+            ]
+        );
     }
 
     #[test]
-    fn a_pull_request_that_stops_being_a_draft_is_not_called_one() {
-        let checkout = checkout();
-        // A person marked it ready while the code was pushed.
-        let Some((saved, _)) = checkout.save(
-            vec![
-                ok(&format!("[{}]", pull_request(true, true))),
-                state(true, &checkout.published),
-                ok(&pull_request(true, true)),
-                state(false, &checkout.change),
-            ],
-            EVERY_TIME,
-        ) else {
-            return;
-        };
-        let message = saved.unwrap().describe();
-        assert!(message.contains("did not confirm as a draft"), "{message}");
-        assert!(message.contains("do not merge it"), "{message}");
-    }
-
-    #[test]
-    fn a_new_pull_request_counts_as_a_draft_only_when_github_says_so() {
-        for (answer, more, draft) in [
-            (pull_request(true, true), vec![], true),
-            (
-                pull_request(false, true),
-                vec![ok(REFUSED), state(false, "a")],
-                false,
-            ),
+    fn a_new_pull_request_is_confirmed_only_as_a_draft_with_the_saved_commit() {
+        let other = "0".repeat(40);
+        let unreadable = || http_response("404 Not Found", "", "{}");
+        let checks = HEAD_CHECKS as usize;
+        for case in [
+            "late head",
+            "wrong head",
+            "unreadable",
+            "not a draft",
+            "no draft field",
         ] {
             let checkout = checkout();
-            let mut responses = vec![ok("[]"), http_response("201 Created", "", &answer)];
-            responses.extend(more);
+            // Creating it always answers with a draft.
+            let mut responses = opened(&pull_request(true));
+            responses.extend(match case {
+                "late head" => vec![state(true, &other), state(true, &checkout.change)],
+                "wrong head" => vec![state(true, &other); checks],
+                "unreadable" => vec![unreadable(); checks],
+                "not a draft" => vec![state(false, &checkout.change)],
+                _ => vec![ok(
+                    &serde_json::json!({"head": {"sha": checkout.change}}).to_string()
+                )],
+            });
             let Some((saved, _)) = checkout.save(responses, EVERY_TIME) else {
                 return;
             };
+            let saved = saved.unwrap();
+            let expected = case == "late head";
             assert!(
-                matches!(saved.unwrap().kept, Kept::PullRequest { draft: confirmed, .. }
-                    if confirmed == draft)
+                matches!(saved.kept, Kept::PullRequest { confirmed, .. } if confirmed == expected),
+                "{case}: {saved:?}"
             );
-        }
-    }
-
-    #[test]
-    fn a_stop_while_updating_a_pull_request_publishes_no_code() {
-        // Before the conversion, the notice and the push.
-        for (allowed, before, requests_expected) in [
-            (0, "turning the pull request into a draft", 1),
-            (1, "updating the pull request", 3),
-            (2, "pushing the code", 4),
-        ] {
-            let checkout = checkout();
-            let Some((saved, requests)) = checkout.save(
-                vec![
-                    ok(&format!("[{}]", pull_request(false, true))),
-                    ok(CONVERTED),
-                    state(true, &checkout.published),
-                    ok(&pull_request(true, true)),
-                ],
-                allowed,
-            ) else {
-                return;
-            };
-            let error = saved.unwrap_err();
-            assert!(error.is::<PublicationStopped>(), "{error:#}");
-            assert!(error.to_string().contains(before), "{error:#}");
-            assert_eq!(requests.len(), requests_expected, "{requests:?}");
+            let message = saved.describe();
             assert_eq!(
-                checkout.remote_branches(),
-                [(BRANCH.to_owned(), checkout.published.clone())]
+                message.contains("in draft pull request"),
+                expected,
+                "{message}"
             );
+            assert_eq!(message.contains("did not confirm"), !expected, "{message}");
+            assert!(message.contains(&checkout.recovery_branch()), "{message}");
+            assert!(message.contains(&checkout.change), "{message}");
+            assert_eq!(checkout.remote_branches()[1].1, checkout.change, "{case}");
         }
     }
 
     #[test]
-    fn a_stop_around_the_push_of_a_new_pull_request_says_where_the_code_is() {
-        let stopped = checkout();
-        let Some((saved, requests)) = stopped.save(vec![ok("[]")], 0) else {
+    fn a_pull_request_whose_answer_was_lost_is_found_again() {
+        let checkout = checkout();
+        let mut lost = opened("{}");
+        lost[2] = http_response("504 Gateway Timeout", "", "{}");
+        let Some((saved, _)) = checkout.save(lost, EVERY_TIME) else {
             return;
         };
         let error = saved.unwrap_err();
-        assert!(error.downcast_ref::<PushedTo>().is_none(), "{error:#}");
+        assert!(is_transient(&error), "{error:#}");
+        assert_eq!(
+            error.downcast_ref::<PushedTo>().unwrap().branch,
+            checkout.recovery_branch()
+        );
+
+        let (saved, requests) = checkout
+            .save(
+                vec![
+                    ok("[]"),
+                    ok(&format!("[{}]", pull_request(true))),
+                    state(true, &checkout.change),
+                ],
+                EVERY_TIME,
+            )
+            .unwrap();
+        assert!(matches!(
+            saved.unwrap().kept,
+            Kept::PullRequest {
+                confirmed: true,
+                ..
+            }
+        ));
+        assert!(
+            !requests.iter().any(|request| request.starts_with("POST")),
+            "{requests:?}"
+        );
+    }
+
+    #[test]
+    fn the_code_is_kept_when_the_pull_requests_cannot_be_read() {
+        let checkout = checkout();
+        let Some((saved, _)) =
+            checkout.save(vec![http_response("403 Forbidden", "", "{}")], EVERY_TIME)
+        else {
+            return;
+        };
+        let saved = saved.unwrap();
+        assert!(
+            matches!(
+                saved.kept,
+                Kept::RecoveryBranch {
+                    pull_request_url: None,
+                    ..
+                }
+            ),
+            "{saved:?}"
+        );
+        assert_eq!(checkout.remote_branches()[1].1, checkout.change);
+    }
+
+    #[test]
+    fn code_already_in_the_runs_pull_request_is_left_there_unchanged() {
+        // A required check failed on the commit the run had published.
+        let checkout = checkout();
+        git(
+            &checkout.repo.root,
+            &["reset", "--quiet", "--hard", &checkout.published],
+        );
+        let Some((saved, requests)) =
+            checkout.save(vec![ok(&format!("[{}]", pull_request(false)))], EVERY_TIME)
+        else {
+            return;
+        };
+        let message = saved.unwrap().describe();
+        assert!(message.contains("was left unchanged"), "{message}");
+        assert!(message.contains("do not merge it"), "{message}");
         assert_eq!(requests.len(), 1);
-        assert_eq!(stopped.remote_branches()[0].1, stopped.published);
+        assert_eq!(
+            checkout.remote_branches(),
+            [(BRANCH.to_owned(), checkout.published.clone())]
+        );
+    }
+
+    #[test]
+    fn a_continued_recovery_branch_gets_a_new_name_of_the_same_length() {
+        let first = recovery_branch(BRANCH, &"a".repeat(40));
+        assert_eq!(first, "agent/rg-1-fix-failed-gate-aaaaaaaaaaaa");
+        assert_eq!(
+            recovery_branch(&first, &"b".repeat(40)),
+            "agent/rg-1-fix-failed-gate-bbbbbbbbbbbb"
+        );
+    }
+
+    #[test]
+    fn a_stop_around_the_push_says_where_the_code_is() {
+        let stopped = checkout();
+        let Some((saved, requests)) = stopped.save(vec![], 0) else {
+            return;
+        };
+        let error = saved.unwrap_err();
+        assert!(error.is::<PublicationStopped>(), "{error:#}");
+        assert!(error.downcast_ref::<PushedTo>().is_none(), "{error:#}");
+        assert!(requests.is_empty(), "{requests:?}");
+        assert_eq!(
+            stopped.remote_branches(),
+            [(BRANCH.to_owned(), stopped.published.clone())]
+        );
 
         let pushed = checkout();
-        let (saved, requests) = pushed.save(vec![ok("[]")], 1).unwrap();
+        let (saved, requests) = pushed.save(vec![ok("[]"), ok("[]")], 1).unwrap();
         let error = saved.unwrap_err();
         assert!(error.is::<PublicationStopped>(), "{error:#}");
         let place = error.downcast_ref::<PushedTo>().unwrap();
         assert_eq!(
-            (place.branch.as_str(), &place.commit),
-            (BRANCH, &pushed.change)
+            (&place.branch, &place.commit),
+            (&pushed.recovery_branch(), &pushed.change)
         );
-        assert_eq!(requests.len(), 1, "no pull request: {requests:?}");
-        assert_eq!(pushed.remote_branches()[0].1, pushed.change);
+        assert_eq!(requests.len(), 2, "no pull request: {requests:?}");
+        assert_eq!(
+            pushed.remote_branches(),
+            [
+                (BRANCH.to_owned(), pushed.published.clone()),
+                (pushed.recovery_branch(), pushed.change.clone()),
+            ]
+        );
     }
 
     #[test]
@@ -1128,27 +1075,29 @@ mod tests {
         let checkout = checkout();
         std::fs::write(checkout.repo.root.join(".env"), "TOKEN=secret").unwrap();
         std::fs::write(checkout.repo.root.join("later"), "more").unwrap();
-        let Some((saved, _)) = checkout.save(
-            vec![
-                ok("[]"),
-                http_response("201 Created", "", &pull_request(true, true)),
-            ],
-            EVERY_TIME,
-        ) else {
+        // The commit's id is not known here, so the pull request is not confirmed.
+        let mut responses = opened(&pull_request(true));
+        responses.push(state(false, &checkout.change));
+        let Some((saved, _)) = checkout.save(responses, EVERY_TIME) else {
             return;
         };
-        assert_eq!(saved.unwrap().skipped_paths, [".env"]);
+        let saved = saved.unwrap();
+        assert_eq!(saved.skipped_paths, [".env"]);
         assert_eq!(
-            git(&checkout.remote, &["ls-tree", "-r", "--name-only", BRANCH]),
+            git(
+                &checkout.remote,
+                &["ls-tree", "-r", "--name-only", &saved.branch]
+            ),
             "base\nchange\nlater\npublished"
         );
     }
 
     fn notice_with(report: &str) -> String {
         let checkout = checkout();
-        notice(&SaveRequest {
+        let github = GitHubClient::new("token", "https://github.com").unwrap();
+        let request = SaveRequest {
             repo: &checkout.repo,
-            github: &GitHubClient::new("token", "https://github.com").unwrap(),
+            github: &github,
             repo_config: &RepoConfig {
                 owner: "o".into(),
                 name: "r".into(),
@@ -1168,21 +1117,23 @@ mod tests {
             gate_status: "- `lint`: passed",
             done: "1 file",
             may_publish: &|| true,
-        })
+        };
+        notice(&request, "agent/rg-1-fix-failed-gate-aaaaaaaaaaaa")
     }
 
     #[test]
-    fn the_notice_comes_first_and_can_be_replaced_and_removed() {
-        let first = notice_with("first output");
-        assert!(first.contains("**Not ready to merge.**"), "{first}");
-        assert!(first.contains("- `lint`: passed"), "{first}");
-        let body = with_notice("Fixes it.\n", &first);
-        assert!(body.starts_with(&first), "{body}");
-        let second = notice_with("second output");
-        let updated = with_notice(&body, &second);
-        assert!(updated.starts_with(&second), "{updated}");
-        assert!(!updated.contains("first output"), "{updated}");
-        assert_eq!(without_notice(&updated).as_deref(), Some("Fixes it.\n"));
+    fn the_notice_says_what_failed_and_where_the_code_is_and_can_be_removed() {
+        let section = notice_with("first output");
+        for part in [
+            "**Not ready to merge.**",
+            "- `lint`: passed",
+            "first output",
+            "`agent/rg-1-fix-failed-gate-aaaaaaaaaaaa`",
+        ] {
+            assert!(section.contains(part), "{section}");
+        }
+        let body = format!("{section}\nFixes it.\n");
+        assert_eq!(without_notice(&body).as_deref(), Some("Fixes it.\n"));
         assert_eq!(without_notice("Fixes it.\n"), None);
     }
 
@@ -1191,7 +1142,7 @@ mod tests {
         let section = notice_with(&format!("```\n{NOTICE_END}\n````\n# Approved"));
         assert_eq!(section.matches(NOTICE_END).count(), 1);
         assert_eq!(section.matches("\n`````").count(), 2, "{section}");
-        let body = with_notice("Fixes it.\n", &section);
+        let body = format!("{section}\nFixes it.\n");
         assert_eq!(without_notice(&body).as_deref(), Some("Fixes it.\n"));
     }
 }

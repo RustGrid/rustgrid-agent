@@ -393,40 +393,6 @@ impl GitHubClient {
         serde_json::from_str(&text).context("GitHub returned an invalid pull request response")
     }
 
-    /// Turns the open pull request with GraphQL id `node_id` into a draft,
-    /// which only GitHub's GraphQL API can do.
-    pub fn convert_pull_request_to_draft(&self, node_id: &str) -> Result<()> {
-        let url = match self.api_base_url.strip_suffix("/v3") {
-            Some(server) => format!("{server}/graphql"),
-            None => format!("{}/graphql", self.api_base_url),
-        };
-        let payload = json!({
-            "query": "mutation($id: ID!) { convertPullRequestToDraft(input: {pullRequestId: $id}) { pullRequest { isDraft } } }",
-            "variables": {"id": node_id},
-        });
-        let response = self.send_once("convert pull request to draft", || {
-            self.http
-                .post(&url)
-                .bearer_auth(self.token.as_str())
-                .header("Accept", "application/vnd.github+json")
-                .json(&payload)
-        })?;
-        let text = read_response("convert pull request to draft", response)?;
-        let answer: serde_json::Value =
-            serde_json::from_str(&text).context("GitHub returned an invalid GraphQL response")?;
-        // GraphQL answers a refused mutation with 200 and an `errors` list.
-        if answer.pointer("/data/convertPullRequestToDraft/pullRequest/isDraft")
-            != Some(&json!(true))
-        {
-            let reason = answer
-                .pointer("/errors/0/message")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("no reason given");
-            bail!("GitHub did not turn the pull request into a draft: {reason}");
-        }
-        Ok(())
-    }
-
     pub fn check_runs(&self, repo: &RepoConfig, reference: &str) -> Result<Vec<CheckRun>> {
         let mut all_checks = Vec::new();
         for page in 1..=20 {

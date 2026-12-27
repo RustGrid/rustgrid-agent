@@ -167,8 +167,9 @@ running.
     and a disposable hosted VM is destroyed with it when the run ends.
 - **A failed gate keeps its code.** When the worker's own gates or a required
   GitHub check fail, the agent can't be asked to repair it, so the run ends
-  failed. Its code is saved first, in a draft pull request marked as not ready
-  to merge. See [saving the code when a gate
+  failed. Its code is saved first, on a separate branch and, unless the run's
+  branch already has an open pull request, in a draft pull request marked as
+  not ready to merge. See [saving the code when a gate
   fails](operations.md#saving-the-code-when-a-gate-fails).
 - Runs only where the executor runs commands on the host: hosted VMs and the
   local executor. A Docker Sandbox executor refuses the run.
