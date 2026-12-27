@@ -5,6 +5,32 @@ Semantic Versioning.
 
 ## Unreleased
 
+## 1.29.3 - 2026-12-27
+
+### Fixed
+
+- On a disposable hosted VM, quality-gate commands run through the captured
+  executor now receive the run's extra environment, such as `DATABASE_URL`.
+  sudo keeps only the variables set on its own command line, so a gate's
+  database migrations failed on a fresh database. Docker Sandboxes still get
+  these variables through their env file.
+
+- On the OpenAI Agents API route, which takes one prompt per run, a failed
+  worker gate or a failed required GitHub check no longer asks the agent for
+  a repair, which the route refuses. The run ends for a person with the
+  gate's or check's own diagnostics.
+
+- A refused second prompt on that route is reported as
+  `agents_api_one_prompt_only`, saying that the run needed a second prompt
+  and none was sent. It used to say that the session's spend cap or state
+  could not be verified.
+
+- `rustgrid-agent api` prints valid JSON after redaction. A JSON response is
+  redacted member by member: string values under credential-like member
+  names are hidden whole, at any depth, while numbers, booleans and null keep
+  their type and value, so usage counts such as `input_tokens` stay numbers.
+  Member names that redact alike no longer overwrite each other.
+
 ## 1.29.2 - 2026-12-26
 
 ### Fixed
