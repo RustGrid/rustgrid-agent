@@ -439,13 +439,15 @@ fn redact_value(value: &mut Value) {
         Value::Object(entries) => {
             let taken = std::mem::take(entries);
             for (key, mut item) in taken {
-                redact_value(&mut item);
                 // The quoted-pair rule, for members: a credential-named
-                // member's value goes whole, whatever its type.
-                if crate::trace::redact::is_secret_member_name(&key)
-                    && !matches!(item, Value::Object(_) | Value::Array(_) | Value::Null)
-                {
+                // member's string value goes whole, as `"name": "value"` does
+                // in text. Numbers and booleans keep their type and value, as
+                // the text rule leaves them: usage counts such as
+                // `input_tokens` are telemetry, not credentials.
+                if crate::trace::redact::is_secret_member_name(&key) && item.is_string() {
                     item = Value::String(crate::trace::redact::REDACTED.to_owned());
+                } else {
+                    redact_value(&mut item);
                 }
                 let name = unique_member_name(entries, redact(&key));
                 entries.insert(name, item);
@@ -689,6 +691,49 @@ pub(crate) mod tests {
         );
     }
 
+    /// API-shaped usage telemetry keeps its JSON types: counts and flags
+    /// whose names contain "token" stay numbers and booleans, while a string
+    /// credential beside them is still redacted.
+    #[test]
+    fn usage_counts_keep_their_types_beside_redacted_credentials() {
+        let body = serde_json::json!({
+            "items": [{
+                "agent_run_id": "run-1",
+                "model": "gpt-sol",
+                "input_tokens": 1200,
+                "cached_input_tokens": 300,
+                "output_tokens": 450,
+                "total_tokens": 1650,
+                "cost_usd": 0.0421,
+                "tokens_estimated": false,
+                "secret_rotated": true,
+                "access_token": "plain-credential"
+            }],
+            "totals": {"input_tokens": 1200, "total_tokens": 1650, "max_tokens": null}
+        })
+        .to_string();
+        let printed: Value = serde_json::from_str(&redacted_body(&body)).unwrap();
+        let usage = &printed["items"][0];
+        for (field, count) in [
+            ("input_tokens", 1200),
+            ("cached_input_tokens", 300),
+            ("output_tokens", 450),
+            ("total_tokens", 1650),
+        ] {
+            assert!(usage[field].is_u64(), "{field} is not a number: {printed}");
+            assert_eq!(usage[field], count, "{field}");
+        }
+        assert_eq!(usage["cost_usd"], 0.0421);
+        assert_eq!(usage["tokens_estimated"], false);
+        assert_eq!(usage["secret_rotated"], true);
+        assert_eq!(usage["model"], "gpt-sol");
+        assert_eq!(usage["access_token"], "[REDACTED]");
+        assert_eq!(printed["totals"]["input_tokens"], 1200);
+        assert_eq!(printed["totals"]["total_tokens"], 1650);
+        assert!(printed["totals"]["max_tokens"].is_null());
+        assert!(!printed.to_string().contains("plain-credential"));
+    }
+
     /// Rules keyed to a member's name still apply to structured members,
     /// nested in objects and arrays, while ordinary fields stay intact.
     #[test]
@@ -697,7 +742,7 @@ pub(crate) mod tests {
             "name": "ok",
             "password": "hunter2-plain",
             "count": 3,
-            "settings": {"api_key": "plainvalue", "region": "lon1", "nested": {"client_secret": 12345}},
+            "settings": {"api_key": "plainvalue", "region": "lon1", "nested": {"client_secret": "12345"}},
             "items": [
                 {"access_token": "abc", "id": "i-1"},
                 {"private-key": "xyz", "id": "i-2", "tags": ["a", "b"]}
