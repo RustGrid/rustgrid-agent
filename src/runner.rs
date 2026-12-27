@@ -372,15 +372,23 @@ fn execute_claimed(
     }
     // The run's elastic time budget: its soft deadline is the run timeout,
     // extended in steps up to a hard ceiling.
+    let run_timeout = Duration::from_secs(execution_policy.timeout_seconds);
+    let mut resolved_budget = TimeBudget::resolve(
+        run_timeout,
+        context.config.run_ceiling_seconds,
+        context.config.run_extension_step_seconds,
+        manifest.time_budget.as_ref(),
+    );
+    // The person's approved run timeout is an upper bound, regardless of
+    // legacy defaults or elastic extensions. Legacy manifests stay elastic.
+    if execution_policy.quality_gate_policy.is_some() {
+        resolved_budget.ceiling = resolved_budget.ceiling.min(run_timeout);
+        resolved_budget.soft = resolved_budget.soft.min(resolved_budget.ceiling);
+    }
     let time_budget = Arc::new(
         RunBudget::new(
             Box::new(SystemClock::start()),
-            TimeBudget::resolve(
-                Duration::from_secs(execution_policy.timeout_seconds),
-                context.config.run_ceiling_seconds,
-                context.config.run_extension_step_seconds,
-                manifest.time_budget.as_ref(),
-            ),
+            resolved_budget,
             RuleConfig::default(),
             run_budget::sample_interval(context.config.run_sample_interval_seconds),
         )
@@ -1909,8 +1917,7 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
             Some(json!({"severity":"warning","required":required_workflows})),
         )?;
     }
-    let repository_gate =
-        repository_gate::repository_gate(&repo.root, &policy.quality_gates, policy.timeout_seconds);
+    let repository_gate = repository_gate::for_policy(&repo.root, &policy);
     let gate_summary = policy
         .quality_gates
         .iter()
@@ -2042,6 +2049,18 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
         executor,
         executor_handle,
     )?;
+    crate::execution::check_approved_gate_tooling(crate::execution::QualityGateContext {
+        app: context,
+        api,
+        run,
+        ticket,
+        reporter,
+        repo: &repo,
+        running,
+        manifest,
+        executor,
+        executor_handle,
+    })?;
     let generated_prompt = playwright::with_agent_notice(&generated_prompt, playwright_note);
     let generated_prompt = match rust_readiness.prompt_section() {
         Some(section) => format!("{generated_prompt}{section}"),

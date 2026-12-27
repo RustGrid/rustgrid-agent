@@ -55,6 +55,18 @@ pub(crate) fn repository_gate(
     })
 }
 
+/// The approved list is already the complete policy selected by a person.
+/// Only legacy manifests may use implicit repository gate discovery.
+pub(crate) fn for_policy(
+    root: &Path,
+    policy: &crate::manifest::ExecutionPolicy,
+) -> Option<QualityGatePolicy> {
+    if policy.quality_gate_policy.is_some() {
+        return None;
+    }
+    repository_gate(root, &policy.quality_gates, policy.timeout_seconds)
+}
+
 fn declared_command(root: &Path) -> Option<String> {
     if let Some(manager) = verify_script_manager(root) {
         return Some(format!("{manager} run verify"));
@@ -347,6 +359,35 @@ mod tests {
                 .command,
             "pnpm run verify"
         );
+    }
+
+    #[test]
+    fn approved_policy_never_appends_an_implicit_gate_for_any_toolchain() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("package.json"),
+            r#"{"scripts":{"verify":"false"}}"#,
+        )
+        .unwrap();
+        for (command, tooling) in [
+            ("cargo test", "rust"),
+            ("npm test", "node"),
+            ("python -m pytest", "python"),
+            ("go test ./...", "go"),
+        ] {
+            let mut document = serde_json::json!({"policy_version":1,
+                "codex":{"command":["codex","exec","--json"],"environment_allowlist":["PATH"]},
+                "sandbox":{"mode":"workspace_write","network_access":true,"writable_roots":["."],"approval_policy":"never"},
+                "quality_gates":[{"id":"approved-gate","command":command,"timeout_seconds":900,"required":true}], "timeout_seconds":5400});
+            let legacy: crate::manifest::ExecutionPolicy =
+                serde_json::from_value(document.clone()).unwrap();
+            assert!(for_policy(directory.path(), &legacy).is_some());
+            document["quality_gate_policy"] = serde_json::json!({"source":"approved", "version":3, "policy_sha256":"a".repeat(64), "repository_id":1,"tooling":[tooling]});
+            let approved: crate::manifest::ExecutionPolicy =
+                serde_json::from_value(document).unwrap();
+            assert!(for_policy(directory.path(), &approved).is_none());
+            assert_eq!(approved.quality_gates[0].command, command);
+        }
     }
 
     #[test]
