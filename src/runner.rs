@@ -667,6 +667,16 @@ fn execute_claimed(
         }
         Ok(summary)
     });
+    if result.is_err() && !supervisor.lease_lost() {
+        crate::execution::report_unstarted_approved_gates(
+            api,
+            &ticket.id,
+            &run.id,
+            &reporter,
+            &execution_policy,
+            "The run stopped before any approved quality gate started",
+        );
+    }
     time_budget.finish();
     drop(sampler);
     // A run the time budget wound down is checkpointed while its lease is

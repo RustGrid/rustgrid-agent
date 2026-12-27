@@ -78,6 +78,10 @@ pub(crate) struct Reporter<'a> {
     initial_ticket_status: Option<String>,
     conflict_resolution_attempts: Cell<u32>,
     repository_gate_skips: RefCell<Vec<String>>,
+    /// A recovered attempt may already have gate reports; do not infer that
+    /// a later early stop means none ran. Fresh attempts mark when reporting
+    /// or execution begins.
+    approved_gate_evidence_started: Cell<bool>,
     /// The run's elastic time budget, fed the run's phase and token use.
     time_budget: Option<Arc<RunBudget>>,
 }
@@ -126,8 +130,17 @@ impl<'a> Reporter<'a> {
             initial_ticket_status: None,
             conflict_resolution_attempts: Cell::new(0),
             repository_gate_skips: RefCell::new(Vec::new()),
+            approved_gate_evidence_started: Cell::new(sequence != 0),
             time_budget: None,
         }
+    }
+
+    pub(crate) fn mark_approved_gate_evidence_started(&self) {
+        self.approved_gate_evidence_started.set(true);
+    }
+
+    pub(crate) fn approved_gate_evidence_started(&self) -> bool {
+        self.approved_gate_evidence_started.get()
     }
 
     /// Feeds the run's phase and token use to its elastic time budget, and

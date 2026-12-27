@@ -1162,6 +1162,12 @@ pub(crate) fn step_timeout(limit: Duration, deadline: Instant, now: Instant) -> 
     (left >= MIN_GATE_STEP).then(|| limit.min(left))
 }
 
+/// Approved gates must start with their complete approved timeout, not a
+/// shortened attempt due to the hard run deadline or reporting reserve.
+fn approved_gate_budget_fits(limit: Duration, deadline: Instant, now: Instant) -> bool {
+    step_timeout(limit, deadline, now).is_some_and(|available| available >= limit)
+}
+
 /// [`step_timeout`] for a preparation step: `None` unless the time left
 /// covers its whole `limit`, or [`MIN_PREPARATION_STEP`] when that is longer.
 pub(crate) fn preparation_timeout(
@@ -1912,16 +1918,14 @@ pub(crate) fn check_approved_gate_tooling(ctx: QualityGateContext<'_>) -> Result
     )?;
     if !passed {
         let reason = format!("Approved gate tooling unavailable: {}", missing.join(", "));
-        for gate in &policy.quality_gates {
-            ctx.api.report_approved_gate_not_run(
-                &ctx.ticket.id,
-                &ctx.run.id,
-                &gate.id,
-                &gate.command,
-                &reason,
-                approved,
-            )?;
-        }
+        report_unstarted_approved_gates(
+            ctx.api,
+            &ctx.ticket.id,
+            &ctx.run.id,
+            ctx.reporter,
+            &policy,
+            &reason,
+        );
         return Err(approved_gate_environment_failure("approved_gate_tooling", &reason).into());
     }
     Ok(())
@@ -4421,10 +4425,46 @@ impl GateHistory {
     }
 }
 
+/// Called on a known fresh run that stops before worker gate execution.
+/// Preserve the original failure even if reporting itself is unavailable.
+/// No tested tree exists. A recovery cannot safely infer that no gate ran.
+pub(crate) fn report_unstarted_approved_gates(
+    api: &RustGridClient,
+    ticket: &str,
+    run: &str,
+    reporter: &Reporter<'_>,
+    policy: &crate::manifest::ExecutionPolicy,
+    reason: &str,
+) {
+    let Some(approved) = &policy.quality_gate_policy else {
+        return;
+    };
+    if reporter.approved_gate_evidence_started() {
+        return;
+    }
+    reporter.mark_approved_gate_evidence_started();
+    for gate in &policy.quality_gates {
+        if let Err(error) = api.report_approved_gate_not_run(
+            ticket,
+            run,
+            &gate.id,
+            &gate.command,
+            reason,
+            (approved, None),
+        ) {
+            eprintln!(
+                "[warning] could not report unstarted approved gate {}: {error:#}",
+                gate.id
+            );
+        }
+    }
+}
+
 fn run_quality_gates(
     context: QualityGateContext<'_>,
     history: &mut GateHistory,
 ) -> Result<QualityGateOutcome> {
+    context.reporter.mark_approved_gate_evidence_started();
     let mut attempted = HashSet::new();
     let mut reported = HashSet::new();
     let result = run_quality_gates_inner(context, history, &mut attempted, &mut reported);
@@ -4445,7 +4485,7 @@ fn run_quality_gates(
                     &gate.id,
                     &gate.command,
                     "The run stopped before this approved quality gate could start",
-                    approved,
+                    (approved, None),
                 )
             {
                 eprintln!(
@@ -4630,15 +4670,57 @@ fn run_quality_gates_inner(
                 budget.elastic_gate_limit(&gate_policy.id, configured_limit)
             })
         };
+        // A missing explicitly approved prerequisite is not a coding failure.
+        // Report it before the command could accidentally pass without its
+        // requested service. Never turn absence into a green required gate.
+        if approved.is_some()
+            && let Some(reason) =
+                approved_gate_preparation_problem(needs_postgres, ci_gate.as_ref())
+        {
+            report_gate_not_run(
+                api,
+                &ticket.id,
+                &run.id,
+                &gate_policy.id,
+                &gate_policy.command,
+                &reason,
+                approved,
+            )?;
+            reporter.step(
+                &gate_policy.id,
+                StepStatus::Failed,
+                &reason,
+                Some(json!({
+                    "gate_id": gate_policy.id, "required": gate_policy.required,
+                    "quality_gate_policy": approved, "source_tree_hash": source_tree_hash,
+                    "base_commit": base_commit, "not_run": true,
+                })),
+            )?;
+            reported.insert(gate_policy.id.clone());
+            if gate_policy.required {
+                return Err(approved_gate_environment_failure(&gate_policy.id, &reason).into());
+            }
+            continue;
+        }
+        let tested_tree = approved
+            .map(|_| tested_worktree_sha(&repo.root))
+            .transpose()?;
+        let evidence = approved.zip(tested_tree.as_deref());
         let gate_total_started = Instant::now();
         // The gate's whole budget: transient and out-of-memory retries share
         // its timeout rather than each starting a fresh one.
         let budget_end = gate_total_started + gate_limit;
+        let first_gate_attempt = Cell::new(true);
         let run_gate = |extra_environment: &[(String, String)]| -> Result<GateRun> {
             let mut gate_attempt = 1u32;
             loop {
-                let timeout = gate_attempt_timeout(budget_end, deadline, Instant::now())
-                    .unwrap_or(MIN_GATE_STEP);
+                let first = first_gate_attempt.replace(false);
+                let timeout = if approved.is_some() && first {
+                    gate_limit
+                } else {
+                    gate_attempt_timeout(budget_end, deadline, Instant::now())
+                        .unwrap_or(MIN_GATE_STEP)
+                };
                 let gate_started = Instant::now();
                 let gate = executor.captured(
                     executor_handle,
@@ -4681,42 +4763,6 @@ fn run_quality_gates_inner(
                 gate_attempt += 1;
             }
         };
-        // A missing explicitly approved prerequisite is not a coding failure.
-        // Report it before the command could accidentally pass without its
-        // requested service. Never turn absence into a green required gate.
-        if approved.is_some()
-            && let Some(reason) =
-                approved_gate_preparation_problem(needs_postgres, ci_gate.as_ref())
-        {
-            report_gate_not_run(
-                api,
-                &ticket.id,
-                &run.id,
-                &gate_policy.id,
-                &gate_policy.command,
-                &reason,
-                approved,
-            )?;
-            reporter.step(
-                &gate_policy.id,
-                StepStatus::Failed,
-                &reason,
-                Some(json!({
-                    "gate_id": gate_policy.id, "required": gate_policy.required,
-                    "quality_gate_policy": approved, "source_tree_hash": source_tree_hash,
-                    "base_commit": base_commit, "not_run": true,
-                })),
-            )?;
-            reported.insert(gate_policy.id.clone());
-            if gate_policy.required {
-                return Err(approved_gate_environment_failure(&gate_policy.id, &reason).into());
-            }
-            continue;
-        }
-        let tested_tree = approved
-            .map(|_| tested_worktree_sha(&repo.root))
-            .transpose()?;
-        let evidence = approved.zip(tested_tree.as_deref());
         // Set when a required gate was killed for lack of memory and no retry
         // with fewer build jobs passed: the run stops once it is reported.
         let mut out_of_memory = None;
@@ -4727,7 +4773,10 @@ fn run_quality_gates_inner(
             GateRun::failed(format!(
                 "cargo sqlx migrate run failed on a fresh database before the gate ran:\n{failure}"
             ))
-        } else if step_timeout(gate_limit, deadline, Instant::now()).is_none() {
+        } else if (approved.is_some()
+            && !approved_gate_budget_fits(gate_limit, deadline, Instant::now()))
+            || step_timeout(gate_limit, deadline, Instant::now()).is_none()
+        {
             if approved.is_none()
                 && let Some(error) = history.out_of_time_error(&gate_policy.id, is_repository_gate)
             {
@@ -4898,7 +4947,7 @@ fn run_quality_gates_inner(
             } else if gate.out_of_time {
                 RunFailure::HumanIntervention {
                     action: format!(
-                        "Approved gate {} did not start before the run timeout; review the run budget",
+                        "Approved gate {} did not have its full approved timeout remaining; review the run budget",
                         gate_policy.id
                     ),
                 }
@@ -4942,7 +4991,27 @@ fn run_quality_gates_inner(
         let report_output = approved_problem
             .as_ref()
             .map(|reason| format!("{reason}\n{gate_output}"));
-        if approved.is_some() && (gate.out_of_time || gate.status == "failed before the gate ran") {
+        let never_executed = gate.out_of_time || gate.status == "failed before the gate ran";
+        let partial_execution = approved.is_some()
+            && !never_executed
+            && !changed_tree
+            && !skips.is_empty()
+            && (gate.success || unavailable.is_some());
+        if partial_execution {
+            // Some checks ran, but the approved gate did not execute in full.
+            // Retain the actual tested tree and report the incomplete result.
+            api.report_approved_gate_not_run(
+                &ticket.id,
+                &run.id,
+                &gate_policy.id,
+                &effective_command,
+                report_output.as_deref().unwrap_or(&gate_output),
+                (
+                    approved.expect("approved partial gate"),
+                    tested_tree.as_deref(),
+                ),
+            )?;
+        } else if approved.is_some() && never_executed {
             report_gate_not_run(
                 api,
                 &ticket.id,
@@ -4968,7 +5037,9 @@ fn run_quality_gates_inner(
         reported.insert(gate_policy.id.clone());
         // Keep explicit partial checks non-green, even if the command exited
         // successfully. A failed gate result above is not a report of passes.
-        if let Some(note) = repository_gate::skipped_note(&effective_command, &skips) {
+        if approved.is_none()
+            && let Some(note) = repository_gate::skipped_note(&effective_command, &skips)
+        {
             report_gate_not_run(
                 api,
                 &ticket.id,
@@ -5017,7 +5088,7 @@ fn run_quality_gates_inner(
                 "base_commit": base_commit,
                 "quality_gate_policy": approved,
                 "incomplete": approved_incomplete,
-                "not_run": gate.out_of_time || gate.status == "failed before the gate ran",
+                "not_run": never_executed || partial_execution,
                 "raw_output_location": processed.raw_output_location,
                 "original_characters": processed.original_characters,
                 "model_characters": processed.model_characters,
@@ -5499,7 +5570,9 @@ fn report_gate_not_run(
     approved: Option<&crate::manifest::QualityGatePolicyProvenance>,
 ) -> Result<()> {
     match approved {
-        Some(policy) => api.report_approved_gate_not_run(ticket, run, id, command, summary, policy),
+        Some(policy) => {
+            api.report_approved_gate_not_run(ticket, run, id, command, summary, (policy, None))
+        }
         None => api.report_quality_gate_not_run(ticket, run, id, command, summary),
     }
 }
@@ -6254,6 +6327,7 @@ mod tests {
             mutate_tree,
             postgres_required,
             false,
+            false,
         )
     }
 
@@ -6264,6 +6338,7 @@ mod tests {
         mutate_tree: bool,
         postgres_required: bool,
         second_gate: bool,
+        partial_gate: bool,
     ) -> (Result<Vec<String>>, usize, usize) {
         use crate::{
             api::test_support::run_server,
@@ -6378,6 +6453,10 @@ AGENT_EVENTS
                 "tooling": if postgres_required { vec!["postgres"] } else { vec![] },
             });
         }
+        if partial_gate {
+            manifest.execution_policy["quality_gates"][0]["id"] =
+                json!(repository_gate::REPOSITORY_GATE_ID);
+        }
         if second_gate {
             let mut gate = manifest.execution_policy["quality_gates"][0].clone();
             gate["id"] = json!("suffix_gate");
@@ -6442,8 +6521,15 @@ AGENT_EVENTS
                 assert_eq!(reports[1]["policy_version"], 3);
                 assert!(reports[1].get("tested_tree_sha").is_none());
             }
-            assert_eq!(reports[0]["checks"][0]["id"], "fixture_gate");
-            let expected = if postgres_required {
+            assert_eq!(
+                reports[0]["checks"][0]["id"],
+                if partial_gate {
+                    repository_gate::REPOSITORY_GATE_ID
+                } else {
+                    "fixture_gate"
+                }
+            );
+            let expected = if postgres_required || partial_gate {
                 "not_run"
             } else if result.is_ok() {
                 "passed"
@@ -6523,6 +6609,7 @@ AGENT_EVENTS
         );
         assert!(legacy.policy().unwrap().quality_gate_policy.is_none());
         exercise_actual_gate_manifest(&approved);
+        exercise_unstarted_gate_manifest(&approved);
     }
 
     /// Opt-in, local-only fixture bridge. The actual manifest must come from
@@ -6545,6 +6632,78 @@ AGENT_EVENTS
         let scratch = tempfile::NamedTempFile::new_in(output.parent().unwrap()).unwrap();
         std::fs::write(scratch.path(), serde_json::to_vec_pretty(&result).unwrap()).unwrap();
         scratch.persist_noclobber(output).unwrap();
+        if let Some(path) = std::env::var_os("RUSTGRID_SYNTHETIC_NOT_RUN_MANIFEST") {
+            let output = PathBuf::from(
+                std::env::var_os("RUSTGRID_SYNTHETIC_NOT_RUN_REPORT").expect("not-run report path"),
+            );
+            let manifest: ExecutionManifest =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            let result = exercise_unstarted_gate_manifest(&manifest);
+            let scratch = tempfile::NamedTempFile::new_in(output.parent().unwrap()).unwrap();
+            std::fs::write(scratch.path(), serde_json::to_vec_pretty(&result).unwrap()).unwrap();
+            scratch.persist_noclobber(output).unwrap();
+        }
+    }
+
+    fn exercise_unstarted_gate_manifest(manifest: &ExecutionManifest) -> serde_json::Value {
+        use crate::{api::test_support::run_server, journal::RunJournal};
+        use std::sync::{Arc, atomic::AtomicI64};
+        let run = manifest.run.id.as_str();
+        let ticket = manifest.ticket_id.as_str();
+        manifest.validate(run, ticket).unwrap();
+        let policy = manifest.policy().unwrap();
+        let provenance = policy.quality_gate_policy.as_ref().unwrap();
+        assert_eq!(policy.quality_gates.len(), 1);
+        assert_eq!(policy.quality_gates[0].command, "true");
+        let tools = tempfile::tempdir().unwrap();
+        let (api, requests) = run_server(vec![
+            ("200 OK", r#"{"sequence":1,"data":{}}"#.to_owned());
+            128
+        ]);
+        let journal = RunJournal::create(&tools.path().join("journal.json"), run, ticket).unwrap();
+        let reporter = Reporter::new(
+            &api,
+            run,
+            Arc::new(AtomicI64::new(1)),
+            ticket,
+            1,
+            journal,
+            tools.path(),
+        );
+        // Same early-stop path called by execute_claimed on a failed fresh run.
+        // No checkout, gate command or model is created or executed.
+        for _ in 0..2 {
+            report_unstarted_approved_gates(
+                &api,
+                ticket,
+                run,
+                &reporter,
+                &policy,
+                "The run stopped before any approved quality gate started",
+            );
+        }
+        let reports: Vec<serde_json::Value> = requests
+            .try_iter()
+            .filter(|request| {
+                request
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .contains("/quality-gate-results")
+            })
+            .map(|request| serde_json::from_str(request.lines().last().unwrap()).unwrap())
+            .collect();
+        assert_eq!(reports.len(), 1, "no duplicate evidence on early stop");
+        let result = &reports[0];
+        assert_eq!(result["status"], "not_run");
+        assert_eq!(result["checks"][0]["status"], "not_run");
+        assert_eq!(result["checks"][0]["id"], policy.quality_gates[0].id);
+        assert_eq!(result["run_id"], run);
+        assert_eq!(result["policy_version"], provenance.version);
+        assert_eq!(result["policy_sha256"], provenance.policy_sha256);
+        assert!(result.get("tested_tree_sha").is_none());
+        assert!(result.get("reported_commit_sha").is_none());
+        result.clone()
     }
 
     fn exercise_actual_gate_manifest(approved: &ExecutionManifest) -> serde_json::Value {
@@ -6731,9 +6890,48 @@ AGENT_EVENTS
     }
 
     #[test]
+    fn approved_full_gate_never_starts_with_a_shortened_timeout() {
+        let now = Instant::now();
+        let full = Duration::from_secs(2700);
+        assert!(!approved_gate_budget_fits(full, now + full, now));
+        assert!(!approved_gate_budget_fits(
+            full,
+            now + full + GATE_DEADLINE_MARGIN - Duration::from_secs(1),
+            now
+        ));
+        assert!(approved_gate_budget_fits(
+            full,
+            now + full + GATE_DEADLINE_MARGIN,
+            now
+        ));
+    }
+
+    #[test]
+    fn approved_partial_gate_names_tree_and_is_not_green() {
+        let (result, gates, repairs) = run_policy_gate_fixture_with_suffix(
+            "unit tests passed; skipping database integration tests",
+            true,
+            0,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert!(result.is_err());
+        assert_eq!((gates, repairs), (1, 0));
+    }
+
+    #[test]
     fn approved_required_infrastructure_failure_reports_unstarted_suffix() {
-        let (result, gates, repairs) =
-            run_policy_gate_fixture_with_suffix("must not publish", true, 0, true, false, true);
+        let (result, gates, repairs) = run_policy_gate_fixture_with_suffix(
+            "must not publish",
+            true,
+            0,
+            true,
+            false,
+            true,
+            false,
+        );
         assert!(result.is_err());
         assert_eq!((gates, repairs), (1, 0));
     }

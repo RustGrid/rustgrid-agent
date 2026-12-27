@@ -142,6 +142,10 @@ fn default_attempt() -> u32 {
     1
 }
 
+/// Worker heartbeat capability for consuming approved repository policies
+/// and reporting their typed evidence (RUSTGRID-203 / AGENT-109).
+pub const QUALITY_GATE_POLICY_CAPABILITY: &str = "quality_gate_policy";
+
 /// The signed run policy. Version 1 names its agent block `codex`; version 2
 /// carries a provider-tagged `agent` block. Both normalize to [`AgentPolicy`].
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -2145,6 +2149,23 @@ mod tests {
             }
         }
         value
+    }
+
+    #[test]
+    fn approved_policy_round_trips_with_agents_api_version_two_runtime() {
+        let mut run = manifest();
+        run.execution_policy = agents_api_policy(serde_json::json!({}));
+        run.execution_policy["quality_gate_policy"] = serde_json::json!({
+            "source": "approved", "version": 2, "policy_sha256": "a".repeat(64),
+            "repository_id": 7, "tooling": ["rust"]
+        });
+        run.run.metadata = serde_json::json!({"quality_gate_policy_version": 2, "quality_gate_policy_repository_id": 7});
+        run.execution_policy_sha256 =
+            hex::encode(Sha256::digest(run.execution_policy.to_string().as_bytes()));
+        run.validate("run-1", "ticket-1").unwrap();
+        let policy = run.policy().unwrap();
+        assert!(policy.uses_agents_api());
+        assert_eq!(serde_json::to_value(policy).unwrap(), run.execution_policy);
     }
 
     #[test]

@@ -263,6 +263,7 @@ fn default_capabilities() -> Vec<String> {
         VERIFICATION_CAPABILITY.to_owned(),
         crate::starting_point::CAPABILITY.to_owned(),
         crate::starting_point::START_COMMIT_CAPABILITY.to_owned(),
+        crate::manifest::QUALITY_GATE_POLICY_CAPABILITY.to_owned(),
     ]
 }
 
@@ -1717,8 +1718,9 @@ impl RustGridClient {
         )
     }
 
-    /// An approved result whose gate never ran carries policy provenance, but
-    /// no tested tree. Legacy servers keep the older representation above.
+    /// An approved incomplete result always carries policy provenance. A
+    /// wholly unstarted gate has no tree; a partially executed gate does.
+    /// Legacy servers keep the older representation above.
     pub fn report_approved_gate_not_run(
         &self,
         ticket_id: &str,
@@ -1726,9 +1728,9 @@ impl RustGridClient {
         gate_id: &str,
         name: &str,
         summary: &str,
-        policy: &crate::manifest::QualityGatePolicyProvenance,
+        evidence: (&crate::manifest::QualityGatePolicyProvenance, Option<&str>),
     ) -> Result<()> {
-        let body = quality_gate_not_run_body(run_id, gate_id, name, summary, Some(policy));
+        let body = quality_gate_not_run_body(run_id, gate_id, name, summary, Some(evidence));
         let fingerprint = payload_fingerprint(&body);
         self.send_empty(
             Method::POST,
@@ -3039,7 +3041,7 @@ fn quality_gate_not_run_body(
     gate_id: &str,
     name: &str,
     summary: &str,
-    approved: Option<&crate::manifest::QualityGatePolicyProvenance>,
+    approved: Option<(&crate::manifest::QualityGatePolicyProvenance, Option<&str>)>,
 ) -> Value {
     let mut body = json!({
         "run_id": run_id,
@@ -3047,9 +3049,12 @@ fn quality_gate_not_run_body(
         "checks": [{"id": gate_id, "name": name, "status": "not_run", "summary": truncate(summary, 16000)}],
         "summary": truncate(summary, 5000)
     });
-    if let Some(policy) = approved {
+    if let Some((policy, tree)) = approved {
         body["policy_version"] = json!(policy.version);
         body["policy_sha256"] = json!(policy.policy_sha256);
+        if let Some(tree) = tree {
+            body["tested_tree_sha"] = json!(tree);
+        }
     }
     body
 }
@@ -3319,12 +3324,23 @@ mod tests {
             tooling: vec![],
             required_checks: vec![],
         };
-        let body = quality_gate_not_run_body("run-1", "gate-1", "true", "No tool", Some(&policy));
+        let body =
+            quality_gate_not_run_body("run-1", "gate-1", "true", "No tool", Some((&policy, None)));
         assert_eq!(body["status"], "not_run");
         assert_eq!(body["policy_version"], 3);
         assert_eq!(body["policy_sha256"], policy.policy_sha256);
         assert!(body.get("tested_tree_sha").is_none());
         assert!(body.get("reported_commit_sha").is_none());
+        let tree = "b".repeat(40);
+        let partial = quality_gate_not_run_body(
+            "run-1",
+            "gate-1",
+            "true",
+            "Skipped database checks",
+            Some((&policy, Some(&tree))),
+        );
+        assert_eq!(partial["status"], "not_run");
+        assert_eq!(partial["tested_tree_sha"], tree);
     }
 
     #[test]
