@@ -4839,14 +4839,18 @@ fn run_quality_gates_inner(
                     })))?;
                         reported.insert(gate_policy.id.clone());
                         if gate_policy.required {
-                            return Err(error.context(reason));
+                            return Err(error.context(crate::failed_gate::GateTimedOut {
+                                gate_id: gate_policy.id.clone(),
+                                message: reason,
+                            }));
                         }
                         continue;
                     }
                     Err(error) if command::is_timeout(&error) => {
-                        return Err(
-                            error.context(format!("Gate timed out · {}", progress.message()))
-                        );
+                        return Err(error.context(crate::failed_gate::GateTimedOut {
+                            gate_id: gate_policy.id.clone(),
+                            message: format!("Gate timed out · {}", progress.message()),
+                        }));
                     }
                     result => result?,
                 };
@@ -6318,6 +6322,11 @@ mod tests {
     /// Playwright with Firefox and WebKit missing, as in WEB-11.
     const MISSING_BROWSERS_OUTPUT: &str = "  ✓  1 [chromium] › tests/board.spec.ts:12:3 › shows columns\n  1) [firefox] › tests/board.spec.ts:12:3 › shows columns\n    Error: browserType.launch: Executable doesn't exist at /home/agent/.cache/ms-playwright/firefox-1532/firefox/firefox\n  2) [webkit] › tests/board.spec.ts:12:3 › shows columns\n    Error: browserType.launch: Executable doesn't exist at /home/agent/.cache/ms-playwright/webkit-2248/pw_run.sh\n  96 failed\n  48 passed (41.0s)\n";
 
+    thread_local! {
+        /// Makes the fixture's gate outlast a one-second limit.
+        static SLOW_FIXTURE_GATE: Cell<bool> = const { Cell::new(false) };
+    }
+
     /// Drive the same repair loop as a real run, but with a local gate, a
     /// scripted Codex event stream and a loopback-only RustGrid reporter.
     fn run_gate_repair_fixture(output: &str) -> (anyhow::Error, usize, usize) {
@@ -6371,7 +6380,13 @@ mod tests {
             &gate,
             format!(
                 "echo gate >> .git/fixture-gates\ncat <<'GATE_RESULT'\n{output}\nGATE_RESULT\n{}\nexit {exit_code}\n",
-                if mutate_tree { "printf 'changed by gate\\n' > tracked.txt" } else { ":" }
+                if mutate_tree {
+                    "printf 'changed by gate\\n' > tracked.txt"
+                } else if SLOW_FIXTURE_GATE.with(Cell::get) {
+                    "exec sleep 60"
+                } else {
+                    ":"
+                }
             ),
         )
         .unwrap();
@@ -6447,7 +6462,8 @@ AGENT_EVENTS
                 "codex": {"command": ["/bin/sh", agent, "-"], "environment_allowlist": []},
                 "quality_gates": [{
                     "id": "fixture_gate", "command": format!("/bin/sh '{}'", gate.display()),
-                    "required": true, "timeout_seconds": 120
+                    "required": true,
+                    "timeout_seconds": if SLOW_FIXTURE_GATE.with(Cell::get) { 1 } else { 120 }
                 }],
                 "timeout_seconds": 600,
                 "sandbox": {"mode": "workspace-write", "network_access": false, "writable_roots": [], "approval_policy": "never"}
@@ -7023,6 +7039,28 @@ AGENT_EVENTS
             crate::error::ExecutionFailure::from_anyhow(error).failure_kind(),
             crate::error::FailureKind::Other
         );
+    }
+
+    /// A gate stopped at its limit still ends the run as timed out, and names
+    /// the gate for the pull request that saves the code (AGENT-112).
+    #[test]
+    fn a_gate_stopped_at_its_limit_names_itself_and_stays_a_timeout() {
+        for approved in [false, true] {
+            SLOW_FIXTURE_GATE.with(|slow| slow.set(true));
+            let (result, gates, repairs) =
+                run_policy_gate_fixture("still compiling", approved, 0, false, false);
+            SLOW_FIXTURE_GATE.with(|slow| slow.set(false));
+            let error = result.unwrap_err();
+            assert!(command::is_timeout(&error), "{error:#}");
+            assert!(error.to_string().contains("ate timed out"), "{error:#}");
+            assert!(
+                crate::failed_gate::report(&error, true)
+                    .unwrap()
+                    .starts_with("Quality gate fixture_gate: "),
+                "{error:#}"
+            );
+            assert_eq!((gates, repairs), (1, 0));
+        }
     }
 
     fn record_failed_gate(output: &str) -> (Result<()>, QualityGateOutcome) {

@@ -933,6 +933,81 @@ fn excluded_from_checkpoint(root: &Path, path: &str) -> bool {
     build_output || secret
 }
 
+/// The run has nothing of its own to save.
+#[derive(Debug)]
+pub struct NothingToCheckpoint {
+    pub detail: String,
+}
+
+impl std::fmt::Display for NothingToCheckpoint {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "nothing to checkpoint: {}", self.detail)
+    }
+}
+
+impl std::error::Error for NothingToCheckpoint {}
+
+/// The work in progress, committed locally and not yet pushed.
+pub(crate) struct CommittedWork {
+    pub commit: String,
+    pub wip_committed: bool,
+    pub skipped_paths: Vec<String>,
+}
+
+/// Commits the work in progress as `WIP: <ticket> checkpoint` on the run's
+/// branch, without pushing it. Refuses the default branch, whether the
+/// manifest's or the remote's, and never commits paths that were dirty before
+/// the agent started or that look like secrets or build output.
+pub(crate) fn commit_work(
+    repo: &crate::git::Repo,
+    ticket_key: &str,
+    branch: &str,
+    default_branch: &str,
+    baseline: &BTreeSet<String>,
+    github_token: &str,
+    web_base_url: &str,
+) -> anyhow::Result<CommittedWork> {
+    use anyhow::{Context, bail};
+
+    crate::starting_point::ensure_not_default_branch(branch, default_branch)?;
+    let remote_default = repo
+        .remote_default_branch(github_token, web_base_url)
+        .context("could not check the checkpoint branch against the default branch")?;
+    crate::starting_point::ensure_not_default_branch(branch, &remote_default)?;
+    let current = crate::command::checked("git", ["branch", "--show-current"], &repo.root)?;
+    if current != branch {
+        bail!(
+            "checkpoint expected branch {} but the workspace is on {current:?}",
+            branch
+        );
+    }
+    let (skipped_paths, paths): (Vec<String>, Vec<String>) = repo
+        .new_agent_paths(baseline)?
+        .into_iter()
+        .partition(|path| excluded_from_checkpoint(&repo.root, path));
+    let wip_committed = !paths.is_empty();
+    let commit = if wip_committed {
+        repo.commit_paths(&paths, &format!("WIP: {} checkpoint", ticket_key))?
+    } else {
+        let head = crate::command::checked("git", ["rev-parse", "HEAD"], &repo.root)?;
+        let base = format!("refs/remotes/origin/{remote_default}..HEAD");
+        if crate::command::checked("git", ["rev-list", "--count", &base], &repo.root)
+            .is_ok_and(|count| count == "0")
+        {
+            return Err(NothingToCheckpoint {
+                detail: format!("the run's branch has no work beyond {remote_default}"),
+            }
+            .into());
+        }
+        head
+    };
+    Ok(CommittedWork {
+        commit,
+        wip_committed,
+        skipped_paths,
+    })
+}
+
 /// Commits the work in progress as `WIP: <ticket> checkpoint`, pushes it to
 /// the run's branch, and opens a draft pull request or updates the open one.
 /// Never pushes to the default branch, whether the manifest's or the
@@ -946,37 +1021,21 @@ pub fn checkpoint(
     github_token: &str,
     web_base_url: &str,
 ) -> anyhow::Result<Checkpoint> {
-    use anyhow::{Context, bail};
+    use anyhow::Context;
 
-    crate::starting_point::ensure_not_default_branch(request.branch, request.default_branch)?;
-    let remote_default = repo
-        .remote_default_branch(github_token, web_base_url)
-        .context("could not check the checkpoint branch against the default branch")?;
-    crate::starting_point::ensure_not_default_branch(request.branch, &remote_default)?;
-    let current = crate::command::checked("git", ["branch", "--show-current"], &repo.root)?;
-    if current != request.branch {
-        bail!(
-            "checkpoint expected branch {} but the workspace is on {current:?}",
-            request.branch
-        );
-    }
-    let (skipped_paths, paths): (Vec<String>, Vec<String>) = repo
-        .new_agent_paths(request.baseline)?
-        .into_iter()
-        .partition(|path| excluded_from_checkpoint(&repo.root, path));
-    let wip_committed = !paths.is_empty();
-    let commit = if wip_committed {
-        repo.commit_paths(&paths, &format!("WIP: {} checkpoint", request.ticket_key))?
-    } else {
-        let head = crate::command::checked("git", ["rev-parse", "HEAD"], &repo.root)?;
-        let base = format!("refs/remotes/origin/{remote_default}..HEAD");
-        if crate::command::checked("git", ["rev-list", "--count", &base], &repo.root)
-            .is_ok_and(|count| count == "0")
-        {
-            bail!("nothing to checkpoint: the run's branch has no work beyond {remote_default}");
-        }
-        head
-    };
+    let CommittedWork {
+        commit,
+        wip_committed,
+        skipped_paths,
+    } = commit_work(
+        repo,
+        request.ticket_key,
+        request.branch,
+        request.default_branch,
+        request.baseline,
+        github_token,
+        web_base_url,
+    )?;
     repo.push_with_lease(
         request.branch,
         &commit,

@@ -24,6 +24,7 @@ mod repository_gate;
 #[allow(dead_code)]
 mod execution_protocol;
 mod executor;
+mod failed_gate;
 mod finalization;
 pub mod gate_environment;
 pub mod gate_memory;
