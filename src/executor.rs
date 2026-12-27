@@ -675,6 +675,13 @@ impl Executor {
             request.timeout,
             request.max_output_bytes,
             self.runs_on_host().then_some(request.environment_allowlist),
+            // Docker Sandboxes receive these through the protected env file;
+            // on a disposable VM, sudo keeps them only if they are set here.
+            if self.runs_on_host() {
+                request.extra_environment
+            } else {
+                &[]
+            },
             self.runs_on_host().then_some(request.limits).flatten(),
             request.on_quiet,
         );
@@ -2387,5 +2394,42 @@ esac
             assert!(is_sandbox_environment_control(name), "accepted {name}");
         }
         assert!(!is_sandbox_environment_control("CI"));
+    }
+
+    /// A disposable VM's sudo keeps only the variables set on sudo itself, so
+    /// a captured command (the gate's migrations, the gate) must receive the
+    /// worker's extra environment, as a streamed one does.
+    #[test]
+    fn a_captured_host_command_receives_the_extra_environment() {
+        let directory = tempfile::tempdir().unwrap();
+        let running = AtomicBool::new(true);
+        let allowlist = vec!["PATH".to_owned()];
+        let extra = vec![(
+            "RUSTGRID_TEST_DATABASE_URL".to_owned(),
+            "postgres://gate@127.0.0.1:5432/gate".to_owned(),
+        )];
+        let output = Executor::Local
+            .captured(
+                &ExecutionHandle::Local,
+                "sh -c 'printf %s \"$RUSTGRID_TEST_DATABASE_URL\"'",
+                RunCommand {
+                    args: &[],
+                    cwd: directory.path(),
+                    stdin_text: None,
+                    running: &running,
+                    timeout: Duration::from_secs(10),
+                    idle_timeout: None,
+                    output_is_activity: None,
+                    max_output_bytes: 64 * 1024,
+                    environment_allowlist: &allowlist,
+                    extra_environment: &extra,
+                    limits: None,
+                    max_workspace_bytes: u64::MAX,
+                    on_quiet: None,
+                },
+            )
+            .unwrap();
+        assert!(output.status.success(), "{}", output.stderr);
+        assert_eq!(output.stdout, "postgres://gate@127.0.0.1:5432/gate");
     }
 }

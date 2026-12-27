@@ -26,6 +26,10 @@ pub enum AgentExitCause {
     /// RustGrid or the worker could not verify an Agents API session's
     /// spend cap or state, and stopped it rather than spend unverified.
     AgentsApiUnverified,
+    /// The worker did not send a second prompt (a repair or follow-up) on
+    /// the OpenAI Agents API, which takes one prompt per run. Nothing was
+    /// refused for spend or state.
+    AgentsApiOnePromptOnly,
     RateLimited,
     ProviderAccountRestricted,
     KilledBySandbox,
@@ -39,6 +43,7 @@ impl AgentExitCause {
             Self::OutOfCredits => "out_of_credits",
             Self::SpendLimitReached => "spend_limit_reached",
             Self::AgentsApiUnverified => "agents_api_unverified",
+            Self::AgentsApiOnePromptOnly => "agents_api_one_prompt_only",
             Self::RateLimited => "rate_limited",
             Self::ProviderAccountRestricted => "provider_account_restricted",
             Self::KilledBySandbox => "killed_by_sandbox",
@@ -55,6 +60,9 @@ impl AgentExitCause {
             }
             Self::AgentsApiUnverified => {
                 "the Agents API session's spend cap or state could not be verified, so it was stopped"
+            }
+            Self::AgentsApiOnePromptOnly => {
+                "the run needed a second prompt to the coding agent, and an OpenAI Agents API session takes one prompt per run, so none was sent"
             }
             Self::RateLimited => "the model provider rate limited the agent",
             Self::ProviderAccountRestricted => {
@@ -301,6 +309,9 @@ pub(crate) fn classify(
     ) {
         return AgentExitCause::SpendLimitReached;
     }
+    if mentions(&reported, &[crate::agents_api::REPAIR_UNSUPPORTED]) {
+        return AgentExitCause::AgentsApiOnePromptOnly;
+    }
     if mentions(&reported, AGENTS_API_UNVERIFIED_CODES) {
         return AgentExitCause::AgentsApiUnverified;
     }
@@ -356,7 +367,6 @@ const AGENTS_API_UNVERIFIED_CODES: &[&str] = &[
     "codex_agents_api_input_already_sent",
     "codex_agents_api_binding_changed",
     "codex_agents_api_session_ended",
-    crate::agents_api::REPAIR_UNSUPPORTED,
     crate::agents_api::TURN_NOT_FOUND,
     crate::agents_api::TURN_AMBIGUOUS,
     crate::agents_api::TURN_BOUNDARY_UNAVAILABLE,

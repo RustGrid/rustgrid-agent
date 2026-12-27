@@ -3432,6 +3432,14 @@ fn one_prompt_route(agents_api: bool) -> bool {
     agents_api || TEST_ONE_PROMPT_ROUTE.with(std::cell::Cell::get)
 }
 
+/// Whether the run's route can take a repair prompt after its first one:
+/// not the Agents API, which takes one prompt per run.
+pub(crate) fn takes_repair_prompts(manifest: &ExecutionManifest) -> Result<bool> {
+    let policy = manifest.policy()?;
+    let agents_api = policy.agent.provider == AgentProvider::Codex && policy.uses_agents_api();
+    Ok(!one_prompt_route(agents_api))
+}
+
 /// Whether `missing` names focused validation and nothing else.
 fn only_validation_missing(missing: Option<&[&str]>) -> bool {
     missing == Some(&["current_focused_validation_or_not_applicable_reason"][..])
@@ -4124,6 +4132,15 @@ pub(crate) fn run_gates_with_repairs(
         if attempt == VALIDATION_REPAIR_ATTEMPTS {
             return Err(RunFailure::ValidationRepairsExhausted {
                 attempts: VALIDATION_REPAIR_ATTEMPTS,
+                diagnostics: truncate_text(&diagnostics, 20_000),
+            }
+            .into());
+        }
+        // A repair is a second prompt, which a one-prompt route refuses: the
+        // gate's own failure is the run's result.
+        if !takes_repair_prompts(codex.manifest)? {
+            return Err(RunFailure::RepairNeedsAnotherPrompt {
+                source: source.to_owned(),
                 diagnostics: truncate_text(&diagnostics, 20_000),
             }
             .into());
@@ -5992,6 +6009,33 @@ AGENT_EVENTS
         assert_eq!((gates, repairs), (1, 1));
     }
 
+    /// The same failure on a one-prompt route (the Agents API) launches no
+    /// repair session, which the route would refuse: the gate's own failure
+    /// ends the run, not a refused prompt read as a spend-cap stop.
+    #[test]
+    fn a_failed_gate_on_a_one_prompt_route_never_asks_for_a_repair() {
+        TEST_ONE_PROMPT_ROUTE.with(|route| route.set(true));
+        let (error, gates, repairs) = run_gate_repair_fixture("sh: 1: fixture-tool: not found");
+        TEST_ONE_PROMPT_ROUTE.with(|route| route.set(false));
+        assert!(
+            matches!(
+                error.downcast_ref::<RunFailure>(),
+                Some(RunFailure::RepairNeedsAnotherPrompt { source, diagnostics })
+                    if source == "fixture" && diagnostics.contains("fixture-tool: not found")
+            ),
+            "{error:#}"
+        );
+        assert!(
+            !format!("{error:#}").contains(crate::agents_api::REPAIR_UNSUPPORTED),
+            "{error:#}"
+        );
+        assert_eq!((gates, repairs), (1, 0));
+        assert_eq!(
+            crate::error::ExecutionFailure::from_anyhow(error).failure_kind(),
+            crate::error::FailureKind::Other
+        );
+    }
+
     fn record_failed_gate(output: &str) -> (Result<()>, QualityGateOutcome) {
         let mut outcome = QualityGateOutcome::default();
         let result = record_gate_result(
@@ -6194,7 +6238,7 @@ AGENT_EVENTS
                 .expect("a typed agent exit");
             assert_eq!(
                 exit.cause,
-                crate::agent_exit::AgentExitCause::AgentsApiUnverified,
+                crate::agent_exit::AgentExitCause::AgentsApiOnePromptOnly,
                 "{kind:?}"
             );
             assert!(
@@ -6204,10 +6248,13 @@ AGENT_EVENTS
                         .as_deref()
                         .is_some_and(|text| text.contains(crate::agents_api::REPAIR_UNSUPPORTED))
             );
+            // Told as what it is: no spend-cap stop, and not a person's
+            // approval such as an architecture escalation.
+            assert!(!format!("{error:#}").contains("spend cap"), "{error:#}");
             let failure = crate::error::ExecutionFailure::from_anyhow(error);
             assert_eq!(
                 failure.failure_kind(),
-                crate::error::FailureKind::HumanIntervention,
+                crate::error::FailureKind::Other,
                 "{kind:?}"
             );
         }

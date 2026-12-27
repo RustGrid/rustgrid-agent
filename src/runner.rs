@@ -2294,6 +2294,14 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
                 }
                 .into());
             }
+            // A CI repair is a second prompt, which a one-prompt route refuses.
+            if !crate::execution::takes_repair_prompts(manifest)? {
+                return Err(RunFailure::RepairNeedsAnotherPrompt {
+                    source: format!("required GitHub check {check}"),
+                    diagnostics: failure,
+                }
+                .into());
+            }
             repair_attempt += 1;
             reporter.step(
                 &format!("ci_repair_{repair_attempt}"),
