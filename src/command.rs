@@ -211,6 +211,7 @@ pub fn capture_cancellable_with_environment(
         None,
         &mut |_| {},
         None,
+        None,
     )
 }
 
@@ -244,11 +245,12 @@ pub fn capture_cancellable_with_tick(
         None,
         &mut |_| {},
         on_tick,
+        None,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn capture_cancellable_observed(
+pub(crate) fn capture_cancellable_observed(
     command: &str,
     cwd: &Path,
     running: &AtomicBool,
@@ -261,6 +263,7 @@ fn capture_cancellable_observed(
     inactivity_timeout: Option<Duration>,
     on_activity: &mut dyn FnMut(CommandActivity),
     on_tick: Option<&dyn Fn()>,
+    progress: Option<crate::gate_progress::Output>,
 ) -> Result<CommandOutput> {
     let parts = parse(command)?;
     println!("  $ {}", display_command(&parts));
@@ -298,12 +301,14 @@ fn capture_cancellable_observed(
     let stdout_last_output = Arc::clone(&last_output_at);
     let stderr_bytes = Arc::clone(&bytes_emitted);
     let stderr_last_output = Arc::clone(&last_output_at);
+    let stdout_progress = progress.clone();
     let stdout_reader = thread::spawn(move || {
         read_bounded_observed(
             &mut stdout,
             stream_limit,
             &stdout_bytes,
             &stdout_last_output,
+            stdout_progress,
         )
     });
     let stderr_reader = thread::spawn(move || {
@@ -312,6 +317,7 @@ fn capture_cancellable_observed(
             stream_limit,
             &stderr_bytes,
             &stderr_last_output,
+            progress,
         )
     });
     let started = std::time::Instant::now();
@@ -1205,6 +1211,7 @@ fn read_bounded_observed(
     limit: usize,
     bytes_emitted: &AtomicU64,
     last_output_at: &Mutex<std::time::Instant>,
+    mut progress: Option<crate::gate_progress::Output>,
 ) -> std::io::Result<BoundedBytes> {
     let mut output = Vec::with_capacity(limit.min(64 * 1024));
     let mut buffer = [0u8; 16 * 1024];
@@ -1213,6 +1220,9 @@ fn read_bounded_observed(
         let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;
+        }
+        if let Some(output) = &mut progress {
+            output.observe(&buffer[..read]);
         }
         bytes_emitted.fetch_add(u64::try_from(read).unwrap_or(u64::MAX), Ordering::Relaxed);
         if let Ok(mut last) = last_output_at.lock() {
@@ -1612,6 +1622,7 @@ mod tests {
             ProcessOwner::Worker,
             None,
             &mut |observation| activity.push(observation),
+            None,
             None,
         )
         .unwrap();

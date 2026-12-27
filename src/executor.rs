@@ -658,6 +658,16 @@ impl Executor {
         command_text: &str,
         request: RunCommand<'_>,
     ) -> Result<CommandOutput> {
+        self.captured_with_progress(handle, command_text, request, None)
+    }
+
+    pub(crate) fn captured_with_progress(
+        &self,
+        handle: &ExecutionHandle,
+        command_text: &str,
+        request: RunCommand<'_>,
+        progress: Option<crate::gate_progress::Output>,
+    ) -> Result<CommandOutput> {
         let args = command::parse(command_text)?;
         let wrapped = self.wrap(
             handle,
@@ -673,7 +683,7 @@ impl Executor {
             request.cwd,
             request.max_workspace_bytes,
         );
-        let result = command::capture_cancellable_with_tick(
+        let result = command::capture_cancellable_observed(
             &shlex::try_join(wrapped.args.iter().map(String::as_str))
                 .context("could not encode executor command")?,
             request.cwd,
@@ -690,7 +700,10 @@ impl Executor {
             },
             self.runs_on_host().then_some(request.limits).flatten(),
             self.process_owner(),
+            None,
+            &mut |_| {},
             request.on_quiet,
+            progress,
         );
         let quota_exceeded = monitor.finish();
         if quota_exceeded {
