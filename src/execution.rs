@@ -4710,6 +4710,8 @@ fn run_quality_gates_inner(
         // The gate's whole budget: transient and out-of-memory retries share
         // its timeout rather than each starting a fresh one.
         let budget_end = gate_total_started + gate_limit;
+        let progress =
+            crate::gate_progress::Progress::new(&effective_command, gate_total_started, gate_limit);
         let first_gate_attempt = Cell::new(true);
         let run_gate = |extra_environment: &[(String, String)]| -> Result<GateRun> {
             let mut gate_attempt = 1u32;
@@ -4722,7 +4724,7 @@ fn run_quality_gates_inner(
                         .unwrap_or(MIN_GATE_STEP)
                 };
                 let gate_started = Instant::now();
-                let gate = executor.captured(
+                let gate = executor.captured_with_progress(
                     executor_handle,
                     &effective_command,
                     RunCommand {
@@ -4742,6 +4744,7 @@ fn run_quality_gates_inner(
                         // decides meanwhile shows in the run's activity then.
                         on_quiet: Some(&|| reporter.publish_time_budget_decisions()),
                     },
+                    Some(progress.output()),
                 )?;
                 let output = combine_output(&gate.stdout, &gate.stderr);
                 let delay = Duration::from_secs(u64::from(gate_attempt) * 2);
@@ -4788,6 +4791,7 @@ fn run_quality_gates_inner(
                 budget.gate_started(&gate_policy.id, gate_limit);
             }
             attempted.insert(gate_policy.id.clone());
+            let timer = progress.start(api, &run.id, &gate_policy.id);
             let checked = run_gate_with_memory_retry(
                 reporter,
                 &gate_policy.id,
@@ -4799,6 +4803,7 @@ fn run_quality_gates_inner(
                 },
                 run_gate,
             );
+            drop(timer);
             if let Some(budget) = reporter.time_budget() {
                 match &checked {
                     Ok(checked) => budget.gate_finished(
@@ -4813,6 +4818,7 @@ fn run_quality_gates_inner(
             let checked =
                 match checked {
                     Err(error) if approved.is_some() && command::is_timeout(&error) => {
+                        let summary = progress.message();
                         let reason = format!("Approved gate timed out: {error:#}");
                         api.report_quality_gate(
                             &ticket.id,
@@ -4825,6 +4831,7 @@ fn run_quality_gates_inner(
                                 policy_evidence: evidence,
                             },
                         )?;
+                        let reason = format!("{reason} · {summary}");
                         reporter.step(&gate_policy.id, StepStatus::Failed, &reason, Some(json!({
                         "gate_id": gate_policy.id, "required": gate_policy.required,
                         "quality_gate_policy": approved, "source_tree_hash": source_tree_hash,
@@ -4832,9 +4839,14 @@ fn run_quality_gates_inner(
                     })))?;
                         reported.insert(gate_policy.id.clone());
                         if gate_policy.required {
-                            return Err(error);
+                            return Err(error.context(reason));
                         }
                         continue;
+                    }
+                    Err(error) if command::is_timeout(&error) => {
+                        return Err(
+                            error.context(format!("Gate timed out · {}", progress.message()))
+                        );
                     }
                     result => result?,
                 };
