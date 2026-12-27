@@ -1,24 +1,23 @@
 //! Best-effort gate telemetry. Only fixed labels and counts leave the readers.
 //!
-//! A gate's progress is written into the "running" step its start already
-//! recorded, never into a step of its own. Each update names the step version
-//! it replaces, so the server applies updates in order or not at all, and
-//! [`LiveUpdates`] moves the version on before the gate's result is reported:
-//! an update still on its way is then refused instead of following the result.
+//! Progress is appended as steps, which RustGrid keeps out of the ticket's
+//! activity (it records every later change to a step there). An append can be
+//! delayed past the gate's result, so each one names its gate run
+//! (`gate_invocation`) and when it was observed, and the result names the same
+//! gate run. The console orders by those instead of by arrival.
 use std::{
-    sync::{Arc, LazyLock, Mutex, MutexGuard, mpsc},
+    sync::{Arc, LazyLock, Mutex, mpsc},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use serde_json::{Value, json};
+use serde_json::json;
 
-use crate::api::{RunStep, RustGridClient, StepUpdate};
+use crate::{api::RustGridClient, lifecycle::StepStatus};
 
-/// How long the end of a gate waits for the server to rule out late updates.
-const FENCE_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
-const FENCE_ATTEMPTS: u32 = 3;
-const FENCED: &str = "Live progress for this quality gate has ended; its result is reported next";
+/// How long the end of a gate waits for an update already on its way, so that
+/// it normally arrives before the result.
+const LAST_UPDATE_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 
 /// The stages of RustGrid's `cargo xtask ci-gate`, by their exact headers
 /// (`==> Name`), and how each is shown.
@@ -122,10 +121,11 @@ impl Snapshot {
         }
         if let Some((done, total)) = self.tests {
             let earlier = if self.testing { "" } else { "earlier: " };
-            text.push_str(&format!(
-                " · {earlier}{done}/{total} tests completed, {} failed",
-                self.failed
-            ));
+            text.push_str(&format!(" · {earlier}{done}/{total} tests completed"));
+            // Only real failures: readers look for the word.
+            if self.failed > 0 {
+                text.push_str(&format!(", {} failed", self.failed));
+            }
         }
         match self.last {
             Some(last) => {
@@ -214,32 +214,36 @@ impl Progress {
         snapshot.message(self.started.elapsed(), self.limit, None)
     }
 
-    /// Updates `step`, the gate's own running step, until the result is
-    /// dropped. A step the server didn't return gets no live updates.
+    /// Reports progress until the result is dropped.
     pub(crate) fn start(
         &self,
         api: &RustGridClient,
         run: &str,
-        step: Option<RunStep>,
-    ) -> Option<LiveUpdates> {
-        self.update_every(api, run, step?, Duration::from_secs(55))
+        gate: &str,
+        invocation: &str,
+    ) -> LiveUpdates {
+        self.report_every(api, run, gate, invocation, Duration::from_secs(55))
     }
 
-    fn update_every(
+    fn report_every(
         &self,
         api: &RustGridClient,
         run: &str,
-        step: RunStep,
+        gate: &str,
+        invocation: &str,
         interval: Duration,
-    ) -> Option<LiveUpdates> {
-        let (stop, timer) = mpsc::channel();
-        let target = Target::new(api, run, step);
-        let updates = target.clone();
+    ) -> LiveUpdates {
+        let (stop, timer) = mpsc::channel::<()>();
+        let (running, stopped) = mpsc::channel::<()>();
+        let api = api.clone().with_single_attempts();
+        let (run, gate, invocation) = (run.to_owned(), gate.to_owned(), invocation.to_owned());
         let state = self.output.state.clone();
         let (started, limit) = (self.started, self.limit);
-        thread::Builder::new()
+        let _ = thread::Builder::new()
             .name(format!("gate-progress-{run}"))
             .spawn(move || {
+                // Dropped when this thread ends, which `LiveUpdates` waits for.
+                let _running = running;
                 let mut next = Instant::now() + interval;
                 while let Err(mpsc::RecvTimeoutError::Timeout) =
                     timer.recv_timeout(next.saturating_duration_since(Instant::now()))
@@ -248,159 +252,54 @@ impl Progress {
                     let Ok(snapshot) = state.lock().map(|s| *s) else {
                         break;
                     };
+                    let elapsed = started.elapsed();
                     let now = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default();
-                    let text = snapshot.message(started.elapsed(), limit, Some(&utc_time(now)));
-                    let progress = json!({
-                        "attempt": snapshot.attempt,
-                        "observed_at_unix": now.as_secs(),
-                    });
-                    if !updates.update(&text, progress) {
-                        break;
-                    }
+                    let _ = api.append_step(
+                        &run,
+                        elapsed.as_secs(),
+                        &gate,
+                        StepStatus::Running,
+                        &snapshot.message(elapsed, limit, Some(&utc_time(now))),
+                        Some(json!({
+                            "gate_id": gate,
+                            "gate_invocation": invocation,
+                            "gate_progress": {
+                                "attempt": snapshot.attempt,
+                                "observed_at_unix_ms": now.as_millis() as u64,
+                            },
+                        })),
+                    );
                 }
-            })
-            .ok()?;
-        Some(LiveUpdates {
+            });
+        LiveUpdates {
             stop: Some(stop),
-            target,
-        })
-    }
-}
-
-/// The step being updated, and what is known of the updates sent to it.
-struct Cursor {
-    step: RunStep,
-    /// An update was sent whose outcome isn't known: it may still arrive.
-    unsettled: bool,
-    /// The gate has ended; nothing more may be sent.
-    closed: bool,
-}
-
-#[derive(Clone)]
-struct Target {
-    api: RustGridClient,
-    run: String,
-    cursor: Arc<Mutex<Cursor>>,
-}
-
-impl Target {
-    fn new(api: &RustGridClient, run: &str, step: RunStep) -> Self {
-        Self {
-            api: api.clone().with_single_attempts(),
-            run: run.to_owned(),
-            cursor: Arc::new(Mutex::new(Cursor {
-                step,
-                unsettled: false,
-                closed: false,
-            })),
-        }
-    }
-
-    fn cursor(&self) -> MutexGuard<'_, Cursor> {
-        self.cursor.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Sends one update; false once the gate has ended. The cursor isn't
-    /// locked during the request, so a stalled one can't hold up the gate.
-    fn update(&self, text: &str, progress: Value) -> bool {
-        let (step, unsettled_before) = {
-            let mut cursor = self.cursor();
-            if cursor.closed {
-                return false;
-            }
-            let before = std::mem::replace(&mut cursor.unsettled, true);
-            (cursor.step.clone(), before)
-        };
-        let mut metadata = step.metadata.clone();
-        if let Some(fields) = metadata.as_object_mut() {
-            fields.insert("progress".into(), progress);
-        } else {
-            metadata = json!({"progress": progress});
-        }
-        let result = self.api.update_step(&self.run, &step, text, &metadata);
-        let mut cursor = self.cursor();
-        match result {
-            StepUpdate::Applied(step) => {
-                cursor.step = step;
-                cursor.unsettled = false;
-            }
-            // An earlier update without an answer did arrive, and moved the
-            // step on by one: only this worker updates it.
-            StepUpdate::Stale => {
-                cursor.step.row_version += 1;
-                cursor.unsettled = false;
-            }
-            StepUpdate::Refused => cursor.unsettled = unsettled_before,
-            StepUpdate::Unknown => {}
-        }
-        true
-    }
-
-    /// Moves the step past every update sent so far. Only one update can
-    /// replace a given version, so once this one is applied, or refused as
-    /// stale, all others are refused.
-    fn fence(&self) {
-        for attempt in 0..FENCE_ATTEMPTS {
-            if attempt > 0 {
-                thread::sleep(Duration::from_secs(1));
-            }
-            let step = self.cursor().step.clone();
-            if matches!(
-                self.api
-                    .update_step(&self.run, &step, FENCED, &step.metadata),
-                StepUpdate::Applied(_) | StepUpdate::Stale
-            ) {
-                return;
-            }
+            stopped,
         }
     }
 }
 
-/// Live updates of a running gate. Dropping this ends them: at once when
-/// every update was answered, otherwise after telling the server to refuse
-/// the outstanding ones, which takes at most [`FENCE_WAIT`]. If the server
-/// doesn't answer in that time a late update can still arrive, but it says
-/// when it was observed.
+/// Live updates of a running gate. Dropping this ends them, waiting at most
+/// [`LAST_UPDATE_WAIT`] for one that is still being sent.
 pub(crate) struct LiveUpdates {
     stop: Option<mpsc::Sender<()>>,
-    target: Target,
+    stopped: mpsc::Receiver<()>,
 }
 
 impl Drop for LiveUpdates {
     fn drop(&mut self) {
         self.stop.take();
-        let unsettled = {
-            let mut cursor = self.target.cursor();
-            cursor.closed = true;
-            cursor.unsettled
-        };
-        if !unsettled {
-            return;
-        }
-        let target = self.target.clone();
-        let (done, finished) = mpsc::channel();
-        if thread::Builder::new()
-            .name(format!("gate-progress-end-{}", target.run))
-            .spawn(move || {
-                target.fence();
-                let _ = done.send(());
-            })
-            .is_ok()
-        {
-            let _ = finished.recv_timeout(FENCE_WAIT);
-        }
+        // Nothing is ever sent: this returns once the thread has ended.
+        let _ = self.stopped.recv_timeout(LAST_UPDATE_WAIT);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        command::{self, ProcessOwner},
-        lifecycle::StepStatus,
-    };
+    use crate::command::{self, ProcessOwner};
+    use serde_json::Value;
     use std::{
         io::{Read, Write},
         net::TcpListener,
@@ -456,7 +355,7 @@ mod tests {
         assert!(
             progress
                 .message()
-                .contains("tests with coverage · 0/4397 tests completed, 0 failed")
+                .contains("tests with coverage · 0/4397 tests completed · last output")
         );
         output.observe(b"\x1b[31;1m        FAIL\x1b[0m [   0.013s] (4396/4397) \x1b[35;1mprivate-name\x1b[0m\n\x1b[32;1m        PASS\x1b[0m [   0.014s] (43");
         output.observe(b"97/4397) private-name\n");
@@ -564,131 +463,78 @@ mod tests {
         );
     }
 
-    /// RustGrid's step table and event log, as far as these updates use them:
-    /// an insert or update emits an event with the whole step
-    /// (`emit_agent_run_step_event`), and an update applies only at the row
-    /// version its `If-Match` names.
-    #[derive(Default)]
-    struct Store {
-        steps: Vec<Value>,
-        events: Vec<Value>,
-        answers: Vec<u16>,
-    }
-
-    #[derive(Clone, Copy, PartialEq)]
-    enum Behaviour {
-        Answer,
-        /// The first update waits before it reaches the table.
-        HoldFirst,
-        /// Every update waits, so ending them is not answered either.
-        HoldAll,
-        /// The first update is applied, but its answer is lost.
-        LoseFirstAnswer,
-        RefuseFirst,
-    }
-
+    /// Records appended steps as RustGrid's events, in the order they reach
+    /// its table. An update reporting progress first waits for `release` if
+    /// `hold` is set.
     struct Backend {
         api: RustGridClient,
-        store: Arc<Mutex<Store>>,
+        events: Arc<Mutex<Vec<Value>>>,
         arrived: mpsc::Receiver<()>,
         release: Arc<AtomicBool>,
     }
 
     impl Backend {
-        fn start(behaviour: Behaviour) -> Self {
+        fn start(hold: bool) -> Self {
             let server = TcpListener::bind("127.0.0.1:0").unwrap();
             let api =
                 RustGridClient::for_tests(&format!("http://{}", server.local_addr().unwrap()));
-            let store = Arc::new(Mutex::new(Store::default()));
-            let release = Arc::new(AtomicBool::new(false));
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let release = Arc::new(AtomicBool::new(!hold));
             let (sent, arrived) = mpsc::channel();
-            let (shared, released) = (store.clone(), release.clone());
+            let (shared, released) = (events.clone(), release.clone());
             thread::spawn(move || {
-                let mut updates = 0;
                 for client in server.incoming() {
                     let mut client = client.unwrap();
-                    let (head, body) = read_request(&mut client);
-                    let update = head.starts_with("PATCH ");
-                    updates += usize::from(update);
-                    let first = update && updates == 1;
-                    let (store, release, sent) = (shared.clone(), released.clone(), sent.clone());
+                    let (head, step) = read_request(&mut client);
+                    assert!(head.starts_with("POST /agent-runs/run/steps "), "{head}");
+                    let (events, release, sent) = (shared.clone(), released.clone(), sent.clone());
                     thread::spawn(move || {
-                        if update {
+                        if step["metadata"].get("gate_progress").is_some() {
                             let _ = sent.send(());
-                        }
-                        if (first && behaviour == Behaviour::HoldFirst)
-                            || (update && behaviour == Behaviour::HoldAll)
-                        {
                             while !release.load(Ordering::SeqCst) {
                                 thread::sleep(Duration::from_millis(5));
                             }
                         }
-                        let (mut status, step) = if first && behaviour == Behaviour::RefuseFirst {
-                            (429, json!({}))
-                        } else {
-                            apply(&store, &head, &body)
-                        };
-                        if first && behaviour == Behaviour::LoseFirstAnswer {
-                            status = 503;
-                        }
-                        store.lock().unwrap().answers.push(status);
-                        let step = step.to_string();
-                        let _ = write!(
-                            client,
-                            "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{step}",
-                            step.len()
+                        let mut events = events.lock().unwrap();
+                        let sequence = events.len() + 1;
+                        events.push(json!({
+                            "sequence": sequence, "event_type": "step.created", "data": step,
+                        }));
+                        let _ = client.write_all(
+                            b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
                         );
                     });
                 }
             });
             Self {
                 api,
-                store,
+                events,
                 arrived,
                 release,
             }
         }
 
-        fn step(&self, sequence: u64, gate: &str, status: StepStatus, text: &str) -> RunStep {
+        fn step(&self, sequence: u64, gate: &str, status: StepStatus, invocation: &str) {
+            let metadata = json!({"gate_id": gate, "gate_invocation": invocation});
+            let text = format!("{gate} {}", status.as_str());
             self.api
-                .append_step(
-                    "run",
-                    sequence,
-                    gate,
-                    status,
-                    text,
-                    Some(json!({"gate_id": gate})),
-                )
-                .unwrap()
-                .unwrap()
+                .append_step("run", sequence, gate, status, &text, Some(metadata))
+                .unwrap();
         }
 
         fn arrived(&self) {
             self.arrived.recv_timeout(Duration::from_secs(3)).unwrap();
         }
 
-        fn answered(&self, count: usize) -> Vec<u16> {
+        fn events(&self, count: usize) -> Vec<Value> {
             let end = Instant::now() + Duration::from_secs(3);
             loop {
-                let answers = self.store.lock().unwrap().answers.clone();
-                if answers.len() >= count || Instant::now() > end {
-                    return answers;
+                let events = self.events.lock().unwrap().clone();
+                if events.len() >= count || Instant::now() > end {
+                    return events;
                 }
                 thread::sleep(Duration::from_millis(5));
             }
-        }
-
-        /// What the console lists first: the event with the highest sequence,
-        /// as its status and summary.
-        fn newest(&self) -> (String, String) {
-            let store = self.store.lock().unwrap();
-            let event = store
-                .events
-                .iter()
-                .max_by_key(|event| event["sequence"].as_u64())
-                .unwrap();
-            let text = |key: &str| event["data"][key].as_str().unwrap().to_owned();
-            (text("status"), text("summary"))
         }
     }
 
@@ -709,123 +555,57 @@ mod tests {
         }
     }
 
-    fn apply(store: &Mutex<Store>, head: &str, body: &Value) -> (u16, Value) {
-        let mut store = store.lock().unwrap();
-        let (status, step, kind) = if head.starts_with("POST /agent-runs/run/steps ") {
-            let mut step = body.clone();
-            step["id"] = json!(format!("step-{}", store.steps.len()));
-            step["row_version"] = json!(1);
-            store.steps.push(step.clone());
-            (201, step, "step.created")
-        } else {
-            let matches = |step: &&mut Value| {
-                let (id, version) = (step["id"].as_str().unwrap(), &step["row_version"]);
-                head.starts_with(&format!("PATCH /agent-runs/run/steps/{id} "))
-                    && head
-                        .to_ascii_lowercase()
-                        .contains(&format!("if-match: \"agent-run-steps:{id}:{version}\""))
-            };
-            let Some(step) = store.steps.iter_mut().find(matches) else {
-                return (412, json!({}));
-            };
-            for (key, value) in body.as_object().unwrap() {
-                step[key] = value.clone();
-            }
-            step["row_version"] = json!(step["row_version"].as_i64().unwrap() + 1);
-            (200, step.clone(), "step.updated")
-        };
-        let sequence = store.events.len() + 1;
-        store
-            .events
-            .push(json!({"sequence": sequence, "event_type": kind, "data": step}));
-        (status, step)
-    }
-
     const TICK: Duration = Duration::from_millis(25);
 
     #[test]
-    fn updates_replace_the_running_step_in_order() {
-        let backend = Backend::start(Behaviour::Answer);
-        let step = backend.step(1, "gate", StepStatus::Running, "Running quality gate");
+    fn updates_name_their_gate_run_attempt_and_time() {
+        let backend = Backend::start(false);
         let progress = gate();
         progress.output().observe(b"==> Clippy\n");
-        let live = progress.update_every(&backend.api, "run", step, TICK);
-        for _ in 0..3 {
-            backend.arrived();
-        }
-        backend.answered(4);
+        let live = progress.report_every(&backend.api, "run", "gate", "gate-run-1", TICK);
+        let step = backend.events(1)[0]["data"].clone();
         drop(live);
-        let store = backend.store.lock().unwrap();
-        assert_eq!(store.steps.len(), 1);
-        let step = &store.steps[0];
+        assert_eq!(step["step_key"], "gate-running");
         assert_eq!(step["status"], "running");
-        assert_eq!(step["title"], "Running quality gate");
         assert_eq!(step["metadata"]["gate_id"], "gate");
-        assert_eq!(step["metadata"]["progress"]["attempt"], 1);
-        assert!(step["metadata"]["progress"]["observed_at_unix"].as_u64() > Some(0));
-        // Ending can overtake a fourth update, which is then refused.
-        assert_eq!(store.answers[..4], [201, 200, 200, 200]);
-        let first = store.events[1]["data"]["summary"].as_str().unwrap();
-        assert!(first.starts_with("Quality gate at "), "{first}");
-        assert!(first.contains(" UTC · 0s elapsed / 5400s limit · lint"));
+        assert_eq!(step["metadata"]["gate_invocation"], "gate-run-1");
+        assert_eq!(step["metadata"]["gate_progress"]["attempt"], 1);
+        assert!(step["metadata"]["gate_progress"]["observed_at_unix_ms"].as_u64() > Some(0));
+        let text = step["summary"].as_str().unwrap();
+        assert!(text.starts_with("Quality gate at "), "{text}");
+        assert!(text.contains(" UTC · 0s elapsed / 5400s limit · lint"));
     }
 
     #[test]
-    fn an_update_held_up_past_the_result_and_into_the_next_gate_is_refused() {
-        let backend = Backend::start(Behaviour::HoldFirst);
-        let step = backend.step(1, "gate", StepStatus::Running, "Running quality gate");
-        let live = gate().update_every(&backend.api, "run", step, TICK);
+    fn ending_waits_for_an_update_on_its_way_and_sends_no_more() {
+        let backend = Backend::start(true);
+        let live = gate().report_every(&backend.api, "run", "gate", "gate-run-1", TICK);
         backend.arrived();
-        let ended = Instant::now();
+        let release = backend.release.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            release.store(true, Ordering::SeqCst);
+        });
         drop(live);
-        assert!(ended.elapsed() < FENCE_WAIT, "ending waited on the update");
-        assert_eq!(backend.newest().1, FENCED);
-
-        backend.step(2, "gate", StepStatus::Failed, "gate failed");
-        assert_eq!(backend.newest(), ("failed".into(), "gate failed".into()));
-        backend.step(3, "next", StepStatus::Running, "Running the next gate");
-        backend.release.store(true, Ordering::SeqCst);
-        assert_eq!(backend.answered(5), [201, 200, 201, 201, 412]);
-        assert_eq!(
-            backend.newest(),
-            ("running".into(), "Running the next gate".into())
-        );
+        backend.step(1, "gate", StepStatus::Failed, "gate-run-1");
+        thread::sleep(TICK * 4);
+        let statuses: Vec<_> = backend
+            .events(2)
+            .iter()
+            .map(|event| event["data"]["status"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(statuses, ["running", "failed"]);
     }
 
+    /// The order the console has to sort out; its own test
+    /// (`gate-progress-order.test.ts`) uses these events.
     #[test]
-    fn an_update_applied_without_an_answer_stays_before_the_result() {
-        let backend = Backend::start(Behaviour::LoseFirstAnswer);
-        let step = backend.step(1, "gate", StepStatus::Running, "Running quality gate");
-        let live = gate().update_every(&backend.api, "run", step, Duration::from_millis(300));
-        backend.arrived();
-        backend.answered(2);
-        drop(live);
-        backend.step(2, "gate", StepStatus::Completed, "gate passed");
-        assert_eq!(backend.answered(4), [201, 503, 412, 201]);
-        assert_eq!(backend.newest(), ("completed".into(), "gate passed".into()));
-    }
-
-    #[test]
-    fn updates_go_on_after_a_lost_answer_or_a_refusal() {
-        for (behaviour, expected) in [
-            (Behaviour::LoseFirstAnswer, vec![201, 503, 412, 200]),
-            (Behaviour::RefuseFirst, vec![201, 429, 200]),
-        ] {
-            let backend = Backend::start(behaviour);
-            let step = backend.step(1, "gate", StepStatus::Running, "Running quality gate");
-            let live = gate().update_every(&backend.api, "run", step, TICK);
-            let answers = backend.answered(expected.len());
-            drop(live);
-            assert_eq!(answers[..expected.len()], expected);
-        }
-    }
-
-    #[test]
-    fn a_server_that_stops_answering_holds_the_gate_up_only_briefly() {
-        let backend = Backend::start(Behaviour::HoldAll);
-        let step = backend.step(1, "gate", StepStatus::Running, "Running quality gate");
+    fn an_update_held_past_the_result_still_names_the_gate_run_that_ended() {
+        let backend = Backend::start(true);
         let progress = gate();
-        let live = progress.update_every(&backend.api, "run", step, TICK);
+        progress.output();
+        backend.step(1, "gate", StepStatus::Running, "gate-run-1");
+        let live = progress.report_every(&backend.api, "run", "gate", "gate-run-1", TICK);
         backend.arrived();
         let started = Instant::now();
         let result = capture(
@@ -839,31 +619,31 @@ mod tests {
         assert_eq!(result.stdout.trim(), "original");
         let ended = Instant::now();
         drop(live);
-        assert!(ended.elapsed() < FENCE_WAIT + Duration::from_secs(1));
+        assert!(ended.elapsed() < LAST_UPDATE_WAIT + Duration::from_secs(1));
+        backend.step(2, "gate", StepStatus::Failed, "gate-run-1");
+        backend.step(3, "next", StepStatus::Running, "gate-run-2");
         backend.release.store(true, Ordering::SeqCst);
-    }
-
-    #[test]
-    fn ending_sends_nothing_when_every_update_was_answered() {
-        let backend = Backend::start(Behaviour::Answer);
-        let step = backend.step(1, "gate", StepStatus::Running, "Running quality gate");
-        drop(gate().start(&backend.api, "run", Some(step)));
-        assert_eq!(backend.answered(1), [201]);
-        assert!(gate().start(&backend.api, "run", None).is_none());
-    }
-
-    #[test]
-    fn nothing_is_sent_once_the_gate_has_ended() {
-        let backend = Backend::start(Behaviour::RefuseFirst);
-        let step = backend.step(1, "gate", StepStatus::Running, "Running quality gate");
-        let target = Target::new(&backend.api, "run", step);
-        assert!(target.update("refused, so nothing is outstanding", json!({})));
-        drop(LiveUpdates {
-            stop: None,
-            target: target.clone(),
-        });
-        assert!(!target.update("too late", json!({})));
-        assert_eq!(backend.answered(2), [201, 429]);
+        let events = backend.events(4);
+        let seen: Vec<_> = events
+            .iter()
+            .map(|event| {
+                let metadata = &event["data"]["metadata"];
+                (
+                    event["data"]["status"].as_str().unwrap(),
+                    metadata["gate_invocation"].as_str().unwrap(),
+                    metadata.get("gate_progress").is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("running", "gate-run-1", false),
+                ("failed", "gate-run-1", false),
+                ("running", "gate-run-2", false),
+                ("running", "gate-run-1", true),
+            ]
+        );
     }
 
     #[test]

@@ -4575,12 +4575,15 @@ fn run_quality_gates_inner(
                 reporter.dependency_state().as_ref(),
             )?
         };
-        let running_step = reporter.open_step(
+        // Ties live progress to this run of the gate and to its result.
+        let invocation = uuid::Uuid::new_v4().to_string();
+        reporter.step(
             &gate_policy.id,
             StepStatus::Running,
             &format!("Running quality gate: {effective_command}"),
             Some(json!({
                 "gate_id": gate_policy.id,
+                "gate_invocation": invocation,
                 "required": gate_policy.required,
                 "configured_command": gate_policy.command,
                 "effective_command": effective_command,
@@ -4599,7 +4602,10 @@ fn run_quality_gates_inner(
                 &gate_policy.id,
                 StepStatus::Completed,
                 "Quality gate satisfied by reusable dependency bootstrap state",
-                Some(json!({"gate_id": gate_policy.id, "source_tree_hash": source_tree_hash})),
+                Some(json!({
+                    "gate_id": gate_policy.id, "gate_invocation": invocation,
+                    "source_tree_hash": source_tree_hash,
+                })),
             )?;
             continue;
         }
@@ -4691,7 +4697,8 @@ fn run_quality_gates_inner(
                 StepStatus::Failed,
                 &reason,
                 Some(json!({
-                    "gate_id": gate_policy.id, "required": gate_policy.required,
+                    "gate_id": gate_policy.id, "gate_invocation": invocation,
+                    "required": gate_policy.required,
                     "quality_gate_policy": approved, "source_tree_hash": source_tree_hash,
                     "base_commit": base_commit, "not_run": true,
                 })),
@@ -4791,7 +4798,7 @@ fn run_quality_gates_inner(
                 budget.gate_started(&gate_policy.id, gate_limit);
             }
             attempted.insert(gate_policy.id.clone());
-            let live = progress.start(api, &run.id, running_step);
+            let live = progress.start(api, &run.id, &gate_policy.id, &invocation);
             let checked = run_gate_with_memory_retry(
                 reporter,
                 &gate_policy.id,
@@ -4803,7 +4810,6 @@ fn run_quality_gates_inner(
                 },
                 run_gate,
             );
-            // Before the gate's result is reported, so no update can follow it.
             drop(live);
             if let Some(budget) = reporter.time_budget() {
                 match &checked {
@@ -4834,20 +4840,39 @@ fn run_quality_gates_inner(
                         )?;
                         let reason = format!("{reason} · {summary}");
                         reporter.step(&gate_policy.id, StepStatus::Failed, &reason, Some(json!({
-                        "gate_id": gate_policy.id, "required": gate_policy.required,
+                        "gate_id": gate_policy.id, "gate_invocation": invocation,
+                        "required": gate_policy.required,
                         "quality_gate_policy": approved, "source_tree_hash": source_tree_hash,
                         "base_commit": base_commit, "timed_out": true,
                     })))?;
                         reported.insert(gate_policy.id.clone());
                         if gate_policy.required {
-                            return Err(error.context(reason));
+                            return Err(error.context(crate::failed_gate::GateTimedOut {
+                                gate_id: gate_policy.id.clone(),
+                                message: reason,
+                            }));
                         }
                         continue;
                     }
                     Err(error) if command::is_timeout(&error) => {
-                        return Err(
-                            error.context(format!("Gate timed out · {}", progress.message()))
-                        );
+                        let message = format!("Gate timed out · {}", progress.message());
+                        // The run fails either way; this only ends the gate
+                        // in its activity.
+                        if let Err(error) = reporter.step(
+                            &gate_policy.id,
+                            StepStatus::Failed,
+                            &message,
+                            Some(json!({
+                                "gate_id": gate_policy.id, "gate_invocation": invocation,
+                                "required": gate_policy.required, "timed_out": true,
+                            })),
+                        ) {
+                            eprintln!("[warning] could not report the timed-out gate: {error:#}");
+                        }
+                        return Err(error.context(crate::failed_gate::GateTimedOut {
+                            gate_id: gate_policy.id.clone(),
+                            message,
+                        }));
                     }
                     result => result?,
                 };
@@ -5091,6 +5116,7 @@ fn run_quality_gates_inner(
             },
             Some(json!({
                 "gate_id": gate_policy.id,
+                "gate_invocation": invocation,
                 "exit_code": gate.code,
                 // The signal that ended it, when one did: SIGTERM from a
                 // stopping service is not SIGKILL from the OOM killer.
@@ -6319,6 +6345,11 @@ mod tests {
     /// Playwright with Firefox and WebKit missing, as in WEB-11.
     const MISSING_BROWSERS_OUTPUT: &str = "  ✓  1 [chromium] › tests/board.spec.ts:12:3 › shows columns\n  1) [firefox] › tests/board.spec.ts:12:3 › shows columns\n    Error: browserType.launch: Executable doesn't exist at /home/agent/.cache/ms-playwright/firefox-1532/firefox/firefox\n  2) [webkit] › tests/board.spec.ts:12:3 › shows columns\n    Error: browserType.launch: Executable doesn't exist at /home/agent/.cache/ms-playwright/webkit-2248/pw_run.sh\n  96 failed\n  48 passed (41.0s)\n";
 
+    thread_local! {
+        /// Makes the fixture's gate outlast a one-second limit.
+        static SLOW_FIXTURE_GATE: Cell<bool> = const { Cell::new(false) };
+    }
+
     /// Drive the same repair loop as a real run, but with a local gate, a
     /// scripted Codex event stream and a loopback-only RustGrid reporter.
     fn run_gate_repair_fixture(output: &str) -> (anyhow::Error, usize, usize) {
@@ -6372,7 +6403,13 @@ mod tests {
             &gate,
             format!(
                 "echo gate >> .git/fixture-gates\ncat <<'GATE_RESULT'\n{output}\nGATE_RESULT\n{}\nexit {exit_code}\n",
-                if mutate_tree { "printf 'changed by gate\\n' > tracked.txt" } else { ":" }
+                if mutate_tree {
+                    "printf 'changed by gate\\n' > tracked.txt"
+                } else if SLOW_FIXTURE_GATE.with(Cell::get) {
+                    "exec sleep 60"
+                } else {
+                    ":"
+                }
             ),
         )
         .unwrap();
@@ -6448,7 +6485,8 @@ AGENT_EVENTS
                 "codex": {"command": ["/bin/sh", agent, "-"], "environment_allowlist": []},
                 "quality_gates": [{
                     "id": "fixture_gate", "command": format!("/bin/sh '{}'", gate.display()),
-                    "required": true, "timeout_seconds": 120
+                    "required": true,
+                    "timeout_seconds": if SLOW_FIXTURE_GATE.with(Cell::get) { 1 } else { 120 }
                 }],
                 "timeout_seconds": 600,
                 "sandbox": {"mode": "workspace-write", "network_access": false, "writable_roots": [], "approval_policy": "never"}
@@ -6511,9 +6549,33 @@ AGENT_EVENTS
         } else {
             run_gates_with_repairs(&agent_context, gate_context, "fixture")
         };
+        let requests: Vec<String> = requests.try_iter().collect();
+        // Every gate that starts also ends, under the same invocation: that
+        // is how the console tells late progress from current progress.
+        let mut invocations: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for step in requests
+            .iter()
+            .filter(|request| request.lines().next().unwrap().contains("/steps"))
+            .filter_map(|request| {
+                serde_json::from_str::<serde_json::Value>(request.lines().last()?).ok()
+            })
+        {
+            if let Some(invocation) = step["metadata"]["gate_invocation"].as_str() {
+                invocations
+                    .entry(invocation.to_owned())
+                    .or_default()
+                    .push(step["status"].as_str().unwrap().to_owned());
+            }
+        }
+        assert_eq!(invocations.is_empty(), postgres_required);
+        for statuses in invocations.values() {
+            assert_eq!(statuses.len(), 2, "{statuses:?}");
+            assert_eq!(statuses[0], "running");
+            assert!(matches!(statuses[1].as_str(), "completed" | "failed"));
+        }
         if approved {
             let reports: Vec<serde_json::Value> = requests
-                .try_iter()
+                .iter()
                 .filter(|request| {
                     request
                         .lines()
@@ -7024,6 +7086,28 @@ AGENT_EVENTS
             crate::error::ExecutionFailure::from_anyhow(error).failure_kind(),
             crate::error::FailureKind::Other
         );
+    }
+
+    /// A gate stopped at its limit still ends the run as timed out, and names
+    /// the gate for the pull request that saves the code (AGENT-112).
+    #[test]
+    fn a_gate_stopped_at_its_limit_names_itself_and_stays_a_timeout() {
+        for approved in [false, true] {
+            SLOW_FIXTURE_GATE.with(|slow| slow.set(true));
+            let (result, gates, repairs) =
+                run_policy_gate_fixture("still compiling", approved, 0, false, false);
+            SLOW_FIXTURE_GATE.with(|slow| slow.set(false));
+            let error = result.unwrap_err();
+            assert!(command::is_timeout(&error), "{error:#}");
+            assert!(error.to_string().contains("ate timed out"), "{error:#}");
+            assert!(
+                crate::failed_gate::report(&error, true)
+                    .unwrap()
+                    .starts_with("Quality gate fixture_gate: "),
+                "{error:#}"
+            );
+            assert_eq!((gates, repairs), (1, 0));
+        }
     }
 
     fn record_failed_gate(output: &str) -> (Result<()>, QualityGateOutcome) {

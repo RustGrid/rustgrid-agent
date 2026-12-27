@@ -7,13 +7,23 @@ Semantic Versioning.
 
 ### Added
 
-- While a quality gate runs, its running step in the run's activity is updated
-  about once a minute with the time, the attempt, the current stage, and test
-  counts for `cargo xtask ci-gate`. Counts from a finished test stage are
-  marked as earlier. An update that is delayed past the end of the gate is
-  refused by RustGrid instead of appearing after the gate's result; if RustGrid
-  can't confirm that within five seconds, the run carries on, and a late update
-  still shows the time it was observed.
+- While a quality gate runs, the run's activity shows about once a minute how
+  long it has run, the attempt, the current stage, and test counts for
+  `cargo xtask ci-gate` (AGENT-111). Counts from a finished test stage are
+  marked as earlier. Every update carries the time it was observed and the ID
+  of its gate run, which the gate's result carries too, so an update that
+  arrives late can be told apart from current progress.
+- A quality gate stopped at its time limit without an approved policy is now
+  reported as failed in the run's activity.
+- A run that ends on a failed quality gate saves its code first (AGENT-112).
+  The changes are pushed to a separate branch,
+  `<branch>-failed-gate-<commit>`, with a draft pull request that says it is
+  not ready to merge and shows the failed gate's output. If the run's branch
+  already has an open pull request, that one is left unchanged and no second
+  one is opened. A run that is stopped publishes nothing further, but a request
+  already sent to GitHub can't be taken back. The run still ends failed. Until
+  now the code stayed on the machine, and a hosted run lost it. See [saving the code when a gate
+  fails](docs/operations.md#saving-the-code-when-a-gate-fails).
 
 ## 1.30.0 - 2026-12-27
 

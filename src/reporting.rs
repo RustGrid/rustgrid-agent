@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     agent::{AgentProvider, claude_vendor_and_model},
-    api::{RunStep, RustGridClient, http_status, is_lease_lost},
+    api::{RustGridClient, http_status, is_lease_lost},
     error::{ExecutionFailure, FailureKind},
     journal::{RecoveryPlan, RunJournal},
     lifecycle::{AgentRunStatus, LifecycleEvent, RunPhase, StepStatus, TicketStatus},
@@ -389,17 +389,6 @@ impl<'a> Reporter<'a> {
         message: &str,
         metadata: Option<serde_json::Value>,
     ) -> Result<()> {
-        self.open_step(name, status, message, metadata).map(|_| ())
-    }
-
-    /// [`Self::step`], returning the recorded step so it can be updated.
-    pub(crate) fn open_step(
-        &self,
-        name: &str,
-        status: StepStatus,
-        message: &str,
-        metadata: Option<serde_json::Value>,
-    ) -> Result<Option<RunStep>> {
         self.publish_time_budget_decisions();
         self.record_step(name, status, message, metadata)
     }
@@ -410,7 +399,7 @@ impl<'a> Reporter<'a> {
         status: StepStatus,
         message: &str,
         metadata: Option<serde_json::Value>,
-    ) -> Result<Option<RunStep>> {
+    ) -> Result<()> {
         let status_value = status.as_str();
         console_event(status_value, message, status.console_color());
         let sequence = self.sequence.get() + 1;

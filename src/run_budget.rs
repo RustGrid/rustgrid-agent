@@ -418,7 +418,7 @@ impl RunBudget {
 
     /// What is done, what is left and the gate status, for the checkpoint's
     /// pull request.
-    fn checkpoint_summary(&self) -> (String, String, String) {
+    pub(crate) fn checkpoint_summary(&self) -> (String, String, String) {
         let sample = self.sample();
         let state = lock(&self.state);
         let estimate = state.agent_estimate.as_ref();
