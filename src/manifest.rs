@@ -551,7 +551,9 @@ impl ExecutionManifest {
         {
             bail!("approved quality gate policy is for a different repository");
         }
+        // Backend pinned_version treats explicit null exactly like absence.
         if let Some(pin) = self.run.metadata.get("quality_gate_policy_version")
+            && !pin.is_null()
             && policy
                 .quality_gate_policy
                 .as_ref()
@@ -1398,6 +1400,26 @@ mod tests {
                 .get("quality_gate_policy")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn backend_null_policy_pin_is_legacy_but_non_null_pin_requires_signed_provenance() {
+        let mut run = manifest();
+        run.run.metadata = serde_json::json!({"quality_gate_policy_version": null});
+        run.execution_policy_sha256 =
+            hex::encode(Sha256::digest(run.execution_policy.to_string().as_bytes()));
+        assert!(run.validate("run-1", "ticket-1").is_ok());
+        assert!(run.policy().unwrap().quality_gate_policy.is_none());
+        for malformed_or_unmatched in [
+            serde_json::json!(1),
+            serde_json::json!(0),
+            serde_json::json!("1"),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+        ] {
+            run.run.metadata["quality_gate_policy_version"] = malformed_or_unmatched;
+            assert!(run.validate("run-1", "ticket-1").is_err());
+        }
     }
 
     #[test]

@@ -6135,7 +6135,7 @@ mod tests {
     /// Drive the same repair loop as a real run, but with a local gate, a
     /// scripted Codex event stream and a loopback-only RustGrid reporter.
     fn run_gate_repair_fixture(output: &str) -> (anyhow::Error, usize, usize) {
-        let (result, gates, repairs) = run_policy_gate_fixture(output, false, 1, false);
+        let (result, gates, repairs) = run_policy_gate_fixture(output, false, 1, false, false);
         (result.unwrap_err(), gates, repairs)
     }
 
@@ -6144,6 +6144,7 @@ mod tests {
         approved: bool,
         exit_code: i32,
         mutate_tree: bool,
+        postgres_required: bool,
     ) -> (Result<Vec<String>>, usize, usize) {
         use crate::{
             api::test_support::run_server,
@@ -6197,7 +6198,7 @@ AGENT_EVENTS
             credentials_path: tools.path().join("no-credentials"),
             workspace_root: tools.path().to_path_buf(),
         };
-        let (api, _requests) = run_server(vec![
+        let (api, requests) = run_server(vec![
             ("200 OK", r#"{"sequence":1,"data":{}}"#.to_owned());
             128
         ]);
@@ -6255,6 +6256,7 @@ AGENT_EVENTS
                 json!(format!("/bin/sh '{}' npm", gate.display()));
             manifest.execution_policy["quality_gate_policy"] = json!({
                 "source": "approved", "version": 3, "policy_sha256": "a".repeat(64), "repository_id": 1,
+                "tooling": if postgres_required { vec!["postgres"] } else { vec![] },
             });
         }
         let running = AtomicBool::new(true);
@@ -6284,7 +6286,37 @@ AGENT_EVENTS
             budget: MissionClass::SingleFile.budget(),
             baseline: &BTreeSet::new(),
         };
-        let result = run_gates_with_repairs(&agent_context, gate_context, "fixture");
+        let result = if postgres_required {
+            check_approved_gate_tooling(gate_context).map(|()| Vec::new())
+        } else {
+            run_gates_with_repairs(&agent_context, gate_context, "fixture")
+        };
+        if approved {
+            let reports: Vec<serde_json::Value> = requests
+                .try_iter()
+                .filter(|request| {
+                    request
+                        .lines()
+                        .next()
+                        .unwrap()
+                        .contains("/quality-gate-results")
+                })
+                .map(|request| serde_json::from_str(request.lines().last().unwrap()).unwrap())
+                .collect();
+            assert_eq!(reports.len(), 1, "exactly one worker gate report");
+            assert_eq!(reports[0]["checks"][0]["id"], "fixture_gate");
+            let expected = if postgres_required {
+                "not_run"
+            } else if result.is_ok() {
+                "passed"
+            } else {
+                "failed"
+            };
+            assert_eq!(reports[0]["checks"][0]["status"], expected);
+            let outer_status = if result.is_ok() { "passed" } else { "failed" };
+            assert_eq!(reports[0]["status"], outer_status);
+            assert!(reports[0].get("reported_commit_sha").is_none());
+        }
         let count = |path| match std::fs::read_to_string(repo.root.join(path)) {
             Ok(log) => log.lines().count(),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
@@ -6297,9 +6329,190 @@ AGENT_EVENTS
         )
     }
 
+    /// Cross-repository wire fixture: policy objects and their digests come
+    /// from the disposable RUSTGRID-203 backend's configured_execution_policy
+    /// after actual repository policy approval. Only the enclosing worker
+    /// manifest (not a live HTTP manifest), local checkout and reporting
+    /// endpoint are synthetic. Never call the model or the real API here.
+    #[test]
+    fn backend_emitted_gate_policy_survives_worker_decode_and_execution() {
+        use crate::{
+            api::test_support::run_server,
+            credentials::{CredentialSource, CredentialStore},
+            journal::RunJournal,
+        };
+        use std::sync::{Arc, atomic::AtomicI64};
+
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/rustgrid203-backend-policies.json"
+        ))
+        .unwrap();
+        let repository_id = fixture["approved"]["quality_gate_policy"]["repository_id"]
+            .as_u64()
+            .unwrap();
+        const RUN: &str = "00000000-0000-4000-8000-000000000001";
+        const TICKET: &str = "00000000-0000-4000-8000-000000000002";
+        let wrap = |policy: &str, hash: &str, pin: serde_json::Value| -> ExecutionManifest {
+            serde_json::from_value(json!({
+                "manifest_version": 2,
+                "run": {"id": RUN, "ticket_id": TICKET, "input_prompt": "Synthetic gate fixture; no model dispatch",
+                    "metadata": {"quality_gate_policy_version": pin}},
+                "project_id": "00000000-0000-4000-8000-000000000003",
+                "project_key": "FIXTURE", "project_name": "Synthetic backend wire fixture",
+                "ticket_id": TICKET, "ticket_key": "FIXTURE-1", "ticket_title": "Gate fixture",
+                "repository_id": repository_id, "repository": "fixture/gates",
+                "clone_url": "https://example.invalid/fixture/gates.git",
+                "web_base_url": "https://example.invalid", "installation_id": 1,
+                "default_branch": "main", "execution_policy": fixture[policy],
+                "execution_policy_sha256": fixture[hash],
+            }))
+            .unwrap()
+        };
+        let pin = fixture["approved"]["quality_gate_policy"]["version"].clone();
+        assert_eq!(pin, json!(2));
+        let approved = wrap("approved", "approved_sha", pin);
+        let legacy = wrap("legacy", "legacy_sha", serde_json::Value::Null);
+        approved.validate(RUN, TICKET).unwrap();
+        legacy.validate(RUN, TICKET).unwrap();
+        let policy = approved.policy().unwrap();
+        let provenance = policy.quality_gate_policy.as_ref().unwrap();
+        assert_eq!(
+            serde_json::to_value(provenance).unwrap(),
+            fixture["approved"]["quality_gate_policy"]
+        );
+        assert!(legacy.policy().unwrap().quality_gate_policy.is_none());
+        assert_eq!(policy.quality_gates.len(), 1);
+        let gate = &policy.quality_gates[0];
+        // Data read from a fixture is not authorization to execute arbitrary
+        // commands. The backend fixture's only approved command is `true`.
+        assert_eq!(gate.command, "true");
+        assert!(gate.required);
+        assert!(provenance.tooling.is_empty());
+
+        let checkout = initialized_source_hash_repository();
+        let tools = tempfile::tempdir().unwrap();
+        let repo = Repo {
+            root: checkout.path().to_path_buf(),
+        };
+        std::fs::write(repo.root.join("tracked.txt"), "implementation fixture\n").unwrap();
+        std::fs::write(
+            repo.root.join("package.json"),
+            r#"{"scripts":{"verify":"false"}}"#,
+        )
+        .unwrap();
+        assert!(repository_gate::for_policy(&repo.root, &legacy.policy().unwrap()).is_some());
+        assert!(repository_gate::for_policy(&repo.root, &policy).is_none());
+        let tree = source_tree_hash(&repo.root).unwrap();
+        let local = "http://127.0.0.1:9".to_owned();
+        let app = AppContext {
+            config: serde_json::from_value(json!({})).unwrap(),
+            config_path: tools.path().join("config.json"),
+            instance_url: local.clone(),
+            api_url: local.clone(),
+            api_key: None,
+            worker_id: None,
+            tenant_id: None,
+            worker_name: None,
+            installation_id: "fixture".into(),
+            credential_source: CredentialSource::Missing,
+            credential_expires_at_unix: None,
+            credential_store: CredentialStore::new(&local, "fixture").unwrap(),
+            credentials_path: tools.path().join("no-credentials"),
+            workspace_root: tools.path().to_path_buf(),
+        };
+        let (api, requests) = run_server(vec![
+            ("200 OK", r#"{"sequence":1,"data":{}}"#.to_owned());
+            128
+        ]);
+        let journal = RunJournal::create(&tools.path().join("journal.json"), RUN, TICKET).unwrap();
+        let reporter = Reporter::new(
+            &api,
+            RUN,
+            Arc::new(AtomicI64::new(1)),
+            TICKET,
+            1,
+            journal,
+            tools.path(),
+        );
+        reporter.set_phase(RunPhase::Preparing);
+        reporter.set_phase(RunPhase::Executing);
+        let run = AgentRun {
+            id: RUN.into(),
+            ticket_id: TICKET.into(),
+            row_version: 1,
+        };
+        let ticket: Ticket = serde_json::from_value(
+            json!({"id": TICKET, "key": "FIXTURE-1", "title": "Gate fixture"}),
+        )
+        .unwrap();
+        let running = AtomicBool::new(true);
+        let context = QualityGateContext {
+            app: &app,
+            api: &api,
+            run: &run,
+            ticket: &ticket,
+            reporter: &reporter,
+            repo: &repo,
+            running: &running,
+            manifest: &approved,
+            executor: &Executor::Local,
+            executor_handle: &ExecutionHandle::Local,
+        };
+        check_approved_gate_tooling(context).unwrap();
+        let mut history = GateHistory::default();
+        let outcome = run_quality_gates(context, &mut history).unwrap();
+        assert!(outcome.passed());
+        assert_eq!(history.validated_on(&tree), vec!["true".to_owned()]);
+        assert_eq!(source_tree_hash(&repo.root).unwrap(), tree);
+        let mut reports = Vec::new();
+        let mut gate_steps = Vec::new();
+        let running_step = format!("{}-running", gate.id.replace('_', "-"));
+        let completed_step = format!("{}-completed", gate.id.replace('_', "-"));
+        for request in requests.try_iter() {
+            let first = request.lines().next().unwrap();
+            let Some(payload) = request
+                .lines()
+                .last()
+                .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            else {
+                continue;
+            };
+            if first.contains("/quality-gate-results") {
+                reports.push(payload);
+            } else if first.contains("/steps")
+                && payload["step_key"]
+                    .as_str()
+                    .is_some_and(|key| key == running_step || key == completed_step)
+            {
+                gate_steps.push(payload);
+            }
+        }
+        assert_eq!(reports.len(), 1, "exactly one actual worker gate report");
+        assert_eq!(reports[0]["run_id"], RUN);
+        assert_eq!(reports[0]["status"], "passed");
+        assert_eq!(reports[0]["checks"][0]["id"], gate.id);
+        assert_eq!(reports[0]["checks"][0]["name"], "true");
+        assert_eq!(reports[0]["checks"][0]["status"], "passed");
+        assert!(reports[0].get("reported_commit_sha").is_none());
+        // Lifecycle metadata is a real worker event. It does not claim that
+        // the backend's current gate result schema records this provenance.
+        assert_eq!(gate_steps.len(), 2, "running and completed gate step");
+        for step in &gate_steps {
+            assert_eq!(
+                step["metadata"]["quality_gate_policy"],
+                fixture["approved"]["quality_gate_policy"]
+            );
+            assert_eq!(step["metadata"]["source_tree_hash"], tree);
+        }
+        assert_eq!(gate_steps[0]["status"], "running");
+        assert_eq!(gate_steps[1]["status"], "completed");
+        assert_eq!(gate_steps[1]["metadata"]["source_tree_hash_after"], tree);
+    }
+
     #[test]
     fn approved_gate_runs_exact_command_even_if_legacy_would_skip_it() {
-        let (result, gates, repairs) = run_policy_gate_fixture("fixture passed", true, 0, false);
+        let (result, gates, repairs) =
+            run_policy_gate_fixture("fixture passed", true, 0, false, false);
         let validated = result.unwrap();
         assert_eq!(validated.len(), 1);
         assert!(validated[0].ends_with(" npm"));
@@ -6309,7 +6522,7 @@ AGENT_EVENTS
     #[test]
     fn approved_gate_missing_tool_fails_without_a_model_repair() {
         let (result, gates, repairs) =
-            run_policy_gate_fixture("sh: 1: fixture-tool: not found", true, 1, false);
+            run_policy_gate_fixture("sh: 1: fixture-tool: not found", true, 1, false, false);
         let error = result.unwrap_err();
         assert!(
             matches!(error.downcast_ref::<RunFailure>(), Some(RunFailure::GateEnvironmentMissing { gate_id, .. }) if gate_id == "fixture_gate"),
@@ -6320,7 +6533,8 @@ AGENT_EVENTS
 
     #[test]
     fn approved_gate_cannot_publish_after_mutating_its_tested_source_tree() {
-        let (result, gates, repairs) = run_policy_gate_fixture("fixture passed", true, 0, true);
+        let (result, gates, repairs) =
+            run_policy_gate_fixture("fixture passed", true, 0, true, false);
         let error = result.unwrap_err();
         assert!(
             matches!(
@@ -6330,6 +6544,18 @@ AGENT_EVENTS
             "{error:#}"
         );
         assert_eq!((gates, repairs), (1, 0));
+    }
+
+    #[test]
+    fn approved_missing_postgres_reports_not_run_before_any_gate_or_model() {
+        let (result, gates, repairs) =
+            run_policy_gate_fixture("must not run", true, 0, false, true);
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error.downcast_ref::<RunFailure>(), Some(RunFailure::GateEnvironmentMissing { gate_id, .. }) if gate_id == "approved_gate_tooling"),
+            "{error:#}"
+        );
+        assert_eq!((gates, repairs), (0, 0));
     }
 
     #[test]
