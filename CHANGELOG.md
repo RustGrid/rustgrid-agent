@@ -17,14 +17,19 @@ Semantic Versioning.
   arrives late can be told apart from current progress.
 - A quality gate stopped at its time limit without an approved policy is now
   reported as failed in the run's activity.
-- A run that ends on a failed quality gate saves its code first (AGENT-112).
-  The changes are pushed to a separate branch,
+- A run that ends on a failed quality gate tries to save its code first
+  (AGENT-112). The changes are pushed to a separate branch,
   `<branch>-failed-gate-<commit>`, with a draft pull request that says it is
-  not ready to merge and shows the failed gate's output. If the run's branch
+  not ready to merge and shows the failed gate's output. This is best effort,
+  and the run's message says what happened: the pull request is called a draft
+  and linked to the ticket only once GitHub shows a draft with exactly that
+  commit, and if the push or the pull request fails, the message says so and
+  names the branch if the code is known to be there. If the run's branch
   already has an open pull request, that one is left unchanged and no second
-  one is opened. A run that is stopped publishes nothing further, but a request
-  already sent to GitHub can't be taken back. The run still ends failed. Until
-  now the code stayed on the machine, and a hosted run lost it. See [saving the code when a gate
+  one is opened. Without eligible changes nothing is published. A run that is
+  stopped publishes nothing further, but a request already sent to GitHub
+  can't be taken back. The run still ends failed. Until now the code stayed on
+  the machine, and a hosted run lost it. See [saving the code when a gate
   fails](docs/operations.md#saving-the-code-when-a-gate-fails).
 
 ## 1.30.0 - 2026-12-27
