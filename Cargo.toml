@@ -36,6 +36,7 @@ regex = "1.11"
 shlex = "2.0"
 uuid = { version = "1.24", features = ["serde", "v4", "v5"] }
 zeroize = "1.8"
+tempfile = "3.14"
 
 # Keep the platform credential stores selected by keyring's former v1
 # facade, but use the stable Secret Service v2 adapter (zbus 6).
@@ -47,6 +48,3 @@ windows-native-keyring-store = "1.1.0"
 
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
 zbus-secret-service-keyring-store = { version = "2.0.0", features = ["crypto-rust"] }
-
-[dev-dependencies]
-tempfile = "3.14"
