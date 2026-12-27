@@ -10,7 +10,7 @@ use std::{
         mpsc::{self, SyncSender},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
@@ -86,8 +86,18 @@ const STOP_LIMIT: Duration = Duration::from_secs(20);
 const STOP_LIMIT: Duration = Duration::from_secs(3);
 /// How long one signal is given before the command is signalled again.
 const STOP_RETRY: Duration = Duration::from_secs(1);
-/// Limit on each `ps` and `sudo kill` the worker runs to stop a command.
+/// Limit on each helper (`ps`, the kill through sudo) the worker runs to stop
+/// a command, within the stop's own [`STOP_LIMIT`].
 const STOP_HELPER_LIMIT: Duration = Duration::from_secs(5);
+/// How long a killed helper may take to be reaped.
+const STOP_HELPER_REAP: Duration = Duration::from_millis(500);
+/// Most output kept of a helper: a process listing is far smaller.
+const STOP_HELPER_OUTPUT: usize = 4 * 1024 * 1024;
+/// Kills the user `$2`'s processes in the sessions `$3`, unless it is past
+/// `$1` (Unix seconds). The worker may not signal a sudo that hangs, so one
+/// that gets here late must do nothing.
+const KILL_SESSIONS: &str = r#"[ "$(date +%s)" -lt "$1" ] || { echo "too late to stop the command" >&2; exit 124; }
+exec pkill -KILL -U "$2" -s "$3""#;
 
 #[derive(Debug)]
 pub enum CommandFailure {
@@ -840,11 +850,10 @@ fn set_limit(resource: RlimitResource, value: u64) -> std::io::Result<()> {
 /// behind: the run that is stopping still has to report how it ended.
 fn stop_command(child: &mut Child, owner: ProcessOwner<'_>) {
     let mut stopper = Stopper::new(child, owner);
-    let started = std::time::Instant::now();
-    while started.elapsed() < STOP_LIMIT {
+    while !stopper.expired() {
         stopper.signal();
-        let signalled = std::time::Instant::now();
-        while signalled.elapsed() < STOP_RETRY {
+        let signalled = Instant::now();
+        while signalled.elapsed() < STOP_RETRY && !stopper.expired() {
             // An error means there is no child left to wait for.
             if !matches!(child.try_wait(), Ok(None)) {
                 stopper.signal();
@@ -856,22 +865,21 @@ fn stop_command(child: &mut Child, owner: ProcessOwner<'_>) {
     eprintln!(
         "[warning] command process {} is still running {}s after the worker killed it ({owner:?}); the run goes on without waiting for it",
         child.id(),
-        started.elapsed().as_secs()
+        STOP_LIMIT.as_secs()
     );
 }
 
 /// Takes what an output reader collected. What the ended command left
 /// running can hold its pipe open, so that is signalled again and the wait
-/// ends at [`STOP_LIMIT`].
+/// ends at the stopper's deadline, which all of a command's readers share.
 fn join_reader(
     reader: thread::JoinHandle<std::io::Result<BoundedBytes>>,
     stream: &str,
     stopper: &mut Stopper<'_>,
 ) -> Result<BoundedBytes> {
-    let started = std::time::Instant::now();
-    let mut signalled = started;
+    let mut signalled = Instant::now();
     while !reader.is_finished() {
-        if started.elapsed() >= STOP_LIMIT {
+        if stopper.expired() {
             bail!(
                 "the command exited, but a process it left behind kept its {stream} open for {}s",
                 STOP_LIMIT.as_secs()
@@ -879,7 +887,7 @@ fn join_reader(
         }
         if signalled.elapsed() >= STOP_RETRY {
             stopper.signal();
-            signalled = std::time::Instant::now();
+            signalled = Instant::now();
         }
         thread::sleep(Duration::from_millis(5));
     }
@@ -888,7 +896,7 @@ fn join_reader(
         .map_err(|_| anyhow::anyhow!("{stream} reader panicked"))??)
 }
 
-/// Kills a command's processes, as often as asked.
+/// Kills a command's processes, as often as asked until its deadline.
 struct Stopper<'a> {
     root: u32,
     owner: ProcessOwner<'a>,
@@ -896,6 +904,10 @@ struct Stopper<'a> {
     /// command a session of its own, whose processes no longer lead back to
     /// the worker's child once their parents are gone.
     sessions: BTreeSet<u32>,
+    /// When stopping ends, for every signal, helper and wait together.
+    deadline: Instant,
+    /// The last helper failure, logged once rather than on every retry.
+    failure: Option<String>,
 }
 
 impl<'a> Stopper<'a> {
@@ -904,7 +916,13 @@ impl<'a> Stopper<'a> {
             root: child.id(),
             owner,
             sessions: BTreeSet::from([child.id()]),
+            deadline: Instant::now() + STOP_LIMIT,
+            failure: None,
         }
+    }
+
+    fn expired(&self) -> bool {
+        Instant::now() >= self.deadline
     }
 
     fn signal(&mut self) {
@@ -912,36 +930,73 @@ impl<'a> Stopper<'a> {
             ProcessOwner::Worker => kill_process_group(self.root),
             ProcessOwner::SudoUser(user) => {
                 kill_process_group(self.root);
-                self.signal_as(user);
+                if let Err(error) = self.signal_as(user, &[SUDO, "-n", "-u", user, "--"]) {
+                    let failure = format!("{error:#}");
+                    if self.failure.as_ref() != Some(&failure) {
+                        eprintln!(
+                            "[warning] could not stop a command's processes as {user}: {failure}"
+                        );
+                        self.failure = Some(failure);
+                    }
+                }
             }
             #[cfg(test)]
             ProcessOwner::Unkillable => {}
         }
     }
 
-    /// Kills the command's processes as `user`. The sudo that started them
-    /// belongs to root and exits by itself once they are gone.
-    fn signal_as(&mut self, user: &str) {
-        let list = list_processes();
-        let listing = match output_within(list, STOP_HELPER_LIMIT) {
-            Ok(output) => String::from_utf8_lossy(&output.stdout).into_owned(),
-            Err(error) => {
-                eprintln!("[warning] could not list the processes of a stopped command: {error:#}");
-                return;
-            }
-        };
-        let processes = command_processes(&listing, self.root, &mut self.sessions);
-        if processes.is_empty() {
-            return;
+    /// Kills the command's processes that belong to `user`, through `prefix`.
+    /// The sudo that started them belongs to root and exits by itself once
+    /// they are gone.
+    fn signal_as(&mut self, user: &str, prefix: &[&str]) -> Result<()> {
+        let listing =
+            run_helper(list_processes(), self.helper_deadline()).context("listing processes")?;
+        if !listing.status.success() {
+            bail!("listing processes: {}", helper_failure(&listing));
         }
-        // Processes that ended since the listing make kill fail; the caller
-        // checks whether the command is gone, not this exit code.
-        let mut kill = Command::new(SUDO);
-        kill.args(kill_as_args(user, &processes));
-        if let Err(error) = output_within(kill, STOP_HELPER_LIMIT) {
-            eprintln!("[warning] could not kill a stopped command as {user}: {error:#}");
+        let listing = String::from_utf8_lossy(&listing.stdout);
+        if command_processes(&listing, self.root, &mut self.sessions).is_empty() {
+            return Ok(());
         }
+        let deadline = self.helper_deadline();
+        let mut kill = Command::new(prefix[0]);
+        kill.args(&prefix[1..])
+            .args(kill_sessions_args(user, &self.sessions, deadline));
+        let killed = run_helper(kill, deadline).context("killing them")?;
+        // pkill exits 1, silently, when the processes ended by themselves.
+        let none_left = killed.status.code() == Some(1) && killed.stderr.is_empty();
+        if !killed.status.success() && !none_left {
+            bail!("killing them: {}", helper_failure(&killed));
+        }
+        Ok(())
     }
+
+    fn helper_deadline(&self) -> Instant {
+        self.deadline.min(Instant::now() + STOP_HELPER_LIMIT)
+    }
+}
+
+/// The command that kills `user`'s processes in `sessions` before `deadline`.
+fn kill_sessions_args(user: &str, sessions: &BTreeSet<u32>, deadline: Instant) -> Vec<String> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let expires_at = SystemTime::now()
+        .checked_add(remaining)
+        .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+        .unwrap_or_default();
+    let sessions = sessions
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        KILL_SESSIONS.into(),
+        "rustgrid-stop".into(),
+        expires_at.as_secs().to_string(),
+        user.to_owned(),
+        sessions,
+    ]
 }
 
 /// Lists every process as pid, parent, group and session, without a header.
@@ -952,15 +1007,6 @@ fn list_processes() -> Command {
         "-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "sess=",
     ]);
     list
-}
-
-/// sudo's arguments for killing `processes` as `user`.
-fn kill_as_args(user: &str, processes: &[u32]) -> Vec<String> {
-    ["-n", "-u", user, "--", "/bin/kill", "-KILL"]
-        .into_iter()
-        .map(str::to_owned)
-        .chain(processes.iter().map(u32::to_string))
-        .collect()
 }
 
 /// The processes of the command `root` in a `ps` listing of pid, parent,
@@ -1005,17 +1051,72 @@ fn command_processes(listing: &str, root: u32, sessions: &mut BTreeSet<u32>) -> 
     found.into_iter().collect()
 }
 
-/// Runs a short helper without input, for at most `limit`.
-fn output_within(mut command: Command, limit: Duration) -> Result<std::process::Output> {
-    let (sender, receiver) = mpsc::channel();
-    command.stdin(Stdio::null());
-    thread::spawn(move || {
-        let _ = sender.send(command.output());
-    });
-    receiver
-        .recv_timeout(limit)
-        .with_context(|| format!("it did not finish within {}s", limit.as_secs()))?
-        .context("it did not start")
+/// How a helper ended, and what it said.
+struct HelperOutput {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+fn helper_failure(output: &HelperOutput) -> String {
+    format!(
+        "{}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    )
+}
+
+/// Runs a short helper without input until `deadline`. One that is still
+/// running then is killed with its process group and reaped.
+fn run_helper(mut command: Command, deadline: Instant) -> Result<HelperOutput> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_child(&mut command, None);
+    let mut child = command.spawn().context("it did not start")?;
+    let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        bail!("its output was not captured");
+    };
+    let stdout = thread::spawn(move || read_bounded(&mut stdout, STOP_HELPER_OUTPUT));
+    let stderr = thread::spawn(move || read_bounded(&mut stderr, STOP_HELPER_OUTPUT));
+    let mut status = None;
+    while Instant::now() < deadline {
+        if status.is_none() {
+            status = child.try_wait().context("waiting for it")?;
+        }
+        if let Some(status) = status
+            && stdout.is_finished()
+            && stderr.is_finished()
+        {
+            let bytes = |reader: thread::JoinHandle<std::io::Result<BoundedBytes>>| {
+                Ok::<_, anyhow::Error>(
+                    reader
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("its output reader panicked"))??
+                        .bytes,
+                )
+            };
+            return Ok(HelperOutput {
+                status,
+                stdout: bytes(stdout)?,
+                stderr: bytes(stderr)?,
+            });
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    kill_process_group(child.id());
+    let killed = Instant::now();
+    while status.is_none() && killed.elapsed() < STOP_HELPER_REAP {
+        status = child.try_wait().context("waiting for it")?;
+        thread::sleep(Duration::from_millis(5));
+    }
+    if status.is_none() {
+        bail!(
+            "it did not finish in time and could not be killed; its own deadline keeps it from acting later"
+        );
+    }
+    bail!("it did not finish in time and was killed")
 }
 
 #[cfg(unix)]
@@ -1619,23 +1720,159 @@ mod tests {
         // Postgres runs in a session of its own.
         let ended = "50 1 50 50\n200 1 200 200\n201 200 200 200\n";
         assert!(command_processes(ended, 300, &mut BTreeSet::from([300])).is_empty());
-        assert_eq!(
-            kill_as_args("rustgrid-run", &[102, 103]).join(" "),
-            "-n -u rustgrid-run -- /bin/kill -KILL 102 103"
-        );
     }
 
     #[cfg(unix)]
     #[test]
     fn the_worker_can_list_processes_the_way_it_reads_them() {
         let list = list_processes();
-        let listing = output_within(list, STOP_HELPER_LIMIT).unwrap();
-        assert!(listing.status.success(), "{listing:?}");
+        let listing = run_helper(list, Instant::now() + STOP_HELPER_LIMIT).unwrap();
+        assert!(listing.status.success(), "{}", helper_failure(&listing));
         // This test process is found as a descendant of its own parent.
         let own = std::process::id();
         let listing = String::from_utf8(listing.stdout).unwrap();
         let parent = std::os::unix::process::parent_id();
         let found = command_processes(&listing, parent, &mut BTreeSet::from([parent]));
         assert!(found.contains(&own), "{own} is not in {found:?}");
+    }
+
+    fn shell(script: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[cfg(unix)]
+    fn alive(pid: u32) -> bool {
+        // SAFETY: signal 0 only checks that the process exists.
+        unsafe { libc::kill(pid as i32, 0) == 0 }
+    }
+
+    #[test]
+    fn a_stop_helper_reports_its_output_and_exit() {
+        let limit = || Instant::now() + Duration::from_secs(10);
+        let done = run_helper(shell("echo listed"), limit()).unwrap();
+        assert!(done.status.success());
+        assert_eq!(done.stdout, b"listed\n");
+        let failed = run_helper(shell("echo refused >&2; exit 3"), limit()).unwrap();
+        assert_eq!(failed.status.code(), Some(3));
+        let failure = helper_failure(&failed);
+        assert!(failure.contains("refused"), "{failure}");
+        assert!(run_helper(Command::new("/no/such/helper"), limit()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_helper_that_hangs_is_killed_and_acts_no_more() {
+        let directory = tempfile::tempdir().unwrap();
+        let pids = directory.path().join("pids");
+        let late = directory.path().join("late");
+        let mut unrelated = shell("sleep 30").spawn().unwrap();
+        let script = format!(
+            "sleep 3 & echo $$ $! > {}; wait; touch {}",
+            pids.display(),
+            late.display()
+        );
+        let started = Instant::now();
+        let result = run_helper(shell(&script), started + Duration::from_secs(1));
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let pids = std::fs::read_to_string(pids).unwrap();
+        let helper = pids.split_whitespace().next().unwrap().parse().unwrap();
+        assert!(!alive(helper), "the helper was killed and reaped");
+        thread::sleep(Duration::from_millis(2_500));
+        assert!(!late.exists(), "nothing of it ran on");
+        assert!(unrelated.try_wait().unwrap().is_none(), "untouched");
+        unrelated.kill().unwrap();
+        unrelated.wait().unwrap();
+    }
+
+    /// Runs the kill with a `pkill` that records its arguments and exits
+    /// with `code`, and returns those arguments and the helper's exit.
+    #[cfg(unix)]
+    fn recorded_kill(deadline: Instant, code: i32) -> (Option<String>, HelperOutput) {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let calls = directory.path().join("calls");
+        let pkill = directory.path().join("pkill");
+        std::fs::write(
+            &pkill,
+            format!(
+                "#!/bin/sh\necho \"$@\" > {}\nexit {code}\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&pkill, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let args = kill_sessions_args("rustgrid-run", &BTreeSet::from([100, 102]), deadline);
+        let mut kill = Command::new(&args[0]);
+        kill.args(&args[1..]).env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", directory.path().display()),
+        );
+        let output = run_helper(kill, Instant::now() + Duration::from_secs(10)).unwrap();
+        (std::fs::read_to_string(calls).ok(), output)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_kill_that_starts_late_does_nothing() {
+        let (calls, output) = recorded_kill(Instant::now() + Duration::from_secs(30), 0);
+        assert_eq!(calls.as_deref(), Some("-KILL -U rustgrid-run -s 100,102\n"));
+        assert!(output.status.success());
+
+        let (calls, output) = recorded_kill(Instant::now(), 0);
+        assert_eq!(calls, None);
+        assert_eq!(output.status.code(), Some(124));
+        assert!(helper_failure(&output).contains("too late"));
+    }
+
+    /// Stops a real command in its own session through `prefix`, next to an
+    /// unrelated process of the same user.
+    #[cfg(target_os = "linux")]
+    fn stops_only_its_command(user: &str, prefix: &[&str]) {
+        let start = || {
+            let mut command = Command::new(prefix.first().copied().unwrap_or("/bin/sh"));
+            command.args(prefix.iter().skip(1));
+            if !prefix.is_empty() {
+                command.arg("/bin/sh");
+            }
+            command.args(["-c", "sleep 60 & sleep 60; true"]);
+            configure_child(&mut command, None);
+            command.spawn().unwrap()
+        };
+        let (mut command, mut unrelated) = (start(), start());
+        thread::sleep(Duration::from_millis(500));
+        let mut stopper = Stopper::new(&command, ProcessOwner::Unkillable);
+        let env = ["/usr/bin/env"];
+        let prefix = if prefix.is_empty() { &env[..] } else { prefix };
+        stopper.signal_as(user, prefix).unwrap();
+        while !stopper.expired() && command.try_wait().unwrap().is_none() {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(command.try_wait().unwrap().is_some(), "stopped");
+        assert!(unrelated.try_wait().unwrap().is_none(), "untouched");
+        Stopper::new(&unrelated, ProcessOwner::Unkillable)
+            .signal_as(user, prefix)
+            .unwrap();
+        unrelated.wait().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_real_command_is_stopped_by_its_sessions() {
+        // SAFETY: getuid only reads this process's user.
+        let user = unsafe { libc::getuid() }.to_string();
+        stops_only_its_command(&user, &[]);
+    }
+
+    /// The hosted VM's case. Run it on a disposable Linux machine as a user
+    /// whose sudoers entry allows commands as `RUSTGRID_TEST_SUDO_USER`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs passwordless sudo to RUSTGRID_TEST_SUDO_USER"]
+    fn a_real_sudo_command_is_stopped_as_its_user() {
+        let user = std::env::var("RUSTGRID_TEST_SUDO_USER").expect("set RUSTGRID_TEST_SUDO_USER");
+        stops_only_its_command(&user, &[SUDO, "-n", "-u", &user, "--"]);
     }
 }
