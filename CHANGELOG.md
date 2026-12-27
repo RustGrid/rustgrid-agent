@@ -8,10 +8,10 @@ Semantic Versioning.
 ### Fixed
 
 - On a disposable hosted VM, stopping or timing out a command now works. The
-  command runs through sudo as another user, whose processes the worker may
-  not signal, so the kill was refused and the worker waited for the command
-  to end by itself: a run stopped during a long gate never reported anything
-  and ended as `the hosted server stopped responding`. The command's processes
+  command runs through sudo as another user, and the worker's kill ended only
+  sudo. The command ran on and held its output open, and the worker waited
+  for it to end by itself: a run stopped during a long gate never reported
+  anything and ended as `the hosted server stopped responding`. The command's processes
   are now killed through sudo as that user, and a command that still doesn't
   end no longer holds the run for more than about 20 seconds.
 

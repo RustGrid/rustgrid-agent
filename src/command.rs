@@ -65,9 +65,10 @@ pub struct StreamingCommand<'a> {
 pub enum ProcessOwner<'a> {
     /// The worker's own user: it signals the command's process group.
     Worker,
-    /// Another user the worker runs commands as through sudo. The kernel
-    /// refuses the worker's own signals to them (and to the root-owned sudo
-    /// in between), so they are killed through sudo as that user.
+    /// Another user the worker runs commands as through sudo. The worker's
+    /// own signal ends only the sudo in between: the command itself runs on,
+    /// orphaned and holding its output open, so its processes are killed
+    /// through sudo as that user.
     SudoUser(&'a str),
     /// A test's command that no signal reaches.
     #[cfg(test)]
@@ -94,8 +95,8 @@ const STOP_HELPER_REAP: Duration = Duration::from_millis(500);
 /// Most output kept of a helper: a process listing is far smaller.
 const STOP_HELPER_OUTPUT: usize = 4 * 1024 * 1024;
 /// Kills the user `$2`'s processes in the sessions `$3`, unless it is past
-/// `$1` (Unix seconds). The worker may not signal a sudo that hangs, so one
-/// that gets here late must do nothing.
+/// `$1` (Unix seconds). Killing a helper's sudo does not end what it already
+/// started as that user, so a kill that gets here late must do nothing.
 const KILL_SESSIONS: &str = r#"[ "$(date +%s)" -lt "$1" ] || { echo "too late to stop the command" >&2; exit 124; }
 exec pkill -KILL -U "$2" -s "$3""#;
 
@@ -946,8 +947,8 @@ impl<'a> Stopper<'a> {
     }
 
     /// Kills the command's processes that belong to `user`, through `prefix`.
-    /// The sudo that started them belongs to root and exits by itself once
-    /// they are gone.
+    /// The sudo that started them is not that user's; it ends with the
+    /// worker's own signal, or by itself once they are gone.
     fn signal_as(&mut self, user: &str, prefix: &[&str]) -> Result<()> {
         let listing =
             run_helper(list_processes(), self.helper_deadline()).context("listing processes")?;
@@ -1646,8 +1647,8 @@ mod tests {
 
     #[test]
     fn a_stopped_command_that_cannot_be_killed_does_not_hold_the_run() {
-        // Run 1096101e: the time budget stopped the run, the kill was refused
-        // and the worker waited for the gate until its server was deleted.
+        // Run 1096101e: the time budget stopped the run, the gate survived
+        // the kill and the worker waited for it until its server was deleted.
         let (failure, elapsed) = stop_unkillable(false, Duration::from_secs(60));
         assert!(matches!(failure, CommandFailure::Cancelled), "{failure:?}");
         assert!(elapsed < Duration::from_secs(12), "{elapsed:?}");
@@ -1874,5 +1875,44 @@ mod tests {
     fn a_real_sudo_command_is_stopped_as_its_user() {
         let user = std::env::var("RUSTGRID_TEST_SUDO_USER").expect("set RUSTGRID_TEST_SUDO_USER");
         stops_only_its_command(&user, &[SUDO, "-n", "-u", &user, "--"]);
+    }
+
+    /// The hosted VM's stop, end to end, with the same setup as above. The
+    /// worker's signal ends only sudo; the command must go too, at once.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs passwordless sudo to RUSTGRID_TEST_SUDO_USER"]
+    fn a_real_sudo_gate_does_not_outlive_its_stop() {
+        let user = std::env::var("RUSTGRID_TEST_SUDO_USER").expect("set RUSTGRID_TEST_SUDO_USER");
+        let command = format!("{SUDO} -n -H -u {user} -- /bin/sh -c 'echo $$; sleep 30; true'");
+        let run = |running: bool, timeout| {
+            let started = Instant::now();
+            let error = capture_cancellable_with_tick(
+                &command,
+                Path::new("/"),
+                &AtomicBool::new(running),
+                timeout,
+                1024,
+                None,
+                &[],
+                None,
+                ProcessOwner::SudoUser(&user),
+                None,
+            )
+            .unwrap_err();
+            assert!(started.elapsed() < Duration::from_secs(10), "{error:#}");
+            error
+        };
+        assert!(is_timeout(&run(true, Duration::from_secs(1))));
+        assert!(
+            run(false, Duration::from_secs(60))
+                .to_string()
+                .contains("cancelled")
+        );
+        let left = Command::new("pgrep")
+            .args(["-U", &user, "-f", "sleep 30"])
+            .output()
+            .unwrap();
+        assert!(left.stdout.is_empty(), "nothing of it runs on: {left:?}");
     }
 }
