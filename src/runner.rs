@@ -65,10 +65,7 @@ use crate::{
     shutdown,
     starting_point::{self, PreparedStartingPoint, StartingPoint},
     supervisor::{RunDeadline, RunSupervisor, RunSupervisorConfig, StopGrace},
-    time_budget::{
-        CheckpointCause, DurationHistory, NothingToCheckpoint, RuleConfig, TimeBudget,
-        WindDownReason, without_failed_gate_section,
-    },
+    time_budget::{DurationHistory, NothingToCheckpoint, RuleConfig, TimeBudget, WindDownReason},
     token::GitHubTokenManager,
     verification,
     workspace::RunWorkspace,
@@ -685,17 +682,18 @@ fn execute_claimed(
     drop(sampler);
     // A run that ends on a failed gate saves its code while its lease is still
     // renewed: a hosted VM is destroyed with whatever is left on it.
+    // Read again before every change others can see.
+    let run_state = || failed_gate::RunState {
+        lease_lost: supervisor.lease_lost(),
+        stopping: shutdown::requested() || shutdown::drain_requested(),
+        running: running.load(Ordering::SeqCst)
+            && !supervisor.timed_out()
+            && time_budget.wind_down_reason().is_none(),
+        out_of_time: time_budget.now() >= time_budget.budget().ceiling,
+    };
     let result = result.map_err(|error| {
-        let state = failed_gate::RunState {
-            lease_lost: supervisor.lease_lost(),
-            stopping: shutdown::requested() || shutdown::drain_requested(),
-            running: running.load(Ordering::SeqCst)
-                && !supervisor.timed_out()
-                && time_budget.wind_down_reason().is_none(),
-            out_of_time: time_budget.now() >= time_budget.budget().ceiling,
-        };
         match failed_gate::report(&error, context.config.hosted_run_id.is_some()) {
-            Some(report) if state.may_publish() => save_failed_gate_work(
+            Some(report) if run_state().may_publish() => save_failed_gate_work(
                 api,
                 run,
                 &manifest,
@@ -703,6 +701,7 @@ fn execute_claimed(
                 &reporter,
                 &time_budget,
                 &running,
+                &run_state,
                 &report,
                 error,
             ),
@@ -966,40 +965,9 @@ fn retain_sandbox(
     }
 }
 
-/// Commits, pushes and publishes the work in progress in a draft pull request.
-fn publish_checkpoint(
-    api: &RustGridClient,
-    run: &AgentRun,
-    manifest: &ExecutionManifest,
-    ticket: &Ticket,
-    budget: &RunBudget,
-    cause: CheckpointCause<'_>,
-) -> Result<CheckpointOutcome> {
-    let tokens = GitHubTokenManager::new(
-        api,
-        &run.id,
-        &manifest.repository,
-        &manifest.required_permissions,
-    );
-    let token = tokens.token()?;
-    let github = GitHubClient::new(&token, &manifest.web_base_url)?;
-    let repo_config = manifest.repo_config()?;
-    run_budget::checkpoint_run(
-        budget,
-        cause,
-        &CheckpointTarget {
-            github: &github,
-            repo_config: &repo_config,
-            github_token: &token,
-            web_base_url: &manifest.web_base_url,
-            ticket_key: &ticket.key,
-            ticket_title: &ticket.title,
-        },
-    )
-}
-
 /// Saves the work of a run that ends on a failed gate (`report` says which)
 /// and returns `error` naming where it is, or why it could not be saved.
+/// `run_state` is read again before each change others can see.
 #[allow(clippy::too_many_arguments)]
 fn save_failed_gate_work(
     api: &RustGridClient,
@@ -1009,48 +977,84 @@ fn save_failed_gate_work(
     reporter: &Reporter<'_>,
     budget: &RunBudget,
     running: &AtomicBool,
+    run_state: &dyn Fn() -> failed_gate::RunState,
     report: &str,
     error: anyhow::Error,
 ) -> anyhow::Error {
     const STEP: &str = "failed_gate_checkpoint";
-    // Repeating it is safe: work already committed, pushed or in a pull
-    // request is found and not saved twice.
-    let saved = retry_github(reporter, running, STEP, || {
-        publish_checkpoint(
-            api,
-            run,
-            manifest,
-            ticket,
-            budget,
-            CheckpointCause::FailedGate { report },
-        )
-    });
-    let (status, message, metadata) = match &saved {
-        Ok(CheckpointOutcome {
-            branch, checkpoint, ..
-        }) => {
-            if let Err(error) = api.attach_pr(
-                &ticket.id,
+    let may_publish = || run_state().may_publish();
+    let saved = budget
+        .work()
+        .context("the run stopped before its branch was prepared")
+        .and_then(|work| {
+            let (done, _, gate_status) = budget.checkpoint_summary();
+            let repo = Repo {
+                root: work.root.clone(),
+            };
+            let repo_config = manifest.repo_config()?;
+            let tokens = GitHubTokenManager::new(
+                api,
                 &run.id,
-                &checkpoint.pull_request_url,
-                checkpoint.pull_request_number,
-            ) {
-                eprintln!("[warning] could not attach the pull request to RustGrid: {error:#}");
+                &manifest.repository,
+                &manifest.required_permissions,
+            );
+            // Where the code was pushed, which an exhausted retry's error drops.
+            let pushed = RefCell::new(None::<failed_gate::PushedTo>);
+            let result = retry_github(reporter, running, STEP, || {
+                failed_gate::ensure_live(&may_publish, "requesting repository access")?;
+                let token = tokens.token()?;
+                failed_gate::save(&failed_gate::SaveRequest {
+                    repo: &repo,
+                    github: &GitHubClient::new(&token, &manifest.web_base_url)?,
+                    repo_config: &repo_config,
+                    github_token: &token,
+                    web_base_url: &manifest.web_base_url,
+                    ticket_key: &ticket.key,
+                    ticket_title: &ticket.title,
+                    work: &work,
+                    report,
+                    gate_status: &gate_status,
+                    done: &done,
+                    may_publish: &may_publish,
+                })
+                .inspect_err(|error| {
+                    if let Some(place) = error.downcast_ref::<failed_gate::PushedTo>() {
+                        pushed.replace(Some(place.clone()));
+                    }
+                })
+            });
+            result.map_err(|error| match pushed.take() {
+                Some(place) if !error.is::<failed_gate::PushedTo>() => error.context(place),
+                _ => error,
+            })
+        });
+    let (status, message, metadata) = match &saved {
+        Ok(saved) => {
+            let mut metadata = json!({
+                "branch": saved.branch,
+                "commit": saved.commit,
+                "skipped_paths": saved.skipped_paths,
+            });
+            match &saved.kept {
+                failed_gate::Kept::PullRequest { number, url, draft } => {
+                    metadata["pull_request_url"] = json!(url);
+                    metadata["draft"] = json!(draft);
+                    if may_publish()
+                        && let Err(error) = api.attach_pr(&ticket.id, &run.id, url, *number)
+                    {
+                        eprintln!(
+                            "[warning] could not attach the pull request to RustGrid: {error:#}"
+                        );
+                    }
+                }
+                failed_gate::Kept::RecoveryBranch {
+                    pull_request_url, ..
+                } => {
+                    metadata["recovery_branch"] = json!(true);
+                    metadata["unchanged_pull_request_url"] = json!(pull_request_url);
+                }
             }
-            (
-                StepStatus::Completed,
-                format!(
-                    "Saved the code on {branch} in pull request #{}, which is not ready to merge",
-                    checkpoint.pull_request_number
-                ),
-                json!({
-                    "branch": branch,
-                    "commit": checkpoint.commit,
-                    "draft": checkpoint.draft,
-                    "skipped_paths": checkpoint.skipped_paths,
-                    "pull_request_url": checkpoint.pull_request_url,
-                }),
-            )
+            (StepStatus::Completed, saved.describe(), metadata)
         }
         Err(cause) if cause.downcast_ref::<NothingToCheckpoint>().is_some() => (
             StepStatus::Completed,
@@ -1063,10 +1067,17 @@ fn save_failed_gate_work(
                 "Could not save the code to a pull request: {}",
                 failed_gate::save_failure(cause)
             ),
-            json!({}),
+            // Where the code is, when only its pull request is missing.
+            match cause.downcast_ref::<failed_gate::PushedTo>() {
+                Some(pushed) => json!({"branch": pushed.branch, "commit": pushed.commit}),
+                None => json!({}),
+            },
         ),
     };
-    if let Err(error) = reporter.step(STEP, status, &message, Some(metadata)) {
+    if run_state().lease_lost {
+        // The run is no longer this worker's to report on.
+        eprintln!("[warning] {message}");
+    } else if let Err(error) = reporter.step(STEP, status, &message, Some(metadata)) {
         eprintln!("[warning] could not report the saved code: {error:#}");
     }
     failed_gate::with_saved_work(error, &saved)
@@ -1079,7 +1090,7 @@ fn clear_failed_gate_notice(github: &GitHubClient, repo: &crate::config::RepoCon
         let Some(open) = github.find_open_pull_request(repo, branch)? else {
             return Ok(());
         };
-        match without_failed_gate_section(open.body.as_deref().unwrap_or_default()) {
+        match failed_gate::without_notice(open.body.as_deref().unwrap_or_default()) {
             Some(body) => github
                 .update_pull_request_body(repo, open.number, &body)
                 .map(|_| ()),
@@ -1103,14 +1114,29 @@ fn checkpoint_wound_down_run(
     budget: &RunBudget,
     reason: WindDownReason,
 ) -> (String, Option<CheckpointOutcome>) {
-    let checkpointed = publish_checkpoint(
-        api,
-        run,
-        manifest,
-        ticket,
-        budget,
-        CheckpointCause::WindDown(reason),
-    );
+    let checkpointed = (|| {
+        let tokens = GitHubTokenManager::new(
+            api,
+            &run.id,
+            &manifest.repository,
+            &manifest.required_permissions,
+        );
+        let token = tokens.token()?;
+        let github = GitHubClient::new(&token, &manifest.web_base_url)?;
+        let repo_config = manifest.repo_config()?;
+        run_budget::checkpoint_run(
+            budget,
+            reason,
+            &CheckpointTarget {
+                github: &github,
+                repo_config: &repo_config,
+                github_token: &token,
+                web_base_url: &manifest.web_base_url,
+                ticket_key: &ticket.key,
+                ticket_title: &ticket.title,
+            },
+        )
+    })();
     let (status, message, metadata) = match &checkpointed {
         Ok(CheckpointOutcome {
             branch, checkpoint, ..
@@ -3992,10 +4018,13 @@ mod tests {
 
     /// Ends a run with unsaved changes on a failed gate, against a local bare
     /// remote, a scripted GitHub and a RustGrid that answers `token_response`
-    /// to the token request. Returns the error the run ends with, what RustGrid
-    /// was sent and the files on the pushed branch, if any.
+    /// to the token request. The run may publish `allowed` times and then is as
+    /// `stopped` says. Returns the error the run ends with, what RustGrid was
+    /// sent and the files on the pushed branch, if any.
     fn failed_gate_run(
         token_response: (&'static str, String),
+        allowed: usize,
+        stopped: failed_gate::RunState,
     ) -> Option<(anyhow::Error, Vec<String>, String)> {
         use crate::github::test_support::{http_response, scripted_github};
 
@@ -4083,6 +4112,7 @@ mod tests {
             expected_remote: None,
         });
 
+        let left = std::cell::Cell::new(allowed);
         let error = save_failed_gate_work(
             &api,
             &run,
@@ -4091,6 +4121,13 @@ mod tests {
             &reporter,
             &budget,
             &AtomicBool::new(true),
+            &|| {
+                if left.get() == 0 {
+                    return stopped;
+                }
+                left.set(left.get() - 1);
+                GOING
+            },
             "Gate npm_test failed",
             RunFailure::RepairNeedsAnotherPrompt {
                 source: "local quality gates".into(),
@@ -4114,13 +4151,86 @@ mod tests {
         Some((error, requests.try_iter().collect(), files))
     }
 
-    #[test]
-    fn a_run_that_ends_on_a_failed_gate_links_the_pull_request_with_its_code() {
+    const GOING: failed_gate::RunState = failed_gate::RunState {
+        lease_lost: false,
+        stopping: false,
+        running: true,
+        out_of_time: false,
+    };
+
+    fn issued_token() -> (&'static str, String) {
         let token = json!({
             "token": "token", "expires_at": "2099-01-01T00:00:00Z", "repository": "o/r",
             "permissions": {"contents": "write", "pull_requests": "write"}
         });
-        let Some((error, sent, files)) = failed_gate_run(("200 OK", token.to_string())) else {
+        ("200 OK", token.to_string())
+    }
+
+    /// The run was live when saving started and stopped later: before the
+    /// token request, before the push, and between the push and the pull
+    /// request.
+    #[test]
+    fn a_run_stopped_while_saving_publishes_nothing_more() {
+        let cancelled = failed_gate::RunState {
+            running: false,
+            ..GOING
+        };
+        let deadline = failed_gate::RunState {
+            out_of_time: true,
+            ..GOING
+        };
+        let lease_lost = failed_gate::RunState {
+            lease_lost: true,
+            ..GOING
+        };
+        for stopped in [cancelled, deadline, lease_lost] {
+            for allowed in 0..3 {
+                // Stopped at once, the first request is the report.
+                let first = if allowed == 0 {
+                    ("200 OK", r#"{"sequence":1,"data":{}}"#.to_owned())
+                } else {
+                    issued_token()
+                };
+                let Some((error, sent, files)) = failed_gate_run(first, allowed, stopped) else {
+                    return;
+                };
+                let case = format!("{stopped:?} after {allowed}: {error:#}\n{sent:#?}");
+                assert_eq!(classify(&error), RunErrorKind::HumanBlocked, "{case}");
+                assert!(format!("{error:#}").contains("10 failed"), "{case}");
+                assert_eq!(files.contains("change.txt"), allowed == 2, "{case}");
+                assert_eq!(
+                    error.to_string().contains("on branch agent/t-1-fix"),
+                    allowed == 2,
+                    "{case}"
+                );
+                assert_eq!(
+                    sent.iter().any(|request| request.contains("/github-token")),
+                    allowed > 0,
+                    "{case}"
+                );
+                assert!(
+                    !sent
+                        .iter()
+                        .any(|request| request.contains("/external-links")),
+                    "{case}"
+                );
+                // Another worker may hold the run once the lease is lost.
+                let step = sent.iter().find(|request| request.contains("/steps "));
+                assert_eq!(step.is_some(), !stopped.lease_lost, "{case}");
+                if let Some(step) = step {
+                    assert_eq!(
+                        step.contains(r#""branch":"agent/t-1-fix""#),
+                        allowed == 2,
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_run_that_ends_on_a_failed_gate_links_the_pull_request_with_its_code() {
+        let Some((error, sent, files)) = failed_gate_run(issued_token(), usize::MAX, GOING) else {
             return;
         };
 
@@ -4156,7 +4266,7 @@ mod tests {
     #[test]
     fn a_run_that_cannot_save_its_code_still_reports_the_failed_gate() {
         let refused = ("403 Forbidden", r#"{"code":"forbidden"}"#.to_owned());
-        let Some((error, sent, files)) = failed_gate_run(refused) else {
+        let Some((error, sent, files)) = failed_gate_run(refused, usize::MAX, GOING) else {
             return;
         };
 

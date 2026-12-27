@@ -284,7 +284,6 @@ mod tests {
                 skipped_paths: Vec::new(),
                 pull_request_number: 9,
                 pull_request_url: "https://github.com/o/r/pull/9".into(),
-                draft: true,
             },
             done: "40 changed line(s) in 2 file(s), 1 commit(s) on the branch.".into(),
             remaining: "The agent estimated 20 more minute(s).".into(),

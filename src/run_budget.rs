@@ -31,9 +31,9 @@ use crate::{
     github::GitHubClient,
     supervisor::RunDeadline,
     time_budget::{
-        AgentEstimate, BudgetDecision, BudgetHandler, Checkpoint, CheckpointCause,
-        CheckpointRequest, DecisionRecord, DurationHistory, ProgressSample, RuleConfig, RunPhase,
-        TimeBudget, WindDownReason, parse_agent_estimate, parse_test_counts,
+        AgentEstimate, BudgetDecision, BudgetHandler, Checkpoint, CheckpointRequest,
+        DecisionRecord, DurationHistory, ProgressSample, RuleConfig, RunPhase, TimeBudget,
+        WindDownReason, parse_agent_estimate, parse_test_counts,
     },
 };
 
@@ -418,7 +418,7 @@ impl RunBudget {
 
     /// What is done, what is left and the gate status, for the checkpoint's
     /// pull request.
-    fn checkpoint_summary(&self) -> (String, String, String) {
+    pub(crate) fn checkpoint_summary(&self) -> (String, String, String) {
         let sample = self.sample();
         let state = lock(&self.state);
         let estimate = state.agent_estimate.as_ref();
@@ -584,12 +584,12 @@ pub struct CheckpointOutcome {
     pub gate_status: String,
 }
 
-/// Checkpoints a run that ends unfinished, because the budget wound it down
-/// or a gate failed: a `WIP` commit without the baseline-dirty paths and secrets, a push to the run's branch, and a draft
+/// Checkpoints a run the budget wound down: a `WIP` commit without the
+/// baseline-dirty paths and secrets, a push to the run's branch, and a draft
 /// pull request (or the open one updated).
 pub fn checkpoint_run(
     budget: &RunBudget,
-    cause: CheckpointCause<'_>,
+    reason: WindDownReason,
     target: &CheckpointTarget<'_>,
 ) -> Result<CheckpointOutcome> {
     let Some(work) = budget.work() else {
@@ -610,7 +610,7 @@ pub fn checkpoint_run(
             default_branch: &work.base_branch,
             baseline: &work.baseline,
             expected_remote: work.expected_remote.as_deref(),
-            cause,
+            reason,
             done: &done,
             remaining: &remaining,
             gate_status: &gate_status,
@@ -821,7 +821,7 @@ mod tests {
             branch, checkpoint, ..
         } = checkpoint_run(
             &budget,
-            CheckpointCause::WindDown(WindDownReason::Stalled),
+            WindDownReason::Stalled,
             &CheckpointTarget {
                 github: &github,
                 repo_config: &RepoConfig {

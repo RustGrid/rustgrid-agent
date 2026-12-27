@@ -968,11 +968,17 @@ saved first, with the same rules as a checkpoint: the changes are committed as
 `WIP: <ticket> checkpoint` and pushed to the run's branch, never to the
 default branch, without secrets, build output or paths that were dirty before
 the agent started. A draft pull request is opened, or the branch's open one is
-updated and turned back into a draft. It starts with a notice that it is not
-ready to merge, with the failed gate's output (redacted and cut to 12,000
-characters) and the result of each gate. The pull request is linked to the
-ticket, the run's message names it, and the outcome is reported as a
-`failed_gate_checkpoint` step.
+used. It starts with a notice that it is not ready to merge, with the failed
+gate's output (redacted and cut to 12,000 characters) and the result of each
+gate. The pull request is linked to the ticket, the run's message names it,
+and the outcome is reported as a `failed_gate_checkpoint` step.
+
+The code never joins a pull request that may be merged. An open pull request
+is turned back into a draft, GitHub is asked to confirm it and the notice is
+added, all before the push. If that can't be confirmed, the pull request keeps
+its commits, and the code goes to a branch of its own,
+`<branch>-failed-gate-<commit>`, without a pull request. The run's message
+says so.
 
 This happens when the run's repair attempts are used up, or when its route
 takes one prompt per run and so can't repair. A hosted run also saves its code
@@ -982,8 +988,11 @@ worker that keeps its workspace leaves those changes there, and running the
 ticket again picks them up.
 
 Nothing is published after the run was cancelled, lost its lease, reached its
-deadline or was stopped with the worker, or when the agent changed nothing. If
-saving fails, the run's message says why next to the gate failure.
+deadline or was stopped with the worker, or when the agent changed nothing.
+This is checked again before each change, so a run stopped halfway publishes
+nothing more, and the step names the branch if the code was already pushed. If
+the lease was lost, only the worker's log says so. If saving fails, the run's
+message says why next to the gate failure.
 
 To go on, start a run from the branch with `starting_point`. A run that later
 passes removes the notice; the pull request stays a draft until a person marks
