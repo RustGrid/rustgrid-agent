@@ -845,6 +845,17 @@ supervisor stops a run at the budget's moving deadline, never past its
 ceiling, and still stops it at once when its lease is lost or the worker is
 shut down; a SIGTERM drain and hosted `exit_after_run` behave as before.
 
+A run stopped at its deadline or by a shutdown keeps its lease while the
+worker checkpoints it and reports how it ended. If the worker has not done so
+after 5 minutes (1 minute on a shutdown), the supervisor reports the run
+itself, as failed (cancelled on a shutdown), with the reason, trying up to 5 times. A run
+that lost its lease reports nothing, since another worker may hold it.
+
+Stopping a run kills its current command. On a disposable VM the command
+belongs to the `run_as` user, so the worker kills its processes through sudo
+as that user. A command that survives this for 20 seconds is logged and left
+behind, so the run still ends with a report.
+
 A run's budget has a soft deadline (the run's timeout), extensions in steps
 of `run_extension_step_seconds` (default 900) and a hard ceiling,
 `run_ceiling_seconds` (default three times the soft deadline, at most 4
@@ -853,19 +864,23 @@ hours). A manifest's optional `time_budget` (`soft_seconds`, `max_seconds`,
 or the token cost ceiling: a run that reaches the token ceiling winds down.
 
 Near the deadline, a run that is progressing (its diff grew or tests improved
-in the last 10 minutes, or its gate is within 1.5× its usual duration) is
-extended by `min(step, remaining × 1.3)`, where the remaining time comes from
-the gate's measured duration or the agent's `RUSTGRID_PROGRESS:` estimate. A gate
-that is still running with no measured duration yet (a cold cache) counts as
-progressing, bounded by its own limit. A run winds down instead when it shows
-no progress for 20 minutes outside such a gate, fails 3 attempts in a row
-with the same error (a failure the agent is still repairing counts once), has its estimate stop shrinking for two
-extensions in a row, or is 10 minutes from a deadline it cannot extend. Each
-decision is recorded with the sample it was based on.
+in the last 10 minutes, or a gate is running within its command limit) is
+extended by at least one step. While a gate runs, the extension also covers
+the time the gate may still take: up to 1.5× its usual duration, or up to its
+limit when it is past that or has no history yet. A run winds down instead
+when it shows no progress for 20 minutes outside such a gate, fails 3 attempts
+in a row with the same error (a failure the agent is still repairing counts
+once), has the agent's `RUSTGRID_PROGRESS:` estimate rise at two extensions in
+a row, or is 10 minutes from a deadline it cannot extend. An estimate that
+stays the same, such as 0 minutes once the agent is done, is not rising, and
+estimates don't count while a gate runs. Each decision is recorded with the
+sample it was based on.
 
 The worker samples each run every `run_sample_interval_seconds` (default
 60), and always again at the checkpoint time 10 minutes before the current
-deadline, so a long interval cannot carry a run past its ceiling. A sample
+deadline, so a long interval cannot carry a run past its ceiling. Two
+decisions are never closer than one interval, or one minute if the interval is
+longer. A sample
 holds the run's phase (from its worker events), its diff and commits against
 the base branch (leaving out paths that were dirty before the agent
 started), the test counts its gates last reported (a compile failure that
@@ -882,19 +897,19 @@ Gate-step durations are kept per repository and step, the last 20 of each, in
 step's command limit comes from it, and its duration is recorded when it
 passes. A failing step often stops early, so its duration isn't recorded. A
 step's limit is
-p90 × 1.5 of its history, or three times the configured limit on its first
-run (cold cache), and never below the configured limit. Deleting the file
+p90 × 1.5 of its history. Until the history holds 3 passing runs, the limit is
+at least three times the configured limit (cold cache). It is never below the
+configured limit. Deleting the file
 resets the history; a corrupt file is ignored and starts empty. Parallel
 runs update the file under a lock on `duration-history-v2.json.lock`, and it is
 bounded to 256 repositories with 64 steps each. Versions before 1.19.2 wrote
 `duration-history.json`, which also held failures. It's no longer read and can
 be deleted.
 
-A gate step running within 1.5× its usual duration (or with no history yet)
-counts as progress, so it doesn't make the run look stalled, and the agent's
-next session gets a full stall window after the gate ends. A step far past its
-usual duration doesn't count, and the run winds down as stalled once
-`stall_after` passes with nothing changing.
+A gate step running within its command limit counts as progress, however long
+it usually takes, so it doesn't make the run look stalled, and the agent's
+next session gets a full stall window after the gate ends. The limit itself
+ends a step that hangs.
 
 A run that winds down is checkpointed: the agent's uncommitted work is
 committed as `WIP: <ticket> checkpoint` and pushed to the run's branch, never

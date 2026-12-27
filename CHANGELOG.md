@@ -5,6 +5,34 @@ Semantic Versioning.
 
 ## Unreleased
 
+### Fixed
+
+- On a disposable hosted VM, stopping or timing out a command now works. The
+  command runs through sudo as another user, whose processes the worker may
+  not signal, so the kill was refused and the worker waited for the command
+  to end by itself: a run stopped during a long gate never reported anything
+  and ended as `the hosted server stopped responding`. The command's processes
+  are now killed through sudo as that user, and a command that still doesn't
+  end no longer holds the run for more than about 20 seconds.
+
+- A run stopped at its deadline or by a shutdown keeps renewing its lease
+  while the worker checkpoints and reports it. If the worker hasn't reported
+  how the run ended after 5 minutes (1 minute on a shutdown), the supervisor
+  reports it with the reason, so the run no longer goes silent until its
+  lease expires.
+
+- The elastic time budget no longer winds down a run whose gate is still
+  running within its command limit. An extension is at least one full step
+  and covers the gate's remaining time, where an agent estimate of 0 minutes
+  used to allow 1 minute. Only an estimate that rose at two extensions in a
+  row counts as growing; one that stays at 0 does not. Two decisions are never
+  made within a sample interval, or within a minute if that is shorter. A gate step's
+  duration history is used once it holds 3 passing runs; until then its limit
+  is at least the cold-cache allowance.
+
+- Time budget decisions made while a gate runs show in the run's activity at
+  once, not only after the gate.
+
 ## 1.29.3 - 2026-12-27
 
 ### Fixed

@@ -11,7 +11,8 @@ use std::{
 use crate::{
     api::{RustGridClient, is_lease_lost, worker_credential_rejection},
     coordinator::ControlPlaneOutage,
-    lifecycle::WorkerStatus,
+    error::{ExecutionFailure, ExecutionFailureKind},
+    lifecycle::{AgentRunStatus, WorkerStatus},
     shutdown,
 };
 
@@ -26,7 +27,83 @@ pub trait LeaseControlPlane: Send + 'static {
         worker_id: &str,
         lease_seconds: u64,
     ) -> Result<i64, LeaseRenewalError<Self::Error>>;
+
+    /// Ends a stopped run whose worker did not report how it ended within
+    /// the supervisor's grace. Work without a run of its own reports nothing.
+    fn report_stopped(
+        &self,
+        _run_id: &str,
+        _row_version: i64,
+        _stop: SupervisorStop,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
 }
+
+/// Why the supervisor stopped a run whose lease it still holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SupervisorStop {
+    /// The run reached its deadline, this long after it started.
+    TimedOut { after: Duration },
+    /// The worker is shutting down.
+    Shutdown,
+}
+
+impl SupervisorStop {
+    fn failure(self) -> ExecutionFailure {
+        let stuck = "the worker did not finish stopping the run, so its supervisor ended it";
+        match self {
+            Self::TimedOut { after } => ExecutionFailure::new(
+                ExecutionFailureKind::TimedOut {
+                    seconds: Some(after.as_secs()),
+                },
+                format!(
+                    "agent run timed out after {} seconds; {stuck}",
+                    after.as_secs()
+                ),
+            ),
+            Self::Shutdown => ExecutionFailure::new(
+                ExecutionFailureKind::Shutdown,
+                format!("worker shutdown interrupted the agent run; {stuck}"),
+            ),
+        }
+    }
+
+    const fn status(self) -> AgentRunStatus {
+        match self {
+            Self::TimedOut { .. } => AgentRunStatus::Failed,
+            Self::Shutdown => AgentRunStatus::Cancelled,
+        }
+    }
+}
+
+/// How long a stopped run keeps its lease while the worker checkpoints and
+/// reports it, before the supervisor reports it instead. Zero stops renewing
+/// at once and reports nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StopGrace {
+    pub deadline: Duration,
+    pub shutdown: Duration,
+}
+
+impl StopGrace {
+    /// For a run: a checkpoint and its reports take well under five minutes,
+    /// and a service manager kills a stopping worker after 90 seconds.
+    pub const RUN: Self = Self {
+        deadline: Duration::from_secs(5 * 60),
+        shutdown: Duration::from_secs(60),
+    };
+
+    const fn after(self, stop: SupervisorStop) -> Duration {
+        match stop {
+            SupervisorStop::TimedOut { .. } => self.deadline,
+            SupervisorStop::Shutdown => self.shutdown,
+        }
+    }
+}
+
+/// Attempts at the supervisor's own terminal report, one per heartbeat.
+const STOP_REPORT_ATTEMPTS: u32 = 5;
 
 #[derive(Debug)]
 pub enum LeaseRenewalError<E> {
@@ -74,6 +151,24 @@ impl LeaseControlPlane for RustGridLeaseControlPlane {
                     LeaseRenewalError::Unavailable(error)
                 }
             })
+    }
+
+    fn report_stopped(
+        &self,
+        run_id: &str,
+        row_version: i64,
+        stop: SupervisorStop,
+    ) -> Result<(), Self::Error> {
+        let failure = stop.failure();
+        self.0
+            .update_run(
+                run_id,
+                row_version,
+                stop.status(),
+                Some(&failure.to_string()),
+                Some(failure.metadata()),
+            )
+            .map(|_| ())
     }
 }
 
@@ -237,6 +332,9 @@ pub struct RunSupervisorConfig {
     /// Where the run stops: the time budget's moving deadline, capped at its
     /// ceiling. Lease loss and shutdown stop it whatever the deadline.
     pub deadline: RunDeadline,
+    /// How long a run stopped at its deadline or by a shutdown keeps its
+    /// lease for its own terminal report.
+    pub stop_grace: StopGrace,
 }
 
 impl RunSupervisor {
@@ -290,6 +388,7 @@ impl RunSupervisor {
     ) -> Self {
         let heartbeat_interval = config.heartbeat_interval;
         let lease_seconds = config.lease_seconds;
+        let stop_grace = config.stop_grace;
         let stop = Arc::new(AtomicBool::new(false));
         let healthy = Arc::new(AtomicBool::new(true));
         let lease_lost = Arc::new(AtomicBool::new(false));
@@ -301,15 +400,59 @@ impl RunSupervisor {
         let handle = thread::spawn(move || {
             let mut monitor = LeaseMonitor::new(environment.now(), &config);
             let mut outage = ControlPlaneOutage::new();
+            // Why the run was stopped, and when its own report is overdue.
+            let mut stopped = None::<(SupervisorStop, Duration)>;
+            let mut report_attempts = 0;
             while !thread_stop.load(Ordering::SeqCst) {
-                if let Some(decision) =
-                    monitor.before_renewal(environment.now(), environment.shutdown_requested())
-                {
-                    if decision == LeaseDecision::StopTimedOut {
+                let now = environment.now();
+                let decision = monitor.before_renewal(now, environment.shutdown_requested());
+                let stop = match (decision, stopped) {
+                    (Some(LeaseDecision::StopShutdown), None) => Some(SupervisorStop::Shutdown),
+                    // The service manager's kill is near: the shorter grace.
+                    (Some(LeaseDecision::StopShutdown), Some((earlier, report_at))) => {
+                        stopped = Some((earlier, report_at.min(now + stop_grace.shutdown)));
+                        None
+                    }
+                    (Some(_), None) => Some(SupervisorStop::TimedOut {
+                        after: now.saturating_sub(monitor.started_at),
+                    }),
+                    _ => None,
+                };
+                if let Some(stop) = stop {
+                    if matches!(stop, SupervisorStop::TimedOut { .. }) {
                         thread_timed_out.store(true, Ordering::SeqCst);
                     }
                     execution_running.store(false, Ordering::SeqCst);
-                    break;
+                    let grace = stop_grace.after(stop);
+                    if grace.is_zero() {
+                        break;
+                    }
+                    eprintln!(
+                        "[warning] run {run_id} is stopping ({stop:?}); its lease is renewed for up to {}s while the worker reports how it ended",
+                        grace.as_secs()
+                    );
+                    stopped = Some((stop, now + grace));
+                }
+                if let Some((stop, report_at)) = stopped
+                    && now >= report_at
+                {
+                    report_attempts += 1;
+                    match api.report_stopped(&run_id, row_version.load(Ordering::SeqCst), stop) {
+                        Ok(()) => {
+                            eprintln!(
+                                "[warning] the worker did not report how run {run_id} ended ({stop:?}); its supervisor did"
+                            );
+                            break;
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "[warning] could not report that run {run_id} ended ({stop:?}): {error:#}"
+                            );
+                            if report_attempts >= STOP_REPORT_ATTEMPTS {
+                                break;
+                            }
+                        }
+                    }
                 }
                 let heartbeat = api.heartbeat(&worker_id);
                 let lease = api.extend_lease(&run_id, &worker_id, lease_seconds);
@@ -403,6 +546,7 @@ mod tests {
         io::{Read, Write},
         net::TcpListener,
         path::PathBuf,
+        sync::Mutex,
     };
 
     use super::*;
@@ -414,6 +558,7 @@ mod tests {
             heartbeat_interval: Duration::from_secs(5),
             lease_seconds: 30,
             deadline: RunDeadline::fixed(Duration::from_secs(60)),
+            stop_grace: StopGrace::RUN,
         };
         let mut monitor = LeaseMonitor::new(Duration::ZERO, &config);
         let lease: Result<i64, LeaseRenewalError<&str>> =
@@ -431,6 +576,7 @@ mod tests {
             heartbeat_interval: Duration::from_secs(5),
             lease_seconds: 30,
             deadline: RunDeadline::fixed(Duration::from_secs(60)),
+            stop_grace: StopGrace::RUN,
         };
         let mut monitor = LeaseMonitor::new(Duration::ZERO, &config);
         let lease: Result<i64, LeaseRenewalError<&str>> =
@@ -455,6 +601,7 @@ mod tests {
             heartbeat_interval: Duration::from_secs(5),
             lease_seconds: 30,
             deadline: RunDeadline::fixed(Duration::from_secs(3600)),
+            stop_grace: StopGrace::RUN,
         };
         let mut monitor = LeaseMonitor::new(Duration::ZERO, &config);
         let unavailable: Result<i64, LeaseRenewalError<&str>> =
@@ -494,6 +641,7 @@ mod tests {
             heartbeat_interval: Duration::from_secs(5),
             lease_seconds: 30,
             deadline: deadline.clone(),
+            stop_grace: StopGrace::RUN,
         };
         let monitor = LeaseMonitor::new(Duration::ZERO, &config);
         assert_eq!(
@@ -529,6 +677,7 @@ mod tests {
             heartbeat_interval: Duration::from_secs(5),
             lease_seconds: 30,
             deadline,
+            stop_grace: StopGrace::RUN,
         };
         let mut monitor = LeaseMonitor::new(Duration::ZERO, &config);
         assert_eq!(
@@ -679,6 +828,7 @@ mod tests {
                 heartbeat_interval: Duration::from_secs(5),
                 lease_seconds: 30,
                 deadline,
+                stop_grace: StopGrace::RUN,
             },
         );
         Simulation {
@@ -890,6 +1040,7 @@ mod tests {
                 heartbeat_interval: Duration::from_millis(10),
                 lease_seconds: 30,
                 deadline: RunDeadline::fixed(Duration::from_secs(10)),
+                stop_grace: StopGrace::RUN,
             },
         );
         for _ in 0..100 {
@@ -903,5 +1054,150 @@ mod tests {
         assert!(unrelated.load(Ordering::SeqCst));
         drop(supervisor);
         server.join().unwrap();
+    }
+
+    /// RustGrid renewing every lease and recording terminal reports, of which
+    /// it refuses the first `refusals`.
+    struct ReportingControlPlane {
+        clock: SimulatedClock,
+        last_renewal: Arc<AtomicI64>,
+        refusals: AtomicI64,
+        reports: Arc<Mutex<Vec<(i64, SupervisorStop, Duration)>>>,
+    }
+
+    impl LeaseControlPlane for ReportingControlPlane {
+        type Error = String;
+
+        fn heartbeat(&self, _worker_id: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn extend_lease(
+            &self,
+            _run_id: &str,
+            _worker_id: &str,
+            _lease_seconds: u64,
+        ) -> Result<i64, LeaseRenewalError<String>> {
+            self.last_renewal
+                .store(self.clock.now().as_secs() as i64, Ordering::SeqCst);
+            Ok(7)
+        }
+
+        fn report_stopped(
+            &self,
+            _run_id: &str,
+            row_version: i64,
+            stop: SupervisorStop,
+        ) -> Result<(), String> {
+            if self.refusals.fetch_sub(1, Ordering::SeqCst) > 0 {
+                return Err("500 Internal Server Error".into());
+            }
+            self.reports
+                .lock()
+                .unwrap()
+                .push((row_version, stop, self.clock.now()));
+            Ok(())
+        }
+    }
+
+    type Reports = Arc<Mutex<Vec<(i64, SupervisorStop, Duration)>>>;
+
+    /// A run with a 60-second deadline on a clock that stops at 10 minutes.
+    fn run_past_its_deadline(
+        stop_grace: StopGrace,
+        refusals: i64,
+    ) -> (SimulatedClock, Reports, Arc<AtomicI64>, RunSupervisor) {
+        let clock = SimulatedClock::until(Duration::from_secs(600));
+        let reports = Reports::default();
+        let last_renewal = Arc::new(AtomicI64::new(0));
+        let supervisor = RunSupervisor::start_with(
+            ReportingControlPlane {
+                clock: clock.clone(),
+                last_renewal: Arc::clone(&last_renewal),
+                refusals: AtomicI64::new(refusals),
+                reports: Arc::clone(&reports),
+            },
+            clock.clone(),
+            "worker-1".into(),
+            "run-1".into(),
+            Arc::new(AtomicI64::new(1)),
+            Arc::new(AtomicBool::new(true)),
+            RunSupervisorConfig {
+                heartbeat_interval: Duration::from_secs(5),
+                lease_seconds: 30,
+                deadline: RunDeadline::fixed(Duration::from_secs(60)),
+                stop_grace,
+            },
+        );
+        (clock, reports, last_renewal, supervisor)
+    }
+
+    #[test]
+    fn a_run_stuck_after_its_deadline_is_reported_by_its_supervisor() {
+        // Run 1096101e stopped renewing at its deadline and never said why.
+        let (_clock, reports, last_renewal, supervisor) = run_past_its_deadline(StopGrace::RUN, 2);
+        wait_for(|| !reports.lock().unwrap().is_empty());
+
+        assert!(supervisor.timed_out());
+        assert!(!supervisor.lease_lost());
+        let (row_version, stop, at) = reports.lock().unwrap()[0];
+        assert_eq!(row_version, 7, "the latest renewal's version");
+        let SupervisorStop::TimedOut { after } = stop else {
+            panic!("{stop:?}");
+        };
+        assert!(after >= Duration::from_secs(60) && after < Duration::from_secs(70));
+        // The grace, then one more heartbeat for each refused report.
+        assert!(
+            at >= Duration::from_secs(370) && at < Duration::from_secs(400),
+            "{at:?}"
+        );
+        assert!(
+            last_renewal.load(Ordering::SeqCst) >= 360,
+            "the lease was renewed while the run was stopping"
+        );
+        drop(supervisor);
+        assert_eq!(reports.lock().unwrap().len(), 1, "reported once");
+    }
+
+    #[test]
+    fn a_run_that_ends_within_the_grace_reports_for_itself() {
+        let (_clock, reports, last_renewal, supervisor) = run_past_its_deadline(
+            StopGrace {
+                deadline: Duration::from_secs(3600),
+                shutdown: Duration::from_secs(60),
+            },
+            0,
+        );
+        wait_for(|| last_renewal.load(Ordering::SeqCst) >= 120);
+        assert!(supervisor.timed_out());
+        drop(supervisor);
+        assert!(reports.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn without_a_grace_the_lease_ends_at_the_deadline() {
+        let (clock, reports, last_renewal, supervisor) =
+            run_past_its_deadline(StopGrace::default(), 0);
+        wait_for(|| supervisor.timed_out());
+        thread::sleep(Duration::from_millis(50));
+        assert!(clock.now() < Duration::from_secs(70), "the loop ended");
+        assert!(last_renewal.load(Ordering::SeqCst) < 60);
+        assert!(reports.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_supervisors_report_names_why_the_run_ended() {
+        let timed_out = SupervisorStop::TimedOut {
+            after: Duration::from_secs(3720),
+        };
+        assert_eq!(timed_out.status(), AgentRunStatus::Failed);
+        let message = timed_out.failure().to_string();
+        assert!(
+            message.contains("timed out after 3720 seconds"),
+            "{message}"
+        );
+        assert_eq!(SupervisorStop::Shutdown.status(), AgentRunStatus::Cancelled);
+        let message = SupervisorStop::Shutdown.failure().to_string();
+        assert!(message.contains("worker shutdown"), "{message}");
     }
 }

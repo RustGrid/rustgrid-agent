@@ -43,6 +43,11 @@ pub const DEFAULT_SAMPLE_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_UNTRACKED_FILES: usize = 1_000;
 const MAX_UNTRACKED_BYTES: u64 = 1024 * 1024;
 
+/// Shortest time between two decisions, so an extension that moves the
+/// checkpoint time does not call for another decision right away. Well under
+/// the time a checkpoint leads the deadline.
+const MIN_DECISION_GAP: Duration = Duration::from_secs(60);
+
 /// The configured sampling interval; unset or zero is the default.
 pub fn sample_interval(configured_seconds: Option<u64>) -> Duration {
     configured_seconds
@@ -91,6 +96,7 @@ struct RunningGate {
     step: String,
     started: Duration,
     expected: Option<Duration>,
+    limit: Duration,
 }
 
 #[derive(Default)]
@@ -238,7 +244,8 @@ impl RunBudget {
         }
     }
 
-    pub fn gate_started(&self, step: &str) {
+    /// A gate step started, with the command limit that ends it.
+    pub fn gate_started(&self, step: &str, limit: Duration) {
         let expected = self.history.as_ref().and_then(|history| {
             DurationHistory::load(&history.path).expected(&history.repository, step)
         });
@@ -247,6 +254,7 @@ impl RunBudget {
             step: step.to_owned(),
             started,
             expected,
+            limit,
         });
     }
 
@@ -300,12 +308,16 @@ impl RunBudget {
         let snapshot = work.as_ref().map(work_snapshot).unwrap_or_default();
         let now = self.now();
         let state = lock(&self.state);
-        let (gate_elapsed, gate_expected) = match &state.gate {
-            Some(gate) => (Some(now.saturating_sub(gate.started)), gate.expected),
+        let (gate_elapsed, gate_expected, gate_limit) = match &state.gate {
+            Some(gate) => (
+                Some(now.saturating_sub(gate.started)),
+                gate.expected,
+                Some(gate.limit),
+            ),
             None if matches!(state.phase, Some(RunPhase::Planning | RunPhase::Publishing)) => {
-                (Some(now.saturating_sub(state.phase_started)), None)
+                (Some(now.saturating_sub(state.phase_started)), None, None)
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         let (tests_passed, tests_failed) = state
             .tests
@@ -325,6 +337,7 @@ impl RunBudget {
             errors_seen: state.errors_seen,
             gate_elapsed,
             gate_expected,
+            gate_limit,
             total_tokens: state.total_tokens,
             agent_estimate: state.agent_estimate.clone(),
         }
@@ -361,15 +374,17 @@ impl RunBudget {
 
     /// Whether a sample is due: the interval passed since the last one, or
     /// the handler's checkpoint time arrived since, so a long interval
-    /// cannot carry the run past its ceiling between samples.
+    /// cannot carry the run past its ceiling between samples. Never twice
+    /// within one interval, or within a minute of a longer one.
     pub fn due(&self) -> bool {
         let now = self.now();
         let checkpoint_at = lock(&self.handler).checkpoint_at();
         match *lock(&self.last_sample) {
             None => true,
             Some(last) => {
-                now.saturating_sub(last) >= self.interval
-                    || (last < checkpoint_at && checkpoint_at <= now)
+                let since = now.saturating_sub(last);
+                since >= self.interval
+                    || (last < checkpoint_at && checkpoint_at <= now && since >= MIN_DECISION_GAP)
             }
         }
     }
@@ -884,7 +899,7 @@ mod tests {
     fn a_compile_failure_carries_the_last_test_counts_forward() {
         let clock = ManualClock::default();
         let budget = run_budget(&clock, 60, 180, 5);
-        budget.gate_started("test");
+        budget.gate_started("test", minutes(30));
         budget.gate_finished(
             "test",
             minutes(2),
@@ -915,18 +930,23 @@ mod tests {
             minutes(30),
             "cold cache"
         );
-        budget.gate_started("test");
+        budget.gate_started("test", minutes(30));
         clock.set(minutes(3));
         let running = budget.sample();
         assert_eq!(running.gate_elapsed, Some(minutes(3)));
         assert_eq!(running.gate_expected, None);
+        assert_eq!(running.gate_limit, Some(minutes(30)));
         budget.gate_finished("test", minutes(30), "", true);
         assert_eq!(
             DurationHistory::load(&path).p90("o/r", "test"),
             Some(minutes(30))
         );
+        assert_eq!(budget.sample().gate_limit, None, "the gate ended");
+        for _ in 1..crate::time_budget::HISTORY_MIN_SAMPLES {
+            budget.gate_finished("test", minutes(30), "", true);
+        }
         assert_eq!(budget.elastic_gate_limit("test", configured), minutes(45));
-        budget.gate_started("test");
+        budget.gate_started("test", minutes(30));
         assert_eq!(budget.sample().gate_expected, Some(minutes(30)));
     }
 
@@ -938,7 +958,7 @@ mod tests {
         let budget = run_budget(&clock, 60, 240, 5).with_history(path.clone(), "o/r");
         // Failures that stop the gate early say nothing about a full gate.
         for seconds in [15, 0, 17] {
-            budget.gate_started("repository_gate");
+            budget.gate_started("repository_gate", minutes(30));
             budget.gate_finished(
                 "repository_gate",
                 Duration::from_secs(seconds),
@@ -950,7 +970,7 @@ mod tests {
             DurationHistory::load(&path).p90("o/r", "repository_gate"),
             None
         );
-        budget.gate_started("repository_gate");
+        budget.gate_started("repository_gate", minutes(30));
         budget.gate_finished("repository_gate", minutes(20), "", true);
         assert_eq!(
             DurationHistory::load(&path).p90("o/r", "repository_gate"),
@@ -976,6 +996,59 @@ mod tests {
             }
         );
         assert!(budget.tick().is_none(), "nothing after a wind-down");
+    }
+
+    #[test]
+    fn decisions_within_a_sample_window_are_coalesced() {
+        let clock = ManualClock::default();
+        let budget = run_budget(&clock, 60, 180, 5);
+        budget.set_phase(RunPhase::Publishing);
+        clock.set(Duration::from_secs(50 * MIN - 1));
+        assert!(budget.tick().is_some(), "just before the checkpoint time");
+        // The checkpoint time passes a second later: the last decision still
+        // stands, and the interval brings the next one.
+        for seconds in [50 * MIN, 50 * MIN + 1, 50 * MIN + 58] {
+            clock.set(Duration::from_secs(seconds));
+            assert!(budget.tick().is_none(), "at {seconds}s");
+        }
+        clock.set(minutes(55));
+        assert!(budget.tick().is_some());
+    }
+
+    #[test]
+    fn a_long_gate_after_a_finished_agent_is_not_wound_down() {
+        // Run 1096101e on a simulated clock, sampled every 15 seconds.
+        let clock = ManualClock::default();
+        let budget = RunBudget::new(
+            Box::new(clock.clone()),
+            TimeBudget {
+                soft: minutes(60),
+                ceiling: minutes(180),
+                step: minutes(15),
+                max_total_tokens: None,
+            },
+            RuleConfig::default(),
+            minutes(1),
+        );
+        budget.set_phase(RunPhase::Implementing);
+        budget.tick();
+        budget.record_agent_text(
+            r#"RUSTGRID_PROGRESS: {"phase":"validating","done_percent":100,"remaining_minutes":0,"blockers":[]}"#,
+        );
+        let deadline = budget.deadline();
+        clock.set(minutes(5));
+        budget.gate_started("repository_gate", minutes(135));
+        for seconds in (5 * MIN..=95 * MIN).step_by(15) {
+            clock.set(Duration::from_secs(seconds));
+            assert!(
+                Duration::from_secs(seconds) < deadline.current(),
+                "stopped at {seconds}s"
+            );
+            budget.tick();
+            assert_eq!(budget.wind_down_reason(), None, "at {seconds}s");
+        }
+        assert_eq!(budget.take_decisions().len(), 1, "one extension covers it");
+        assert!(deadline.current() <= minutes(180));
     }
 
     #[test]

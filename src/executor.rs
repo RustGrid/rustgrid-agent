@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     agent::AgentProvider,
-    command::{self, CommandOutput, StreamingCommand},
+    command::{self, CommandOutput, ProcessOwner, SUDO, StreamingCommand},
     config::ExecutorConfig,
     reporting::console_event,
     run_error::RunFailure,
@@ -142,9 +142,6 @@ pub(crate) enum Executor {
     },
 }
 
-/// Absolute so the lookup does not depend on a cleared child `PATH`.
-const SUDO: &str = "/usr/bin/sudo";
-
 pub(crate) struct RunCommand<'a> {
     pub args: &'a [String],
     pub cwd: &'a Path,
@@ -173,6 +170,14 @@ impl Executor {
     /// allowlist and child limits itself.
     pub(crate) const fn runs_on_host(&self) -> bool {
         matches!(self, Self::Local | Self::DisposableVm { .. })
+    }
+
+    /// Whose processes this executor's commands are, for stopping them.
+    fn process_owner(&self) -> ProcessOwner<'_> {
+        match self {
+            Self::DisposableVm { run_as } => ProcessOwner::SudoUser(run_as),
+            Self::Local | Self::DockerSandbox { .. } => ProcessOwner::Worker,
+        }
     }
 
     /// Whether this executor can start a disposable Postgres for a
@@ -628,6 +633,7 @@ impl Executor {
                     &[]
                 },
                 limits: self.runs_on_host().then_some(request.limits).flatten(),
+                owner: self.process_owner(),
                 on_quiet: request.on_quiet,
             },
             on_line,
@@ -683,6 +689,7 @@ impl Executor {
                 &[]
             },
             self.runs_on_host().then_some(request.limits).flatten(),
+            self.process_owner(),
             request.on_quiet,
         );
         let quota_exceeded = monitor.finish();

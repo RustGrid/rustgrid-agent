@@ -63,7 +63,7 @@ use crate::{
     run_error::{RunErrorKind, RunFailure, classify},
     shutdown,
     starting_point::{self, PreparedStartingPoint, StartingPoint},
-    supervisor::{RunDeadline, RunSupervisor, RunSupervisorConfig},
+    supervisor::{RunDeadline, RunSupervisor, RunSupervisorConfig, StopGrace},
     time_budget::{DurationHistory, RuleConfig, TimeBudget, WindDownReason},
     token::GitHubTokenManager,
     verification,
@@ -412,6 +412,7 @@ fn execute_claimed(
             heartbeat_interval: Duration::from_secs(context.config.heartbeat_interval_seconds),
             lease_seconds: context.config.lease_seconds,
             deadline: time_budget.deadline(),
+            stop_grace: StopGrace::RUN,
         },
     );
     bind_rate_limits_to_deadline(&rate_limits, Arc::clone(&running), time_budget.deadline());

@@ -1,8 +1,9 @@
 use std::{
+    collections::BTreeSet,
     ffi::OsStr,
     io::{Read, Write},
     path::Path,
-    process::{Command, ExitStatus, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -52,10 +53,41 @@ pub struct StreamingCommand<'a> {
     /// They are applied after the allowlist and never read from the host.
     pub extra_environment: &'a [(String, String)],
     pub limits: Option<ChildLimits>,
+    /// Whose processes the command's are, for stopping it.
+    pub owner: ProcessOwner<'a>,
     /// Called whenever the command has printed nothing for a moment, so a
     /// caller can pick up work that arrives outside its output.
     pub on_quiet: Option<&'a dyn Fn()>,
 }
+
+/// Whose processes a command's are, which decides how the worker stops it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessOwner<'a> {
+    /// The worker's own user: it signals the command's process group.
+    Worker,
+    /// Another user the worker runs commands as through sudo. The kernel
+    /// refuses the worker's own signals to them (and to the root-owned sudo
+    /// in between), so they are killed through sudo as that user.
+    SudoUser(&'a str),
+    /// A test's command that no signal reaches.
+    #[cfg(test)]
+    Unkillable,
+}
+
+/// Absolute so the lookup does not depend on a cleared child `PATH`.
+pub(crate) const SUDO: &str = "/usr/bin/sudo";
+
+/// How long a stopped command may take to disappear, and its output to
+/// close, before the worker goes on without it. A run must always reach its
+/// terminal report, so nothing waits on a stopped command without a limit.
+#[cfg(not(test))]
+const STOP_LIMIT: Duration = Duration::from_secs(20);
+#[cfg(test)]
+const STOP_LIMIT: Duration = Duration::from_secs(3);
+/// How long one signal is given before the command is signalled again.
+const STOP_RETRY: Duration = Duration::from_secs(1);
+/// Limit on each `ps` and `sudo kill` the worker runs to stop a command.
+const STOP_HELPER_LIMIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub enum CommandFailure {
@@ -164,6 +196,7 @@ pub fn capture_cancellable_with_environment(
         environment_allowlist,
         &[],
         limits,
+        ProcessOwner::Worker,
         None,
         &mut |_| {},
         None,
@@ -184,6 +217,7 @@ pub fn capture_cancellable_with_tick(
     environment_allowlist: Option<&[String]>,
     extra_environment: &[(String, String)],
     limits: Option<ChildLimits>,
+    owner: ProcessOwner<'_>,
     on_tick: Option<&dyn Fn()>,
 ) -> Result<CommandOutput> {
     capture_cancellable_observed(
@@ -195,6 +229,7 @@ pub fn capture_cancellable_with_tick(
         environment_allowlist,
         extra_environment,
         limits,
+        owner,
         None,
         &mut |_| {},
         on_tick,
@@ -211,6 +246,7 @@ fn capture_cancellable_observed(
     environment_allowlist: Option<&[String]>,
     extra_environment: &[(String, String)],
     limits: Option<ChildLimits>,
+    owner: ProcessOwner<'_>,
     inactivity_timeout: Option<Duration>,
     on_activity: &mut dyn FnMut(CommandActivity),
     on_tick: Option<&dyn Fn()>,
@@ -272,17 +308,11 @@ fn capture_cancellable_observed(
     let mut last_activity_report = None::<std::time::Instant>;
     let status = loop {
         if !running.load(Ordering::SeqCst) || shutdown::requested() {
-            terminate_process_tree(&mut child);
-            let _ = child.wait();
-            let _ = stdout_reader.join();
-            let _ = stderr_reader.join();
+            stop_command(&mut child, owner);
             return Err(CommandFailure::Cancelled.into());
         }
         if started.elapsed() >= timeout {
-            terminate_process_tree(&mut child);
-            let _ = child.wait();
-            let _ = stdout_reader.join();
-            let _ = stderr_reader.join();
+            stop_command(&mut child, owner);
             return Err(CommandFailure::TimedOut {
                 seconds: timeout.as_secs(),
             }
@@ -303,10 +333,7 @@ fn capture_cancellable_observed(
         if inactivity_timeout
             .is_some_and(|limit| started.elapsed() >= limit && last_output_age >= limit)
         {
-            terminate_process_tree(&mut child);
-            let _ = child.wait();
-            let _ = stdout_reader.join();
-            let _ = stderr_reader.join();
+            stop_command(&mut child, owner);
             return Err(CommandFailure::IdleTimedOut {
                 seconds: inactivity_timeout.unwrap_or_default().as_secs(),
             }
@@ -332,13 +359,10 @@ fn capture_cancellable_observed(
     // A repository command can leave background descendants in its process
     // group. Kill the group before joining output readers so they cannot hold
     // the pipes open.
-    terminate_process_tree(&mut child);
-    let stdout = stdout_reader
-        .join()
-        .map_err(|_| anyhow::anyhow!("stdout reader panicked"))??;
-    let stderr = stderr_reader
-        .join()
-        .map_err(|_| anyhow::anyhow!("stderr reader panicked"))??;
+    let mut stopper = Stopper::new(&child, owner);
+    stopper.signal();
+    let stdout = join_reader(stdout_reader, "stdout", &mut stopper)?;
+    let stderr = join_reader(stderr_reader, "stderr", &mut stopper)?;
     // Reader threads can observe the final stdout/stderr bytes after the
     // process exits and after the polling loop emitted its last throttled
     // update. Always publish that post-drain snapshot when it advances the
@@ -489,6 +513,7 @@ where
             environment_allowlist: None,
             extra_environment: &[],
             limits: None,
+            owner: ProcessOwner::Worker,
             on_quiet: None,
         },
         on_line,
@@ -519,6 +544,7 @@ where
         environment_allowlist,
         extra_environment,
         limits,
+        owner,
         on_quiet,
     } = execution;
     if args.is_empty() {
@@ -567,30 +593,18 @@ where
     let mut last_activity = started;
     loop {
         if !running.load(Ordering::SeqCst) || shutdown::requested() {
-            terminate_process_tree(&mut child);
-            let _ = child.wait();
-            drop(receiver);
-            let _ = reader.join();
-            let _ = stderr_reader.join();
+            stop_command(&mut child, owner);
             return Err(CommandFailure::Cancelled.into());
         }
         if started.elapsed() >= timeout {
-            terminate_process_tree(&mut child);
-            let _ = child.wait();
-            drop(receiver);
-            let _ = reader.join();
-            let _ = stderr_reader.join();
+            stop_command(&mut child, owner);
             return Err(CommandFailure::TimedOut {
                 seconds: timeout.as_secs(),
             }
             .into());
         }
         if idle_timeout.is_some_and(|limit| last_activity.elapsed() >= limit) {
-            terminate_process_tree(&mut child);
-            let _ = child.wait();
-            drop(receiver);
-            let _ = reader.join();
-            let _ = stderr_reader.join();
+            stop_command(&mut child, owner);
             return Err(CommandFailure::IdleTimedOut {
                 seconds: idle_timeout.unwrap_or_default().as_secs(),
             }
@@ -602,11 +616,7 @@ where
                     last_activity = std::time::Instant::now();
                 }
                 if let Err(error) = on_line(&line) {
-                    terminate_process_tree(&mut child);
-                    let _ = child.wait();
-                    drop(receiver);
-                    let _ = reader.join();
-                    let _ = stderr_reader.join();
+                    stop_command(&mut child, owner);
                     return Err(error);
                 }
             }
@@ -617,11 +627,7 @@ where
                 );
             }
             Ok(StreamMessage::Failure(error)) => {
-                terminate_process_tree(&mut child);
-                let _ = child.wait();
-                drop(receiver);
-                let _ = reader.join();
-                let _ = stderr_reader.join();
+                stop_command(&mut child, owner);
                 return Err(CommandFailure::OutputLimit { detail: error }.into());
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -633,18 +639,38 @@ where
                     .context("failed while checking command")?
                     .is_some()
                 {
-                    terminate_process_tree(&mut child);
+                    Stopper::new(&child, owner).signal();
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
     let _ = reader.join();
-    let status = child.wait().context("failed while waiting for command")?;
-    terminate_process_tree(&mut child);
-    let stderr = stderr_reader
-        .join()
-        .map_err(|_| anyhow::anyhow!("stderr reader panicked"))??;
+    // The command closed its output but may still run: the run's stop and
+    // the command's limit hold until it exits.
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .context("failed while waiting for command")?
+        {
+            break status;
+        }
+        if !running.load(Ordering::SeqCst) || shutdown::requested() {
+            stop_command(&mut child, owner);
+            return Err(CommandFailure::Cancelled.into());
+        }
+        if started.elapsed() >= timeout {
+            stop_command(&mut child, owner);
+            return Err(CommandFailure::TimedOut {
+                seconds: timeout.as_secs(),
+            }
+            .into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let mut stopper = Stopper::new(&child, owner);
+    stopper.signal();
+    let stderr = join_reader(stderr_reader, "stderr", &mut stopper)?;
     if stderr.truncated {
         return Err(CommandFailure::OutputLimit {
             detail: format!("command stderr exceeded {stream_limit} bytes"),
@@ -809,13 +835,195 @@ fn set_limit(resource: RlimitResource, value: u64) -> std::io::Result<()> {
     }
 }
 
+/// Stops a command and everything it started, waiting at most
+/// [`STOP_LIMIT`]. A command that outlives its signals is logged and left
+/// behind: the run that is stopping still has to report how it ended.
+fn stop_command(child: &mut Child, owner: ProcessOwner<'_>) {
+    let mut stopper = Stopper::new(child, owner);
+    let started = std::time::Instant::now();
+    while started.elapsed() < STOP_LIMIT {
+        stopper.signal();
+        let signalled = std::time::Instant::now();
+        while signalled.elapsed() < STOP_RETRY {
+            // An error means there is no child left to wait for.
+            if !matches!(child.try_wait(), Ok(None)) {
+                stopper.signal();
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    eprintln!(
+        "[warning] command process {} is still running {}s after the worker killed it ({owner:?}); the run goes on without waiting for it",
+        child.id(),
+        started.elapsed().as_secs()
+    );
+}
+
+/// Takes what an output reader collected. What the ended command left
+/// running can hold its pipe open, so that is signalled again and the wait
+/// ends at [`STOP_LIMIT`].
+fn join_reader(
+    reader: thread::JoinHandle<std::io::Result<BoundedBytes>>,
+    stream: &str,
+    stopper: &mut Stopper<'_>,
+) -> Result<BoundedBytes> {
+    let started = std::time::Instant::now();
+    let mut signalled = started;
+    while !reader.is_finished() {
+        if started.elapsed() >= STOP_LIMIT {
+            bail!(
+                "the command exited, but a process it left behind kept its {stream} open for {}s",
+                STOP_LIMIT.as_secs()
+            );
+        }
+        if signalled.elapsed() >= STOP_RETRY {
+            stopper.signal();
+            signalled = std::time::Instant::now();
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("{stream} reader panicked"))??)
+}
+
+/// Kills a command's processes, as often as asked.
+struct Stopper<'a> {
+    root: u32,
+    owner: ProcessOwner<'a>,
+    /// Sessions the command's processes were seen in. sudo may give the
+    /// command a session of its own, whose processes no longer lead back to
+    /// the worker's child once their parents are gone.
+    sessions: BTreeSet<u32>,
+}
+
+impl<'a> Stopper<'a> {
+    fn new(child: &Child, owner: ProcessOwner<'a>) -> Self {
+        Self {
+            root: child.id(),
+            owner,
+            sessions: BTreeSet::from([child.id()]),
+        }
+    }
+
+    fn signal(&mut self) {
+        match self.owner {
+            ProcessOwner::Worker => kill_process_group(self.root),
+            ProcessOwner::SudoUser(user) => {
+                kill_process_group(self.root);
+                self.signal_as(user);
+            }
+            #[cfg(test)]
+            ProcessOwner::Unkillable => {}
+        }
+    }
+
+    /// Kills the command's processes as `user`. The sudo that started them
+    /// belongs to root and exits by itself once they are gone.
+    fn signal_as(&mut self, user: &str) {
+        let list = list_processes();
+        let listing = match output_within(list, STOP_HELPER_LIMIT) {
+            Ok(output) => String::from_utf8_lossy(&output.stdout).into_owned(),
+            Err(error) => {
+                eprintln!("[warning] could not list the processes of a stopped command: {error:#}");
+                return;
+            }
+        };
+        let processes = command_processes(&listing, self.root, &mut self.sessions);
+        if processes.is_empty() {
+            return;
+        }
+        // Processes that ended since the listing make kill fail; the caller
+        // checks whether the command is gone, not this exit code.
+        let mut kill = Command::new(SUDO);
+        kill.args(kill_as_args(user, &processes));
+        if let Err(error) = output_within(kill, STOP_HELPER_LIMIT) {
+            eprintln!("[warning] could not kill a stopped command as {user}: {error:#}");
+        }
+    }
+}
+
+/// Lists every process as pid, parent, group and session, without a header.
+fn list_processes() -> Command {
+    let mut list = Command::new("ps");
+    // One `-o` each: a header given with `=` runs to the end of its argument.
+    list.args([
+        "-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "sess=",
+    ]);
+    list
+}
+
+/// sudo's arguments for killing `processes` as `user`.
+fn kill_as_args(user: &str, processes: &[u32]) -> Vec<String> {
+    ["-n", "-u", user, "--", "/bin/kill", "-KILL"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(processes.iter().map(u32::to_string))
+        .collect()
+}
+
+/// The processes of the command `root` in a `ps` listing of pid, parent,
+/// group and session: its descendants and whatever is in its group or in a
+/// session one of them was seen in, which `sessions` remembers. `root`
+/// itself is left out: it is the sudo the worker started.
+fn command_processes(listing: &str, root: u32, sessions: &mut BTreeSet<u32>) -> Vec<u32> {
+    let processes = listing
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace().map(|field| field.parse::<u32>());
+            match (
+                fields.next()?,
+                fields.next()?,
+                fields.next()?,
+                fields.next()?,
+            ) {
+                (Ok(pid), Ok(parent), Ok(group), Ok(session)) => {
+                    Some((pid, parent, group, session))
+                }
+                _ => None,
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut found = BTreeSet::from([root]);
+    loop {
+        let before = (found.len(), sessions.len());
+        for &(pid, parent, group, session) in &processes {
+            if pid > 1
+                && (found.contains(&parent) || group == root || sessions.contains(&session))
+                && found.insert(pid)
+                && session > 1
+            {
+                sessions.insert(session);
+            }
+        }
+        if before == (found.len(), sessions.len()) {
+            break;
+        }
+    }
+    found.remove(&root);
+    found.into_iter().collect()
+}
+
+/// Runs a short helper without input, for at most `limit`.
+fn output_within(mut command: Command, limit: Duration) -> Result<std::process::Output> {
+    let (sender, receiver) = mpsc::channel();
+    command.stdin(Stdio::null());
+    thread::spawn(move || {
+        let _ = sender.send(command.output());
+    });
+    receiver
+        .recv_timeout(limit)
+        .with_context(|| format!("it did not finish within {}s", limit.as_secs()))?
+        .context("it did not start")
+}
+
 #[cfg(unix)]
-fn terminate_process_tree(child: &mut std::process::Child) {
-    let process_group = -(child.id() as i32);
+fn kill_process_group(leader: u32) {
     // SAFETY: the child created its own session/process group immediately before
     // exec, and kill receives only that known process-group identifier.
     unsafe {
-        libc::kill(process_group, libc::SIGKILL);
+        libc::kill(-(leader as i32), libc::SIGKILL);
     }
 }
 
@@ -924,9 +1132,7 @@ fn read_bounded_observed(
 }
 
 #[cfg(not(unix))]
-fn terminate_process_tree(child: &mut std::process::Child) {
-    let _ = child.kill();
-}
+fn kill_process_group(_leader: u32) {}
 
 pub(crate) fn add_codex_json_flag(parts: &mut Vec<String>) {
     let is_codex = Path::new(&parts[0])
@@ -1163,6 +1369,7 @@ mod tests {
                 environment_allowlist: None,
                 extra_environment: &[],
                 limits: None,
+                owner: ProcessOwner::Worker,
                 on_quiet: None,
             },
             |_| Ok(()),
@@ -1202,6 +1409,7 @@ mod tests {
                 environment_allowlist: None,
                 extra_environment: &[],
                 limits: None,
+                owner: ProcessOwner::Worker,
                 on_quiet: Some(&on_quiet),
             },
             |line| {
@@ -1245,6 +1453,7 @@ mod tests {
                 environment_allowlist: None,
                 extra_environment: &[],
                 limits: None,
+                owner: ProcessOwner::Worker,
                 on_quiet: None,
             },
             |_| Ok(()),
@@ -1298,6 +1507,7 @@ mod tests {
             None,
             &[],
             None,
+            ProcessOwner::Worker,
             None,
             &mut |observation| activity.push(observation),
             None,
@@ -1311,5 +1521,121 @@ mod tests {
         );
         assert!(activity.last().unwrap().bytes_emitted >= 19);
         assert!(activity.last().unwrap().last_output_age <= activity.last().unwrap().elapsed);
+    }
+
+    /// Runs a command no signal reaches, as a gate running as the sandbox
+    /// user was for the worker, and returns how the wait ended and when.
+    fn stop_unkillable(running: bool, timeout: Duration) -> (CommandFailure, Duration) {
+        let started = std::time::Instant::now();
+        let error = capture_cancellable_with_tick(
+            "sleep 15",
+            Path::new("."),
+            &AtomicBool::new(running),
+            timeout,
+            1024,
+            None,
+            &[],
+            None,
+            ProcessOwner::Unkillable,
+            None,
+        )
+        .unwrap_err();
+        (error.downcast().unwrap(), started.elapsed())
+    }
+
+    #[test]
+    fn a_stopped_command_that_cannot_be_killed_does_not_hold_the_run() {
+        // Run 1096101e: the time budget stopped the run, the kill was refused
+        // and the worker waited for the gate until its server was deleted.
+        let (failure, elapsed) = stop_unkillable(false, Duration::from_secs(60));
+        assert!(matches!(failure, CommandFailure::Cancelled), "{failure:?}");
+        assert!(elapsed < Duration::from_secs(12), "{elapsed:?}");
+    }
+
+    #[test]
+    fn a_timed_out_command_that_cannot_be_killed_still_times_out() {
+        let (failure, elapsed) = stop_unkillable(true, Duration::from_millis(300));
+        assert!(
+            matches!(failure, CommandFailure::TimedOut { .. }),
+            "{failure:?}"
+        );
+        assert!(elapsed < Duration::from_secs(12), "{elapsed:?}");
+    }
+
+    #[test]
+    fn a_streamed_command_that_cannot_be_killed_does_not_hold_the_run() {
+        // The second closes its output first, so only its exit is awaited.
+        for script in ["sleep 15", "exec >&- 2>&-; sleep 15"] {
+            let args = ["sh".to_owned(), "-c".to_owned(), script.to_owned()];
+            let started = std::time::Instant::now();
+            let error = streaming_args(
+                StreamingCommand {
+                    args: &args,
+                    cwd: Path::new("."),
+                    stdin_text: None,
+                    running: &AtomicBool::new(true),
+                    timeout: Duration::from_millis(300),
+                    idle_timeout: None,
+                    output_is_activity: None,
+                    max_output_bytes: 1024,
+                    environment_allowlist: None,
+                    extra_environment: &[],
+                    limits: None,
+                    owner: ProcessOwner::Unkillable,
+                    on_quiet: None,
+                },
+                |_| Ok(()),
+            )
+            .unwrap_err();
+            assert!(is_timeout(&error), "{script}: {error:#}");
+            assert!(started.elapsed() < Duration::from_secs(12), "{script}");
+        }
+    }
+
+    #[test]
+    fn a_sudo_command_is_stopped_through_its_whole_process_tree() {
+        // sudo (100, root) with its monitor (101) in the worker's child
+        // session, the gate (102) in the session sudo's pty gave it.
+        let listing = "\
+              1     0     1     1\n\
+             50     1    50    50\n\
+            100    50   100   100\n\
+            101   100   100   100\n\
+            102   101   102   102\n\
+            103   102   102   102\n\
+            104   103   104   102\n\
+            200     1   200   200\n\
+            201   200   200   200\n";
+        let mut sessions = BTreeSet::from([100]);
+        assert_eq!(
+            command_processes(listing, 100, &mut sessions),
+            [101, 102, 103, 104],
+            "neither the worker (50) nor another command's server (200)"
+        );
+        // The gate's shell is gone; its orphan is still found by session.
+        let orphan = "50 1 50 50\n104 1 104 102\n200 1 200 200\n";
+        assert_eq!(command_processes(orphan, 100, &mut sessions), [104]);
+        // A command that ended takes nothing else with it: the gate's
+        // Postgres runs in a session of its own.
+        let ended = "50 1 50 50\n200 1 200 200\n201 200 200 200\n";
+        assert!(command_processes(ended, 300, &mut BTreeSet::from([300])).is_empty());
+        assert_eq!(
+            kill_as_args("rustgrid-run", &[102, 103]).join(" "),
+            "-n -u rustgrid-run -- /bin/kill -KILL 102 103"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_worker_can_list_processes_the_way_it_reads_them() {
+        let list = list_processes();
+        let listing = output_within(list, STOP_HELPER_LIMIT).unwrap();
+        assert!(listing.status.success(), "{listing:?}");
+        // This test process is found as a descendant of its own parent.
+        let own = std::process::id();
+        let listing = String::from_utf8(listing.stdout).unwrap();
+        let parent = std::os::unix::process::parent_id();
+        let found = command_processes(&listing, parent, &mut BTreeSet::from([parent]));
+        assert!(found.contains(&own), "{own} is not in {found:?}");
     }
 }
