@@ -415,34 +415,57 @@ fn read_body(path: &Path) -> Result<Value> {
     serde_json::from_str(&text).context("the request body must be JSON")
 }
 
-/// The response body to print, redacted. A JSON body is redacted string by
-/// string (keys and values) and printed again, so it stays valid JSON:
-/// redacting its text could replace part of a string together with an
-/// escaped quote, such as `DATABASE_URL: \"…` in a comment. Any other body
-/// is redacted as text.
+/// The response body to print, redacted. A JSON body is redacted value by
+/// value and printed again, so it stays valid JSON: redacting its text could
+/// replace part of a string together with an escaped quote, such as a
+/// `…_URL: \"…` in a comment. Every string goes through [`redact`], and the
+/// rule keyed to a member's name (a `"password"` or `"access_token"`
+/// member, see [`crate::trace::redact::is_secret_member_name`]) redacts
+/// that member's value whole. Any other body is redacted as text.
 fn redacted_body(text: &str) -> String {
     match serde_json::from_str::<Value>(text) {
         Ok(mut value) => {
-            redact_strings(&mut value);
+            redact_value(&mut value);
             serde_json::to_string_pretty(&value).unwrap_or_else(|_| redact(text.trim_end()))
         }
         Err(_) => redact(text.trim_end()),
     }
 }
 
-fn redact_strings(value: &mut Value) {
+fn redact_value(value: &mut Value) {
     match value {
         Value::String(text) => *text = redact(text),
-        Value::Array(items) => items.iter_mut().for_each(redact_strings),
+        Value::Array(items) => items.iter_mut().for_each(redact_value),
         Value::Object(entries) => {
             let taken = std::mem::take(entries);
             for (key, mut item) in taken {
-                redact_strings(&mut item);
-                entries.insert(redact(&key), item);
+                redact_value(&mut item);
+                // The quoted-pair rule, for members: a credential-named
+                // member's value goes whole, whatever its type.
+                if crate::trace::redact::is_secret_member_name(&key)
+                    && !matches!(item, Value::Object(_) | Value::Array(_) | Value::Null)
+                {
+                    item = Value::String(crate::trace::redact::REDACTED.to_owned());
+                }
+                let name = unique_member_name(entries, redact(&key));
+                entries.insert(name, item);
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
+}
+
+/// A redacted member name that does not replace a member already printed:
+/// two names that redact to the same text keep both values, the later one
+/// as `<name> (2)`, `<name> (3)` and so on.
+fn unique_member_name(entries: &serde_json::Map<String, Value>, name: String) -> String {
+    if !entries.contains_key(&name) {
+        return name;
+    }
+    (2..)
+        .map(|n| format!("{name} ({n})"))
+        .find(|candidate| !entries.contains_key(candidate))
+        .expect("an unused member name exists")
 }
 
 #[cfg(unix)]
@@ -664,6 +687,65 @@ pub(crate) mod tests {
                 .ends_with("Fixed by setting it."),
             "{output}"
         );
+    }
+
+    /// Rules keyed to a member's name still apply to structured members,
+    /// nested in objects and arrays, while ordinary fields stay intact.
+    #[test]
+    fn credential_named_members_are_redacted_wherever_they_sit() {
+        let body = serde_json::json!({
+            "name": "ok",
+            "password": "hunter2-plain",
+            "count": 3,
+            "settings": {"api_key": "plainvalue", "region": "lon1", "nested": {"client_secret": 12345}},
+            "items": [
+                {"access_token": "abc", "id": "i-1"},
+                {"private-key": "xyz", "id": "i-2", "tags": ["a", "b"]}
+            ]
+        })
+        .to_string();
+        let printed: Value = serde_json::from_str(&redacted_body(&body)).unwrap();
+        for secret in [
+            &printed["password"],
+            &printed["settings"]["api_key"],
+            &printed["settings"]["nested"]["client_secret"],
+            &printed["items"][0]["access_token"],
+            &printed["items"][1]["private-key"],
+        ] {
+            assert_eq!(secret, "[REDACTED]", "{printed}");
+        }
+        assert_eq!(printed["name"], "ok");
+        assert_eq!(printed["count"], 3);
+        assert_eq!(printed["settings"]["region"], "lon1");
+        assert_eq!(printed["items"][0]["id"], "i-1");
+        assert_eq!(printed["items"][1]["tags"], serde_json::json!(["a", "b"]));
+        let rendered = printed.to_string();
+        for leaked in ["hunter2-plain", "plainvalue", "12345", "\"abc\"", "xyz"] {
+            assert!(!rendered.contains(leaked), "{leaked} in {rendered}");
+        }
+    }
+
+    /// Two member names that redact to the same text both survive, in a
+    /// fixed order, instead of one silently replacing the other.
+    #[test]
+    fn member_names_that_redact_alike_never_overwrite_each_other() {
+        let first = format!("rgk_{}", "a".repeat(32));
+        let second = format!("rgk_{}", "b".repeat(32));
+        let body = format!(r#"{{"{first}": "one", "{second}": "two", "[REDACTED] (2)": "three"}}"#);
+        let output = redacted_body(&body);
+        let printed: serde_json::Map<String, Value> = serde_json::from_str(&output).unwrap();
+        assert!(
+            !output.contains(&first) && !output.contains(&second),
+            "{output}"
+        );
+        assert_eq!(printed.len(), 3, "{output}");
+        let mut values = printed
+            .values()
+            .map(|v| v.as_str().unwrap())
+            .collect::<Vec<_>>();
+        values.sort_unstable();
+        assert_eq!(values, ["one", "three", "two"], "{output}");
+        assert_eq!(redacted_body(&body), output, "deterministic");
     }
 
     #[test]
