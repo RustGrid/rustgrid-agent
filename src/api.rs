@@ -241,6 +241,27 @@ pub struct RustGridClient {
     rate_limits: Option<RateLimitBudget>,
 }
 
+/// A step of a run, at the version the server last returned.
+#[derive(Clone, Debug, Deserialize)]
+pub struct RunStep {
+    pub id: String,
+    pub row_version: i64,
+    #[serde(default)]
+    pub metadata: Value,
+}
+
+/// What became of [`RustGridClient::update_step`].
+#[derive(Debug)]
+pub(crate) enum StepUpdate {
+    Applied(RunStep),
+    /// The step had already moved past the version sent.
+    Stale,
+    /// Refused for another reason, so it was not applied.
+    Refused,
+    /// No answer: it may have been applied, or may still be.
+    Unknown,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct Worker {
     pub id: String,
@@ -1575,7 +1596,7 @@ impl RustGridClient {
         status: StepStatus,
         message: &str,
         metadata: Option<Value>,
-    ) -> Result<()> {
+    ) -> Result<Option<RunStep>> {
         let status = status.as_str();
         let step_key = format!("{}-{status}", name.replace('_', "-"));
         let body = json!({
@@ -1599,8 +1620,46 @@ impl RustGridClient {
             None,
             RUN_CONTROL_PLANE_RETRY_POLICY,
         )
-        .map(|_| ())
+        // A server that doesn't return the step still recorded it; only the
+        // live updates of that step are lost.
+        .map(|value| deserialize_envelope(value, &[]).ok())
         .map_err(Into::into)
+    }
+
+    /// Replaces a step's summary and metadata, but only while the step is
+    /// still at the version in `step`: the server refuses any other update.
+    pub(crate) fn update_step(
+        &self,
+        run_id: &str,
+        step: &RunStep,
+        summary: &str,
+        metadata: &Value,
+    ) -> StepUpdate {
+        let result = self.send_value_with_policy(
+            Method::PATCH,
+            &format!("{RUNS}/{run_id}/steps/{}", step.id),
+            Some(json!({"summary": truncate(summary, 5000), "metadata": metadata})),
+            None,
+            Some(&format!(
+                "\"agent-run-steps:{}:{}\"",
+                step.id, step.row_version
+            )),
+            SINGLE_ATTEMPT_POLICY,
+        );
+        match result {
+            Ok(value) => {
+                deserialize_envelope(value, &[]).map_or(StepUpdate::Unknown, StepUpdate::Applied)
+            }
+            Err(failure) if failure.status == StatusCode::PRECONDITION_FAILED => StepUpdate::Stale,
+            // Transport failures and timeouts are reported as a 500.
+            Err(failure)
+                if failure.status.is_server_error()
+                    || failure.status == StatusCode::REQUEST_TIMEOUT =>
+            {
+                StepUpdate::Unknown
+            }
+            Err(_) => StepUpdate::Refused,
+        }
     }
 
     pub fn update_run(
@@ -3472,6 +3531,7 @@ mod tests {
                 "workspace ready",
                 None,
             )
+            .map(|_| ())
             .context("could not report step workspace_prepare to RustGrid")
     }
 

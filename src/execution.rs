@@ -4575,7 +4575,7 @@ fn run_quality_gates_inner(
                 reporter.dependency_state().as_ref(),
             )?
         };
-        reporter.step(
+        let running_step = reporter.open_step(
             &gate_policy.id,
             StepStatus::Running,
             &format!("Running quality gate: {effective_command}"),
@@ -4791,7 +4791,7 @@ fn run_quality_gates_inner(
                 budget.gate_started(&gate_policy.id, gate_limit);
             }
             attempted.insert(gate_policy.id.clone());
-            let timer = progress.start(api, &run.id, &gate_policy.id);
+            let live = progress.start(api, &run.id, running_step);
             let checked = run_gate_with_memory_retry(
                 reporter,
                 &gate_policy.id,
@@ -4803,7 +4803,8 @@ fn run_quality_gates_inner(
                 },
                 run_gate,
             );
-            drop(timer);
+            // Before the gate's result is reported, so no update can follow it.
+            drop(live);
             if let Some(budget) = reporter.time_budget() {
                 match &checked {
                     Ok(checked) => budget.gate_finished(

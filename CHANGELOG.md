@@ -5,6 +5,16 @@ Semantic Versioning.
 
 ## Unreleased
 
+### Added
+
+- While a quality gate runs, its running step in the run's activity is updated
+  about once a minute with the time, the attempt, the current stage, and test
+  counts for `cargo xtask ci-gate`. Counts from a finished test stage are
+  marked as earlier. An update that is delayed past the end of the gate is
+  refused by RustGrid instead of appearing after the gate's result; if RustGrid
+  can't confirm that within five seconds, the run carries on, and a late update
+  still shows the time it was observed.
+
 ## 1.30.0 - 2026-12-27
 
 ### Added

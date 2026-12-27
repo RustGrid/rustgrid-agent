@@ -1683,14 +1683,16 @@ fn report_item(
             json!({"event_type": "agent.message", "message": text, "turn": session.turn, "at": at}),
             &key(id),
         ),
-        TraceItem::Phase { id, message } => client.append_step(
-            run_id,
-            u64::from(stable_uuid(&format!("{run_id}:{id}")).as_u128() as u32),
-            &format!("ide_{}", message.to_ascii_lowercase().replace(' ', "_")),
-            StepStatus::Running,
-            message,
-            Some(json!({"source": "claude-code-ide", "turn": session.turn})),
-        ),
+        TraceItem::Phase { id, message } => client
+            .append_step(
+                run_id,
+                u64::from(stable_uuid(&format!("{run_id}:{id}")).as_u128() as u32),
+                &format!("ide_{}", message.to_ascii_lowercase().replace(' ', "_")),
+                StepStatus::Running,
+                message,
+                Some(json!({"source": "claude-code-ide", "turn": session.turn})),
+            )
+            .map(|_| ()),
         TraceItem::Command {
             id,
             command,
