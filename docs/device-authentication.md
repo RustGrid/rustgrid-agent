@@ -101,7 +101,7 @@ credential.
 ## Credential storage and precedence
 
 Interactive secrets use macOS Keychain, Windows Credential Manager, or Linux
-Secret Service through the `keyring` crate. A headless system without a working
+Secret Service through the native `keyring-core` stores. A headless system without a working
 OS store receives a warning and uses an atomic owner-only file under its user
 configuration directory. The fallback rejects symlinks and broad permissions.
 The project configuration stores only non-secret identity and storage metadata.
