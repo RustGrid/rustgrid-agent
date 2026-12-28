@@ -108,6 +108,41 @@ mod tests {
     use crate::error::InfrastructureError;
     use crate::run_error::RunFailure;
 
+    fn pull_request_summary() -> RunSummary {
+        RunSummary {
+            ticket_key: "RG-1".into(),
+            branch: "agent/rg-1".into(),
+            stale_branch: None,
+            commit: "abc".into(),
+            pull_request_url: "https://example.test/o/r/pull/1".into(),
+            direct_operation_summary: None,
+            validation_note: None,
+            starting_point: None,
+        }
+    }
+
+    #[test]
+    fn output_summary_defaults_to_the_pull_request_url_alone() {
+        assert_eq!(
+            pull_request_summary().output_summary(),
+            "https://example.test/o/r/pull/1"
+        );
+    }
+
+    #[test]
+    fn output_summary_prefers_direct_summary_then_appends_starting_point_and_validation_note() {
+        let summary = RunSummary {
+            direct_operation_summary: Some("Updated labels.".into()),
+            starting_point: Some("branch main".into()),
+            validation_note: Some("Validation deferred.".into()),
+            ..pull_request_summary()
+        };
+        assert_eq!(
+            summary.output_summary(),
+            "Updated labels.\nStarted from branch main.\nValidation deferred."
+        );
+    }
+
     #[test]
     fn resolves_terminal_signals_before_generic_errors() {
         let result = Err(ExecutionFailure::new(
