@@ -1598,3 +1598,54 @@ fn the_input_digest_is_the_canonical_bodys_and_names_the_key() {
         .collect::<String>();
     assert_eq!(digest, expected[..32]);
 }
+
+fn reported_completion_usage(resource_usage: Value, event_usage: Value) -> Option<Value> {
+    let mut script = Script::new(vec![vec![
+        json!({"type": "agent.session.created"}),
+        json!({"type": "agent.session.environment.connected"}),
+        root_turn_created(),
+        json!({"type": "agent.session.turn.completed", "turn": {
+            "id": "turn_root", "subagent_id": null, "usage": event_usage
+        }}),
+    ]]);
+    script.turns = VecDeque::from([json!({"status": "completed", "usage": resource_usage})]);
+    let server = FakeExecServer::new(false);
+    script.connected = Some(server.record.clone());
+    let mock = Mock::start(script).expect("isolated loopback mock must bind");
+    let (result, output) = run_drive(&mock, &server, "run-1-implement-input-1");
+    result.unwrap();
+    let completed = serde_json::from_str::<Value>(output.lines().last().unwrap()).unwrap();
+    assert_eq!(completed["type"], "turn.completed");
+    completed.get("usage").cloned()
+}
+
+#[test]
+fn completion_usage_survives_incomplete_turn_resource() {
+    let expected = json!({"input_tokens": 1200, "cached_input_tokens": 800,
+        "output_tokens": 300, "reasoning_output_tokens": 120, "total_tokens": 1500});
+    for incomplete in [Value::Null, json!({}), json!({"input_tokens": 1200})] {
+        assert_eq!(
+            reported_completion_usage(incomplete, usage()),
+            Some(expected.clone())
+        );
+    }
+}
+
+#[test]
+fn valid_turn_resource_usage_precedes_event_usage() {
+    let resource = json!({"input_tokens": 9, "output_tokens": 3});
+    assert_eq!(
+        reported_completion_usage(resource, usage()),
+        Some(json!({
+            "input_tokens": 9, "output_tokens": 3, "total_tokens": 12
+        }))
+    );
+}
+
+#[test]
+fn incomplete_resource_and_event_usage_remain_unknown() {
+    assert_eq!(
+        reported_completion_usage(json!({"input_tokens": 5}), json!({"output_tokens": 2})),
+        None
+    );
+}
