@@ -5,6 +5,16 @@ Semantic Versioning.
 
 ## Unreleased
 
+## 1.31.1 - 2026-12-28
+
+### Fixed
+
+- Preserve valid root-turn token usage from the Agents API completion event
+  when the final turn resource's usage is absent or incomplete (AGENT-116).
+  A valid final resource still takes precedence; when neither source contains
+  valid input and output counts, usage remains unavailable. This does not
+  reconstruct historical usage or establish promotional-credit settlement.
+
 ## 1.31.0 - 2026-12-27
 
 ### Added
