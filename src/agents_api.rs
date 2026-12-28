@@ -1115,7 +1115,11 @@ fn report(
                 .root_turn
                 .as_deref()
                 .and_then(|turn| gateway.get_turn(turn).ok())
-                .and_then(|turn| turn.get("usage").filter(|usage| !usage.is_null()).cloned())
+                .and_then(|turn| {
+                    turn.get("usage")
+                        .filter(|usage| codex_usage(usage).is_some())
+                        .cloned()
+                })
                 .or(usage);
             writeln!(out, "{}", turn_completed_line(usage.as_ref()))?;
             out.flush()?;
