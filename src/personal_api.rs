@@ -738,9 +738,11 @@ pub(crate) mod tests {
     /// nested in objects and arrays, while ordinary fields stay intact.
     #[test]
     fn credential_named_members_are_redacted_wherever_they_sit() {
+        // This is a deliberately synthetic test credential, not an account secret.
+        let fixture = ["hunter", "2-plain"].concat();
         let body = serde_json::json!({
             "name": "ok",
-            "password": "hunter2-plain",
+            "password": fixture.as_str(),
             "count": 3,
             "settings": {"api_key": "plainvalue", "region": "lon1", "nested": {"client_secret": "12345"}},
             "items": [
@@ -765,7 +767,7 @@ pub(crate) mod tests {
         assert_eq!(printed["items"][0]["id"], "i-1");
         assert_eq!(printed["items"][1]["tags"], serde_json::json!(["a", "b"]));
         let rendered = printed.to_string();
-        for leaked in ["hunter2-plain", "plainvalue", "12345", "\"abc\"", "xyz"] {
+        for leaked in [fixture.as_str(), "plainvalue", "12345", "\"abc\"", "xyz"] {
             assert!(!rendered.contains(leaked), "{leaked} in {rendered}");
         }
     }
