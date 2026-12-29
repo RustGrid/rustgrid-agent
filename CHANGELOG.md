@@ -5,12 +5,23 @@ Semantic Versioning.
 
 ## Unreleased
 
+## 1.32.0 - 2026-12-29
+
 ### Added
 
 - Honor an explicitly approved repository local-only completion policy
   (AGENT-119). Required local gates must pass on the delivered source tree,
   including recovery; GitHub workflow evaluation is recorded as not run.
-  GitHub merge checks and protection remain independent.
+  GitHub merge checks and protection remain independent. Requires backend
+  capability-aware admission and a signed explicit policy; omission retains
+  the existing GitHub-required completion behavior.
+- Report available cumulative root-turn token usage during and at the end of
+  self-hosted OpenAI Agents API runs (AGENT-118). Bounded readback obtains
+  delayed usage, and durable revisions replace rather than add repeated
+  observations after worker restart. Use the approved model identity; never
+  invent missing or unavailable token counts. The provider may not expose
+  per-call usage, and estimates are not actual invoiced charges. Ambiguous
+  aggregate pricing requires the corresponding backend pricing guard.
 
 ## 1.31.1 - 2026-12-28
 
