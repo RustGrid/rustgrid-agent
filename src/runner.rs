@@ -444,11 +444,17 @@ fn execute_claimed(
                 &execution_policy,
                 &running,
             );
-            let (status, message) = match result {
-                Ok(()) => (StepStatus::Completed, "Submitted Standard site build"),
-                Err(reason) => (StepStatus::Failed, reason),
+            // Fixed words and the typed outcome only: nothing RustGrid or
+            // the site wrote reaches the step log.
+            let (status, message, outcome) = match &result {
+                Ok(receipt) => (
+                    StepStatus::Completed,
+                    receipt.message(),
+                    Some(json!({"outcome": receipt.outcome, "replayed": receipt.replayed})),
+                ),
+                Err(reason) => (StepStatus::Failed, *reason, None),
             };
-            reporter.step("standard_build", status, message, None)?;
+            reporter.step("standard_build", status, message, outcome)?;
             result.map_err(anyhow::Error::msg)?;
             return Ok(non_repository_summary(ticket, message.into()));
         }

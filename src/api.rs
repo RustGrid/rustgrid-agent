@@ -745,6 +745,14 @@ impl RustGridClient {
         }
     }
 
+    /// [`Self::for_tests`] with a credential of the test's own.
+    #[cfg(test)]
+    pub(crate) fn for_tests_with_key(base_url: &str, api_key: &str) -> Self {
+        let mut client = Self::for_tests(base_url);
+        client.api_key = api_key.to_owned();
+        client
+    }
+
     /// Replaces the capabilities this worker advertises in its heartbeat.
     /// RustGrid only assigns work whose kind the worker advertises.
     pub fn with_capabilities(mut self, capabilities: Vec<String>) -> Self {
@@ -2069,31 +2077,86 @@ impl RustGridClient {
         )
     }
 
-    // Managed source and builds must never follow a redirect with worker
-    // authorization or site data. Keep both endpoints on this run's origin.
-    pub(crate) fn standard_request(
+    /// One call on the run's Standard source route (ADD-731): `GET` reads the
+    /// site's source, `POST` with a JSON `body` submits the run's whole new
+    /// tree. Returns the status and at most `max_response` bytes of the
+    /// answer, for `crate::standard` to decode.
+    ///
+    /// The worker credential and the site's data must never follow a
+    /// redirect, so this call has a client of its own that follows none.
+    /// Nothing of either body is logged. A transport error, a `5xx` or a
+    /// `429` is tried again: the read changes nothing, and the submission
+    /// carries its idempotency key in the body, so a repeat replays.
+    pub(crate) fn standard_source_call(
         &self,
         run: Uuid,
-        build: Option<String>,
-    ) -> Result<reqwest::blocking::Response> {
+        body: Option<&[u8]>,
+        max_response: u64,
+    ) -> Result<(StatusCode, Vec<u8>)> {
+        const ATTEMPTS: u32 = 3;
         let http = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(60))
+            .user_agent(concat!("rustgrid-agent/", env!("CARGO_PKG_VERSION")))
             .build()?;
-        let base = format!("{}/{RUNS}/{run}/standard", self.base_url);
-        let request = match build {
-            None => http.get(format!("{base}/source")),
-            Some(html) => http
-                .post(format!("{base}/build"))
-                .header("Idempotency-Key", format!("standard-build-{run}"))
-                .header("Content-Type", "text/html; charset=utf-8")
-                .body(html),
-        };
-        let response = request.bearer_auth(&self.api_key).send()?;
-        if !response.status().is_success() {
-            bail!("Standard route rejected the request");
+        let url = format!("{}/{RUNS}/{run}/standard-source", self.base_url);
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let request = match body {
+                None => http.get(&url),
+                Some(body) => http
+                    .post(&url)
+                    .header("Content-Type", "application/json")
+                    .body(body.to_vec()),
+            };
+            let answer = request
+                .bearer_auth(&self.api_key)
+                .header("Accept", "application/json")
+                .send()
+                .ok()
+                .and_then(|response| {
+                    let status = response.status();
+                    let retry_after = response
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.parse::<u64>().ok());
+                    let mut bytes = Vec::new();
+                    response
+                        .take(max_response.saturating_add(1))
+                        .read_to_end(&mut bytes)
+                        .ok()?;
+                    Some((status, retry_after, bytes))
+                });
+            let again = match &answer {
+                None => true,
+                Some((status, _, _)) => {
+                    *status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+                }
+            };
+            if again && attempt < ATTEMPTS {
+                let delay = match answer.and_then(|(_, retry_after, _)| retry_after) {
+                    Some(seconds) => Duration::from_secs(seconds.min(5)),
+                    None => Duration::from_millis(250 * u64::from(attempt)),
+                };
+                std::thread::sleep(delay);
+                continue;
+            }
+            let Some((status, _, bytes)) = answer else {
+                bail!("Standard source route could not be reached");
+            };
+            if bytes.len() as u64 > max_response {
+                bail!("Standard source route answered with too large a body");
+            }
+            return Ok((status, bytes));
         }
-        Ok(response)
+    }
+
+    /// Whether `bytes` hold this worker's own credential.
+    pub(crate) fn credential_appears_in(&self, bytes: &[u8]) -> bool {
+        let key = self.api_key.as_bytes();
+        !key.is_empty() && bytes.windows(key.len()).any(|window| window == key)
     }
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {

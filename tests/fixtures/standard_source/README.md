@@ -1,0 +1,63 @@
+# Standard source route: recorded backend fixture (AGENT-114)
+
+Everything here comes from the real RustGrid backend, repository
+`RustGrid/rustgrid`, `main` at `7f4952036a38695af2af60e17f4b83dfb6aa50ce`.
+
+| File | Where it comes from |
+| --- | --- |
+| `backend_exchanges.json` | Recorded by that backend's own router on 2026-12-29 while this worker's client and Standard mode ran against it (below). Each exchange is the method, path, request body, status and response body as text. No header is recorded, so no credential is. |
+| `openapi_extract.json` | `apps/openapi.current.json` at that commit: the path `/api/v1/agent-runs/{run_id}/standard-source` and the schemas it refers to, unchanged. |
+| `backend_harness/worker_interop.rs` | The capture harness. It is a backend integration test, kept here because it is not part of the backend repository. |
+
+The route itself is `crates/ticket-http/src/agents/standard_source.rs`; its
+rules are in the backend's `docs/standard_sites.md`.
+
+## What was run
+
+The harness builds on the backend's own Standard sites integration world
+(`apps/ticket-cmd/tests/it/standard_sites_it.rs`): the real router and
+services, PostgreSQL (18.7, a private throwaway instance), the real `git`
+binary and local folders for the stores. As everywhere in that suite, the
+hosted worker and its session are rows, and a run's admission is the one
+the real hand-over makes, called directly. It served the router on loopback
+and recorded every exchange on the route.
+
+Against it, `standard::tests::live_backend_interoperability` in this
+repository ran the worker's real client (`RustGridClient`) and mode
+(`standard::run`) with worker credentials of that throwaway database:
+
+| Scenario | Run | Recorded |
+| --- | --- | --- |
+| `denied_not_admitted` | a step run never admitted | `GET` → `409 standard_run_not_admitted` |
+| `denied_not_bound` | the same run, with another run's worker credential | `GET` → `403 standard_source_not_bound` |
+| `first_build` | an admitted run on an unbuilt site | `GET` → empty tree, `POST` → `built` |
+| `retry_replays` | the same run, the same work again | `POST` → the same receipt, `replayed: true` |
+| `key_reused` | the same run, another body under the first key | `POST` → `409 idempotency_key_reused` |
+| `unchanged` | a later run of the site, admitted on the built head, changing only notes outside the output | `GET` → head and tree, `POST` → `unchanged`, no version |
+| `head_moved_setup`, `head_moved` | two runs admitted on the same empty head; the second submits after the first | `POST` → `409 source_head_moved` |
+| `build_refused` | a tree holding `site/.env` | `POST` → `400 site_build_refused`, `forbidden_file` |
+
+The other tests in `src/standard/tests.rs` replay these: the worker must
+send exactly the recorded requests and read the recorded answers.
+
+No hosted VM, model, provider, production data or paid service was used.
+The ids in the file are random ids of the throwaway database.
+
+## Recording it again
+
+1. In a checkout of the backend at the commit to check, copy
+   `backend_harness/worker_interop.rs` to
+   `apps/ticket-cmd/tests/it/standard_sites_it/worker_interop.rs` and add
+   `mod worker_interop;` beside the other modules at the end of
+   `apps/ticket-cmd/tests/it/standard_sites_it.rs`.
+2. Start it with the backend's usual integration-test settings and an empty
+   folder (the file's header has the command). It writes `session.json` and
+   keeps `exchanges.json` up to date.
+3. Here, run
+   `AGENT114_SESSION=<folder>/session.json cargo test --locked --lib -- --ignored --exact standard::tests::live_backend_interoperability`.
+4. Create `<folder>/stop`. Group `exchanges.json` by its `scenario` markers
+   into `backend_exchanges.json` and record the backend commit in `source`
+   there and in `openapi_extract.json`.
+
+`session.json` holds worker credentials of the throwaway database. Do not
+commit it.
