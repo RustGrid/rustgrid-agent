@@ -496,7 +496,7 @@ fn heartbeat_advertises_configured_capacity() {
 }
 
 #[test]
-fn heartbeat_advertises_the_verification_starting_point_and_approved_gate_capabilities() {
+fn heartbeat_advertises_verification_starting_point_and_both_approved_gate_capabilities() {
     let Some((url, request)) = server(json!({})) else {
         return;
     };
@@ -505,9 +505,10 @@ fn heartbeat_advertises_the_verification_starting_point_and_approved_gate_capabi
     assert!(client.advertises(rustgrid_agent::starting_point::CAPABILITY));
     assert!(client.advertises(rustgrid_agent::starting_point::START_COMMIT_CAPABILITY));
     assert!(client.advertises(rustgrid_agent::manifest::QUALITY_GATE_POLICY_CAPABILITY));
+    assert!(client.advertises(rustgrid_agent::manifest::LOCAL_GATES_ONLY_COMPLETION_CAPABILITY));
     client.heartbeat("worker-1").unwrap();
     assert!(request.recv().unwrap().contains(
-        "\"capabilities\":[\"verification\",\"run_starting_point\",\"run_start_commit\",\"quality_gate_policy\"]"
+        "\"capabilities\":[\"verification\",\"run_starting_point\",\"run_start_commit\",\"quality_gate_policy\",\"local_gates_only_completion\"]"
     ));
 
     let Some((url, request)) = server(json!({})) else {

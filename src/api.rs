@@ -264,6 +264,7 @@ fn default_capabilities() -> Vec<String> {
         crate::starting_point::CAPABILITY.to_owned(),
         crate::starting_point::START_COMMIT_CAPABILITY.to_owned(),
         crate::manifest::QUALITY_GATE_POLICY_CAPABILITY.to_owned(),
+        crate::manifest::LOCAL_GATES_ONLY_COMPLETION_CAPABILITY.to_owned(),
     ]
 }
 
@@ -3323,6 +3324,7 @@ mod tests {
             repository_id: 7,
             tooling: vec![],
             required_checks: vec![],
+            completion_mode: Default::default(),
         };
         let body =
             quality_gate_not_run_body("run-1", "gate-1", "true", "No tool", Some((&policy, None)));
