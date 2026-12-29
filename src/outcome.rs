@@ -124,6 +124,23 @@ mod tests {
     }
 
     #[test]
+    fn lease_loss_takes_precedence_over_success_and_timeout() {
+        let summary = RunSummary {
+            ticket_key: "RG-1".into(),
+            branch: "agent/rg-1".into(),
+            stale_branch: None,
+            commit: "abc".into(),
+            pull_request_url: "https://github.com/o/r/pull/1".into(),
+            direct_operation_summary: None,
+            validation_note: None,
+            starting_point: None,
+        };
+        let outcome = RunOutcome::resolve(Ok(summary), true, true, true, false, 30);
+        assert!(matches!(outcome, RunOutcome::LeaseLost(_)));
+        assert!(outcome.should_retain_sandbox());
+    }
+
+    #[test]
     fn a_conflict_resolution_cut_short_by_the_time_budget_reports_the_conflict() {
         let result = Err(ExecutionFailure::from_anyhow(anyhow::Error::new(
             RunFailure::MergeConflict {
