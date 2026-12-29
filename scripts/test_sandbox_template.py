@@ -712,7 +712,8 @@ class ImageTest(unittest.TestCase):
         # GPT-6.3 Astra needs 0.177.1 with a ChatGPT sign-in, GPT-6.2 Sol 0.166.0.
         self.assertGreaterEqual(tuple(map(int, version.split("."))), (0, 177, 1))
         # One version: the worker's container and the one CI builds.
-        self.assertIn(f"\nARG CODEX_VERSION={version}\n", (ROOT / "Dockerfile").read_text())
+        worker = (ROOT / "Dockerfile").read_text()
+        self.assertIn(f"\nARG CODEX_VERSION={version}\n", worker)
         self.assertIn(f"\n          CODEX_VERSION: {version}\n",
                       (ROOT / ".github/workflows/ci.yml").read_text())
         hashes = dict(re.findall(
@@ -720,6 +721,8 @@ class ImageTest(unittest.TestCase):
             replace))
         self.assertEqual(sorted(hashes), ["amd64", "arm64"])
         self.assertNotEqual(hashes["amd64"], hashes["arm64"])
+        for platform, arch in (("amd64", "x64"), ("arm64", "arm64")):
+            self.assertIn(f"{version}-linux-{arch}) echo {hashes[platform]} ;;", worker)
         self.assertIn("amd64) codex_arch=x64; codex_target=x86_64-unknown-linux-musl;", replace)
         self.assertIn("arm64) codex_arch=arm64; codex_target=aarch64-unknown-linux-musl;", replace)
         # Checked against the pinned integrity before the base's release goes.

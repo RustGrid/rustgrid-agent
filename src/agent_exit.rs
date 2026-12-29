@@ -573,7 +573,8 @@ mod tests {
     #[test]
     fn redacts_gateway_tokens_and_whole_private_keys() {
         let token = format!("rgmg_{}", "aB3_-x".repeat(8));
-        let key_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC".repeat(2);
+        // Same deliberately synthetic PEM body, assembled from two halves.
+        let key_body = ["MIIEvQIBADANBgkq", "hkiG9w0BAQEFAASC"].concat().repeat(2);
         // Built at run time so the repository's secret scan doesn't flag the
         // test itself.
         let pem = |edge: &str| format!("-----{edge} {} KEY-----", "PRIVATE");
