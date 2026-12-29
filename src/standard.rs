@@ -17,7 +17,7 @@
 use std::{
     collections::BTreeSet,
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -40,7 +40,11 @@ const POLICY: &str = "Standard requires a dedicated build policy";
 const NOT_HOSTED: &str = "Standard requires a disposable hosted VM";
 const NOT_BOUND_HERE: &str = "Standard requires this run's hosted gateway binding";
 const NOT_SELECTED: &str = "Standard source mode is not set by the run's validated policy";
-const NO_SITE_STEP: &str = "This worker has no step that changes a Standard site's source yet";
+pub(crate) const SESSION: &str = "The run's agent session on the Standard site did not finish";
+/// What a run reports when its agent verifiably changed nothing.
+pub(crate) const UNTOUCHED: &str =
+    "The agent session left the Standard site as it was; nothing was submitted";
+const SCRATCH: &str = "Standard site folder could not be set up for the agent session";
 const STOPPED: &str = "The run stopped before its Standard site source was submitted";
 const SOURCE: &str = "Standard source could not be read";
 const SOURCE_INVALID: &str = "Standard source answer was not a valid site tree";
@@ -162,31 +166,71 @@ impl Receipt {
 /// A site's source as files: paths sorted, each unique.
 type Tree = Vec<(String, Vec<u8>)>;
 
-/// What changes a site's source. It is given the folder that holds the tree
-/// RustGrid served, and answers with what changed, in plain language for the
-/// site's owner (1 to 300 characters, no ids).
-pub(crate) type SiteStep<'a> = &'a mut dyn FnMut(&Path) -> Step<String>;
+/// What changes the tree: it is given the folder and returns the summary of
+/// its change, or `None` when it changed nothing and nothing is to be sent.
+/// A delivered run's step is the run's model session ([`session`]).
+pub(crate) type SiteStep<'a> = &'a mut dyn FnMut(&Path) -> Step<Option<String>>;
 
+/// Whether this worker was started with Standard builds on. Off by default.
+fn enabled() -> bool {
+    #[cfg(test)]
+    if tests::ENABLED.with(std::cell::Cell::get) {
+        return true;
+    }
+    std::env::var_os("RUSTGRID_STANDARD_ENABLED").as_deref() == Some("1".as_ref())
+}
+
+/// Runs a delivered Standard run: `site_step` changes the site in a private
+/// folder inside `workspace`, the run's own directory, and the folder is
+/// submitted for RustGrid to build. `None` when the step changed nothing.
 pub(crate) fn execute(
     api: &RustGridClient,
     config: &Config,
     manifest: &ExecutionManifest,
     policy: &ExecutionPolicy,
     running: &AtomicBool,
-) -> Step<Receipt> {
+    workspace: &Path,
+    site_step: SiteStep<'_>,
+) -> Step<Option<Receipt>> {
     run(
         api,
         config,
         manifest,
         policy,
         running,
-        std::env::var_os("RUSTGRID_STANDARD_ENABLED").as_deref() == Some("1".as_ref()),
-        // The step that lets the run's model change the tree is not part of
-        // this worker yet, so a Standard run ends here before any request.
-        None,
+        enabled(),
+        workspace,
+        site_step,
     )
 }
 
+/// The run's private site folder, removed with everything in it when the
+/// attempt ends, however it ends.
+struct SiteFolder(PathBuf);
+
+impl SiteFolder {
+    /// A new, empty folder: what an earlier attempt of the run left is gone.
+    fn create(workspace: &Path) -> std::io::Result<Self> {
+        let path = workspace.join("site");
+        match fs::symlink_metadata(&path) {
+            Ok(found) if found.is_dir() => fs::remove_dir_all(&path)?,
+            Ok(_) => fs::remove_file(&path)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        fs::create_dir_all(workspace)?;
+        fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for SiteFolder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run(
     api: &RustGridClient,
     config: &Config,
@@ -194,8 +238,9 @@ fn run(
     execution: &ExecutionPolicy,
     running: &AtomicBool,
     enabled: bool,
-    site_step: Option<SiteStep<'_>>,
-) -> Step<Receipt> {
+    workspace: &Path,
+    site_step: SiteStep<'_>,
+) -> Step<Option<Receipt>> {
     if !enabled {
         return Err(DISABLED);
     }
@@ -214,6 +259,7 @@ fn run(
         return Err(NOT_BOUND_HERE);
     }
     let run = Uuid::parse_str(id).map_err(|_| NOT_BOUND_HERE)?;
+    // Only the policy the manifest's hash covers selects the mode.
     if manifest.execution_policy["source_mode"] != "standard"
         || manifest
             .run
@@ -223,9 +269,6 @@ fn run(
     {
         return Err(NOT_SELECTED);
     }
-    let Some(site_step) = site_step else {
-        return Err(NO_SITE_STEP);
-    };
     let live = || {
         if running.load(Ordering::SeqCst) {
             Ok(())
@@ -237,15 +280,14 @@ fn run(
 
     // The read is where RustGrid admits or refuses this worker for this run.
     let (head, tree) = read_source(api, run)?;
-    let folder = tempfile::Builder::new()
-        .prefix("rustgrid-standard-site-")
-        .tempdir()
-        .map_err(|_| WORKSPACE)?;
-    write_tree(folder.path(), &tree).map_err(|_| WORKSPACE)?;
+    let folder = SiteFolder::create(workspace).map_err(|_| WORKSPACE)?;
+    write_tree(&folder.0, &tree).map_err(|_| WORKSPACE)?;
     drop(tree);
     live()?;
 
-    let summary = site_step(folder.path())?;
+    let Some(summary) = site_step(&folder.0)? else {
+        return Ok(None);
+    };
     let summary = summary.trim();
     if summary.is_empty()
         || summary.chars().count() > MAX_SUMMARY_CHARS
@@ -253,7 +295,7 @@ fn run(
     {
         return Err(SUMMARY);
     }
-    let tree = collect_tree(folder.path())?;
+    let tree = collect_tree(&folder.0)?;
     let leaked = |bytes: &[u8]| api.credential_appears_in(bytes);
     if leaked(summary.as_bytes())
         || tree
@@ -263,7 +305,7 @@ fn run(
         return Err(CREDENTIAL);
     }
     live()?;
-    submit(api, run, head.as_deref(), &tree, summary)
+    submit(api, run, head.as_deref(), &tree, summary).map(Some)
 }
 
 /// `GET`: the head the run builds on and the tree at it.
@@ -528,5 +570,6 @@ fn collect_tree(root: &Path) -> Step<Tree> {
     Ok(tree)
 }
 
+pub(crate) mod session;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

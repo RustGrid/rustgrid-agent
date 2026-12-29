@@ -437,25 +437,60 @@ fn execute_claimed(
         }
         if manifest.is_standard() {
             reporter.set_phase(RunPhase::Preparing);
+            // The site step is the run's own agent session. Its failure is
+            // an ordinary session failure, kept as it is for the run's end.
+            let session_failure = RefCell::new(None::<anyhow::Error>);
+            let session = crate::standard::session::SiteSession {
+                app: context,
+                api,
+                reporter: &reporter,
+                running: &running,
+                manifest: &manifest,
+                executor: &executor,
+                ticket,
+            };
+            let mut site_step = |folder: &std::path::Path| {
+                let edited = session.edit(folder).map_err(|error| {
+                    session_failure.replace(Some(error));
+                    crate::standard::SESSION
+                })?;
+                // What is left is the worker's: checking the folder, then
+                // handing it to RustGrid.
+                reporter.set_phase(RunPhase::Verifying);
+                reporter.set_phase(RunPhase::Publishing);
+                Ok(edited)
+            };
             let result = crate::standard::execute(
                 api,
                 &context.config,
                 &manifest,
                 &execution_policy,
                 &running,
+                &context.workspace_root.join(&workspace_id),
+                &mut site_step,
             );
             // Fixed words and the typed outcome only: nothing RustGrid or
             // the site wrote reaches the step log.
             let (status, message, outcome) = match &result {
-                Ok(receipt) => (
+                Ok(Some(receipt)) => (
                     StepStatus::Completed,
                     receipt.message(),
                     Some(json!({"outcome": receipt.outcome, "replayed": receipt.replayed})),
                 ),
+                Ok(None) => (
+                    StepStatus::Completed,
+                    crate::standard::UNTOUCHED,
+                    Some(json!({"outcome": "untouched"})),
+                ),
                 Err(reason) => (StepStatus::Failed, *reason, None),
             };
             reporter.step("standard_build", status, message, outcome)?;
+            if let Some(failure) = session_failure.into_inner() {
+                return Err(failure);
+            }
             result.map_err(anyhow::Error::msg)?;
+            // The preview RustGrid built waits for the site's owner.
+            reporter.set_phase(RunPhase::AwaitingReview);
             return Ok(non_repository_summary(ticket, message.into()));
         }
         if let Some(operation) = direct_operation(&manifest)? {
@@ -4914,3 +4949,7 @@ mod tests {
         WorkerProcessLock::acquire_for(directory.path(), "worker-1").unwrap();
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "runner_standard_tests.rs"]
+mod standard_tests;

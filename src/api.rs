@@ -3222,6 +3222,89 @@ pub(crate) mod test_support {
         )
     }
 
+    /// One request a [`routed_server`] received.
+    #[derive(Clone, Debug)]
+    pub(crate) struct Routed {
+        pub method: String,
+        /// The path with its query, as sent.
+        pub path: String,
+        pub body: String,
+    }
+
+    /// A RustGrid stand-in for a whole run: every request, from whichever of
+    /// the run's threads, is answered by `answer` with a status line and a
+    /// body, and kept in order of arrival.
+    pub(crate) fn routed_server(
+        answer: impl Fn(&Routed) -> (&'static str, String) + Send + Sync + 'static,
+    ) -> (
+        RustGridClient,
+        std::sync::Arc<std::sync::Mutex<Vec<Routed>>>,
+    ) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::{Arc, Mutex};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap_or_else(|error| panic!("could not bind the loopback test server: {error}"));
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&received);
+        let answer = Arc::new(answer);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let (log, answer) = (Arc::clone(&log), Arc::clone(&answer));
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut parts = line.split_whitespace();
+                    let method = parts.next().unwrap_or_default().to_owned();
+                    let path = parts.next().unwrap_or_default().to_owned();
+                    let mut length = 0;
+                    loop {
+                        let mut header = String::new();
+                        if reader.read_line(&mut header).unwrap_or(0) == 0
+                            || header.trim().is_empty()
+                        {
+                            break;
+                        }
+                        if let Some(value) =
+                            header.to_ascii_lowercase().strip_prefix("content-length:")
+                        {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                    let mut payload = vec![0; length];
+                    if reader.read_exact(&mut payload).is_err() {
+                        return;
+                    }
+                    let request = Routed {
+                        method,
+                        path,
+                        body: String::from_utf8_lossy(&payload).into_owned(),
+                    };
+                    let (status, body) = answer(&request);
+                    // A ticket is read with its row version, as RustGrid sends it.
+                    let etag = request
+                        .path
+                        .strip_prefix("/tickets/")
+                        .filter(|id| !id.contains(['/', '?']))
+                        .map(|id| format!("ETag: \"tickets:{id}:1\"\r\n"))
+                        .unwrap_or_default();
+                    log.lock().unwrap().push(request);
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\n{etag}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                });
+            }
+        });
+        (RustGridClient::for_tests(&url), received)
+    }
+
     fn serve(
         responses: Vec<(&'static str, String)>,
         failure_headers: String,

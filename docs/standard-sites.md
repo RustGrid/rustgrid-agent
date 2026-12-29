@@ -7,9 +7,13 @@ from rustgrid `main` at `7f4952036a38695af2af60e17f4b83dfb6aa50ce`
 `docs/standard_sites.md`, `apps/openapi.current.json`), and checked against
 that backend running: see [Proof](#proof).
 
-Standard is off by default, and this worker cannot yet finish a Standard
-run: see [What is not here](#what-is-not-here). Nothing in this mode
-advertises a capability, routes work, provisions a VM or spends money.
+Standard is off by default. With the opt-in, a delivered Standard run goes
+through the same runner entry as every run: the run's agent session changes
+the site in a private folder, and the worker hands the folder to RustGrid to
+build. RustGrid does not deliver such a run yet: see
+[What the backend must emit](#what-the-backend-must-emit). Nothing in this
+mode advertises a capability, routes work, provisions a VM or spends money
+by itself.
 
 ## The route
 
@@ -91,69 +95,176 @@ attempt to the next.
 2. Reads the source. A refusal ends the run (above).
 3. Checks the tree it was served (paths by the contract's rule, which also
    keeps every file inside the site's folder; valid hexadecimal; no path
-   twice or both file and folder) and writes it into a private temporary
-   folder. A tree that fails the check is not written at all.
-4. Runs the site step on that folder. The step is given the folder and
-   nothing else: no client, no credential, no configuration. It answers
-   with a summary of the change for the owner (1 to 300 characters).
+   twice or both file and folder) and writes it into the run's private site
+   folder, `<workspace root>/<run id>/site`. A tree that fails the check is
+   not written at all. What an earlier attempt of the run left there is
+   deleted first, and the folder is deleted when the attempt ends, however
+   it ends.
+4. Runs the site step on that folder: the run's agent session (below). It
+   answers whether it changed the site, and with a summary of the change
+   for the owner (1 to 300 characters).
 5. Reads the folder back as the whole new tree. A link, a device or a name
    the contract does not allow refuses the tree; nothing is left out
    silently. A tree or summary that holds the worker's own credential is
    never submitted.
 6. Submits it on the head it read, and reports the typed outcome.
 
-Only fixed diagnostics and the typed outcome (`outcome`, `replayed`) reach
-the step log. Route bodies, file contents, paths and RustGrid's own error
-messages do not.
+The run's states are the usual ones: preparing (the read), executing (the
+session), verifying and publishing (the folder is checked and submitted),
+then awaiting review (the preview RustGrid built waits for the site's
+owner) and succeeded; or failed, blocked, cancelled or timed out. The step
+log has the session's own steps and one `standard_build` step.
 
-The worker holds at most 32 MiB of source for one site (the contract
-allows 250 MB; see below).
+## The site step
+
+The step is the implementation session every run has
+(`execution::run_site_session` calls the same session loop as a repository
+run): the agent command of the validated policy, a run-scoped model gateway
+token, the run user of the disposable VM, the same limits, idle watchdog,
+trace, usage report and stop handling. Nothing is a second implementation.
+
+- **What it is given.** The site folder as its working directory, and a
+  prompt made of the ticket's key, title and description, the run's
+  instructions, and the rules of a site folder (the recipe, plain files
+  only, no secrets, nothing outside the folder). Ticket attachments are not
+  staged for it yet.
+- **What it is not given.** The worker credential, the client, the worker's
+  configuration, or any route to the site but the files in the folder. Its
+  environment is the policy's allowlist and the gateway token, as for any
+  run.
+- **How its change is known.** The session loop tells what an agent changed
+  by asking Git. For the length of the session the folder therefore has a
+  scratch index (`git init`, its own identity, one commit of the tree as
+  served). It is the session's change detection and nothing else: the
+  worker deletes it before the folder is read back, a `.git` anywhere in
+  the folder refuses the tree, and it is never sent. A site is stored and
+  exchanged as its files; Git is not its format.
+- **How it ends.** With the declaration every session ends with. RustGrid
+  builds the site, so the agent defers validation to it
+  (`RUSTGRID_FOCUSED_VALIDATION: DEFERRED_TO_WORKER` with a reason); no
+  quality gate runs on the worker, and the policy must have none. A session
+  that verifiably changed nothing submits nothing and the run succeeds
+  ("left the Standard site as it was"). A session that fails ends the run
+  with its own failure, as in any run.
+- **The summary** is the ticket's title (whitespace folded, at most 300
+  characters), as a repository run's commit is named after its ticket.
+
+## Diagnostics
+
+For the route and the site tree, only fixed words and the typed outcome
+(`outcome`, `replayed`) reach the step log, the run's error and the ticket:
+route bodies, file contents and RustGrid's own error messages do not. The
+agent session reports what every session reports (its messages as ticket
+updates, the paths it changed, its usage); that is the agent's own account
+of its work, not the route's.
+
+## Size
+
+The worker holds at most 32 MiB of source for one site. That bound is this
+worker's own and is **to be agreed end to end**: the contract allows
+250 MB, and the server's request body limit allows far less (see below).
 
 ## What is not here
 
-- **The site step.** The step that lets the run's model change the tree is
-  not part of this worker yet. As shipped, `standard::execute` has none, so
-  a Standard run fails with "This worker has no step that changes a
-  Standard site's source yet" before it makes a single request, with or
-  without the opt-in. Everything else above is exercised through that step's
-  seam by the tests.
-- **A hand-over that selects the mode.** The backend at the commit above
-  puts nothing in a run's manifest or policy that marks it as a Standard
-  step, and routes no Standard step to a hosted VM. The `source_mode:
-  standard` policy field is this worker's expectation of that hand-over,
-  not something RustGrid sends today.
+- **A hand-over that selects the mode.** See the next section.
 - **A second submission in one run.** The read answers the head the run was
   admitted on, not the run's own later build, so the worker submits once
   per run.
+- **Attachments, a repair after a refused build, and a capability.** The
+  session is not given the ticket's attachments; a build RustGrid refuses
+  ends the run instead of starting a repair session; and the worker
+  advertises no Standard capability in its heartbeat.
 
-## Contract notes for the backend
+## What the backend must emit
 
-Seen while reconciling; none is worked around here.
+The backend at the commit above delivers no Standard run. For this worker
+to take one, exactly this:
 
-- The read answers `409 standard_run_not_admitted`, but the OpenAPI lists
-  no `409` for `GET` (and for `POST` names only `source_head_moved` and
-  `idempotency_key_reused` among the `409`s).
-- A site may be 250 MB, but it travels as hexadecimal in one JSON body
-  under the server's request body limit (`HTTP_BODY_LIMIT_BYTES`, 1 MiB in
-  the backend's CI settings), so a site over about half that limit cannot
-  be submitted (`413`).
+1. **The mode, in the signed policy.** The run's execution policy snapshot
+   carries `"source_mode": "standard"` at its top level, beside
+   `policy_version`: a field of `AgentExecutionPolicy` that is set only in a
+   run's snapshot and never in configuration, as `start_commit` (ADD-689)
+   and `agent.codex_version` (AGENT-108) are. `execution_policy_sha256`
+   then covers it, and the first manifest read fixes it for the run. The
+   worker takes the mode from nowhere else: `run.metadata.source_mode` may
+   be absent or `standard`, and alone it selects nothing.
+2. **A dedicated policy.** `policy_version` 2 with an `agent` block on a
+   gateway model (not the agents API runtime); `quality_gates` empty; no
+   `quality_gate_policy`; no `start_commit`. Its `timeout_seconds` is the
+   session's budget as for any run.
+3. **A manifest without a repository.** The manifest route today resolves
+   every run to a GitHub App repository binding. For a Standard run it must
+   answer without one: `repository_id`, `repository`, `clone_url`,
+   `web_base_url`, `installation_id` and `default_branch` absent (or zero
+   and empty), `required_workflows` empty, and no `resume_from_run_id` or
+   `starting_point` in the run's metadata. The run, project and ticket
+   fields are as for any run; `run.input_prompt` may be empty.
+4. **Admission at the hand-over.** The run is admitted to its site in the
+   transaction that assigns it (`assign_queued_run` calling `admit_run`,
+   ADD-739), and it is assigned to a hosted VM made for this run: the
+   worker is bootstrapped with this run as its only run, as a disposable
+   VM, and with `RUSTGRID_STANDARD_ENABLED=1`. Queue assignment at the
+   commit above gives steps to local workers only.
+5. **A restart that keeps the run's build.** A worker that starts the same
+   run again reads the head the run was admitted on and runs its session
+   again. If the work is the same, the key is the same and the first build
+   is replayed. A model need not repeat itself: different work carries
+   another key on a head the run's own first build has since moved, and is
+   refused with `source_head_moved` although that build stands. The read
+   should therefore say when the run already has an accepted submission
+   (its receipt), so that the worker ends with it instead of running the
+   model again. Until then a restart after a successful submission may
+   fail a run whose build stands.
+6. **One size.** A site may be 250 MB by the contract, but it travels as
+   hexadecimal in one JSON body under the server's request body limit
+   (`HTTP_BODY_LIMIT_BYTES`, 1 MiB in the backend's CI settings), so a site
+   over about half that limit cannot be submitted (`413`). The supported
+   size of a site through this route, the body limit of the route and this
+   worker's bound have to be one agreed number.
+7. **The documented answers.** The read answers
+   `409 standard_run_not_admitted`, but the OpenAPI lists no `409` for
+   `GET`; for `POST` it names only `source_head_moved` and
+   `idempotency_key_reused` among the `409`s, not
+   `standard_run_not_admitted`, `standard_source_lineage_unknown` or
+   `build_input_erased`.
 
 ## Proof
 
 `tests/fixtures/standard_source/` holds exchanges recorded by the real
 backend while this worker's own client and mode ran against it, and says
-how to record them again. `cargo test --locked --lib standard::tests`
-replays them: for each scenario the worker must send, byte for byte, the
-requests that backend answered, and must read its real answers.
+how to record them again. Recorded on 2026-12-29 against rustgrid
+`7f495203`, PostgreSQL 18.7, with synthetic sites, runs and workers (no
+hosted VM, model, provider or production data): an admitted first build
+(`built`), the same work again (`replayed`), a later run's change outside
+the output (`unchanged`), a run that was not admitted (`409`), another
+run's worker (`403`), a head that moved (`409`), a refused build (`400`,
+`forbidden_file`) and a reused key (`409`).
 
-Recorded on 2026-12-29 against rustgrid `7f495203`, PostgreSQL 18.7, with
-synthetic sites, runs and workers (no hosted VM, model, provider or
-production data): an admitted first build (`built`), the same work again
-(`replayed`), a later run's change outside the output (`unchanged`), a run
-that was not admitted (`409`), another run's worker (`403`), a head that
-moved (`409`), a refused build (`400`, `forbidden_file`) and a reused key
-(`409`). Result: 18 passed, 0 failed, 1 ignored (the live capture itself,
-which passed when run against the backend).
+Two sets of tests replay them, and in both the worker must send, byte for
+byte, the requests that backend answered, and must read its real answers:
 
-This does not exercise VM bootstrap, a model, a real hand-over, or a
-hosted run. A hosted test needs the owner's separate approval.
+- `cargo test --locked --lib standard::tests` drives the mode with a test
+  step in place of the session.
+- `cargo test --locked --lib runner::standard_tests` drives
+  `runner::execute_claimed`, the entry every claimed run goes through, with
+  a hosted disposable-VM configuration: the manifest is read and validated
+  with its policy hash, the journal, reporter, lease supervisor and
+  executor are the real ones, and the real session loop runs the policy's
+  agent command with a gateway token and checks its completion evidence.
+  It covers an admitted run that builds a first site and one that changes a
+  served site, a restart of the same run with the same work (replayed),
+  a run that was not admitted and another run's worker (the agent never
+  starts), a head that moved, a refused build, the fixed words, the run's
+  states and its step log, and a worker without the opt-in.
+
+What stands in for the real thing in the second set: the agent command is
+a stub script (no model is called and nothing is spent); RustGrid is a
+loopback server whose Standard source answers are the recorded ones; the
+opt-in is set for the test's thread instead of the process environment;
+and the run user is the account the tests run as, so the command gets the
+run user's shell wrapper without `sudo` in front (a test-only switch in
+`executor.rs`).
+
+This does not exercise VM bootstrap, a model, the run user's file
+permissions on a real VM, a real hand-over, or a hosted run. A hosted test
+needs the owner's separate approval.

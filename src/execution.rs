@@ -1993,6 +1993,25 @@ pub(crate) fn run_agent_prompt(
     }
 }
 
+/// Runs the session of a Standard site step (AGENT-114): the implementation
+/// session of a run, with `context.repo` the site's folder. No gate follows
+/// it, since RustGrid builds the site. Whether the agent changed the folder;
+/// `false` is the session's own verified no-change outcome.
+pub(crate) fn run_site_session(context: &AgentContext<'_>, prompt: &str) -> Result<bool> {
+    let provider = context.manifest.policy()?.agent.provider;
+    match run_agent_session(
+        context,
+        prompt,
+        &[],
+        provider.as_str(),
+        &format!("Running {}", provider.display_name()),
+        AgentSessionKind::Implementation,
+    )? {
+        AgentSession::Delivered(_) | AgentSession::DeliveredForWorkerGates => Ok(true),
+        AgentSession::NoChangeNeeded { .. } => Ok(false),
+    }
+}
+
 /// Runs a validation repair session. It may end with no change, and the
 /// agent's reason, when the agent finds the gate failure needs none.
 fn run_validation_repair_prompt(

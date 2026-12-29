@@ -44,19 +44,40 @@ fn manifest(run: &str, policy: &Value, metadata: Value) -> ExecutionManifest {
     })).unwrap()
 }
 
+thread_local! {
+    /// The worker's opt-in, for a test that drives the runner's own entry.
+    pub(crate) static ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A step that always changes the site and names its change.
+type TestStep<'a> = &'a mut dyn FnMut(&Path) -> Step<String>;
+
 /// A Standard run on its own hosted VM, opted in, with `step`.
-fn attempt(api: &RustGridClient, run_id: &str, step: Option<SiteStep<'_>>) -> Step<Receipt> {
+fn attempt(api: &RustGridClient, run_id: &str, step: Option<TestStep<'_>>) -> Step<Receipt> {
+    let step = step.expect("a Standard run has a site step");
+    attempt_with(api, run_id, &mut |folder| step(folder).map(Some))
+        .map(|receipt| receipt.expect("the step changed the site"))
+}
+
+fn attempt_with(api: &RustGridClient, run_id: &str, step: SiteStep<'_>) -> Step<Option<Receipt>> {
     let manifest = manifest(run_id, &policy(), json!({}));
     manifest.validate(run_id, "ticket").unwrap();
-    run(
+    let workspace = tempfile::tempdir().unwrap();
+    let result = run(
         api,
         &hosted(run_id),
         &manifest,
         &manifest.policy().unwrap(),
         &AtomicBool::new(true),
         true,
+        workspace.path(),
         step,
-    )
+    );
+    assert!(
+        !workspace.path().join("site").exists(),
+        "the site folder outlived its attempt"
+    );
+    result
 }
 
 fn write(folder: &Path, path: &str, bytes: &str) {
@@ -483,7 +504,6 @@ struct Refused<'a> {
     config: &'a Config,
     enabled: bool,
     running: bool,
-    with_step: bool,
     /// `None`: the policy itself does not validate, or is not dedicated.
     reason: Option<&'static str>,
 }
@@ -509,7 +529,6 @@ fn nothing_is_requested_without_opt_in_binding_policy_or_step() {
         config: &here,
         enabled: true,
         running: true,
-        with_step: true,
         reason: None,
     };
     let cases = [
@@ -550,11 +569,6 @@ fn nothing_is_requested_without_opt_in_binding_policy_or_step() {
             ..admitted()
         },
         Refused {
-            with_step: false,
-            reason: Some(NO_SITE_STEP),
-            ..admitted()
-        },
-        Refused {
             running: false,
             reason: Some(STOPPED),
             ..admitted()
@@ -569,12 +583,7 @@ fn nothing_is_requested_without_opt_in_binding_policy_or_step() {
             continue;
         };
         let (api, requests) = run_server(vec![("200 OK", SENTINEL.into())]);
-        let mut step = never;
-        let step: Option<SiteStep<'_>> = if case.with_step {
-            Some(&mut step)
-        } else {
-            None
-        };
+        let workspace = tempfile::tempdir().unwrap();
         let result = run(
             &api,
             case.config,
@@ -582,7 +591,8 @@ fn nothing_is_requested_without_opt_in_binding_policy_or_step() {
             &execution,
             &AtomicBool::new(case.running),
             case.enabled,
-            step,
+            workspace.path(),
+            &mut |folder| never(folder).map(Some),
         );
         assert_eq!(result.err(), Some(case.reason.unwrap_or(POLICY)));
         assert!(requests.try_recv().is_err(), "{:?} asked", case.reason);
@@ -590,20 +600,58 @@ fn nothing_is_requested_without_opt_in_binding_policy_or_step() {
 }
 
 #[test]
-fn the_worker_as_shipped_makes_no_request() {
-    // `execute` is what the runner calls: off by default, and with the
-    // opt-in it still has no step to change a site with.
+fn a_worker_started_without_the_opt_in_makes_no_request() {
+    // `execute` is what the runner calls: off unless the worker was started
+    // with `RUSTGRID_STANDARD_ENABLED=1`.
     let manifest = manifest(ID, &policy(), json!({}));
     let (api, requests) = run_server(vec![("200 OK", SENTINEL.into())]);
+    let workspace = tempfile::tempdir().unwrap();
     let result = execute(
         &api,
         &hosted(ID),
         &manifest,
         &manifest.policy().unwrap(),
         &AtomicBool::new(true),
+        workspace.path(),
+        &mut |folder| never(folder).map(Some),
     );
-    assert!(matches!(result, Err(DISABLED | NO_SITE_STEP)), "{result:?}");
+    assert_eq!(result.err(), Some(DISABLED));
     assert!(requests.try_recv().is_err());
+}
+
+#[test]
+fn a_step_that_changed_nothing_submits_nothing() {
+    let served = r#"{"head":null,"files":[]}"#.to_owned();
+    let (api, requests) = run_server(vec![("200 OK", served), ("200 OK", SENTINEL.into())]);
+    assert_eq!(attempt_with(&api, ID, &mut |_| Ok(None)), Ok(None));
+    assert_eq!(requests.try_iter().count(), 1);
+}
+
+#[test]
+fn what_an_earlier_attempt_left_in_the_folder_is_not_submitted() {
+    let manifest = manifest(ID, &policy(), json!({}));
+    let workspace = tempfile::tempdir().unwrap();
+    write(workspace.path(), "site/site/stale.html", "left behind");
+    let receipt = json!({"revision":"a".repeat(40),"release_id":"b".repeat(64),"outcome":"built",
+        "version_id":null,"replayed":false});
+    let (api, requests) = run_server(vec![
+        ("200 OK", r#"{"head":null,"files":[]}"#.to_owned()),
+        ("200 OK", receipt.to_string()),
+    ]);
+    run(
+        &api,
+        &hosted(ID),
+        &manifest,
+        &manifest.policy().unwrap(),
+        &AtomicBool::new(true),
+        true,
+        workspace.path(),
+        &mut |folder| first_site(folder).map(Some),
+    )
+    .unwrap();
+    let sent = requests.try_iter().nth(1).unwrap();
+    assert!(sent.contains("site/index.html") && !sent.contains("stale.html"));
+    assert!(!workspace.path().join("site").exists());
 }
 
 #[test]
@@ -739,7 +787,7 @@ fn a_served_tree_that_is_not_a_site_tree_is_never_written() {
 #[test]
 fn the_folder_is_submitted_whole_or_not_at_all() {
     let empty = || ("200 OK", r#"{"head":null,"files":[]}"#.to_owned());
-    let submitted = |step: SiteStep<'_>| {
+    let submitted = |step: TestStep<'_>| {
         let (api, requests) = run_server(vec![empty(), ("200 OK", SENTINEL.into())]);
         let result = attempt(&api, ID, Some(step));
         (result, requests.try_iter().count())
