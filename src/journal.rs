@@ -14,7 +14,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    lifecycle::RunPhase, optimization::DependencyState, token_consumption::TokenConsumption,
+    lifecycle::RunPhase, optimization::DependencyState, telemetry::AgentsApiUsageCheckpoint,
+    token_consumption::TokenConsumption,
 };
 
 pub type JournalResult<T> = std::result::Result<T, JournalError>;
@@ -413,6 +414,10 @@ pub struct RunJournal {
     pub recovery_source_run_id: Option<String>,
     #[serde(default)]
     pub token_consumption: TokenConsumption,
+    /// Optional, version-1-compatible reservation for the one Agents API
+    /// root aggregate. No provider payload, prompt, or credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) agents_api_usage: Option<AgentsApiUsageCheckpoint>,
     #[serde(default)]
     pub dependency_state: Option<DependencyState>,
     #[serde(skip)]
@@ -471,6 +476,7 @@ impl RunJournal {
             executor: None,
             recovery_source_run_id: None,
             token_consumption: TokenConsumption::default(),
+            agents_api_usage: None,
             dependency_state: None,
             path: PathBuf::new(),
             store: Arc::new(DiscardingEventStore),
@@ -526,6 +532,7 @@ impl RunJournal {
             executor: None,
             recovery_source_run_id: None,
             token_consumption: TokenConsumption::default(),
+            agents_api_usage: None,
             dependency_state: None,
             path,
             store,
@@ -598,6 +605,7 @@ impl RunJournal {
         journal.progress_sequence = 0;
         journal.last_error = None;
         journal.token_consumption = TokenConsumption::default();
+        journal.agents_api_usage = None;
         journal.recovery_source_run_id = Some(source_run_id.to_owned());
         journal.path = path.to_path_buf();
         journal.store = filesystem_event_store();
@@ -641,6 +649,29 @@ impl RunJournal {
     pub fn record_token_consumption(&mut self, consumption: TokenConsumption) -> JournalResult<()> {
         self.token_consumption = consumption;
         self.persist()
+    }
+
+    /// Reserve a revision durably before any corresponding telemetry event
+    /// can leave this worker. A failed reservation never authorizes emission.
+    pub(crate) fn record_agents_api_usage(
+        &mut self,
+        state: AgentsApiUsageCheckpoint,
+    ) -> JournalResult<()> {
+        if self
+            .agents_api_usage
+            .as_ref()
+            .is_some_and(|prior| state.revision <= prior.revision)
+        {
+            return Err(JournalError::validation(
+                "Agents API usage revision did not advance",
+            ));
+        }
+        let previous = self.agents_api_usage.replace(state);
+        if let Err(error) = self.persist() {
+            self.agents_api_usage = previous;
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn record_dependency_state(&mut self, state: DependencyState) -> JournalResult<()> {

@@ -1,8 +1,10 @@
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -18,7 +20,10 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::{api::RustGridClient, mission::BudgetUsage, token_consumption::TokenConsumption};
+use crate::{
+    api::RustGridClient, journal::RunJournal, mission::BudgetUsage,
+    token_consumption::TokenConsumption,
+};
 
 pub const TELEMETRY_VERSION: &str = "1.0";
 const BATCH_SIZE: usize = 100;
@@ -262,9 +267,11 @@ pub struct AgentInvocation {
     pub attempt_number: u32,
     pub retry_of_call_id: Option<Uuid>,
     pub context_estimates: Map<String, Value>,
+    /// This route reports cumulative root-turn snapshots, not individual calls.
+    pub agents_api: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub(crate) struct NormalizedUsage {
     input_tokens: Option<u64>,
     cached_input_tokens: Option<u64>,
@@ -273,6 +280,99 @@ pub(crate) struct NormalizedUsage {
     total_tokens: Option<u64>,
     source: Option<UsageSource>,
     raw: Option<Map<String, Value>>,
+}
+
+/// The one root for a run keeps the same model-call identity across executor
+/// reconnects and worker restarts. Only sanitized counts and pricing hints
+/// are checkpointed; the journal reserves the revision before emission.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct AgentsApiUsageCheckpoint {
+    pub(crate) revision: u32,
+    model: String,
+    started_at: String,
+    completed_at: Option<String>,
+    status: ModelCallStatus,
+    usage: Option<NormalizedUsage>,
+    terminal_observed: bool,
+}
+
+impl AgentsApiUsageCheckpoint {
+    fn valid(&self) -> bool {
+        self.revision > 0
+            && self.revision <= i32::MAX as u32
+            && safe_identifier(&self.model, 200).is_some()
+            && safe_timestamp(&self.started_at).is_some()
+            && self
+                .completed_at
+                .as_deref()
+                .is_none_or(|value| safe_timestamp(value).is_some())
+            && self.usage.as_ref().is_none_or(|usage| {
+                let counts = [
+                    usage.input_tokens,
+                    usage.cached_input_tokens,
+                    usage.output_tokens,
+                    usage.reasoning_tokens,
+                    usage.total_tokens,
+                ];
+                counts
+                    .into_iter()
+                    .flatten()
+                    .all(|count| count <= i64::MAX as u64)
+                    && usage
+                        .input_tokens
+                        .zip(usage.cached_input_tokens)
+                        .is_none_or(|(input, cached)| cached <= input)
+                    && usage
+                        .output_tokens
+                        .zip(usage.reasoning_tokens)
+                        .is_none_or(|(output, reasoning)| reasoning <= output)
+                    && usage
+                        .input_tokens
+                        .zip(usage.output_tokens)
+                        .is_none_or(|(input, output)| {
+                            input.checked_add(output) == usage.total_tokens
+                        })
+                    && usage.raw.as_ref().is_none_or(|raw| {
+                        raw.iter().all(|(key, value)| {
+                            if key == "agents_api_terminal_observation" {
+                                value.is_boolean()
+                            } else {
+                                PRICING_IDENTIFIERS.contains(&key.as_str())
+                                    && value
+                                        .as_str()
+                                        .is_some_and(|text| safe_identifier(text, 40).is_some())
+                            }
+                        })
+                    })
+            })
+    }
+
+    pub(crate) fn legacy_snapshot(&self) -> Option<TokenConsumption> {
+        if !self.valid() || !self.terminal_observed {
+            return None;
+        }
+        let usage = self.usage.as_ref()?;
+        let (input, cached, output) = (
+            usage.input_tokens?,
+            usage.cached_input_tokens?,
+            usage.output_tokens?,
+        );
+        let mut counts = TokenConsumption::default();
+        counts.add_counts(input, cached, output).ok()?;
+        Some(counts)
+    }
+}
+
+/// Restrict the durable field to the count columns and known safe pricing
+/// hints. Context/prompt telemetry never enters the recovery checkpoint.
+fn checkpoint_usage(usage: &NormalizedUsage) -> NormalizedUsage {
+    let mut usage = usage.clone();
+    if let Some(raw) = &mut usage.raw {
+        raw.retain(|key, _| {
+            PRICING_IDENTIFIERS.contains(&key.as_str()) || key == "agents_api_terminal_observation"
+        });
+    }
+    usage
 }
 
 impl NormalizedUsage {
@@ -654,12 +754,17 @@ struct ActiveTurn {
     /// The turn's aggregate only adds what these did not already cover.
     reported_calls: u32,
     reported_usage: TokenConsumption,
+    /// Latest observed Agents API aggregate; not added to legacy totals until
+    /// the turn closes. A later snapshot replaces it even if counts decrease.
+    agents_api_usage: Option<NormalizedUsage>,
+    agents_api_terminal: bool,
 }
 
 struct OpenCall {
     id: Uuid,
     index: u32,
     started_at: String,
+    revision: u32,
 }
 
 /// Everything about one model call that varies between its snapshots.
@@ -705,10 +810,19 @@ pub struct AgentTelemetrySession {
     legacy_delta: TokenConsumption,
     peak_context_tokens: u64,
     finished: bool,
+    agents_api_journal: Option<Rc<RefCell<RunJournal>>>,
 }
 
 impl AgentTelemetrySession {
     pub fn start(invocation: AgentInvocation, emitter: Option<TelemetryEmitter>) -> Self {
+        Self::start_with_agents_api_journal(invocation, emitter, None)
+    }
+
+    pub(crate) fn start_with_agents_api_journal(
+        invocation: AgentInvocation,
+        emitter: Option<TelemetryEmitter>,
+        agents_api_journal: Option<Rc<RefCell<RunJournal>>>,
+    ) -> Self {
         let execution_id = stable_uuid(&format!(
             "run:{}:execution:{}",
             invocation.run_id, invocation.execution_sequence
@@ -730,6 +844,7 @@ impl AgentTelemetrySession {
             legacy_delta: TokenConsumption::default(),
             peak_context_tokens: 0,
             finished: false,
+            agents_api_journal,
         };
         session.emit(
             "execution.started",
@@ -757,6 +872,14 @@ impl AgentTelemetrySession {
             return;
         };
         let event_type = event.get("type").and_then(Value::as_str);
+        // This route has exactly one root turn; duplicate boundaries or a
+        // late event cannot reopen its cost row as a new aggregate.
+        if self.invocation.agents_api
+            && self.next_turn_index > 0
+            && (self.active_turn.is_none() || event_type == Some("turn.started"))
+        {
+            return;
+        }
         match event_type {
             Some("thread.started") => {
                 self.agent_id = event
@@ -772,14 +895,19 @@ impl AgentTelemetrySession {
             }
             // A call reported after its turn ended is already in that turn's
             // aggregate, so only calls inside a turn are counted.
-            Some("model_call.completed") if self.active_turn.is_some() => {
+            Some("agents_api.turn_usage") if self.invocation.agents_api => {
+                self.observe_agents_api_usage(&event);
+            }
+            Some("model_call.completed")
+                if self.active_turn.is_some() && !self.invocation.agents_api =>
+            {
                 self.complete_call(&event);
             }
             Some("turn.completed") => {
                 if self.active_turn.is_none() {
                     self.start_turn(&event);
                 }
-                let usage = CodexUsageAdapter.normalize_usage(&event);
+                let usage = self.normalize_route_usage(&event);
                 self.finish_turn(SessionOutcome::Succeeded, Some(usage), event.as_object());
             }
             Some("turn.failed") => {
@@ -856,6 +984,80 @@ impl AgentTelemetrySession {
         std::mem::take(&mut self.legacy_delta)
     }
 
+    /// The one root's known cumulative counts, not a delta to add on replay.
+    /// No complete split means no legacy total is asserted.
+    pub(crate) fn agents_api_legacy_snapshot(&self) -> Option<TokenConsumption> {
+        self.agents_api_checkpoint()?.legacy_snapshot()
+    }
+
+    fn agents_api_checkpoint(&self) -> Option<AgentsApiUsageCheckpoint> {
+        let journal = self.agents_api_journal.as_ref()?.borrow();
+        if journal.run_id != self.invocation.run_id {
+            return None;
+        }
+        journal
+            .agents_api_usage
+            .clone()
+            .filter(|state| state.valid() && state.model == self.invocation.model)
+    }
+
+    /// Allocation, checkpoint and payload emission are ordered. A crash
+    /// after the reservation can leave a revision unused; the next worker
+    /// replays the checkpoint at a higher revision. An ambiguous write
+    /// cannot authorize a conflicting snapshot or affect the run verdict.
+    fn reserve_agents_api_snapshot(
+        &self,
+        record: &CallRecord,
+        terminal_observed: bool,
+    ) -> Option<u32> {
+        let Some(journal) = &self.agents_api_journal else {
+            eprintln!("[warning] Agents API usage has no durable journal; accounting unavailable");
+            return None;
+        };
+        let mut journal = journal.borrow_mut();
+        if journal.run_id != self.invocation.run_id
+            || journal
+                .agents_api_usage
+                .as_ref()
+                .is_some_and(|prior| !prior.valid() || prior.model != self.invocation.model)
+        {
+            eprintln!(
+                "[warning] Agents API usage checkpoint invalid; accounting may be incomplete"
+            );
+            return None;
+        }
+        let revision = journal
+            .agents_api_usage
+            .as_ref()
+            .map_or(0, |prior| prior.revision)
+            .checked_add(1)?;
+        if revision > i32::MAX as u32 {
+            return None;
+        }
+        let state = AgentsApiUsageCheckpoint {
+            revision,
+            model: self.invocation.model.clone(),
+            started_at: record.started_at.clone(),
+            completed_at: record.completed_at.clone(),
+            status: record.status.clone(),
+            usage: record.usage.as_ref().map(checkpoint_usage),
+            terminal_observed,
+        };
+        if !state.valid() {
+            eprintln!(
+                "[warning] Agents API usage observation invalid; accounting may be incomplete"
+            );
+            return None;
+        }
+        if let Err(error) = journal.record_agents_api_usage(state) {
+            eprintln!(
+                "[warning] could not reserve Agents API usage revision; accounting may be incomplete: {error:#}"
+            );
+            return None;
+        }
+        Some(revision)
+    }
+
     pub fn model_call_count(&self) -> u32 {
         self.next_turn_index
     }
@@ -904,6 +1106,8 @@ impl AgentTelemetrySession {
             next_call_index: 0,
             reported_calls: 0,
             reported_usage: TokenConsumption::default(),
+            agents_api_usage: None,
+            agents_api_terminal: false,
         });
         self.emit(
             "turn.started",
@@ -932,6 +1136,7 @@ impl AgentTelemetrySession {
     }
 
     fn open_call_at(&mut self, started_at: Option<String>) {
+        let prior = self.agents_api_checkpoint();
         let Some(turn) = self.active_turn.as_mut() else {
             return;
         };
@@ -940,22 +1145,41 @@ impl AgentTelemetrySession {
         }
         let index = turn.next_call_index;
         turn.next_call_index = turn.next_call_index.saturating_add(1);
-        let id = stable_uuid(&format!("turn:{}:model_call:{index}", turn.id));
-        let started_at = started_at.unwrap_or_else(now_rfc3339);
+        let id = if self.invocation.agents_api {
+            stable_uuid(&format!(
+                "run:{}:agents_api_root:usage",
+                self.invocation.run_id
+            ))
+        } else {
+            stable_uuid(&format!("turn:{}:model_call:{index}", turn.id))
+        };
+        let started_at = prior
+            .as_ref()
+            .map(|state| state.started_at.clone())
+            .or(started_at)
+            .unwrap_or_else(now_rfc3339);
         turn.open_call = Some(OpenCall {
             id,
             index,
             started_at: started_at.clone(),
+            revision: 1,
         });
+        if let Some(prior) = &prior {
+            turn.agents_api_usage = prior.usage.clone();
+            turn.agents_api_terminal = prior.terminal_observed;
+        }
         let record = CallRecord {
             id,
             turn_index: turn.index,
             call_index: index,
             started_at: started_at.clone(),
-            completed_at: None,
-            status: ModelCallStatus::InProgress,
+            completed_at: prior.as_ref().and_then(|state| state.completed_at.clone()),
+            status: prior
+                .as_ref()
+                .map(|state| state.status.clone())
+                .unwrap_or(ModelCallStatus::InProgress),
             model: None,
-            usage: None,
+            usage: prior.as_ref().and_then(|state| state.usage.clone()),
             context_tokens_before_call: turn.context_tokens_before_call,
             context_window_limit: turn.context_window_limit,
             finish_reason: None,
@@ -963,15 +1187,123 @@ impl AgentTelemetrySession {
             granularity: CaptureGranularity::TurnAggregate,
         };
         self.last_model_call_id = Some(id);
-        self.emit(
-            "model_call.started",
-            1,
+        if self.invocation.agents_api {
+            // Reserve a new revision even when replaying a prior observation:
+            // the earlier process may have crashed after persisting it but
+            // before sending it. Never overwrite known data with empty start.
+            if let Some(revision) = self.reserve_agents_api_snapshot(
+                &record,
+                prior.is_some_and(|state| state.terminal_observed),
+            ) {
+                let event_type = match record.status {
+                    ModelCallStatus::InProgress => "model_call.started",
+                    ModelCallStatus::Success => "model_call.completed",
+                    _ => "model_call.failed",
+                };
+                let snapshot = self.agents_api_display_snapshot(record);
+                self.emit(
+                    event_type,
+                    revision,
+                    id,
+                    &now_rfc3339(),
+                    TelemetryPayload::ModelCall {
+                        model_call: Box::new(snapshot),
+                    },
+                );
+            }
+        } else {
+            self.emit(
+                "model_call.started",
+                1,
+                id,
+                &started_at,
+                TelemetryPayload::ModelCall {
+                    model_call: Box::new(self.model_snapshot(record)),
+                },
+            );
+        }
+    }
+
+    // Display observed cumulative counters without mutating the legacy total.
+    fn agents_api_display_snapshot(&self, record: CallRecord) -> ModelCallSnapshot {
+        let mut snapshot = self.model_snapshot(record);
+        if let (Some(input), Some(cached), Some(output)) = (
+            snapshot.input_tokens,
+            snapshot.cached_input_tokens,
+            snapshot.output_tokens,
+        ) {
+            snapshot.cumulative_input_tokens = input;
+            snapshot.cumulative_cached_input_tokens = cached;
+            snapshot.cumulative_uncached_input_tokens = input.saturating_sub(cached);
+            snapshot.cumulative_output_tokens = output;
+        }
+        snapshot
+    }
+
+    fn normalize_route_usage(&self, event: &Value) -> NormalizedUsage {
+        let mut usage = CodexUsageAdapter.normalize_usage(event);
+        if self.invocation.agents_api
+            && event.pointer("/usage/agents_api_terminal_observation") == Some(&Value::Bool(false))
+        {
+            usage.source = Some(UsageSource::Unavailable);
+        }
+        usage
+    }
+
+    /// Revisions of the same in-progress aggregate, not a series of
+    /// completed model calls. The backend replaces an entity with the
+    /// higher revision, so neither the detailed cost nor final legacy
+    /// aggregate double-counts the root's cumulative readings.
+    fn observe_agents_api_usage(&mut self, event: &Value) {
+        let usage = self.normalize_route_usage(event);
+        let (Some(_), Some(_)) = (usage.input_tokens, usage.output_tokens) else {
+            return;
+        };
+        if self.active_turn.is_none() {
+            if self.next_turn_index > 0 {
+                return;
+            }
+            self.start_turn(&Value::Null);
+        }
+        let terminal = event.get("terminal") == Some(&Value::Bool(true))
+            && !matches!(usage.source, Some(UsageSource::Unavailable));
+        let turn = self.active_turn.as_mut().expect("turn opened");
+        // A replay of an old in-progress event cannot replace an observed
+        // terminal aggregate recovered from the journal.
+        if turn.agents_api_terminal && !terminal {
+            return;
+        }
+        let call = turn.open_call.as_ref().expect("aggregate call opened");
+        turn.agents_api_usage = Some(usage.clone());
+        turn.agents_api_terminal = terminal;
+        let id = call.id;
+        let record = CallRecord {
             id,
-            &started_at,
-            TelemetryPayload::ModelCall {
-                model_call: Box::new(self.model_snapshot(record)),
-            },
-        );
+            turn_index: turn.index,
+            call_index: call.index,
+            started_at: call.started_at.clone(),
+            completed_at: None,
+            status: ModelCallStatus::InProgress,
+            model: None,
+            usage: Some(usage),
+            context_tokens_before_call: turn.context_tokens_before_call,
+            context_window_limit: turn.context_window_limit,
+            finish_reason: None,
+            provider_request_id: None,
+            granularity: CaptureGranularity::TurnAggregate,
+        };
+        if let Some(revision) = self.reserve_agents_api_snapshot(&record, terminal) {
+            let snapshot = self.agents_api_display_snapshot(record);
+            self.emit(
+                "model_call.started",
+                revision,
+                id,
+                &now_rfc3339(),
+                TelemetryPayload::ModelCall {
+                    model_call: Box::new(snapshot),
+                },
+            );
+        }
     }
 
     /// Reports one provider API call as it completes, with the session's
@@ -1056,6 +1388,21 @@ impl AgentTelemetrySession {
             source: Some(UsageSource::Unavailable),
             ..NormalizedUsage::default()
         });
+        if self.invocation.agents_api
+            && (usage.input_tokens.is_none()
+                || (turn.agents_api_terminal
+                    && matches!(usage.source, Some(UsageSource::Unavailable))))
+            && let Some(observed) = turn.agents_api_usage.clone()
+        {
+            usage = observed;
+            if !turn.agents_api_terminal {
+                usage.source = Some(UsageSource::Unavailable);
+                usage
+                    .raw
+                    .get_or_insert_with(Map::new)
+                    .insert("agents_api_terminal_observation".into(), Value::Bool(false));
+            }
+        }
         if turn.reported_calls > 0 {
             // The calls were already reported one by one. Only usage the
             // aggregate holds beyond them is left to report.
@@ -1123,15 +1470,35 @@ impl AgentTelemetrySession {
             provider_request_id,
             granularity: CaptureGranularity::TurnAggregate,
         };
-        self.emit(
-            model_event_type,
-            2,
-            record.id,
-            &completed_at,
-            TelemetryPayload::ModelCall {
-                model_call: Box::new(self.model_snapshot(record)),
-            },
-        );
+        if self.invocation.agents_api {
+            let terminal_observed = record.usage.as_ref().is_some_and(|usage| {
+                usage.input_tokens.is_some()
+                    && usage.output_tokens.is_some()
+                    && !matches!(usage.source, Some(UsageSource::Unavailable))
+            });
+            if let Some(revision) = self.reserve_agents_api_snapshot(&record, terminal_observed) {
+                let id = record.id;
+                self.emit(
+                    model_event_type,
+                    revision,
+                    id,
+                    &completed_at,
+                    TelemetryPayload::ModelCall {
+                        model_call: Box::new(self.agents_api_display_snapshot(record)),
+                    },
+                );
+            }
+        } else {
+            self.emit(
+                model_event_type,
+                call.revision + 1,
+                record.id,
+                &completed_at,
+                TelemetryPayload::ModelCall {
+                    model_call: Box::new(self.model_snapshot(record)),
+                },
+            );
+        }
         self.close_turn(turn, outcome, &completed_at);
     }
 
@@ -1308,7 +1675,11 @@ impl AgentTelemetrySession {
             cumulative_output_tokens: self.legacy_delta.output_tokens,
             context_window_limit,
             finish_reason,
-            retry_of_call_id: self.invocation.retry_of_call_id,
+            retry_of_call_id: if self.invocation.agents_api {
+                None
+            } else {
+                self.invocation.retry_of_call_id
+            },
             attempt_number: self.invocation.attempt_number.max(1),
             provider_request_id,
             provider_usage_payload: usage.raw,
@@ -1610,9 +1981,358 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
     (year, month as u32, day as u32)
 }
 
+/// Runs the production telemetry observer against an isolated event sink.
+/// Used by the Agents API gateway fixture to verify actual Cost payloads.
+#[cfg(test)]
+pub(crate) fn agents_api_usage_fixture(
+    lines: &str,
+) -> (Vec<(u32, ModelCallSnapshot)>, TokenConsumption) {
+    let (sender, receiver) = mpsc::sync_channel(CHANNEL_CAPACITY);
+    let emitter = TelemetryEmitter {
+        sender,
+        dropped_events: Arc::new(AtomicU64::new(0)),
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let journal = Rc::new(RefCell::new(
+        RunJournal::create(
+            &directory.path().join("journal.json"),
+            "synthetic-run",
+            "ticket",
+        )
+        .unwrap(),
+    ));
+    let mut session = AgentTelemetrySession::start_with_agents_api_journal(
+        AgentInvocation {
+            agent_name: "Codex".into(),
+            run_id: "synthetic-run".into(),
+            execution_sequence: 1,
+            phase_name: "implementation".into(),
+            provider: "openai".into(),
+            model: "gpt-6.3-astra".into(),
+            attempt_number: 1,
+            retry_of_call_id: None,
+            context_estimates: Map::new(),
+            agents_api: true,
+        },
+        Some(emitter),
+        Some(journal),
+    );
+    for line in lines.lines() {
+        session.observe_line(line);
+    }
+    session.finish(SessionOutcome::Succeeded);
+    let delta = session.take_legacy_delta();
+    let snapshots = receiver
+        .try_iter()
+        .filter_map(|message| match message {
+            EmitterMessage::Event { event, .. } => match event.payload {
+                TelemetryPayload::ModelCall { model_call } => {
+                    Some((event.entity_revision, *model_call))
+                }
+                _ => None,
+            },
+            EmitterMessage::Flush(_) => None,
+        })
+        .collect();
+    (snapshots, delta)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn recorded_agents_session(
+        journal: Rc<RefCell<RunJournal>>,
+        execution_sequence: u64,
+    ) -> (AgentTelemetrySession, mpsc::Receiver<EmitterMessage>) {
+        let run_id = journal.borrow().run_id.clone();
+        let (sender, receiver) = mpsc::sync_channel(CHANNEL_CAPACITY);
+        let emitter = TelemetryEmitter {
+            sender,
+            dropped_events: Arc::new(AtomicU64::new(0)),
+        };
+        let session = AgentTelemetrySession::start_with_agents_api_journal(
+            AgentInvocation {
+                agent_name: "Codex".into(),
+                run_id,
+                execution_sequence,
+                phase_name: "implementation".into(),
+                provider: "openai".into(),
+                model: "gpt-6.3-astra".into(),
+                attempt_number: 1,
+                retry_of_call_id: None,
+                context_estimates: Map::new(),
+                agents_api: true,
+            },
+            Some(emitter),
+            Some(journal),
+        );
+        (session, receiver)
+    }
+
+    fn model_revisions(receiver: &mpsc::Receiver<EmitterMessage>) -> Vec<(u32, ModelCallSnapshot)> {
+        receiver
+            .try_iter()
+            .filter_map(|message| match message {
+                EmitterMessage::Event { event, .. } => match event.payload {
+                    TelemetryPayload::ModelCall { model_call } => {
+                        Some((event.entity_revision, *model_call))
+                    }
+                    _ => None,
+                },
+                EmitterMessage::Flush(_) => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn agents_api_restarted_worker_replays_one_durable_aggregate_with_higher_revisions() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("journal.json");
+        let journal = Rc::new(RefCell::new(
+            RunJournal::create(&path, "run-1", "ticket").unwrap(),
+        ));
+        // A pre-upgrade version-1 journal omits the optional field.
+        assert!(
+            !serde_json::from_slice::<Value>(&fs::read(&path).unwrap())
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("agents_api_usage")
+        );
+        let (mut first_session, first_events) = recorded_agents_session(journal.clone(), 10);
+        first_session.observe_line(r#"{"type":"turn.started"}"#);
+        first_session.observe_line(r#"{"type":"agents_api.turn_usage","usage":{"input_tokens":100,"cached_input_tokens":30,"output_tokens":20,"total_tokens":120}}"#);
+        let first = model_revisions(&first_events);
+        assert_eq!(first.len(), 2);
+        let first_row = &first.last().unwrap().1;
+        assert_eq!(first_row.total_tokens, Some(120));
+        let first_id = first_row.id;
+        let first_started_at = first_row.started_at.clone();
+        assert_eq!(
+            journal.borrow().agents_api_usage.as_ref().unwrap().revision,
+            2
+        );
+        // No terminal callback: simulate process loss and reload from disk.
+        drop(first_session);
+        drop(journal);
+        let journal = Rc::new(RefCell::new(
+            RunJournal::create(&path, "run-1", "ticket").unwrap(),
+        ));
+        let (mut resumed, resumed_events) = recorded_agents_session(journal.clone(), 99);
+        resumed.observe_line(r#"{"type":"turn.started"}"#);
+        resumed.observe_line(r#"{"type":"agents_api.turn_usage","usage":{"input_tokens":140,"cached_input_tokens":50,"output_tokens":25,"total_tokens":165}}"#);
+        resumed.observe_line(r#"{"type":"turn.completed","usage":{"input_tokens":200,"cached_input_tokens":60,"output_tokens":30,"total_tokens":230}}"#);
+        resumed.finish(SessionOutcome::Succeeded);
+        let later = model_revisions(&resumed_events);
+        assert_eq!(later.iter().map(|(r, _)| *r).collect::<Vec<_>>(), [3, 4, 5]);
+        assert!(
+            later
+                .iter()
+                .all(|(_, row)| row.id == first_id && row.started_at == first_started_at)
+        );
+        assert_ne!(
+            later[0].1.execution_id, first_row.execution_id,
+            "a real new execution"
+        );
+        assert_eq!(
+            later[0].1.total_tokens,
+            Some(120),
+            "do not replace known evidence with an empty start"
+        );
+        assert_eq!(later[2].1.total_tokens, Some(230));
+        assert_eq!(
+            resumed.agents_api_legacy_snapshot(),
+            Some(TokenConsumption {
+                input_tokens: 200,
+                cached_input_tokens: 60,
+                output_tokens: 30
+            })
+        );
+        // Re-run the same root after terminal: preserve observed terminal
+        // evidence even when its resource has no counters this time.
+        drop(resumed);
+        drop(journal);
+        let journal = Rc::new(RefCell::new(
+            RunJournal::create(&path, "run-1", "ticket").unwrap(),
+        ));
+        let (mut again, events) = recorded_agents_session(journal, 120);
+        again.observe_line(r#"{"type":"turn.started"}"#);
+        again.observe_line(r#"{"type":"agents_api.turn_usage","usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":1,"total_tokens":11}}"#);
+        again.observe_line(r#"{"type":"turn.completed"}"#);
+        let latest = model_revisions(&events);
+        assert_eq!(latest.iter().map(|(r, _)| *r).collect::<Vec<_>>(), [6, 7]);
+        assert!(
+            latest
+                .iter()
+                .all(|(_, row)| row.id == first_id && row.total_tokens == Some(230))
+        );
+        assert_eq!(
+            again.agents_api_legacy_snapshot().unwrap().input_tokens,
+            200
+        );
+        // SQL replaces only a higher revision for the same ID: reverse order,
+        // duplicate deliveries and resumed executions still total the root once.
+        let mut rows = HashMap::new();
+        for (revision, row) in latest
+            .into_iter()
+            .rev()
+            .chain(later.into_iter().rev())
+            .chain(first.into_iter())
+        {
+            let slot = rows.entry(row.id).or_insert((0, None));
+            if revision > slot.0 {
+                *slot = (revision, row.total_tokens);
+            }
+        }
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[&first_id], (7, Some(230)));
+    }
+
+    #[derive(Debug, Default)]
+    struct RefusingUsageStore {
+        contents: std::sync::Mutex<Option<Vec<u8>>>,
+        refuse: std::sync::atomic::AtomicBool,
+    }
+
+    impl crate::journal::EventStore for RefusingUsageStore {
+        type Error = anyhow::Error;
+        fn load(&self, _path: &Path) -> Result<Option<Vec<u8>>> {
+            Ok(self.contents.lock().unwrap().clone())
+        }
+        fn persist_atomic(&self, _path: &Path, contents: &[u8]) -> Result<()> {
+            if self.refuse.load(Ordering::SeqCst) {
+                anyhow::bail!("synthetic journal write rejection");
+            }
+            *self.contents.lock().unwrap() = Some(contents.to_vec());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn failed_revision_reservation_emits_nothing_and_is_not_a_model_failure() {
+        let store = Arc::new(RefusingUsageStore::default());
+        let journal = Rc::new(RefCell::new(
+            RunJournal::create_with_store(
+                Path::new("memory/journal"),
+                "run-1",
+                "ticket",
+                store.clone(),
+            )
+            .unwrap(),
+        ));
+        let (mut session, events) = recorded_agents_session(journal.clone(), 1);
+        session.observe_line(r#"{"type":"turn.started"}"#);
+        let initial = model_revisions(&events);
+        assert_eq!(initial[0].0, 1);
+        store.refuse.store(true, Ordering::SeqCst);
+        session.observe_line(r#"{"type":"agents_api.turn_usage","usage":{"input_tokens":50,"cached_input_tokens":10,"output_tokens":5}}"#);
+        assert!(model_revisions(&events).is_empty());
+        assert_eq!(
+            journal.borrow().agents_api_usage.as_ref().unwrap().revision,
+            1
+        );
+        store.refuse.store(false, Ordering::SeqCst);
+        session.observe_line(r#"{"type":"turn.completed","usage":{"input_tokens":60,"cached_input_tokens":15,"output_tokens":8}}"#);
+        let final_rows = model_revisions(&events);
+        assert_eq!(final_rows.len(), 1);
+        assert_eq!(final_rows[0].0, 2);
+        assert!(matches!(final_rows[0].1.status, ModelCallStatus::Success));
+        assert_eq!(final_rows[0].1.total_tokens, Some(68));
+    }
+
+    #[test]
+    fn new_retry_run_does_not_inherit_the_previous_runs_root_checkpoint() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("journal.json");
+        let journal = Rc::new(RefCell::new(
+            RunJournal::create(&path, "prior-run", "ticket").unwrap(),
+        ));
+        let (mut session, events) = recorded_agents_session(journal.clone(), 1);
+        session.observe_line(r#"{"type":"turn.started"}"#);
+        session.observe_line(r#"{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":2,"output_tokens":3}}"#);
+        let prior = model_revisions(&events).last().unwrap().1.id;
+        drop(session);
+        journal
+            .borrow_mut()
+            .record_executor("sandbox", "synthetic", "retained")
+            .unwrap();
+        journal
+            .borrow_mut()
+            .checkpoint(crate::lifecycle::RunPhase::Failed, 5)
+            .unwrap();
+        drop(journal);
+        let recovered =
+            RunJournal::adopt_recovery(&path, "new-run", "ticket", "prior-run").unwrap();
+        assert!(recovered.agents_api_usage.is_none());
+        let (mut new_session, events) =
+            recorded_agents_session(Rc::new(RefCell::new(recovered)), 1);
+        new_session.observe_line(r#"{"type":"turn.started"}"#);
+        let rows = model_revisions(&events);
+        assert_eq!(rows[0].0, 1);
+        assert_ne!(rows[0].1.id, prior);
+    }
+
+    #[test]
+    fn missing_durable_revision_does_not_assert_usage_or_change_turn_outcome() {
+        let (sender, receiver) = mpsc::sync_channel(CHANNEL_CAPACITY);
+        let emitter = TelemetryEmitter {
+            sender,
+            dropped_events: Arc::new(AtomicU64::new(0)),
+        };
+        let mut session = AgentTelemetrySession::start(
+            AgentInvocation {
+                agent_name: "Codex".into(),
+                run_id: "run-without-journal".into(),
+                execution_sequence: 1,
+                phase_name: "implementation".into(),
+                provider: "openai".into(),
+                model: "gpt-6.3-astra".into(),
+                attempt_number: 1,
+                retry_of_call_id: None,
+                context_estimates: Map::new(),
+                agents_api: true,
+            },
+            Some(emitter),
+        );
+        session.observe_line(r#"{"type":"turn.started"}"#);
+        session.observe_line(r#"{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":25,"output_tokens":20}}"#);
+        session.finish(SessionOutcome::Succeeded);
+        assert!(session.agents_api_legacy_snapshot().is_none());
+        let events: Vec<_> = receiver
+            .try_iter()
+            .filter_map(|message| match message {
+                EmitterMessage::Event { event, .. } => Some(*event),
+                EmitterMessage::Flush(_) => None,
+            })
+            .collect();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event.payload, TelemetryPayload::ModelCall { .. }))
+        );
+        assert!(events.iter().any(|event| matches!(&event.payload, TelemetryPayload::Execution { execution } if matches!(execution.status, ExecutionStatus::Succeeded))));
+    }
+
+    #[test]
+    fn recreated_journal_cannot_invent_a_second_root_identity() {
+        let first = tempfile::tempdir().unwrap();
+        let next = tempfile::tempdir().unwrap();
+        let mut ids = Vec::new();
+        for directory in [&first, &next] {
+            let journal = Rc::new(RefCell::new(
+                RunJournal::create(&directory.path().join("journal"), "same-run", "ticket")
+                    .unwrap(),
+            ));
+            let (mut session, events) = recorded_agents_session(journal, 40);
+            session.observe_line(r#"{"type":"turn.started"}"#);
+            let rows = model_revisions(&events);
+            ids.push(rows[0].1.id);
+        }
+        // The backend may reject reused revisions if the journal is lost,
+        // but never gets a second aggregate row for the same run.
+        assert_eq!(ids[0], ids[1]);
+    }
 
     #[test]
     fn reports_gateway_codex_sessions_as_openai() {
@@ -1705,6 +2425,7 @@ mod tests {
                 model: "gpt-5.6-codex".into(),
                 attempt_number: 2,
                 retry_of_call_id: None,
+                agents_api: false,
                 context_estimates: Map::from_iter([
                     ("ctx_known_est_tokens".into(), Value::from(321)),
                     ("ctx_ambient_config_loaded".into(), Value::Bool(false)),
@@ -1787,6 +2508,7 @@ mod tests {
                 model: "claude-opus-5-5".into(),
                 attempt_number: 1,
                 retry_of_call_id: None,
+                agents_api: false,
                 context_estimates: Map::new(),
             },
             Some(emitter),
@@ -1956,6 +2678,7 @@ mod tests {
                 model: "gpt-test".into(),
                 attempt_number: 1,
                 retry_of_call_id: None,
+                agents_api: false,
                 context_estimates: Map::new(),
             },
             None,
