@@ -2069,6 +2069,33 @@ impl RustGridClient {
         )
     }
 
+    // Managed source and builds must never follow a redirect with worker
+    // authorization or site data. Keep both endpoints on this run's origin.
+    pub(crate) fn standard_request(
+        &self,
+        run: Uuid,
+        build: Option<String>,
+    ) -> Result<reqwest::blocking::Response> {
+        let http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(30))
+            .build()?;
+        let base = format!("{}/{RUNS}/{run}/standard", self.base_url);
+        let request = match build {
+            None => http.get(format!("{base}/source")),
+            Some(html) => http
+                .post(format!("{base}/build"))
+                .header("Idempotency-Key", format!("standard-build-{run}"))
+                .header("Content-Type", "text/html; charset=utf-8")
+                .body(html),
+        };
+        let response = request.bearer_auth(&self.api_key).send()?;
+        if !response.status().is_success() {
+            bail!("Standard route rejected the request");
+        }
+        Ok(response)
+    }
+
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
         self.http
             .request(method, format!("{}/{}", self.base_url, path))

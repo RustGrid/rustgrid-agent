@@ -435,6 +435,23 @@ fn execute_claimed(
         if manifest.ticket_key != ticket.key {
             bail!("execution manifest does not match the fetched ticket");
         }
+        if manifest.is_standard() {
+            reporter.set_phase(RunPhase::Preparing);
+            let result = crate::standard::execute(
+                api,
+                &context.config,
+                &manifest,
+                &execution_policy,
+                &running,
+            );
+            let (status, message) = match result {
+                Ok(()) => (StepStatus::Completed, "Submitted Standard site build"),
+                Err(reason) => (StepStatus::Failed, reason),
+            };
+            reporter.step("standard_build", status, message, None)?;
+            result.map_err(anyhow::Error::msg)?;
+            return Ok(non_repository_summary(ticket, message.into()));
+        }
         if let Some(operation) = direct_operation(&manifest)? {
             return execute_direct_operation(api, run, ticket, &reporter, operation);
         }
@@ -714,7 +731,8 @@ fn execute_claimed(
     // run already reached its hard ceiling.
     let checkpointed = match (&result, time_budget.wind_down_reason()) {
         (Err(_), Some(reason))
-            if !supervisor.lease_lost()
+            if !manifest.is_standard()
+                && !supervisor.lease_lost()
                 && !shutdown::requested()
                 && time_budget.now() < time_budget.budget().ceiling =>
         {
@@ -788,7 +806,7 @@ fn execute_claimed(
             time_budget.deadline().current().as_secs(),
         ),
     };
-    if execution_policy.uses_agents_api() {
+    if !manifest.is_standard() && execution_policy.uses_agents_api() {
         // One session per run: it ends with the run, however the run ended.
         crate::agents_api::delete_run_session(api, &run.id);
     }
@@ -1355,7 +1373,11 @@ fn execute_direct_operation(
         &summary,
         Some(json!({"model_calls": 0, "tool_calls": 0})),
     )?;
-    Ok(RunSummary {
+    Ok(non_repository_summary(ticket, summary))
+}
+
+fn non_repository_summary(ticket: &Ticket, summary: String) -> RunSummary {
+    RunSummary {
         ticket_key: ticket.key.clone(),
         branch: String::new(),
         stale_branch: None,
@@ -1364,7 +1386,7 @@ fn execute_direct_operation(
         direct_operation_summary: Some(summary),
         validation_note: None,
         starting_point: None,
-    })
+    }
 }
 
 fn report_preparation_failure(

@@ -72,10 +72,15 @@ pub struct ExecutionManifest {
     pub ticket_id: String,
     pub ticket_key: String,
     pub ticket_title: String,
+    #[serde(default)]
     pub repository_id: u64,
+    #[serde(default)]
     pub repository: String,
+    #[serde(default)]
     pub clone_url: String,
+    #[serde(default)]
     pub web_base_url: String,
+    #[serde(default)]
     pub installation_id: u64,
     #[serde(default)]
     pub default_branch: Option<String>,
@@ -391,6 +396,10 @@ impl QualityGatePolicy {
 }
 
 impl ExecutionManifest {
+    pub(crate) fn is_standard(&self) -> bool {
+        crate::standard::selected(&self.execution_policy, &self.run.metadata)
+    }
+
     pub fn fresh_start(&self) -> ManifestResult<bool> {
         self.fresh_start_impl().map_err(|error| {
             ManifestValidationError::from_anyhow(ManifestError::InvalidSignature, error)
@@ -517,7 +526,7 @@ impl ExecutionManifest {
         if self.run.attempt == 0 {
             bail!("execution manifest run attempt must be at least 1");
         }
-        if self.run.input_prompt.trim().is_empty() {
+        if !self.is_standard() && self.run.input_prompt.trim().is_empty() {
             bail!("execution manifest run input_prompt cannot be empty");
         }
         if self.attachments.len() > 100 {
@@ -553,21 +562,17 @@ impl ExecutionManifest {
             ("project_id", self.project_id.as_str()),
             ("project_key", self.project_key.as_str()),
             ("ticket_key", self.ticket_key.as_str()),
-            ("repository", self.repository.as_str()),
-            ("clone_url", self.clone_url.as_str()),
-            ("web_base_url", self.web_base_url.as_str()),
         ] {
             if value.trim().is_empty() {
                 bail!("execution manifest field {name} cannot be empty");
             }
         }
-        if self.repository_id == 0 || self.installation_id == 0 {
-            bail!("execution manifest repository and installation IDs must be non-zero");
-        }
-        let web = validate_https_url("web_base_url", &self.web_base_url)?;
-        let clone = validate_https_url("clone_url", &self.clone_url)?;
-        if web.host_str() != clone.host_str() {
-            bail!("execution manifest clone_url and web_base_url hosts must match");
+        if self.is_standard() {
+            if self.resume_from_run_id()?.is_some() || self.starting_point()?.is_some() {
+                bail!("Standard builds cannot adopt repository work");
+            }
+        } else {
+            self.validate_repository_binding()?;
         }
         let actual_hash = hex::encode(Sha256::digest(self.execution_policy.to_string().as_bytes()));
         if actual_hash != self.execution_policy_sha256 {
@@ -617,8 +622,29 @@ impl ExecutionManifest {
                 .validate(run_id)
                 .context("execution manifest contains an invalid architecture contract")?;
         }
-        self.repo_config()?;
         self.normalized_required_workflows()?;
+        Ok(())
+    }
+
+    fn validate_repository_binding(&self) -> Result<()> {
+        for (name, value) in [
+            ("repository", self.repository.as_str()),
+            ("clone_url", self.clone_url.as_str()),
+            ("web_base_url", self.web_base_url.as_str()),
+        ] {
+            if value.trim().is_empty() {
+                bail!("execution manifest field {name} cannot be empty");
+            }
+        }
+        if self.repository_id == 0 || self.installation_id == 0 {
+            bail!("execution manifest repository and installation IDs must be non-zero");
+        }
+        let web = validate_https_url("web_base_url", &self.web_base_url)?;
+        let clone = validate_https_url("clone_url", &self.clone_url)?;
+        if web.host_str() != clone.host_str() {
+            bail!("execution manifest clone_url and web_base_url hosts must match");
+        }
+        self.repo_config()?;
         Ok(())
     }
 
@@ -1312,7 +1338,7 @@ fn is_gemini_settings_environment_name(name: &str) -> bool {
         || normalized == "SEATBELT_PROFILE"
 }
 
-fn is_sensitive_environment_name(name: &str) -> bool {
+pub(crate) fn is_sensitive_environment_name(name: &str) -> bool {
     let normalized = name.trim().to_ascii_uppercase();
     normalized == "SSH_AUTH_SOCK"
         || normalized.contains("TOKEN")
