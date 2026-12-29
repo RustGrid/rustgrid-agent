@@ -145,6 +145,8 @@ fn default_attempt() -> u32 {
 /// Worker heartbeat capability for consuming approved repository policies
 /// and reporting their typed evidence (RUSTGRID-203 / AGENT-109).
 pub const QUALITY_GATE_POLICY_CAPABILITY: &str = "quality_gate_policy";
+/// Independently advertised: older policy-aware workers still wait for CI.
+pub const LOCAL_GATES_ONLY_COMPLETION_CAPABILITY: &str = "local_gates_only_completion";
 
 /// The signed run policy. Version 1 names its agent block `codex`; version 2
 /// carries a provider-tagged `agent` block. Both normalize to [`AgentPolicy`].
@@ -278,6 +280,22 @@ impl From<ExecutionPolicy> for WireExecutionPolicy {
     }
 }
 
+/// Run-completion authority in the signed repository approval. The default
+/// preserves all previous workers' external-check behaviour.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompletionMode {
+    #[default]
+    GithubRequiredChecks,
+    LocalGatesOnly,
+}
+
+impl CompletionMode {
+    fn is_default(&self) -> bool {
+        *self == Self::GithubRequiredChecks
+    }
+}
+
 /// Repository policy provenance inside the hashed execution policy. The
 /// repository-specific approval version is distinct from the wire protocol.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -290,6 +308,8 @@ pub struct QualityGatePolicyProvenance {
     pub tooling: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_checks: Vec<String>,
+    #[serde(default, skip_serializing_if = "CompletionMode::is_default")]
+    pub completion_mode: CompletionMode,
 }
 
 impl QualityGatePolicyProvenance {
@@ -315,6 +335,13 @@ pub struct SandboxPolicy {
 }
 
 impl ExecutionPolicy {
+    /// Never infer local-only from an empty check list, failed CI, or a label.
+    pub fn completion_mode(&self) -> CompletionMode {
+        self.quality_gate_policy
+            .as_ref()
+            .map_or_else(CompletionMode::default, |policy| policy.completion_mode)
+    }
+
     pub fn agent_idle_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(
             self.agent
@@ -1424,6 +1451,43 @@ mod tests {
                 .get("quality_gate_policy")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn local_only_completion_is_explicit_and_covered_by_the_signed_policy() {
+        let mut run = manifest();
+        run.required_workflows = vec!["CI".into()];
+        run.execution_policy["quality_gate_policy"] = serde_json::json!({
+            "source":"approved", "version":3, "policy_sha256":"a".repeat(64),
+            "repository_id":7, "tooling":[], "required_checks":[]
+        });
+        let hash = |run: &mut ExecutionManifest| {
+            run.execution_policy_sha256 =
+                hex::encode(Sha256::digest(run.execution_policy.to_string().as_bytes()));
+        };
+        hash(&mut run);
+        assert!(run.validate("run-1", "ticket-1").is_ok());
+        assert_eq!(
+            run.policy().unwrap().completion_mode(),
+            CompletionMode::GithubRequiredChecks
+        );
+        run.execution_policy["quality_gate_policy"]["completion_mode"] =
+            serde_json::json!("local_gates_only");
+        assert!(run.validate("run-1", "ticket-1").is_err());
+        hash(&mut run);
+        assert!(run.validate("run-1", "ticket-1").is_ok());
+        assert_eq!(
+            run.policy().unwrap().completion_mode(),
+            CompletionMode::LocalGatesOnly
+        );
+        run.execution_policy["quality_gates"][0]["required"] = serde_json::json!(false);
+        hash(&mut run);
+        assert!(run.validate("run-1", "ticket-1").is_err());
+        run.execution_policy["quality_gates"][0]["required"] = serde_json::json!(true);
+        run.execution_policy["quality_gate_policy"]["completion_mode"] =
+            serde_json::json!("unknown");
+        hash(&mut run);
+        assert!(run.validate("run-1", "ticket-1").is_err());
     }
 
     #[test]

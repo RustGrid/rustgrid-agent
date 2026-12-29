@@ -217,6 +217,7 @@ pub(crate) fn implement_and_commit(
             agent_name,
             &repo.new_agent_paths(baseline)?,
             &validated
+                .commands
                 .iter()
                 .map(|command| expanded_gate_command(&repo.root, command))
                 .collect::<Vec<_>>(),
@@ -252,6 +253,9 @@ pub(crate) fn implement_and_commit(
         None,
     )?;
     let commit = repo.commit_paths(&paths, &format!("{}: {}", ticket.key, ticket.title))?;
+    if let Some(tree) = validated.local_tested_tree.as_deref() {
+        require_local_tested_commit(repo, &commit, tree)?;
+    }
     reporter.record_commit(&commit)?;
     reporter.step(
         "commit",
@@ -3780,6 +3784,33 @@ fn require_original_checkout(repo: &Repo, tree: &str) -> Result<()> {
     Ok(())
 }
 
+/// A recovered journal commit does not itself prove the local gates passed.
+/// Local-only completion may publish it only after a fresh full approved gate
+/// pass, with no second model prompt or source-tree mutation.
+pub(crate) fn verify_recovered_local_only(ctx: QualityGateContext<'_>, commit: &str) -> Result<()> {
+    let actual_head = command::capture("git", ["rev-parse", "HEAD"], &ctx.repo.root)?.stdout;
+    if actual_head.trim() != commit {
+        bail!("Local-only recovery requires the exact recorded commit checked out");
+    }
+    let tree = source_tree_hash(&ctx.repo.root)?;
+    require_original_checkout(ctx.repo, &tree)?;
+    let policy = ctx.manifest.policy()?;
+    let mut history = GateHistory::default();
+    let result = run_quality_gates(ctx, &mut history)?;
+    require_original_checkout(ctx.repo, &tree)?;
+    let actual_head = command::capture("git", ["rev-parse", "HEAD"], &ctx.repo.root)?.stdout;
+    if actual_head.trim() != commit
+        || !result.passed()
+        || !approved_required_gates_validated(&policy, &history, &tree)
+    {
+        return Err(RunFailure::PolicyViolation {
+            detail: "Recovered commit did not pass every approved required local gate on the exact source tree".into(),
+        }.into());
+    }
+    let tested = require_local_tested_tree(&policy, &history, ctx.repo, &tree)?;
+    require_local_tested_commit(ctx.repo, commit, &tested)
+}
+
 fn verify_unchanged(ctx: QualityGateContext<'_>, tree: &str, summary: &str) -> Result<()> {
     require_original_checkout(ctx.repo, tree)?;
     let policy = ctx.manifest.policy()?;
@@ -3788,12 +3819,18 @@ fn verify_unchanged(ctx: QualityGateContext<'_>, tree: &str, summary: &str) -> R
     require_original_checkout(ctx.repo, tree)?;
     if !result.passed()
         || !required_gates_passed(&policy.quality_gates, &history, tree)
+        || (policy.completion_mode() == crate::manifest::CompletionMode::LocalGatesOnly
+            && !approved_required_gates_validated(&policy, &history, tree))
         || !ctx.reporter.repository_gate_skips().is_empty()
     {
         bail!(
             "Cannot verify an unchanged implementation without passing every required gate: {}",
             result.diagnostics()
         );
+    }
+    if policy.completion_mode() == crate::manifest::CompletionMode::LocalGatesOnly {
+        let tested = require_local_tested_tree(&policy, &history, ctx.repo, tree)?;
+        require_local_tested_commit(ctx.repo, "HEAD", &tested)?;
     }
     ctx.reporter.step(
         "verified_unchanged",
@@ -4190,6 +4227,12 @@ fn is_validation_command(command: &str) -> bool {
     .any(|needle| command.contains(needle))
 }
 
+pub(crate) struct GateValidation {
+    pub(crate) commands: Vec<String>,
+    /// Actual Git tree named by every required gate in local-only mode.
+    pub(crate) local_tested_tree: Option<String>,
+}
+
 /// Runs the gates, with validation repairs, until the required ones pass.
 /// Returns the configured commands of the gates that ran in full and passed
 /// on the final source tree (see [`GateHistory::validated`]).
@@ -4197,7 +4240,7 @@ pub(crate) fn run_gates_with_repairs(
     codex: &AgentContext<'_>,
     gates: QualityGateContext<'_>,
     source: &str,
-) -> Result<Vec<String>> {
+) -> Result<GateValidation> {
     let mut history = GateHistory::default();
     let mut failure_repetitions = HashMap::<(String, String), u32>::new();
     for attempt in 1..=VALIDATION_REPAIR_ATTEMPTS {
@@ -4210,15 +4253,7 @@ pub(crate) fn run_gates_with_repairs(
             let tree = source_tree_hash(&gates.repo.root)?;
             let policy = gates.manifest.policy()?;
             if policy.quality_gate_policy.is_some()
-                && !policy
-                    .quality_gates
-                    .iter()
-                    .filter(|gate| gate.required)
-                    .all(|gate| {
-                        history
-                            .validated
-                            .contains(&(gate.command.clone(), tree.clone()))
-                    })
+                && !approved_required_gates_validated(&policy, &history, &tree)
             {
                 return Err(RunFailure::PolicyViolation {
                     detail: "Approved quality gates did not validate the final source tree"
@@ -4226,7 +4261,18 @@ pub(crate) fn run_gates_with_repairs(
                 }
                 .into());
             }
-            return Ok(history.validated_on(&tree));
+            let local_tested_tree =
+                if policy.completion_mode() == crate::manifest::CompletionMode::LocalGatesOnly {
+                    Some(require_local_tested_tree(
+                        &policy, &history, gates.repo, &tree,
+                    )?)
+                } else {
+                    None
+                };
+            return Ok(GateValidation {
+                commands: history.validated_on(&tree),
+                local_tested_tree,
+            });
         }
         let diagnostics = outcome.diagnostics();
         let failure_fingerprint = hex::encode(Sha256::digest(diagnostics.as_bytes()));
@@ -4306,6 +4352,75 @@ pub(crate) fn run_gates_with_repairs(
     unreachable!("bounded validation repair loop always returns")
 }
 
+fn approved_required_gates_validated(
+    policy: &crate::manifest::ExecutionPolicy,
+    history: &GateHistory,
+    tree: &str,
+) -> bool {
+    let mut required = policy
+        .quality_gates
+        .iter()
+        .filter(|gate| gate.required)
+        .peekable();
+    policy.quality_gate_policy.is_some()
+        && required.peek().is_some()
+        && required.all(|gate| {
+            history
+                .validated
+                .contains(&(gate.command.clone(), tree.to_owned()))
+        })
+}
+
+fn require_local_tested_tree(
+    policy: &crate::manifest::ExecutionPolicy,
+    history: &GateHistory,
+    repo: &Repo,
+    source: &str,
+) -> Result<String> {
+    let common = policy
+        .quality_gates
+        .iter()
+        .filter(|gate| gate.required)
+        .map(|gate| {
+            history
+                .validated_git_trees
+                .get(&(gate.command.clone(), source.to_owned()))
+        })
+        .collect::<Option<Vec<_>>>();
+    if approved_required_gates_validated(policy, history, source)
+        && let Some(common) = common
+        && let Some(first) = common.first().copied()
+        && common.iter().all(|tree| *tree == first)
+        && tested_worktree_sha(&repo.root)?.as_str() == first.as_str()
+    {
+        return Ok(first.clone());
+    }
+    Err(RunFailure::PolicyViolation {
+        detail: "Local-only completion requires every approved required gate to name the same exact Git tree; the worktree must still match".into(),
+    }.into())
+}
+
+/// Read the tree from the immutable commit, not whatever happens to be
+/// in the checkout when evidence is reported.
+pub(crate) fn local_commit_tree(repo: &Repo, commit: &str) -> Result<String> {
+    Ok(command::checked(
+        "git",
+        ["rev-parse", &format!("{commit}^{{tree}}")],
+        &repo.root,
+    )?
+    .trim()
+    .to_owned())
+}
+
+pub(crate) fn require_local_tested_commit(repo: &Repo, commit: &str, tested: &str) -> Result<()> {
+    if local_commit_tree(repo, commit)? != tested {
+        return Err(RunFailure::PolicyViolation {
+            detail: "Local-only completion refuses a commit that does not contain the exact tested Git tree".into(),
+        }.into());
+    }
+    Ok(())
+}
+
 /// What a validation repair session is told about the failure.
 struct ValidationRepairPrompt<'a> {
     ticket_key: &'a str,
@@ -4353,6 +4468,9 @@ struct GateHistory {
     /// reused dependency bootstrap, not unavailable, and with no part
     /// skipped. Only these validate a change nobody else validated.
     validated: HashSet<(String, String)>,
+    /// Actual Git tree each approved full gate tested, keyed by its command
+    /// and validated working-tree fingerprint.
+    validated_git_trees: HashMap<(String, String), String>,
     /// The repository gate ran and failed in an earlier round, for a reason
     /// other than being unavailable.
     repository_gate_failed: bool,
@@ -5003,6 +5121,15 @@ fn run_quality_gates_inner(
             !skips.is_empty(),
         );
         if passed {
+            if let Some(tested) = tested_tree.as_ref()
+                && unavailable.is_none()
+                && skips.is_empty()
+            {
+                history.validated_git_trees.insert(
+                    (gate_policy.command.clone(), source_tree_hash.clone()),
+                    tested.clone(),
+                );
+            }
             history
                 .executed
                 .insert((gate_policy.command.clone(), source_tree_hash.clone()));
@@ -6548,6 +6675,7 @@ AGENT_EVENTS
             check_approved_gate_tooling(gate_context).map(|()| Vec::new())
         } else {
             run_gates_with_repairs(&agent_context, gate_context, "fixture")
+                .map(|validation| validation.commands)
         };
         let requests: Vec<String> = requests.try_iter().collect();
         // Every gate that starts also ends, under the same invocation: that
@@ -7893,6 +8021,77 @@ AGENT_EVENTS
     }
 
     #[test]
+    fn local_only_requires_each_approved_required_gate_on_the_delivered_tree() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/rustgrid203-backend-policies.json"
+        ))
+        .unwrap();
+        let mut policy: crate::manifest::ExecutionPolicy =
+            serde_json::from_value(fixture["approved"].clone()).unwrap();
+        policy.quality_gate_policy.as_mut().unwrap().completion_mode =
+            crate::manifest::CompletionMode::LocalGatesOnly;
+        let gate = policy
+            .quality_gates
+            .iter()
+            .find(|g| g.required)
+            .unwrap()
+            .command
+            .clone();
+        let mut history = GateHistory::default();
+        assert!(!approved_required_gates_validated(
+            &policy,
+            &history,
+            "delivered"
+        ));
+        history.record_validation(&gate, "old", true, false, false);
+        history.record_validation(&gate, "delivered", false, false, false);
+        history.record_validation(&gate, "delivered", true, true, false);
+        history.record_validation(&gate, "delivered", true, false, true);
+        assert!(!approved_required_gates_validated(
+            &policy,
+            &history,
+            "delivered"
+        ));
+        history.record_validation(&gate, "delivered", true, false, false);
+        for required in policy.quality_gates.iter().filter(|g| g.required) {
+            history.record_validation(&required.command, "delivered", true, false, false);
+        }
+        assert!(approved_required_gates_validated(
+            &policy,
+            &history,
+            "delivered"
+        ));
+        let checkout = initialized_source_hash_repository();
+        let repo = Repo {
+            root: checkout.path().to_path_buf(),
+        };
+        let actual = tested_worktree_sha(&repo.root).unwrap();
+        assert!(require_local_tested_tree(&policy, &history, &repo, "delivered").is_err());
+        for required in policy.quality_gates.iter().filter(|g| g.required) {
+            history.validated_git_trees.insert(
+                (required.command.clone(), "delivered".into()),
+                actual.clone(),
+            );
+        }
+        assert_eq!(
+            require_local_tested_tree(&policy, &history, &repo, "delivered").unwrap(),
+            actual
+        );
+        std::fs::write(repo.root.join("tracked.txt"), "a late change").unwrap();
+        assert!(require_local_tested_tree(&policy, &history, &repo, "delivered").is_err());
+
+        policy
+            .quality_gates
+            .iter_mut()
+            .for_each(|g| g.required = false);
+        assert!(!approved_required_gates_validated(
+            &policy,
+            &history,
+            "delivered"
+        ));
+    }
+
+    #[test]
     fn a_gate_that_failed_once_cannot_publish_by_running_out_of_time() {
         let mut history = GateHistory::default();
         assert_eq!(
@@ -9230,6 +9429,43 @@ AGENT_EVENTS
         )
         .unwrap();
         directory
+    }
+
+    #[test]
+    fn local_only_refuses_drift_between_tested_worktree_and_commit() {
+        let directory = initialized_source_hash_repository();
+        let repo = Repo {
+            root: directory.path().to_path_buf(),
+        };
+        std::fs::write(repo.root.join("tracked.txt"), "tested content").unwrap();
+        let tested = tested_worktree_sha(&repo.root).unwrap();
+        // A late mutation lands after gates have passed.
+        std::fs::write(repo.root.join("tracked.txt"), "different content").unwrap();
+        let commit = |message| {
+            command::checked("git", ["add", "tracked.txt"], &repo.root).unwrap();
+            command::checked(
+                "git",
+                [
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-m",
+                    message,
+                ],
+                &repo.root,
+            )
+            .unwrap();
+            command::checked("git", ["rev-parse", "HEAD"], &repo.root).unwrap()
+        };
+        let drifted = commit("drift");
+        assert!(require_local_tested_commit(&repo, drifted.trim(), &tested).is_err());
+        std::fs::write(repo.root.join("tracked.txt"), "tested content").unwrap();
+        let exact = commit("exact");
+        require_local_tested_commit(&repo, exact.trim(), &tested).unwrap();
     }
 
     #[test]

@@ -65,6 +65,17 @@ Codex `workspace-write`; the production executor maps it to Codex
 enforces the same filesystem scope plus the process, network, and resource
 boundaries. Approval policy remains `never` in both cases.
 
+A repository policy can explicitly designate
+`execution_policy.quality_gate_policy.completion_mode = "local_gates_only"`
+under the signed manifest. Workers advertise
+`local_gates_only_completion` together with `quality_gate_policy` to
+consume this mode. Omission retains the original required GitHub checks.
+Every required approved gate must pass on the exact delivered source;
+recovery revalidates the recorded commit. The step `required_workflows`
+reports `outcome: "not_run"`, the configured workflow names, commit,
+exact tested Git tree and policy provenance, rather than a pass for GitHub checks. It does not change
+branch protection or direct PR acceptance checks.
+
 The optional user-selected model is not read directly from client metadata by
 the worker. RustGrid validates the requested identifier against its configured
 catalog and places `--model <id>` in the snapshotted, hashed command above.

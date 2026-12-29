@@ -31,8 +31,9 @@ use crate::{
     execution::{
         AgentContext, CiRepairOutcome, ImplementationContext, PreparationPolicy,
         QualityGateContext, UnvalidatedChange, bootstrap_dependencies, bootstrap_playwright,
-        implement_and_commit, prepare_rust_toolchain, run_ci_repair_prompt, run_gates_with_repairs,
-        short_sha,
+        implement_and_commit, local_commit_tree, prepare_rust_toolchain,
+        require_local_tested_commit, run_ci_repair_prompt, run_gates_with_repairs, short_sha,
+        verify_recovered_local_only,
     },
     executor::{ExecutionHandle, Executor, SANDBOX_PREPARE_TIMEOUT_SECONDS},
     failed_gate,
@@ -1587,7 +1588,7 @@ fn validate_reconciled_commit(
             }
         })),
     )?;
-    run_gates_with_repairs(
+    let validation = run_gates_with_repairs(
         &publication_agent(context),
         QualityGateContext {
             app: context.app,
@@ -1622,6 +1623,9 @@ fn validate_reconciled_commit(
             ),
             Some(json!({"commit": commit, "paths": repair_paths})),
         )?;
+    }
+    if let Some(tree) = validation.local_tested_tree.as_deref() {
+        require_local_tested_commit(context.repo, commit, tree)?;
     }
     Ok(())
 }
@@ -2077,6 +2081,40 @@ fn sleep_while_running(running: &AtomicBool, delay: Duration) -> Result<()> {
     }
 }
 
+const LOCAL_COMPLETION_NOTE: &str = "Required local gates passed. External GitHub checks were not evaluated by the worker (approved local-only completion); merge checks and protection are unchanged.";
+
+/// Returns true only for the explicitly approved local-only path. The
+/// reported step is a worker disposition, never a GitHub check verdict.
+fn record_local_completion(
+    reporter: &Reporter<'_>,
+    policy: &crate::manifest::ExecutionPolicy,
+    required_workflows: &[String],
+    commit: &str,
+    tested_tree: Option<&str>,
+) -> Result<bool> {
+    let Some(approved) = policy.quality_gate_policy.as_ref().filter(|approved| {
+        approved.completion_mode == crate::manifest::CompletionMode::LocalGatesOnly
+    }) else {
+        return Ok(false);
+    };
+    reporter.step(
+        "required_workflows",
+        StepStatus::Completed,
+        LOCAL_COMPLETION_NOTE,
+        Some(json!({
+            "required": required_workflows,
+            "outcome": "not_run",
+            "completion_mode": "local_gates_only",
+            "duration_ms": 0,
+            "commit": commit,
+            "tested_tree_sha": tested_tree.ok_or_else(|| anyhow::anyhow!("local-only completion requires the validated commit tree"))?,
+            "policy_version": approved.version,
+            "policy_sha256": approved.policy_sha256,
+        })),
+    )?;
+    Ok(true)
+}
+
 fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
     let ExecutionContext {
         app: context,
@@ -2095,7 +2133,12 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
     } = execution;
     let policy = manifest.policy()?;
     let required_workflows = manifest.normalized_required_workflows()?;
-    if !required_workflows.is_empty() && !crate::publishing::has_workflows(&repo.root) {
+    let local_gates_only =
+        policy.completion_mode() == crate::manifest::CompletionMode::LocalGatesOnly;
+    if !local_gates_only
+        && !required_workflows.is_empty()
+        && !crate::publishing::has_workflows(&repo.root)
+    {
         reporter.step(
             "workflow_preflight",
             StepStatus::Completed,
@@ -2273,6 +2316,23 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
             &format!("Resuming from commit {}", short_sha(&commit)),
             Some(json!({"commit": commit})),
         )?;
+        if local_gates_only {
+            verify_recovered_local_only(
+                QualityGateContext {
+                    app: context,
+                    api,
+                    run,
+                    ticket,
+                    reporter,
+                    repo: &repo,
+                    running,
+                    manifest,
+                    executor,
+                    executor_handle,
+                },
+                &commit,
+            )?;
+        }
         (commit, None)
     } else {
         match implement_and_commit(ImplementationContext {
@@ -2315,9 +2375,15 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
         }
     };
 
+    if local_gates_only && unvalidated.is_some() {
+        return Err(RunFailure::PolicyViolation {
+            detail: "Local-only completion requires validation of the delivered change; focused validation was deferred without an applicable worker gate".into(),
+        }.into());
+    }
     let validation_note = [
         unvalidated.as_ref().map(UnvalidatedChange::note),
         rust_readiness.note(),
+        local_gates_only.then(|| LOCAL_COMPLETION_NOTE.to_owned()),
     ]
     .into_iter()
     .flatten()
@@ -2436,7 +2502,17 @@ fn execute(execution: ExecutionContext<'_>) -> Result<RunSummary> {
         }),
     )?;
 
-    if !required_workflows.is_empty() {
+    let local_tested_tree = local_gates_only
+        .then(|| local_commit_tree(&repo, &commit))
+        .transpose()?;
+    if !record_local_completion(
+        reporter,
+        &policy,
+        &required_workflows,
+        &commit,
+        local_tested_tree.as_deref(),
+    )? && !required_workflows.is_empty()
+    {
         let repo_config = manifest.repo_config()?;
         let mut repair_attempt = 0u32;
         // Every rerun RustGrid was asked for during this run, so a required
@@ -3424,6 +3500,56 @@ fn model_gateway_hosts(uses_model_gateway: bool, api_url: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_only_reports_not_run_with_exact_commit_and_default_reports_nothing() {
+        use crate::api::test_support::run_server;
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/rustgrid203-backend-policies.json"
+        ))
+        .unwrap();
+        let mut policy: crate::manifest::ExecutionPolicy =
+            serde_json::from_value(fixture["approved"].clone()).unwrap();
+        let (api, requests) = run_server(vec![
+            ("201 Created", r#"{"sequence":1,"data":{}}"#.into()),
+            ("201 Created", "{}".into()),
+        ]);
+        let directory = tempfile::tempdir().unwrap();
+        let journal =
+            RunJournal::create(&directory.path().join("journal.json"), "run-1", "t-1").unwrap();
+        let reporter = Reporter::new(
+            &api,
+            "run-1",
+            Arc::new(AtomicI64::new(1)),
+            "t-1",
+            1,
+            journal,
+            directory.path(),
+        );
+        let commit = "a".repeat(40);
+        let required = vec!["CI".to_owned()];
+        assert!(!record_local_completion(&reporter, &policy, &required, &commit, None).unwrap());
+        assert!(requests.try_recv().is_err());
+        let provenance = policy.quality_gate_policy.as_mut().unwrap();
+        provenance.completion_mode = crate::manifest::CompletionMode::LocalGatesOnly;
+        assert!(record_local_completion(&reporter, &policy, &required, &commit, None).is_err());
+        assert!(requests.try_recv().is_err());
+        let tree = "b".repeat(40);
+        assert!(
+            record_local_completion(&reporter, &policy, &required, &commit, Some(&tree)).unwrap()
+        );
+        let bodies: Vec<_> = requests.try_iter().collect();
+        assert_eq!(bodies.len(), 2);
+        let joined = bodies.join("\n");
+        assert!(joined.contains(r#""outcome":"not_run""#), "{joined}");
+        assert!(
+            joined.contains(r#""completion_mode":"local_gates_only""#),
+            "{joined}"
+        );
+        assert!(joined.contains(&commit));
+        assert!(joined.contains(&tree));
+        assert!(joined.contains("CI"));
+    }
 
     /// Reports a preparation failure against a fake RustGrid and returns the
     /// requests it received.

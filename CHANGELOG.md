@@ -5,6 +5,13 @@ Semantic Versioning.
 
 ## Unreleased
 
+### Added
+
+- Honor an explicitly approved repository local-only completion policy
+  (AGENT-119). Required local gates must pass on the delivered source tree,
+  including recovery; GitHub workflow evaluation is recorded as not run.
+  GitHub merge checks and protection remain independent.
+
 ## 1.31.1 - 2026-12-28
 
 ### Fixed
