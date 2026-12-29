@@ -64,6 +64,15 @@ const SESSION_PENDING_POLL: Duration = Duration::from_secs(1);
 /// How often a quiet session reports activity, so the idle watchdog only
 /// trips when OpenAI stops sending events.
 const ACTIVITY_INTERVAL: Duration = Duration::from_secs(15);
+/// Root usage is a cumulative, best-effort snapshot, not an individual model
+/// response. Poll while the turn runs; these reads never send another input.
+const USAGE_POLL_INTERVAL: Duration = Duration::from_secs(15);
+const USAGE_READ_TIMEOUT: Duration = Duration::from_secs(2);
+const USAGE_TERMINAL_READS: usize = 4;
+#[cfg(not(test))]
+const USAGE_RETRY_PAUSE: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const USAGE_RETRY_PAUSE: Duration = Duration::from_millis(10);
 /// The turn list is read 100 turns a page, at most this many pages.
 const TURN_PAGE_LIMIT: u32 = 100;
 const MAX_TURN_PAGES: u32 = 50;
@@ -475,6 +484,20 @@ impl Gateway {
         ))
     }
 
+    /// Short, best-effort usage reads must not hold up the stream or teardown
+    /// for the ordinary 60-second gateway timeout each time accounting lags.
+    fn get_turn_usage(&self, turn_id: &str) -> std::result::Result<Value, GatewayError> {
+        check_id(turn_id)?;
+        self.send(
+            self.request(
+                &self.http,
+                reqwest::Method::GET,
+                &format!("session/turns/{turn_id}"),
+            )
+            .timeout(USAGE_READ_TIMEOUT),
+        )
+    }
+
     /// Deletes the run's session; RustGrid cancels an active turn first.
     pub(crate) fn delete(&self) -> std::result::Result<(), GatewayError> {
         match self.send(self.request(&self.http, reqwest::Method::DELETE, "session")) {
@@ -661,6 +684,11 @@ pub(crate) struct Translator {
     pub check_root: bool,
     message_count: u32,
     last_activity: Option<Instant>,
+    /// A snapshot of this root only. Never sum successive reads or subagents:
+    /// the provider may revise the root's cumulative accounting.
+    last_usage: Option<Value>,
+    failed_event_usage: Option<Value>,
+    root_terminal_seen: bool,
 }
 
 impl Translator {
@@ -681,6 +709,7 @@ impl Translator {
             && matches!((&self.root_turn, &turn_id), (Some(root), Some(id)) if root == id);
         let unbound = !subagent && turn_id.is_none();
         let mut lines = Vec::new();
+        let mut usage_line = None;
         match kind {
             "agent.session.turn.created" if !subagent => match (&self.root_turn, turn_id) {
                 (None, Some(id)) => {
@@ -723,7 +752,11 @@ impl Translator {
                     lines.push(line);
                 }
             }
+            "agent.session.turn.in_progress" if is_root => {
+                usage_line = self.usage_progress(turn.get("usage"));
+            }
             "agent.session.turn.completed" if is_root => {
+                self.root_terminal_seen = true;
                 return (
                     lines,
                     Some(TurnEnd::Completed {
@@ -732,6 +765,8 @@ impl Translator {
                 );
             }
             "agent.session.turn.failed" | "agent.session.turn.cancelled" if is_root => {
+                self.root_terminal_seen = true;
+                self.failed_event_usage = turn.get("usage").and_then(codex_usage);
                 let fallback = if kind.ends_with("cancelled") {
                     "turn_cancelled"
                 } else {
@@ -779,7 +814,19 @@ impl Translator {
         if !lines.is_empty() {
             self.last_activity = Some(now);
         }
+        // Accounting does not stand in for the existing activity heartbeat:
+        // repeated or absent usage must not alter watchdog behavior.
+        lines.extend(usage_line);
         (lines, None)
+    }
+
+    fn usage_progress(&mut self, usage: Option<&Value>) -> Option<String> {
+        let usage = codex_usage(usage?)?;
+        if self.last_usage.as_ref() == Some(&usage) {
+            return None;
+        }
+        self.last_usage = Some(usage.clone());
+        Some(json!({"type": "agents_api.turn_usage", "usage": usage}).to_string())
     }
 }
 
@@ -849,16 +896,43 @@ fn failure(event: &Value, fallback: &str) -> TurnEnd {
 pub(crate) fn codex_usage(usage: &Value) -> Option<Value> {
     let input = usage["input_tokens"].as_u64()?;
     let output = usage["output_tokens"].as_u64()?;
+    // Counters enter an i64 telemetry contract; malformed values cannot
+    // poison its batch or wrap the total. Do not invent missing cache splits.
+    let total = input.checked_add(output)?;
+    if total > i64::MAX as u64
+        || usage
+            .get("total_tokens")
+            .filter(|value| !value.is_null())
+            .is_some_and(|value| value.as_u64() != Some(total))
+    {
+        return None;
+    }
     let mut mapped = json!({
         "input_tokens": input,
         "output_tokens": output,
-        "total_tokens": usage["total_tokens"].as_u64().unwrap_or(input + output),
+        "total_tokens": total,
     });
-    if let Some(cached) = usage["input_tokens_details"]["cached_tokens"].as_u64() {
+    if let Some(cached) = usage["input_tokens_details"]["cached_tokens"]
+        .as_u64()
+        .filter(|count| *count <= input)
+    {
         mapped["cached_input_tokens"] = json!(cached);
     }
-    if let Some(reasoning) = usage["output_tokens_details"]["reasoning_tokens"].as_u64() {
+    if let Some(reasoning) = usage["output_tokens_details"]["reasoning_tokens"]
+        .as_u64()
+        .filter(|count| *count <= output)
+    {
         mapped["reasoning_output_tokens"] = json!(reasoning);
+    }
+    for key in ["service_tier", "inference_geo", "speed"] {
+        if let Some(value) = usage[key].as_str().filter(|value| {
+            value.len() <= 40
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        }) {
+            mapped[key] = json!(value);
+        }
     }
     Some(mapped)
 }
@@ -1111,22 +1185,112 @@ fn report(
 ) -> Result<()> {
     match end {
         TurnEnd::Completed { usage } => {
-            let usage = translator
-                .root_turn
-                .as_deref()
-                .and_then(|turn| gateway.get_turn(turn).ok())
-                .and_then(|turn| {
-                    turn.get("usage")
-                        .filter(|usage| codex_usage(usage).is_some())
-                        .cloned()
-                })
-                .or(usage);
-            writeln!(out, "{}", turn_completed_line(usage.as_ref()))?;
+            let usage = terminal_usage(gateway, translator, usage.as_ref(), USAGE_TERMINAL_READS);
+            let line = match usage {
+                Some(usage) => json!({"type": "turn.completed", "usage": usage}).to_string(),
+                None => turn_completed_line(None),
+            };
+            writeln!(out, "{line}")?;
             out.flush()?;
             Ok(())
         }
-        TurnEnd::Failed { code, message } => Err(GatewayError::new(&code, message).into()),
+        TurnEnd::Failed { code, message } => {
+            // Failure does not erase spend. Record the last root observation
+            // before the ordinary failure line; never convert it into success.
+            // An executor/session failure can leave a root running. Do not
+            // hold its cancellation path up waiting for eventual accounting.
+            let reads = if translator.root_terminal_seen {
+                USAGE_TERMINAL_READS
+            } else {
+                1
+            };
+            if let Some(usage) = terminal_usage(gateway, translator, None, reads) {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"type": "agents_api.turn_usage", "usage": usage, "terminal": true})
+                )?;
+                out.flush()?;
+            }
+            Err(GatewayError::new(&code, message).into())
+        }
     }
+}
+
+/// Accounting can arrive after the terminal event. Four short GETs, at
+/// most three pauses, preserve cleanup even when no counters ever arrive.
+/// Prefer a fresh valid terminal snapshot (including explicit zero) over
+/// the event; never combine counts from differently sized snapshots.
+fn terminal_usage(
+    gateway: &Gateway,
+    translator: &Translator,
+    event: Option<&Value>,
+    reads: usize,
+) -> Option<Value> {
+    let event = event
+        .and_then(codex_usage)
+        .or_else(|| translator.failed_event_usage.clone());
+    let mut latest = None;
+    if let Some(id) = translator.root_turn.as_deref() {
+        for attempt in 0..reads {
+            match gateway.get_turn_usage(id) {
+                Ok(turn) => {
+                    // A nonterminal read can be stale during the transition;
+                    // it must not replace a confirmed terminal event.
+                    if matches!(
+                        turn["status"].as_str(),
+                        Some("completed" | "failed" | "cancelled")
+                    ) && usage_matches_root(&turn, id)
+                        && let Some(mapped) = codex_usage(&turn["usage"])
+                    {
+                        let priced = mapped.get("cached_input_tokens").is_some();
+                        latest = Some(mapped);
+                        if priced {
+                            break;
+                        }
+                    }
+                }
+                Err(error) if !error.transient() => break,
+                Err(_) => {}
+            }
+            // A complete event already supplies usage; the first resource
+            // read was a chance to obtain a newer observation.
+            if latest.is_none()
+                && event
+                    .as_ref()
+                    .is_some_and(|usage| usage.get("cached_input_tokens").is_some())
+            {
+                break;
+            }
+            if attempt + 1 < reads {
+                thread::sleep(USAGE_RETRY_PAUSE);
+            }
+        }
+    }
+    if let Some(resource) = latest {
+        // If the terminal event's fully observed counts are identical to the
+        // latest resource's totals, retain that single event observation
+        // rather than manufacturing a mixed cache split across snapshots.
+        if resource.get("cached_input_tokens").is_none()
+            && let Some(event) = event.as_ref().filter(|event| {
+                event.get("cached_input_tokens").is_some()
+                    && event["input_tokens"] == resource["input_tokens"]
+                    && event["output_tokens"] == resource["output_tokens"]
+            })
+        {
+            return Some(event.clone());
+        }
+        return Some(resource);
+    }
+    if event.is_some() {
+        return event;
+    }
+    // Keep an observed partial total instead of making it vanish, but it
+    // was NOT a terminal observation. The detailed API flags it incomplete.
+    translator.last_usage.clone().map(|mut usage| {
+        usage["agents_api_terminal_observation"] = json!(false);
+        usage
+    })
 }
 
 /// The attempt cannot follow its turn any further. If the session's one
@@ -1199,6 +1363,7 @@ fn follow_turn(
     // looked for in the turn list until it appears.
     let mut searching = false;
     let mut last_search = Instant::now();
+    let mut last_usage_poll = Instant::now();
     loop {
         if let Some(status) = server.exited() {
             let _ = gateway.cancel(&format!("{input_key}-cancel"));
@@ -1220,6 +1385,10 @@ fn follow_turn(
             if let Some(end) = turn_overdue(translator, sent) {
                 return Ok(end);
             }
+        }
+        if last_usage_poll.elapsed() >= USAGE_POLL_INTERVAL {
+            last_usage_poll = Instant::now();
+            report_usage_progress(gateway, translator, out)?;
         }
         let message = match events.recv_timeout(TICK) {
             Ok(message) => message,
@@ -1274,6 +1443,32 @@ fn follow_turn(
             }
         }
     }
+}
+
+/// Only the confirmed root's accounting. A missing or failed read is not a
+/// zero-progress update, and cannot change the run's verdict.
+fn report_usage_progress(
+    gateway: &Gateway,
+    translator: &mut Translator,
+    out: &mut dyn Write,
+) -> Result<()> {
+    if let Some(id) = translator.root_turn.as_deref()
+        && let Ok(turn) = gateway.get_turn_usage(id)
+        && usage_matches_root(&turn, id)
+        && let Some(line) = translator.usage_progress(turn.get("usage"))
+    {
+        writeln!(out, "{line}")?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
+// The endpoint itself names the root. Be conservative if a gateway
+// returns explicit contradictory identity fields.
+fn usage_matches_root(turn: &Value, id: &str) -> bool {
+    turn.get("id")
+        .is_none_or(|value| value.as_str() == Some(id))
+        && turn["subagent_id"].is_null()
 }
 
 /// After a drop hid `turn.created`: [`TURN_NOT_FOUND`] once the input's

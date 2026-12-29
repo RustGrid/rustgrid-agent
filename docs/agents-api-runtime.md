@@ -183,8 +183,33 @@ running.
   `exec_command`; other items count as activity only. A live probe on
   2026-12-23 saw `requires_action` (environment connection),
   `environment.connected` and `idle` before the turn: none of them ends it.
-- Usage comes from the root turn resource: the session resource's `usage`
-  was null in that probe. The session's `spend_control.consumed` (whole
+- Usage is a best-effort cumulative root-turn observation, not an individual
+  model call. The worker accepts root in-progress observations and reads the
+  root resource every 15 seconds (each read bounded to two seconds), without
+  sending more input. Each changed aggregate replaces the same detailed
+  in-progress Cost row; subagent usage is not added again. The gateway token's
+  approved model supplies the pricing identity. The optional version-1 journal
+  checkpoint reserves the revision and sanitized observation before emission,
+  giving the root a stable run-scoped row across worker restarts; replays
+  replace rather than add, including the final legacy aggregate. A distinct
+  retry run starts with a new identity. A failed reservation suppresses that
+  telemetry update instead of failing the model verdict. A lost/recreated
+  journal may have stale revisions refused by the backend (the stable ID still
+  prevents a duplicate row), so reconciliation is unavailable in that case.
+  No historical per-execution rows from older workers are rewritten. At a known terminal turn the
+  worker makes up to four short readbacks, one second apart when accounting
+  is missing or incomplete; a failure that may leave the root running gets
+  only one short read so cancellation is not delayed. A confirmed terminal
+  observation replaces the in-progress row and updates the legacy counters
+  once. A missing terminal value keeps known progress marked incomplete;
+  missing cache splits are not treated as zero, and no legacy final total is
+  sent without a durable complete terminal observation. Explicit reported zero stays
+  distinct from unavailable usage. These are estimated model costs, not the
+  final provider invoice or proof of promotional credit use. OpenAI may
+  revise counts; the API does not guarantee per-call or even timely root
+  usage, and deleting the session makes its turn unavailable. The session
+  resource's `usage` was null in the December probe. The session's
+  `spend_control.consumed` (whole
   cents, best effort, and null when OpenAI has no reading) is not reported
   by the worker, so an unknown spend is never reported as zero; RustGrid
   reads it server-side. The session's spend limit is best effort on

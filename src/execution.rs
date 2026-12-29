@@ -2257,6 +2257,7 @@ fn run_agent_session(
             step_id,
             agent_attempt,
             retry_of_call_id,
+            agents_api_token.as_ref().map(|token| token.model.as_str()),
         ));
         // Codex exports each response's usage about a second after it ends,
         // often while it runs a tool and prints nothing. Reporting it then,
@@ -2553,8 +2554,14 @@ fn run_agent_session(
                 .unwrap_or(u64::MAX),
         );
         accumulated_usage = accumulated_usage.combined_with(session_usage);
-        let delta = telemetry.take_legacy_delta();
-        context.reporter.record_token_consumption_delta(delta)?;
+        if agents_api {
+            context
+                .reporter
+                .record_agents_api_token_consumption(telemetry.agents_api_legacy_snapshot());
+        } else {
+            let delta = telemetry.take_legacy_delta();
+            context.reporter.record_token_consumption_delta(delta)?;
+        }
         context.reporter.flush_telemetry();
         // A process that exited non-zero after declaring completion may have
         // kept editing, or been killed mid-write, so its earlier completion

@@ -37,6 +37,8 @@ struct Script {
     streams: VecDeque<Vec<Value>>,
     /// Successive answers to `GET session/turns/{id}`; the last repeats.
     turns: VecDeque<Value>,
+    /// Optional status override for transient read-error fixtures.
+    turn_statuses: VecDeque<u16>,
     /// Successive answers to `GET session`; the last repeats.
     session: VecDeque<Value>,
     /// Successive answers to `GET session/turns` (the list); the last
@@ -72,6 +74,7 @@ impl Script {
             ),
             streams: streams.into(),
             turns: VecDeque::from([json!({"status": "completed", "usage": usage()})]),
+            turn_statuses: VecDeque::new(),
             session: VecDeque::from([json!({"status": "idle"})]),
             turn_list: VecDeque::from([json!({"data": []})]),
             items: json!({"data": []}),
@@ -214,7 +217,7 @@ fn serve(mut stream: TcpStream, recorded: &Mutex<Vec<Recorded>>, script: &Mutex<
             } else {
                 script.turns.front().cloned().unwrap_or(Value::Null)
             };
-            (200, answer)
+            (script.turn_statuses.pop_front().unwrap_or(200), answer)
         }
         _ => (404, json!({"code": "not_found", "message": "not routed"})),
     };
@@ -1075,8 +1078,8 @@ fn only_events_naming_the_root_turn_count() {
     );
     assert_eq!(
         mock.count("GET", "session/turns/turn_root"),
-        2,
-        "the unbound completion is checked against the root turn, then usage is read"
+        1 + USAGE_TERMINAL_READS,
+        "the unbound completion is checked against the root turn, then missing cache details get bounded rereads"
     );
     assert_eq!(mock.count("GET", "session/turns/turn_old"), 0);
 }
@@ -1648,4 +1651,279 @@ fn incomplete_resource_and_event_usage_remain_unknown() {
         reported_completion_usage(json!({"input_tokens": 5}), json!({"output_tokens": 2})),
         None
     );
+}
+
+fn usage_counts(input: u64, cached: u64, output: u64) -> Value {
+    json!({"input_tokens": input, "input_tokens_details": {"cached_tokens": cached},
+           "output_tokens": output, "total_tokens": input + output})
+}
+
+fn usage_completion_script(events: Vec<Value>, turns: Vec<Value>) -> (Mock, FakeExecServer) {
+    let mut stream = vec![
+        json!({"type": "agent.session.created"}),
+        json!({"type": "agent.session.environment.connected"}),
+        root_turn_created(),
+    ];
+    stream.extend(events);
+    let mut script = Script::new(vec![stream]);
+    script.turns = turns.into();
+    let server = FakeExecServer::new(false);
+    script.connected = Some(server.record.clone());
+    (
+        Mock::start(script).expect("isolated loopback mock must bind"),
+        server,
+    )
+}
+
+fn root_usage_event(kind: &str, usage: Value) -> Value {
+    json!({"type": kind, "turn": {"id": "turn_root", "subagent_id": null, "usage": usage}})
+}
+
+#[test]
+fn delayed_root_accounting_revises_one_live_aggregate_then_finalizes_once() {
+    let first = usage_counts(100, 40, 20);
+    let later = usage_counts(200, 80, 30);
+    let final_usage = usage_counts(300, 90, 50);
+    let (mock, server) = usage_completion_script(
+        vec![
+            root_usage_event("agent.session.turn.in_progress", first.clone()),
+            root_usage_event("agent.session.turn.in_progress", first.clone()),
+            // Root aggregates include delegated work: do not add it again.
+            json!({"type": "agent.session.turn.in_progress", "turn": {"id": "sub", "subagent_id": "sub", "usage": usage_counts(99, 0, 5)}}),
+            root_usage_event("agent.session.turn.in_progress", later),
+            root_usage_event("agent.session.turn.completed", Value::Null),
+        ],
+        vec![
+            json!({"status":"completed","usage":null}),
+            json!({"status":"completed","usage":final_usage}),
+        ],
+    );
+    let (result, lines) = run_drive(&mock, &server, "root-input");
+    result.unwrap();
+    let (snapshots, delta) = crate::telemetry::agents_api_usage_fixture(&lines);
+    assert_eq!(
+        snapshots.len(),
+        4,
+        "started, two changed observations, final"
+    );
+    assert_eq!(
+        snapshots.iter().map(|(r, _)| *r).collect::<Vec<_>>(),
+        [1, 2, 3, 4]
+    );
+    let id = snapshots[0].1.id;
+    assert!(snapshots.iter().all(|(_, row)| row.id == id));
+    assert_eq!(snapshots[1].1.total_tokens, Some(120));
+    assert_eq!(snapshots[2].1.total_tokens, Some(230));
+    assert_eq!(snapshots[2].1.cumulative_input_tokens, 200);
+    assert!(matches!(
+        snapshots[2].1.status,
+        crate::telemetry::ModelCallStatus::InProgress
+    ));
+    assert!(matches!(
+        snapshots[3].1.status,
+        crate::telemetry::ModelCallStatus::Success
+    ));
+    assert_eq!(snapshots[3].1.model, "gpt-6.3-astra");
+    assert_eq!(snapshots[3].1.total_tokens, Some(350));
+    assert_eq!(snapshots[3].1.cumulative_input_tokens, 300);
+    assert_eq!(delta.input_tokens, 300);
+    assert_eq!(delta.cached_input_tokens, 90);
+    assert_eq!(delta.output_tokens, 50);
+    assert_eq!(mock.count("GET", "session/turns/turn_root"), 2);
+    assert_eq!(mock.count("POST", "session/events"), 1);
+}
+
+#[test]
+fn absent_terminal_usage_keeps_known_progress_incomplete_not_a_free_run() {
+    let (mock, server) = usage_completion_script(
+        vec![
+            root_usage_event("agent.session.turn.in_progress", usage_counts(100, 40, 20)),
+            root_usage_event("agent.session.turn.completed", Value::Null),
+        ],
+        vec![json!({"status":"completed","usage":null})],
+    );
+    let (result, lines) = run_drive(&mock, &server, "root-input");
+    result.unwrap();
+    let (snapshots, delta) = crate::telemetry::agents_api_usage_fixture(&lines);
+    let row = &snapshots.last().unwrap().1;
+    assert_eq!(row.total_tokens, Some(120));
+    assert!(matches!(
+        row.usage_source,
+        crate::telemetry::UsageSource::Unavailable
+    ));
+    assert_eq!(
+        row.provider_usage_payload.as_ref().unwrap()["agents_api_terminal_observation"],
+        false
+    );
+    assert_eq!(delta.input_tokens, 100, "only the known observed counts");
+    assert_eq!(
+        mock.count("GET", "session/turns/turn_root"),
+        USAGE_TERMINAL_READS
+    );
+}
+
+#[test]
+fn missing_and_explicit_zero_have_distinct_cost_payloads() {
+    for (usage, expected) in [(Value::Null, None), (usage_counts(0, 0, 0), Some(0))] {
+        let (mock, server) = usage_completion_script(
+            vec![root_usage_event(
+                "agent.session.turn.completed",
+                Value::Null,
+            )],
+            vec![json!({"status":"completed","usage":usage})],
+        );
+        let (result, lines) = run_drive(&mock, &server, "root-input");
+        result.unwrap();
+        let (snapshots, _) = crate::telemetry::agents_api_usage_fixture(&lines);
+        let row = &snapshots.last().unwrap().1;
+        assert_eq!(row.total_tokens, expected);
+        assert_eq!(row.cached_input_tokens, expected);
+        assert_eq!(
+            matches!(row.usage_source, crate::telemetry::UsageSource::Unavailable),
+            expected.is_none()
+        );
+        assert_eq!(
+            mock.count("GET", "session/turns/turn_root"),
+            if expected.is_none() {
+                USAGE_TERMINAL_READS
+            } else {
+                1
+            }
+        );
+    }
+}
+
+#[test]
+fn partial_token_details_are_never_invented_for_cost() {
+    let (mock, server) = usage_completion_script(
+        vec![root_usage_event(
+            "agent.session.turn.completed",
+            Value::Null,
+        )],
+        vec![json!({"status":"completed","usage":{"input_tokens":70,"output_tokens":4}})],
+    );
+    let (result, lines) = run_drive(&mock, &server, "root-input");
+    result.unwrap();
+    let (snapshots, delta) = crate::telemetry::agents_api_usage_fixture(&lines);
+    let row = &snapshots.last().unwrap().1;
+    assert_eq!(row.total_tokens, Some(74));
+    assert_eq!(row.input_tokens, Some(70));
+    assert_eq!(row.cached_input_tokens, None);
+    assert_eq!(row.uncached_input_tokens, None);
+    assert_eq!(row.output_tokens, Some(4));
+    assert_eq!(delta, crate::token_consumption::TokenConsumption::default());
+}
+
+#[test]
+fn periodic_read_uses_only_the_known_root_and_never_resends_input() {
+    let mut script = Script::new(vec![]);
+    script.turns = vec![
+        json!({"status":"in_progress","usage":usage_counts(100,40,20)}),
+        json!({"status":"in_progress","usage":null}),
+        json!({"status":"in_progress","usage":usage_counts(100,40,20)}),
+        json!({"status":"in_progress","usage":usage_counts(80,30,10)}),
+    ]
+    .into();
+    let mock = Mock::start(script).expect("isolated loopback mock must bind");
+    let gateway = mock.gateway();
+    let mut translator = Translator::default();
+    let mut out = Vec::new();
+    report_usage_progress(&gateway, &mut translator, &mut out).unwrap();
+    translator.root_turn = Some("turn_root".into());
+    for _ in 0..4 {
+        report_usage_progress(&gateway, &mut translator, &mut out).unwrap();
+    }
+    let lines: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["usage"]["input_tokens"], 100);
+    assert_eq!(
+        lines[1]["usage"]["input_tokens"], 80,
+        "accounting corrections replace, not sum"
+    );
+    assert_eq!(mock.count("GET", "session/turns/turn_root"), 4);
+    assert_eq!(mock.count("POST", "session/events"), 0);
+}
+
+#[test]
+fn failure_retains_observed_terminal_spend_without_changing_the_verdict() {
+    let (mock, server) = usage_completion_script(
+        vec![root_usage_event(
+            "agent.session.turn.failed",
+            usage_counts(40, 5, 6),
+        )],
+        vec![json!({"status":"failed","usage":usage_counts(50,10,7)})],
+    );
+    let (result, mut lines) = run_drive(&mock, &server, "root-input");
+    assert!(result.is_err());
+    lines.push_str(&turn_failed_line("turn_failed", "failed"));
+    let (snapshots, delta) = crate::telemetry::agents_api_usage_fixture(&lines);
+    let row = &snapshots.last().unwrap().1;
+    assert!(matches!(
+        row.status,
+        crate::telemetry::ModelCallStatus::Error
+    ));
+    assert_eq!(row.total_tokens, Some(57));
+    assert_eq!(delta.input_tokens, 50);
+    assert!(!lines.contains(r#""type":"turn.completed""#));
+}
+
+#[test]
+fn transient_usage_read_error_is_bounded_and_then_recovers() {
+    let mut script = Script::new(vec![vec![
+        root_turn_created(),
+        root_usage_event("agent.session.turn.completed", Value::Null),
+    ]]);
+    script.turn_statuses = [503, 200].into();
+    script.turns = [
+        json!({"code":"temporarily_unavailable"}),
+        json!({"status":"completed","usage":usage_counts(12,2,3)}),
+    ]
+    .into();
+    let server = FakeExecServer::new(false);
+    script.connected = Some(server.record.clone());
+    let mock = Mock::start(script).expect("isolated loopback mock must bind");
+    let (result, lines) = run_drive(&mock, &server, "root-input");
+    result.unwrap();
+    let (snapshots, delta) = crate::telemetry::agents_api_usage_fixture(&lines);
+    assert_eq!(snapshots.last().unwrap().1.total_tokens, Some(15));
+    assert_eq!(delta.input_tokens, 12);
+    assert_eq!(mock.count("GET", "session/turns/turn_root"), 2);
+}
+
+#[test]
+fn contradictory_root_read_and_late_usage_do_not_create_other_cost_rows() {
+    let (mock, server) = usage_completion_script(
+        vec![root_usage_event(
+            "agent.session.turn.completed",
+            Value::Null,
+        )],
+        vec![
+            json!({"id":"other","status":"completed","usage":usage_counts(9999,0,1)}),
+            json!({"id":"turn_root","subagent_id":"child","status":"completed","usage":usage_counts(9999,0,2)}),
+            json!({"id":"turn_root","subagent_id":null,"status":"completed","usage":usage_counts(10,0,3)}),
+        ],
+    );
+    let (result, mut lines) = run_drive(&mock, &server, "root-input");
+    result.unwrap();
+    lines.push_str(&json!({"type":"agents_api.turn_usage","usage":{"input_tokens":99999,"cached_input_tokens":0,"output_tokens":5}}).to_string());
+    lines.push('\n');
+    lines.push_str(&json!({"type":"turn.completed","usage":{"input_tokens":99999,"cached_input_tokens":0,"output_tokens":5}}).to_string());
+    let (snapshots, delta) = crate::telemetry::agents_api_usage_fixture(&lines);
+    assert_eq!(snapshots.len(), 2);
+    assert_eq!(snapshots.last().unwrap().1.total_tokens, Some(13));
+    assert_eq!(delta.input_tokens, 10);
+    assert_eq!(mock.count("GET", "session/turns/turn_root"), 3);
+}
+
+#[test]
+fn malformed_counts_do_not_overflow_or_manufacture_a_cache_split() {
+    assert!(codex_usage(&json!({"input_tokens":u64::MAX,"output_tokens":1})).is_none());
+    assert!(codex_usage(&json!({"input_tokens":1,"output_tokens":2,"total_tokens":900})).is_none());
+    let partial = codex_usage(&usage_counts(1, 2, 3)).expect("the valid components remain");
+    assert_eq!(partial["total_tokens"], 4);
+    assert!(partial.get("cached_input_tokens").is_none());
 }
