@@ -92,7 +92,9 @@ attempt to the next.
    this very run. `source_mode: standard` in the run's metadata alone
    selects this path only to be refused on it, so an incomplete hand-over
    never falls through to repository work.
-2. Reads the source. A refusal ends the run (above).
+2. Reads the source. A refusal ends the run (above). If the response also
+   includes the admitted run's accepted `submission`, validates it and ends
+   with that delivery instead (see restart readback below).
 3. Checks the tree it was served (paths by the contract's rule, which also
    keeps every file inside the site's folder; valid hexadecimal; no path
    twice or both file and folder) and writes it into the run's private site
@@ -114,6 +116,28 @@ session), verifying (the folder is checked), publishing (it is submitted),
 then awaiting review (the preview RustGrid built waits for the site's
 owner) and succeeded; or failed, blocked, cancelled or timed out. The step
 log has the session's own steps and one `standard_build` step.
+
+## Restart readback
+
+The additive GET contract in backend draft #612
+(`0733c3e85712c0c59a616ec6ff18b3750a4aa283`) includes the latest accepted
+`submission` belonging to the very run whose authenticated route was read.
+The admitted head and tree still describe the run's inputs, not its output.
+When this member is present and non-null, the worker verifies the source
+answer and submission (revision, release reference, outcome, preview-version
+relationship and UTC timestamp). It ends with that prior delivery before
+creating the site folder, asking for a model gateway token, or submitting
+anything again. Invalid answers fail closed. There is no local inference
+from a previous journal, and a refusal of the GET is never a delivery.
+
+Readback reports the known prior outcome, not a new preview or a replayed
+POST. The `standard_build` step records `outcome`, `recovered: true`, and
+`submitted: false` for this attempt; its journal reaches succeeded through
+settlement of publishing and review, without an executing session.
+An absent or null member retains the original processing path, including
+the existing idempotency behaviour on older servers. A prior submission
+is not itself proof that the preview remains available now, or owner
+acceptance of the site.
 
 ## A session that changed nothing
 
@@ -237,16 +261,12 @@ to take one, exactly this:
    worker is bootstrapped with this run as its only run, as a disposable
    VM, and with `RUSTGRID_STANDARD_ENABLED=1`. Queue assignment at the
    commit above gives steps to local workers only.
-5. **A restart that keeps the run's build.** A worker that starts the same
-   run again reads the head the run was admitted on and runs its session
-   again. If the work is the same, the key is the same and the first build
-   is replayed. A model need not repeat itself: different work carries
-   another key on a head the run's own first build has since moved, and is
-   refused with `source_head_moved` although that build stands. The read
-   should therefore say when the run already has an accepted submission
-   (its receipt), so that the worker ends with it instead of running the
-   model again. Until then a restart after a successful submission may
-   fail a run whose build stands.
+5. **A restart that keeps the run's build.** The worker supports the
+   accepted-submission readback from draft #612, as described above.
+   Until the backend ships that contract, a legacy server can still
+   replay identical work but refuse different work after the first build
+   moved the head. Joint qualification on the actual backend hand-over
+   remains outstanding; no claim that the draft is deployed.
 6. **One size.** A site may be 250 MB by the contract, but it travels as
    hexadecimal in one JSON body under the server's request body limit
    (`HTTP_BODY_LIMIT_BYTES`, 1 MiB in the backend's CI settings), so a site
@@ -299,6 +319,11 @@ opt-in is set for the test's thread instead of the process environment;
 and the run user is the account the tests run as, so the command gets the
 run user's shell wrapper without `sudo` in front (a test-only switch in
 `executor.rs`).
+
+The readback runner tests additionally construct synthetic GET responses
+from the older recorded POST outcomes, with the #612 submission shape:
+built, unchanged, malformed and explicit null. They test the real worker
+entry point but are not new recordings from #612.
 
 This does not exercise VM bootstrap, a model, the run user's file
 permissions on a real VM, a real hand-over, or a hosted run. A hosted test

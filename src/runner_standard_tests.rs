@@ -93,12 +93,23 @@ fn delivered(scenarios: &[&str], title: &str, edit: &str) -> Delivered {
 
 /// As [`delivered`], with the agent command `agent` makes.
 fn delivered_to(scenarios: &[&str], title: &str, agent: impl Fn(&Path) -> PathBuf) -> Delivered {
+    delivered_with(scenarios, title, agent, |_| {})
+}
+
+/// Modify the recorded exchanges for a synthetic response of an additive
+/// contract. Such an exchange is not itself a new backend recording.
+fn delivered_with(
+    scenarios: &[&str],
+    title: &str,
+    agent: impl Fn(&Path) -> PathBuf,
+    transform: impl FnOnce(&mut Vec<Value>),
+) -> Delivered {
     let fixture: Value = serde_json::from_str(RECORDED).unwrap();
     let run_id = fixture["scenarios"][scenarios[0]]["run_id"]
         .as_str()
         .unwrap()
         .to_owned();
-    let exchanges: Vec<Value> = scenarios
+    let mut exchanges: Vec<Value> = scenarios
         .iter()
         .flat_map(|name| {
             let scenario = &fixture["scenarios"][*name];
@@ -106,6 +117,7 @@ fn delivered_to(scenarios: &[&str], title: &str, agent: impl Fn(&Path) -> PathBu
             scenario["exchanges"].as_array().unwrap().clone()
         })
         .collect();
+    transform(&mut exchanges);
     let tools = tempfile::tempdir().unwrap();
     let program = agent(tools.path());
     let policy = json!({
@@ -639,6 +651,9 @@ fn a_worker_without_the_opt_in_ends_the_run_before_any_site_request() {
             .any(|request| request.path.ends_with("/standard-source"))
     );
 }
+
+#[path = "runner_standard_readback_tests.rs"]
+mod readback_tests;
 
 /// The folder as the agent's `pwd` names it: temporary folders are reached
 /// through a link on some systems.

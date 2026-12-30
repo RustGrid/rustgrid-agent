@@ -111,6 +111,58 @@ struct SourceResponse {
     #[serde(default)]
     head: Option<String>,
     files: Vec<WireFile>,
+    /// The bound run's own accepted submission; absent on legacy servers.
+    #[serde(default)]
+    submission: Option<AcceptedSubmission>,
+}
+
+/// The accepted submission from GET is not a POST replay.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+pub(crate) struct AcceptedSubmission {
+    revision: String,
+    release_id: String,
+    pub outcome: BuildOutcome,
+    version_id: Option<Uuid>,
+    submitted_at: String,
+}
+
+impl AcceptedSubmission {
+    fn valid(&self, head: Option<&str>) -> bool {
+        is_revision(&self.revision)
+            && head != Some(self.revision.as_str())
+            && self.release_id.strip_prefix("rel_").is_some_and(|id| {
+                id.len() == 64
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+            && match self.outcome {
+                BuildOutcome::Built => self.version_id.is_some_and(|id| !id.is_nil()),
+                BuildOutcome::Unchanged => self.version_id.is_none(),
+            }
+            && valid_submission_timestamp(&self.submitted_at)
+    }
+
+    pub(crate) fn message(&self) -> &'static str {
+        match self.outcome {
+            BuildOutcome::Built => {
+                "RustGrid previously accepted this run's Standard site source and built a preview version"
+            }
+            BuildOutcome::Unchanged => {
+                "RustGrid previously accepted this run's Standard site source without creating a new preview version"
+            }
+        }
+    }
+}
+
+/// Chrono's UTC wire form for the submission time. Validate the shape before
+/// the shared parser (which intentionally ignores the fractional seconds).
+fn valid_submission_timestamp(value: &str) -> bool {
+    let shape = regex::Regex::new(
+        r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|\+00:00)$",
+    )
+    .expect("static timestamp pattern");
+    shape.is_match(value) && crate::token::parse_rfc3339_utc(value).is_ok()
 }
 
 /// `SubmitStandardSourceRequest`: the whole tree, not a patch.
@@ -179,6 +231,8 @@ pub(crate) struct LeftUnchanged(());
 pub(crate) enum Delivery {
     /// The folder was submitted, and RustGrid answered.
     Submitted(Receipt),
+    /// RustGrid already accepted this run's source; no new session or POST.
+    Recovered(AcceptedSubmission),
     /// Nothing was submitted: the site RustGrid served stands as it is.
     Unchanged(LeftUnchanged),
 }
@@ -297,7 +351,13 @@ fn run(
     live()?;
 
     // The read is where RustGrid admits or refuses this worker for this run.
-    let (head, tree) = read_source(api, run)?;
+    let (head, tree, submission) = read_source(api, run)?;
+    live()?;
+    // The route, not a local journal or model message, attests that this
+    // admitted run already submitted. Do not spend or submit a second time.
+    if let Some(submission) = submission {
+        return Ok(Delivery::Recovered(submission));
+    }
     let folder = SiteFolder::create(workspace).map_err(|_| WORKSPACE)?;
     write_tree(&folder.0, &tree).map_err(|_| WORKSPACE)?;
     // Without a single file there is no site yet, and no preview of one.
@@ -335,7 +395,10 @@ fn run(
 }
 
 /// `GET`: the head the run builds on and the tree at it.
-fn read_source(api: &RustGridClient, run: Uuid) -> Step<(Option<String>, Tree)> {
+fn read_source(
+    api: &RustGridClient,
+    run: Uuid,
+) -> Step<(Option<String>, Tree, Option<AcceptedSubmission>)> {
     let (status, body) = api
         .standard_source_call(run, None, MAX_SOURCE_RESPONSE_BYTES)
         .map_err(|_| SOURCE)?;
@@ -365,7 +428,14 @@ fn read_source(api: &RustGridClient, run: Uuid) -> Step<(Option<String>, Tree)> 
     if tree.len() > MAX_FILES || !is_consistent(&tree) {
         return Err(SOURCE_INVALID);
     }
-    Ok((source.head, tree))
+    if source
+        .submission
+        .as_ref()
+        .is_some_and(|submission| !submission.valid(source.head.as_deref()))
+    {
+        return Err(SOURCE_INVALID);
+    }
+    Ok((source.head, tree, source.submission))
 }
 
 /// `POST`: the whole tree, on the head the run read.

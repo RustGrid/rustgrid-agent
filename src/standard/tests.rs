@@ -75,6 +75,7 @@ fn attempt_with(api: &RustGridClient, run_id: &str, step: SiteStep<'_>) -> Step<
     )
     .map(|delivery| match delivery {
         Delivery::Submitted(receipt) => Some(receipt),
+        Delivery::Recovered(_) => panic!("legacy fixture cannot attest a recovered submission"),
         Delivery::Unchanged(_) => None,
     });
     assert!(
