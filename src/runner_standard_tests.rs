@@ -252,6 +252,19 @@ impl Delivered {
         std::fs::read_to_string(self.tools.path().join(name)).unwrap()
     }
 
+    /// The run's phase in its durable journal, read back from disk as a
+    /// later worker process would read it.
+    fn journal_phase(&self) -> String {
+        let path = self
+            .app
+            .workspace_root
+            .join(&self.run.id)
+            .join("journal.json");
+        let journal: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(journal["run_id"], self.run.id.as_str());
+        journal["phase"].as_str().unwrap().to_owned()
+    }
+
     fn site_folder(&self) -> PathBuf {
         self.app.workspace_root.join(&self.run.id).join("site")
     }
@@ -353,6 +366,9 @@ impl Delivered {
             }
         }
         assert!(!self.site_folder().exists());
+        // The journal ended where the run's last event did.
+        assert_eq!(Some(&self.journal_phase()), self.phases().last());
+        assert_eq!(self.journal_phase(), "blocked");
     }
 }
 
@@ -412,6 +428,7 @@ fn an_admitted_run_has_its_agent_build_the_site_and_rustgrid_builds_it() {
         run.ending(),
         json!({"status": "succeeded", "output_summary": summary})
     );
+    assert_eq!(run.journal_phase(), "succeeded");
     assert!(!run.site_folder().exists());
 }
 
@@ -544,6 +561,7 @@ fn a_first_build_whose_agent_added_nothing_is_not_delivered() {
     assert_eq!(ending["status"], "failed");
     assert!(ending["error_message"].as_str().unwrap().contains(words));
     assert!(ending.get("output_summary").is_none(), "{ending}");
+    assert_eq!(run.journal_phase(), "blocked");
     // Nothing anywhere says a site was delivered. The session's own
     // telemetry may say the session ended well: it did, with no change.
     assert!(!step_keys(&steps).contains(&"standard-build-completed"));
@@ -591,6 +609,8 @@ fn a_served_site_its_agent_left_unchanged_stands_and_is_reported_unchanged() {
         run.ending(),
         json!({"status": "succeeded", "output_summary": words})
     );
+    // The durable journal agrees with what RustGrid was told.
+    assert_eq!(run.journal_phase(), "succeeded");
     for request in run.requests() {
         for claim in [
             "Submitted",

@@ -169,6 +169,20 @@ impl Receipt {
 /// A site's source as files: paths sorted, each unique.
 type Tree = Vec<(String, Vec<u8>)>;
 
+/// Proof that a run's session verifiably left an existing site unchanged.
+/// Only [`run`] makes one, and only in that case.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct LeftUnchanged(());
+
+/// How a Standard run that was not refused ended.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum Delivery {
+    /// The folder was submitted, and RustGrid answered.
+    Submitted(Receipt),
+    /// Nothing was submitted: the site RustGrid served stands as it is.
+    Unchanged(LeftUnchanged),
+}
+
 /// What changes the tree: it is given the folder and returns the summary of
 /// its change, or `None` when it changed nothing and nothing is to be sent.
 /// A delivered run's step is the run's model session ([`session`]).
@@ -185,8 +199,8 @@ fn enabled() -> bool {
 
 /// Runs a delivered Standard run: `site_step` changes the site in a private
 /// folder inside `workspace`, the run's own directory, and the folder is
-/// submitted for RustGrid to build. `None` when the step left an existing
-/// site unchanged: nothing is submitted then, and what the site has stands.
+/// submitted for RustGrid to build. [`Delivery::Unchanged`] when the step
+/// left an existing site unchanged: nothing is submitted then.
 pub(crate) fn execute(
     api: &RustGridClient,
     config: &Config,
@@ -195,7 +209,7 @@ pub(crate) fn execute(
     running: &AtomicBool,
     workspace: &Path,
     site_step: SiteStep<'_>,
-) -> Step<Option<Receipt>> {
+) -> Step<Delivery> {
     run(
         api,
         config,
@@ -244,7 +258,7 @@ fn run(
     enabled: bool,
     workspace: &Path,
     site_step: SiteStep<'_>,
-) -> Step<Option<Receipt>> {
+) -> Step<Delivery> {
     if !enabled {
         return Err(DISABLED);
     }
@@ -294,7 +308,11 @@ fn run(
     let Some(summary) = site_step(&folder.0)? else {
         // Leaving an existing site as it is delivers nothing new but takes
         // nothing away. Leaving no site as it is delivers nothing at all.
-        return if unbuilt { Err(NO_OUTPUT) } else { Ok(None) };
+        return if unbuilt {
+            Err(NO_OUTPUT)
+        } else {
+            Ok(Delivery::Unchanged(LeftUnchanged(())))
+        };
     };
     let summary = summary.trim();
     if summary.is_empty()
@@ -313,7 +331,7 @@ fn run(
         return Err(CREDENTIAL);
     }
     live()?;
-    submit(api, run, head.as_deref(), &tree, summary).map(Some)
+    submit(api, run, head.as_deref(), &tree, summary).map(Delivery::Submitted)
 }
 
 /// `GET`: the head the run builds on and the tree at it.

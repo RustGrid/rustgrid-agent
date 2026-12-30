@@ -134,6 +134,14 @@ happened. The truthful record at RustGrid is the run itself: succeeded,
 with the words above and the step's typed `unchanged`. The site's head,
 its history and its preview are not touched.
 
+The run's journal on the worker ends where RustGrid was told the run
+ended. A run reaches succeeded only through publishing and awaiting review;
+the one exception is this unchanged ending, which goes from verifying to
+succeeded, and only for a run holding the proof that `standard::run` makes
+in exactly this case (`LeftUnchanged`, handed to `Reporter::end_unchanged`).
+A repository run has no such proof and cannot end succeeded from verifying.
+The no-output run's journal ends blocked, as its last event does.
+
 "Verifiably" is the session loop's own rule for every run: the agent's
 no-change declaration counts only with a passing check on the unchanged
 tree. A session that ends with neither a change nor that evidence fails as
@@ -277,7 +285,8 @@ byte, the requests that backend answered, and must read its real answers:
   agent command with a gateway token and checks its completion evidence.
   It covers an admitted run that builds a first site and one that changes a
   served site, a first build whose agent added nothing (not delivered) and
-  a served site its agent left unchanged (unchanged, nothing submitted),
+  a served site its agent left unchanged (unchanged, nothing submitted,
+  the journal read back from disk as succeeded),
   a restart of the same run with the same work (replayed),
   a run that was not admitted and another run's worker (the agent never
   starts), a head that moved, a refused build, the fixed words, the run's

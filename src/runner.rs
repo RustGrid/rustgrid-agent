@@ -474,13 +474,13 @@ fn execute_claimed(
             // Fixed words and the typed outcome only: nothing RustGrid or
             // the site wrote reaches the step log.
             let (status, message, outcome) = match &result {
-                Ok(Some(receipt)) => (
+                Ok(crate::standard::Delivery::Submitted(receipt)) => (
                     StepStatus::Completed,
                     receipt.message(),
                     Some(json!({"outcome": receipt.outcome, "replayed": receipt.replayed})),
                 ),
                 // Nothing was delivered: the site RustGrid served stands.
-                Ok(None) => (
+                Ok(crate::standard::Delivery::Unchanged(_)) => (
                     StepStatus::Completed,
                     crate::standard::UNTOUCHED,
                     Some(json!({"outcome": "unchanged", "submitted": false})),
@@ -491,9 +491,14 @@ fn execute_claimed(
             if let Some(failure) = session_failure.into_inner() {
                 return Err(failure);
             }
-            if result.map_err(anyhow::Error::msg)?.is_some() {
+            match result.map_err(anyhow::Error::msg)? {
                 // The preview RustGrid built waits for the site's owner.
-                reporter.set_phase(RunPhase::AwaitingReview);
+                crate::standard::Delivery::Submitted(_) => {
+                    reporter.set_phase(RunPhase::AwaitingReview);
+                }
+                // Nothing was published and nothing new waits for review:
+                // the run ends succeeded from here, and its journal says so.
+                crate::standard::Delivery::Unchanged(proof) => reporter.end_unchanged(&proof),
             }
             return Ok(non_repository_summary(ticket, message.into()));
         }

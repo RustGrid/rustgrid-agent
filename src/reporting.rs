@@ -87,6 +87,9 @@ pub(crate) struct Reporter<'a> {
     approved_gate_evidence_started: Cell<bool>,
     /// The run's elastic time budget, fed the run's phase and token use.
     time_budget: Option<Arc<RunBudget>>,
+    /// The run proved that it verifiably left an existing result standing,
+    /// so it may end succeeded from verifying.
+    ends_unchanged: Cell<bool>,
 }
 
 impl<'a> Reporter<'a> {
@@ -127,6 +130,7 @@ impl<'a> Reporter<'a> {
             ticket_row_version: Cell::new(ticket_row_version),
             preserve_ticket_status: Cell::new(false),
             phase: Cell::new(phase),
+            ends_unchanged: Cell::new(false),
             sequence: Cell::new(sequence),
             journal: Rc::new(RefCell::new(journal)),
             progress_sequence: Cell::new(progress_sequence),
@@ -470,8 +474,19 @@ impl<'a> Reporter<'a> {
             .with_context(|| format!("could not report step {name} to RustGrid"))
     }
 
+    /// Lets this run end succeeded from verifying, with nothing published
+    /// and nothing awaiting review. Only a Standard run whose session
+    /// verifiably left an existing site unchanged has the proof; every
+    /// other run reaches success through publishing and review.
+    pub(crate) fn end_unchanged(&self, _proof: &crate::standard::LeftUnchanged) {
+        self.ends_unchanged.set(true);
+    }
+
     pub(crate) fn set_phase(&self, phase: RunPhase) {
-        if !self.phase.get().can_transition_to(phase) {
+        let ends_unchanged = phase == RunPhase::Succeeded
+            && self.ends_unchanged.get()
+            && self.phase.get().can_end_unchanged();
+        if !ends_unchanged && !self.phase.get().can_transition_to(phase) {
             eprintln!(
                 "[warning] ignored invalid run phase transition from {} to {}",
                 self.phase.get().as_str(),
@@ -1302,6 +1317,48 @@ mod tests {
                 .all(|r| r.starts_with("POST /agent-runs/run-1/steps ")),
             "{steps:?}"
         );
+    }
+
+    /// The journal's phase as a later worker process would read it.
+    fn journal_phase(directory: &std::path::Path) -> String {
+        let journal: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(directory.join("journal.json")).unwrap())
+                .unwrap();
+        journal["phase"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn an_ordinary_run_cannot_end_succeeded_from_verifying() {
+        let (api, requests) = crate::api::test_support::run_server(Vec::new());
+        let directory = tempfile::tempdir().unwrap();
+        let journal =
+            RunJournal::create(&directory.path().join("journal.json"), "run-1", "t-1").unwrap();
+        let reporter = Reporter::new(
+            &api,
+            "run-1",
+            Arc::new(AtomicI64::new(1)),
+            "t-1",
+            1,
+            journal,
+            directory.path(),
+        );
+        for phase in [
+            RunPhase::Preparing,
+            RunPhase::Executing,
+            RunPhase::Verifying,
+        ] {
+            reporter.set_phase(phase);
+        }
+        // A repository run has no proof to show: success is refused, in
+        // memory and in the journal, until it published and was reviewed.
+        reporter.set_phase(RunPhase::Succeeded);
+        assert_eq!(reporter.phase(), RunPhase::Verifying);
+        assert_eq!(journal_phase(directory.path()), "verifying");
+        reporter.set_phase(RunPhase::Publishing);
+        reporter.set_phase(RunPhase::AwaitingReview);
+        reporter.set_phase(RunPhase::Succeeded);
+        assert_eq!(journal_phase(directory.path()), "succeeded");
+        assert!(requests.try_recv().is_err());
     }
 
     #[test]
