@@ -139,6 +139,22 @@ the existing idempotency behaviour on older servers. A prior submission
 is not itself proof that the preview remains available now, or owner
 acceptance of the site.
 
+**Interim revision, not enabled by this worker:** backend #612 comment
+GH8235396891 proposes opting into readback with `with_submission=true`,
+returning the accepted submission without serving the admitted files, a
+separate preview status (current, superseded, unavailable, or none), and
+six limits for source bytes, files, path bytes, request bytes, summary
+characters and idempotency-key bytes. The isolated test-only
+`standard::readback_contract` module qualifies that proposed shape,
+including legacy absence/null, strict receipt classification and bounded
+metadata. It does not change the existing request, filesystem processing,
+or reporting lifecycle. Final integration needs the approved backend
+schema, exact body limits applied to source and POST, and a distinct
+settlement decision for historical or unavailable previews; do not report
+these as a new preview or send them through review just because a prior
+submission exists. A legacy server's advertised or actual limits are not
+inferred from the conservative fallback values.
+
 ## A session that changed nothing
 
 Two different things, told apart by what RustGrid served:

@@ -666,6 +666,8 @@ fn collect_tree(root: &Path) -> Step<Tree> {
     Ok(tree)
 }
 
+#[cfg(test)]
+mod readback_contract;
 pub(crate) mod session;
 #[cfg(test)]
 pub(crate) mod tests;
