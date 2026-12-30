@@ -1,0 +1,617 @@
+{
+  "source": {
+    "backend_repository": "RustGrid/rustgrid",
+    "backend_commit": "7f4952036a38695af2af60e17f4b83dfb6aa50ce",
+    "path": "apps/openapi.current.json",
+    "extract": "the one path and the schemas it refers to, unchanged"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/v1/agent-runs/{run_id}/standard-source": {
+      "get": {
+        "description": "The site's source at its head, for the worker of a run that is a step\nof the site's confirmed change.",
+        "operationId": "getStandardRunSource",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional client-supplied correlation id. If omitted, RustGrid creates one and returns it in the response.",
+            "in": "header",
+            "name": "x-request-id",
+            "required": false,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StandardSourceResponse"
+                }
+              }
+            },
+            "description": "The source at its head",
+            "headers": {
+              "x-request-id": {
+                "description": "Request correlation id for audit and support.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "headers": {
+              "x-request-id": {
+                "description": "Request correlation id for audit and support.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Not this run's managed worker, or the run is not running on an approved model (`standard_source_not_bound`)",
+            "headers": {
+              "x-request-id": {
+                "description": "Request correlation id for audit and support.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "No such run, or Standard workspaces are switched off",
+            "headers": {
+              "x-request-id": {
+                "description": "Request correlation id for audit and support.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Too many requests",
+            "headers": {
+              "retry-after": {
+                "description": "Seconds until retry is allowed",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-ratelimit-limit": {
+                "description": "Requests allowed per window",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Remaining tokens in the current window",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-ratelimit-reset": {
+                "description": "Unix timestamp when the current window resets",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-request-id": {
+                "description": "Request correlation id for audit and support.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Site builds are not set up (`standard_builds_unavailable`)",
+            "headers": {
+              "x-request-id": {
+                "description": "Request correlation id for audit and support.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read a Standard site's source for its run",
+        "tags": [
+          "agents"
+        ]
+      },
+      "post": {
+        "description": "Records the whole new source tree as the site's next revision, builds it\nand stores the release. When the release differs from the one the latest\npreview serves, a new preview version serves it. A retry with the same\n`idempotency_key` and body returns the first answer (`replayed`); another\nbody under it is `409 idempotency_key_reused`. A source that moved since\n`expected_head` is `409 source_head_moved`, and a source the build refuses\n(a credential or log file, no recipe, no page, too large) is\n`400 site_build_refused`; neither records anything.",
+        "operationId": "submitStandardRunSource",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional client-supplied correlation id. If omitted, RustGrid creates one and returns it in the response.",
+            "in": "header",
+            "name": "x-request-id",
+            "required": false,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubmitStandardSourceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubmitStandardSourceResponse"
+                }
+              }
+            },
+            "description": "Built, or replayed",
+            "headers": {
+              "x-request-id": {
+                "description": "Request correlation id for audit and support.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid body (`validation_failed`) or a refused build (`site_build_refused`)",
+            "headers": {
+              "x-request-id": {
+                "description": "Request correlation id for audit and support.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "headers": {
+              "x-request-id": {
+                "description": "Request correlation id for audit and support.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Not this run's managed worker, or the run is not running on an approved model (`standard_source_not_bound`)",
+            "headers": {
+              "x-request-id": {
+                "description": "Request correlation id for audit and support.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "No such run, or Standard workspaces are switched off",
+            "headers": {
+              "x-request-id": {
+                "description": "Request correlation id for audit and support.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The source moved (`source_head_moved`) or the key was used for another request (`idempotency_key_reused`)",
+            "headers": {
+              "x-request-id": {
+                "description": "Request correlation id for audit and support.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The body is larger than the server accepts",
+            "headers": {
+              "x-request-id": {
+                "description": "Request correlation id for audit and support.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Too many requests",
+            "headers": {
+              "retry-after": {
+                "description": "Seconds until retry is allowed",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-ratelimit-limit": {
+                "description": "Requests allowed per window",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Remaining tokens in the current window",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-ratelimit-reset": {
+                "description": "Unix timestamp when the current window resets",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-request-id": {
+                "description": "Request correlation id for audit and support.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Site builds are not set up (`standard_builds_unavailable`)",
+            "headers": {
+              "x-request-id": {
+                "description": "Request correlation id for audit and support.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Submit a Standard site's new source from its run",
+        "tags": [
+          "agents"
+        ]
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "ErrorCode": {
+        "description": "The base error codes, one per error class. An error response's `code` is\none of these unless the operation documents a more specific one.",
+        "enum": [
+          "not_found",
+          "method_not_allowed",
+          "bad_request",
+          "conflict",
+          "forbidden",
+          "plan_limit_exceeded",
+          "unauthorized",
+          "upstream",
+          "gateway_timeout",
+          "internal",
+          "too_many_requests",
+          "precondition_required",
+          "precondition_failed"
+        ],
+        "type": "string"
+      },
+      "ErrorEnvelope": {
+        "description": "The error body every 4xx/5xx response carries. The server serializes\nthis type and the published `ErrorEnvelope` schema is derived from it, so\nthe two cannot drift.",
+        "example": {
+          "code": "not_found",
+          "error": "not found",
+          "message": "not found",
+          "request_id": "04ab1641-e2ac-40fe-857b-9ef8306bbd7d"
+        },
+        "properties": {
+          "code": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorCode"
+              },
+              {
+                "description": "A more specific code the operation documents.",
+                "pattern": "^[a-z][a-z0-9_]*$",
+                "type": "string"
+              }
+            ],
+            "description": "Stable machine-readable code (snake_case): one of the base\n`ErrorCode` values, or a more specific code the operation documents\n(`ai_provider_invalid_request`, `impact_map_schema_mismatch`, ...).",
+            "example": "not_found",
+            "type": "string"
+          },
+          "details": {
+            "description": "Optional bounded machine-readable diagnostics. Only explicitly safe\nfields are exposed.",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "error": {
+            "deprecated": true,
+            "description": "Deprecated alias of `message`, kept so clients written against the\noriginal body keep parsing. Read `message` instead.",
+            "example": "not found",
+            "type": "string"
+          },
+          "message": {
+            "description": "Human-readable message. Do not parse it: branch on `code`.",
+            "example": "not found",
+            "type": "string"
+          },
+          "request_id": {
+            "description": "The request's correlation id, the same value as the `x-request-id`\nresponse header. Null only for an error produced outside a request.",
+            "example": "04ab1641-e2ac-40fe-857b-9ef8306bbd7d",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "where_": {
+            "deprecated": true,
+            "description": "Debugging breadcrumb, sent only outside production. Do not depend on\nit: it is never sent in production and its values change without\nnotice.",
+            "example": "http.tickets.create",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "error"
+        ],
+        "type": "object"
+      },
+      "StandardBuildOutcomeDto": {
+        "description": "What a submission did.",
+        "enum": [
+          "built",
+          "unchanged"
+        ],
+        "type": "string"
+      },
+      "StandardSourceFileDto": {
+        "additionalProperties": false,
+        "description": "One file of a site's source.",
+        "properties": {
+          "content_hex": {
+            "description": "The file's bytes, as lowercase hexadecimal.",
+            "type": "string"
+          },
+          "path": {
+            "description": "A relative path: printable ASCII, `/`-separated, no `.` or `..`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "content_hex"
+        ],
+        "type": "object"
+      },
+      "StandardSourceResponse": {
+        "description": "The site's source at its head.",
+        "properties": {
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/StandardSourceFileDto"
+            },
+            "type": "array"
+          },
+          "head": {
+            "description": "The revision the site is at; null before its first build. Send it back\nas `expected_head`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "files"
+        ],
+        "type": "object"
+      },
+      "SubmitStandardSourceRequest": {
+        "additionalProperties": false,
+        "description": "The run's new source for its site: the whole tree, not a patch.",
+        "properties": {
+          "expected_head": {
+            "description": "The `head` the run read; null for a site without a build yet.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/StandardSourceFileDto"
+            },
+            "type": "array"
+          },
+          "idempotency_key": {
+            "description": "1 to 200 visible ASCII characters.",
+            "type": "string"
+          },
+          "summary": {
+            "description": "What changed, in plain language for the owner (1 to 300\ncharacters, no ids).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "files",
+          "summary",
+          "idempotency_key"
+        ],
+        "type": "object"
+      },
+      "SubmitStandardSourceResponse": {
+        "properties": {
+          "outcome": {
+            "$ref": "#/components/schemas/StandardBuildOutcomeDto"
+          },
+          "release_id": {
+            "type": "string"
+          },
+          "replayed": {
+            "description": "The key had already been used for this request.",
+            "type": "boolean"
+          },
+          "revision": {
+            "description": "The new head.",
+            "type": "string"
+          },
+          "version_id": {
+            "description": "The preview version the build made, when it made one.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "revision",
+          "release_id",
+          "outcome",
+          "replayed"
+        ],
+        "type": "object"
+      }
+    }
+  }
+}

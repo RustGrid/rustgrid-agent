@@ -859,6 +859,18 @@ impl Executor {
     }
 }
 
+/// For tests that drive a whole disposable-VM run on a machine without a
+/// run user or passwordless sudo.
+#[cfg(test)]
+pub(crate) mod test_support {
+    thread_local! {
+        /// The run user is the account the test runs as: its commands get
+        /// the run user's shell wrapper without the `sudo` in front of it.
+        pub(crate) static RUN_USER_IS_THIS_ACCOUNT: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
+}
+
 /// Runs `args` as `user` through sudo. sudo resets the environment, so only
 /// the allowlisted and run-scoped variables the worker set are carried over.
 /// `umask 002` keeps files the agent writes editable by the worker's group.
@@ -890,12 +902,17 @@ fn run_as_user(
     if !preserved.is_empty() {
         wrapped.push(format!("--preserve-env={}", preserved.join(",")));
     }
+    wrapped.push("--".into());
+    #[cfg(test)]
+    if test_support::RUN_USER_IS_THIS_ACCOUNT.with(std::cell::Cell::get) {
+        // Everything after `sudo ... --` is kept as it is.
+        wrapped.clear();
+    }
     let path = extra_environment
         .iter()
         .find(|(name, _)| name == "PATH")
         .map(|(_, value)| value.clone());
     wrapped.extend([
-        "--".into(),
         "/bin/sh".into(),
         "-c".into(),
         if path.is_some() {

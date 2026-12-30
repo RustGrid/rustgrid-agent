@@ -435,6 +435,73 @@ fn execute_claimed(
         if manifest.ticket_key != ticket.key {
             bail!("execution manifest does not match the fetched ticket");
         }
+        if manifest.is_standard() {
+            reporter.set_phase(RunPhase::Preparing);
+            // The site step is the run's own agent session. Its failure is
+            // an ordinary session failure, kept as it is for the run's end.
+            let session_failure = RefCell::new(None::<anyhow::Error>);
+            let session = crate::standard::session::SiteSession {
+                app: context,
+                api,
+                reporter: &reporter,
+                running: &running,
+                manifest: &manifest,
+                executor: &executor,
+                ticket,
+            };
+            let mut site_step = |folder: &std::path::Path| {
+                let edited = session.edit(folder).map_err(|error| {
+                    session_failure.replace(Some(error));
+                    crate::standard::SESSION
+                })?;
+                // What is left is the worker's: checking the folder and,
+                // when the session changed it, handing it to RustGrid.
+                reporter.set_phase(RunPhase::Verifying);
+                if edited.is_some() {
+                    reporter.set_phase(RunPhase::Publishing);
+                }
+                Ok(edited)
+            };
+            let result = crate::standard::execute(
+                api,
+                &context.config,
+                &manifest,
+                &execution_policy,
+                &running,
+                &context.workspace_root.join(&workspace_id),
+                &mut site_step,
+            );
+            // Fixed words and the typed outcome only: nothing RustGrid or
+            // the site wrote reaches the step log.
+            let (status, message, outcome) = match &result {
+                Ok(crate::standard::Delivery::Submitted(receipt)) => (
+                    StepStatus::Completed,
+                    receipt.message(),
+                    Some(json!({"outcome": receipt.outcome, "replayed": receipt.replayed})),
+                ),
+                // Nothing was delivered: the site RustGrid served stands.
+                Ok(crate::standard::Delivery::Unchanged(_)) => (
+                    StepStatus::Completed,
+                    crate::standard::UNTOUCHED,
+                    Some(json!({"outcome": "unchanged", "submitted": false})),
+                ),
+                Err(reason) => (StepStatus::Failed, *reason, None),
+            };
+            reporter.step("standard_build", status, message, outcome)?;
+            if let Some(failure) = session_failure.into_inner() {
+                return Err(failure);
+            }
+            match result.map_err(anyhow::Error::msg)? {
+                // The preview RustGrid built waits for the site's owner.
+                crate::standard::Delivery::Submitted(_) => {
+                    reporter.set_phase(RunPhase::AwaitingReview);
+                }
+                // Nothing was published and nothing new waits for review:
+                // the run ends succeeded from here, and its journal says so.
+                crate::standard::Delivery::Unchanged(proof) => reporter.end_unchanged(&proof),
+            }
+            return Ok(non_repository_summary(ticket, message.into()));
+        }
         if let Some(operation) = direct_operation(&manifest)? {
             return execute_direct_operation(api, run, ticket, &reporter, operation);
         }
@@ -714,7 +781,8 @@ fn execute_claimed(
     // run already reached its hard ceiling.
     let checkpointed = match (&result, time_budget.wind_down_reason()) {
         (Err(_), Some(reason))
-            if !supervisor.lease_lost()
+            if !manifest.is_standard()
+                && !supervisor.lease_lost()
                 && !shutdown::requested()
                 && time_budget.now() < time_budget.budget().ceiling =>
         {
@@ -788,7 +856,7 @@ fn execute_claimed(
             time_budget.deadline().current().as_secs(),
         ),
     };
-    if execution_policy.uses_agents_api() {
+    if !manifest.is_standard() && execution_policy.uses_agents_api() {
         // One session per run: it ends with the run, however the run ended.
         crate::agents_api::delete_run_session(api, &run.id);
     }
@@ -1355,7 +1423,11 @@ fn execute_direct_operation(
         &summary,
         Some(json!({"model_calls": 0, "tool_calls": 0})),
     )?;
-    Ok(RunSummary {
+    Ok(non_repository_summary(ticket, summary))
+}
+
+fn non_repository_summary(ticket: &Ticket, summary: String) -> RunSummary {
+    RunSummary {
         ticket_key: ticket.key.clone(),
         branch: String::new(),
         stale_branch: None,
@@ -1364,7 +1436,7 @@ fn execute_direct_operation(
         direct_operation_summary: Some(summary),
         validation_note: None,
         starting_point: None,
-    })
+    }
 }
 
 fn report_preparation_failure(
@@ -4886,3 +4958,7 @@ mod tests {
         WorkerProcessLock::acquire_for(directory.path(), "worker-1").unwrap();
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "runner_standard_tests.rs"]
+mod standard_tests;
