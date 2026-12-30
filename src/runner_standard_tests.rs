@@ -35,20 +35,31 @@ printf 'Corner Bakery\n' > README.md
 "#;
 const DONE: &str = "The site has its first page.\nRUSTGRID_IMPLEMENTATION_COMPLETE: YES\nRUSTGRID_FOCUSED_VALIDATION: DEFERRED_TO_WORKER\nRUSTGRID_VALIDATION_REASON: RustGrid builds and previews the site after this session\nRUSTGRID_AGENT_STATUS: COMPLETED";
 
+/// An agent's verified account of a site it left as it is: a passing check
+/// and the no-change declaration.
+const CHECKED: &str = r#"{"type":"item.completed","item":{"id":"stub-check","type":"command_execution","command":"test -d .","status":"completed","exit_code":0}}"#;
+const NOTHING_TO_DO: &str = "Nothing in the site needs to change for this ticket.\nRUSTGRID_NO_CHANGE: ALREADY_SATISFIED\nRUSTGRID_FOCUSED_VALIDATION: PASSED\nRUSTGRID_AGENT_STATUS: COMPLETED";
+
 fn stub_agent(tools: &Path, edit: &str) -> PathBuf {
+    stub_agent_saying(tools, edit, "", DONE)
+}
+
+/// A stub agent that runs `edit`, reports `events` (JSON lines) and ends
+/// with `message`.
+fn stub_agent_saying(tools: &Path, edit: &str, events: &str, message: &str) -> PathBuf {
     let directory = tools.join("bin");
     std::fs::create_dir_all(&directory).unwrap();
     let path = directory.join("codex");
     let event = json!({
         "type": "item.completed",
-        "item": {"id": "stub-0", "type": "agent_message", "text": DONE}
+        "item": {"id": "stub-0", "type": "agent_message", "text": message}
     });
     let log = tools.join("sessions.log");
     let environment = tools.join("environment.txt");
     std::fs::write(
         &path,
         format!(
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.0.0'; exit 0; fi\ncat > '{prompt}'\npwd >> '{log}'\nenv > '{environment}'\n{edit}\ncat <<'AGENT_EVENTS'\n{event}\nAGENT_EVENTS\n",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.0.0'; exit 0; fi\ncat > '{prompt}'\npwd >> '{log}'\nenv > '{environment}'\n{edit}\ncat <<'AGENT_EVENTS'\n{events}\n{event}\nAGENT_EVENTS\n",
             prompt = tools.join("prompt.txt").display(),
             log = log.display(),
             environment = environment.display(),
@@ -77,6 +88,11 @@ struct Delivered {
 /// A delivered run whose Standard source route gives the answers recorded
 /// in `scenarios`, in order, and whose agent runs `edit` in its folder.
 fn delivered(scenarios: &[&str], title: &str, edit: &str) -> Delivered {
+    delivered_to(scenarios, title, |tools| stub_agent(tools, edit))
+}
+
+/// As [`delivered`], with the agent command `agent` makes.
+fn delivered_to(scenarios: &[&str], title: &str, agent: impl Fn(&Path) -> PathBuf) -> Delivered {
     let fixture: Value = serde_json::from_str(RECORDED).unwrap();
     let run_id = fixture["scenarios"][scenarios[0]]["run_id"]
         .as_str()
@@ -91,7 +107,7 @@ fn delivered(scenarios: &[&str], title: &str, edit: &str) -> Delivered {
         })
         .collect();
     let tools = tempfile::tempdir().unwrap();
-    let program = stub_agent(tools.path(), edit);
+    let program = agent(tools.path());
     let policy = json!({
         "policy_version": 2, "source_mode": "standard",
         "agent": {"provider": "codex",
@@ -486,6 +502,106 @@ fn a_site_the_builder_refuses_ends_the_run_with_the_reason_in_fixed_words() {
     );
     run.assert_recorded_source_requests();
     assert_eq!(run.phases().first().map(String::as_str), Some("executing"));
+}
+
+/// A run whose agent verifiably changed nothing, on the site the first
+/// recorded read of `scenario` serves.
+fn left_as_it_was(scenario: &str) -> (Delivered, Result<String>) {
+    let mut run = delivered_to(&[scenario], TITLE, |tools| {
+        stub_agent_saying(tools, "", CHECKED, NOTHING_TO_DO)
+    });
+    // Only the read is expected: a submission would be answered, and seen.
+    run.exchanges.truncate(1);
+    let result = run.execute();
+    assert_eq!(run.sessions().len(), 1);
+    run.assert_recorded_source_requests();
+    assert!(!run.site_folder().exists());
+    (run, result)
+}
+
+#[test]
+fn a_first_build_whose_agent_added_nothing_is_not_delivered() {
+    let words = "The Standard site has no source yet and the agent session added none; nothing was built (standard_no_output)";
+    let (run, result) = left_as_it_was("first_build");
+    assert_eq!(
+        run.exchanges[0]["response_body"],
+        r#"{"head":null,"files":[]}"#
+    );
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(error.contains(words), "{error}");
+    // The run ended failed, in the fixed words, from the check of the folder.
+    assert_eq!(run.phases(), ["executing", "verifying", "blocked"]);
+    let steps = run.steps();
+    assert!(
+        steps.contains(&(
+            "standard-build-failed".into(),
+            "failed".into(),
+            words.into()
+        )),
+        "{steps:?}"
+    );
+    let ending = run.ending();
+    assert_eq!(ending["status"], "failed");
+    assert!(ending["error_message"].as_str().unwrap().contains(words));
+    assert!(ending.get("output_summary").is_none(), "{ending}");
+    // Nothing anywhere says a site was delivered. The session's own
+    // telemetry may say the session ended well: it did, with no change.
+    assert!(!step_keys(&steps).contains(&"standard-build-completed"));
+    for request in run.requests() {
+        let session_telemetry = request.path.ends_with("/telemetry/batch");
+        for claim in [
+            "Submitted",
+            "preview version",
+            "awaiting_review",
+            "publishing",
+            "succeeded",
+        ] {
+            assert!(
+                !request.body.contains(claim) || (claim == "succeeded" && session_telemetry),
+                "{claim}: {request:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_served_site_its_agent_left_unchanged_stands_and_is_reported_unchanged() {
+    let words = "The agent session left the Standard site unchanged; its existing source and preview stand, and nothing was submitted";
+    let (run, result) = left_as_it_was("unchanged");
+    assert!(
+        run.exchanges[0]["response_body"]
+            .as_str()
+            .unwrap()
+            .contains("site/index.html")
+    );
+    assert_eq!(result.unwrap(), words);
+    // Checked, and neither published nor waiting for a review of anything.
+    assert_eq!(run.phases(), ["executing", "verifying"]);
+    let step = run
+        .requests()
+        .into_iter()
+        .rfind(|request| request.path.ends_with("/steps"))
+        .map(|request| serde_json::from_str::<Value>(&request.body).unwrap())
+        .unwrap();
+    assert_eq!(step["step_key"], "standard-build-completed");
+    assert_eq!(step["summary"], words);
+    assert_eq!(step["metadata"]["outcome"], "unchanged");
+    assert_eq!(step["metadata"]["submitted"], false);
+    assert_eq!(
+        run.ending(),
+        json!({"status": "succeeded", "output_summary": words})
+    );
+    for request in run.requests() {
+        for claim in [
+            "Submitted",
+            "was built",
+            "awaiting_review",
+            "publishing",
+            "\"built\"",
+        ] {
+            assert!(!request.body.contains(claim), "{claim}: {request:?}");
+        }
+    }
 }
 
 #[test]

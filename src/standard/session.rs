@@ -167,6 +167,11 @@ Use `BLOCKED` only when the work cannot continue without a person's decision. En
 RUSTGRID_AGENT_STATUS: BLOCKED
 HUMAN_ACTION_REQUIRED: <the specific action a human must take>
 
+Only if the site already is what the ticket asks for and you changed nothing: say what in the site already fulfils each point, run one check that shows it (for example `test -f <file>` or `grep -q <text> <file>`), and end your final update with exactly these lines instead. Do not invent a change.
+RUSTGRID_NO_CHANGE: ALREADY_SATISFIED
+RUSTGRID_FOCUSED_VALIDATION: PASSED
+RUSTGRID_AGENT_STATUS: COMPLETED
+
 When the site is changed as the ticket asks, end your final update with exactly:
 RUSTGRID_IMPLEMENTATION_COMPLETE: YES
 RUSTGRID_FOCUSED_VALIDATION: DEFERRED_TO_WORKER

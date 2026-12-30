@@ -621,9 +621,19 @@ fn a_worker_started_without_the_opt_in_makes_no_request() {
 
 #[test]
 fn a_step_that_changed_nothing_submits_nothing() {
+    // An existing site stays as it is.
+    let served =
+        json!({"head":"a".repeat(40),"files":[{"path":"site/index.html","content_hex":"3c703e"}]});
+    let (api, requests) = run_server(vec![
+        ("200 OK", served.to_string()),
+        ("200 OK", SENTINEL.into()),
+    ]);
+    assert_eq!(attempt_with(&api, ID, &mut |_| Ok(None)), Ok(None));
+    assert_eq!(requests.try_iter().count(), 1);
+    // A site without source and a step that added none: no site at all.
     let served = r#"{"head":null,"files":[]}"#.to_owned();
     let (api, requests) = run_server(vec![("200 OK", served), ("200 OK", SENTINEL.into())]);
-    assert_eq!(attempt_with(&api, ID, &mut |_| Ok(None)), Ok(None));
+    assert_eq!(attempt_with(&api, ID, &mut |_| Ok(None)), Err(NO_OUTPUT));
     assert_eq!(requests.try_iter().count(), 1);
 }
 

@@ -110,10 +110,34 @@ attempt to the next.
 6. Submits it on the head it read, and reports the typed outcome.
 
 The run's states are the usual ones: preparing (the read), executing (the
-session), verifying and publishing (the folder is checked and submitted),
+session), verifying (the folder is checked), publishing (it is submitted),
 then awaiting review (the preview RustGrid built waits for the site's
 owner) and succeeded; or failed, blocked, cancelled or timed out. The step
 log has the session's own steps and one `standard_build` step.
+
+## A session that changed nothing
+
+Two different things, told apart by what RustGrid served:
+
+| Served | The session | The run | `standard_build` step |
+| --- | --- | --- | --- |
+| No file (a site that was never built) | added nothing | **fails**: "The Standard site has no source yet and the agent session added none; nothing was built (standard_no_output)". It never reaches publishing or awaiting review, and nothing is submitted | failed, the same words |
+| An existing site | verifiably left it as it is | succeeds as **unchanged**: "The agent session left the Standard site unchanged; its existing source and preview stand, and nothing was submitted". It ends from verifying: nothing is published and nothing new waits for review | completed, `outcome: unchanged`, `submitted: false` |
+
+There is no site in the first case, so nothing was delivered and the run
+says so, as a repository run whose agent produced no change and no evidence
+does not end as delivered either. In the second case nothing is sent: a
+submission would have RustGrid record a new revision, under the ticket's
+title, that changes nothing, and `unchanged` from the route means "a new
+revision whose release the preview already serves", which is not what
+happened. The truthful record at RustGrid is the run itself: succeeded,
+with the words above and the step's typed `unchanged`. The site's head,
+its history and its preview are not touched.
+
+"Verifiably" is the session loop's own rule for every run: the agent's
+no-change declaration counts only with a passing check on the unchanged
+tree. A session that ends with neither a change nor that evidence fails as
+any session does.
 
 ## The site step
 
@@ -143,9 +167,9 @@ trace, usage report and stop handling. Nothing is a second implementation.
   builds the site, so the agent defers validation to it
   (`RUSTGRID_FOCUSED_VALIDATION: DEFERRED_TO_WORKER` with a reason); no
   quality gate runs on the worker, and the policy must have none. A session
-  that verifiably changed nothing submits nothing and the run succeeds
-  ("left the Standard site as it was"). A session that fails ends the run
-  with its own failure, as in any run.
+  that changed nothing is handled as
+  [below](#a-session-that-changed-nothing). A session that fails ends the
+  run with its own failure, as in any run.
 - **The summary** is the ticket's title (whitespace folded, at most 300
   characters), as a repository run's commit is named after its ticket.
 
@@ -252,7 +276,9 @@ byte, the requests that backend answered, and must read its real answers:
   executor are the real ones, and the real session loop runs the policy's
   agent command with a gateway token and checks its completion evidence.
   It covers an admitted run that builds a first site and one that changes a
-  served site, a restart of the same run with the same work (replayed),
+  served site, a first build whose agent added nothing (not delivered) and
+  a served site its agent left unchanged (unchanged, nothing submitted),
+  a restart of the same run with the same work (replayed),
   a run that was not admitted and another run's worker (the agent never
   starts), a head that moved, a refused build, the fixed words, the run's
   states and its step log, and a worker without the opt-in.

@@ -454,10 +454,12 @@ fn execute_claimed(
                     session_failure.replace(Some(error));
                     crate::standard::SESSION
                 })?;
-                // What is left is the worker's: checking the folder, then
-                // handing it to RustGrid.
+                // What is left is the worker's: checking the folder and,
+                // when the session changed it, handing it to RustGrid.
                 reporter.set_phase(RunPhase::Verifying);
-                reporter.set_phase(RunPhase::Publishing);
+                if edited.is_some() {
+                    reporter.set_phase(RunPhase::Publishing);
+                }
                 Ok(edited)
             };
             let result = crate::standard::execute(
@@ -477,10 +479,11 @@ fn execute_claimed(
                     receipt.message(),
                     Some(json!({"outcome": receipt.outcome, "replayed": receipt.replayed})),
                 ),
+                // Nothing was delivered: the site RustGrid served stands.
                 Ok(None) => (
                     StepStatus::Completed,
                     crate::standard::UNTOUCHED,
-                    Some(json!({"outcome": "untouched"})),
+                    Some(json!({"outcome": "unchanged", "submitted": false})),
                 ),
                 Err(reason) => (StepStatus::Failed, *reason, None),
             };
@@ -488,9 +491,10 @@ fn execute_claimed(
             if let Some(failure) = session_failure.into_inner() {
                 return Err(failure);
             }
-            result.map_err(anyhow::Error::msg)?;
-            // The preview RustGrid built waits for the site's owner.
-            reporter.set_phase(RunPhase::AwaitingReview);
+            if result.map_err(anyhow::Error::msg)?.is_some() {
+                // The preview RustGrid built waits for the site's owner.
+                reporter.set_phase(RunPhase::AwaitingReview);
+            }
             return Ok(non_repository_summary(ticket, message.into()));
         }
         if let Some(operation) = direct_operation(&manifest)? {

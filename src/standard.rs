@@ -41,9 +41,12 @@ const NOT_HOSTED: &str = "Standard requires a disposable hosted VM";
 const NOT_BOUND_HERE: &str = "Standard requires this run's hosted gateway binding";
 const NOT_SELECTED: &str = "Standard source mode is not set by the run's validated policy";
 pub(crate) const SESSION: &str = "The run's agent session on the Standard site did not finish";
-/// What a run reports when its agent verifiably changed nothing.
-pub(crate) const UNTOUCHED: &str =
-    "The agent session left the Standard site as it was; nothing was submitted";
+/// What a run reports when its agent verifiably left an existing site as it
+/// is: nothing new was delivered, and what the site already had stands.
+pub(crate) const UNTOUCHED: &str = "The agent session left the Standard site unchanged; its existing source and preview stand, and nothing was submitted";
+/// A site with no source yet, and a session that added none: there is no
+/// site, so the run delivered nothing.
+const NO_OUTPUT: &str = "The Standard site has no source yet and the agent session added none; nothing was built (standard_no_output)";
 const SCRATCH: &str = "Standard site folder could not be set up for the agent session";
 const STOPPED: &str = "The run stopped before its Standard site source was submitted";
 const SOURCE: &str = "Standard source could not be read";
@@ -182,7 +185,8 @@ fn enabled() -> bool {
 
 /// Runs a delivered Standard run: `site_step` changes the site in a private
 /// folder inside `workspace`, the run's own directory, and the folder is
-/// submitted for RustGrid to build. `None` when the step changed nothing.
+/// submitted for RustGrid to build. `None` when the step left an existing
+/// site unchanged: nothing is submitted then, and what the site has stands.
 pub(crate) fn execute(
     api: &RustGridClient,
     config: &Config,
@@ -282,11 +286,15 @@ fn run(
     let (head, tree) = read_source(api, run)?;
     let folder = SiteFolder::create(workspace).map_err(|_| WORKSPACE)?;
     write_tree(&folder.0, &tree).map_err(|_| WORKSPACE)?;
+    // Without a single file there is no site yet, and no preview of one.
+    let unbuilt = tree.is_empty();
     drop(tree);
     live()?;
 
     let Some(summary) = site_step(&folder.0)? else {
-        return Ok(None);
+        // Leaving an existing site as it is delivers nothing new but takes
+        // nothing away. Leaving no site as it is delivers nothing at all.
+        return if unbuilt { Err(NO_OUTPUT) } else { Ok(None) };
     };
     let summary = summary.trim();
     if summary.is_empty()
