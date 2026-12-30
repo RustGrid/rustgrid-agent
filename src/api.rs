@@ -2092,6 +2092,7 @@ impl RustGridClient {
         run: Uuid,
         body: Option<&[u8]>,
         max_response: u64,
+        with_submission: bool,
     ) -> Result<(StatusCode, Vec<u8>)> {
         const ATTEMPTS: u32 = 3;
         let http = Client::builder()
@@ -2104,6 +2105,7 @@ impl RustGridClient {
         loop {
             attempt += 1;
             let request = match body {
+                None if with_submission => http.get(&url).query(&[("with_submission", true)]),
                 None => http.get(&url),
                 Some(body) => http
                     .post(&url)

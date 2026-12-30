@@ -122,7 +122,7 @@ fn never(_: &Path) -> Step<String> {
 }
 
 fn listing(folder: &Path) -> Vec<String> {
-    collect_tree(folder)
+    collect_tree(folder, Limits::CONSERVATIVE)
         .unwrap()
         .into_iter()
         .map(|(path, _)| path)
@@ -357,7 +357,7 @@ fn recorded_key_used_for_another_request_is_refused() {
 fn resubmit_under_first_key(api: &RustGridClient, run_id: &str) -> Step<Receipt> {
     let folder = tempfile::tempdir().unwrap();
     first_site(folder.path()).unwrap();
-    let tree = collect_tree(folder.path()).unwrap();
+    let tree = collect_tree(folder.path(), Limits::CONSERVATIVE).unwrap();
     let run = Uuid::parse_str(run_id).unwrap();
     let key = idempotency_key(run, None, &tree, FIRST_SUMMARY);
     let files: Vec<WireFile> = tree
@@ -376,6 +376,7 @@ fn resubmit_under_first_key(api: &RustGridClient, run_id: &str) -> Step<Receipt>
             summary: "Another summary under the same key",
             idempotency_key: &key,
         },
+        Limits::CONSERVATIVE,
     )
 }
 

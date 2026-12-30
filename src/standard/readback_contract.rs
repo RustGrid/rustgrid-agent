@@ -1,214 +1,14 @@
-//! Interim #612 (GH8235396891) wire qualification. Kept test-only until the
-//! final schema and the recovered-run lifecycle are jointly reviewed. No
-//! opt-in request or new receipt settlement is enabled by this module.
+//! Synthetic qualification of the final readback wire contract.
+use super::readback::{Limits, ReadbackClassification};
 use super::*;
 
-const GET_QUERY: &str = "?with_submission=true";
-
-/// Exact interim contract fields. An absent value is a legacy response, not
-/// a guarantee that a larger site is accepted by the legacy server.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-struct Limits {
-    max_source_bytes: u64,
-    max_files: u64,
-    max_path_bytes: u64,
-    max_request_bytes: u64,
-    max_summary_chars: u64,
-    max_idempotency_key_bytes: u64,
-}
-
-impl Limits {
-    const CONSERVATIVE: Self = Self {
-        max_source_bytes: 8 * 1024 * 1024,
-        max_files: MAX_FILES as u64,
-        max_path_bytes: MAX_PATH_BYTES as u64,
-        max_request_bytes: 20 * 1024 * 1024,
-        max_summary_chars: MAX_SUMMARY_CHARS as u64,
-        max_idempotency_key_bytes: 200,
-    };
-
-    /// A response can narrow the worker's absolute limits, never grow them.
-    /// No advertised number is used to reserve memory. Zero is malformed.
-    fn bounded(self) -> Step<Self> {
-        let cap = Self::CONSERVATIVE;
-        let fields = [
-            self.max_source_bytes,
-            self.max_files,
-            self.max_path_bytes,
-            self.max_request_bytes,
-            self.max_summary_chars,
-            self.max_idempotency_key_bytes,
-        ];
-        if fields.contains(&0) {
-            return Err(SOURCE_INVALID);
-        }
-        Ok(Self {
-            max_source_bytes: self.max_source_bytes.min(cap.max_source_bytes),
-            max_files: self.max_files.min(cap.max_files),
-            max_path_bytes: self.max_path_bytes.min(cap.max_path_bytes),
-            max_request_bytes: self.max_request_bytes.min(cap.max_request_bytes),
-            max_summary_chars: self.max_summary_chars.min(cap.max_summary_chars),
-            max_idempotency_key_bytes: self
-                .max_idempotency_key_bytes
-                .min(cap.max_idempotency_key_bytes),
-        })
-    }
-
-    /// Check the exact serialized request length, not an approximation of
-    /// its raw file bytes. The source and JSON caps are distinct.
-    fn permits_request(self, bytes: u64, summary: &str, key: &str) -> bool {
-        bytes <= self.max_request_bytes
-            && summary.chars().count() as u64 <= self.max_summary_chars
-            && key.len() as u64 <= self.max_idempotency_key_bytes
-    }
-
-    fn validate_files(self, files: &[WireFile]) -> Step<()> {
-        if files.len() as u64 > self.max_files {
-            return Err(SOURCE_INVALID);
-        }
-        let mut paths = BTreeSet::new();
-        let mut bytes = 0u64;
-        for file in files {
-            if !is_site_path(&file.path)
-                || file.path.len() as u64 > self.max_path_bytes
-                || !paths.insert(file.path.as_str())
-                || file.content_hex.len() % 2 != 0
-                || !file
-                    .content_hex
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            {
-                return Err(SOURCE_INVALID);
-            }
-            bytes = bytes.saturating_add(file.content_hex.len() as u64 / 2);
-            if bytes > self.max_source_bytes {
-                return Err(SOURCE_INVALID);
-            }
-        }
-        if paths.iter().any(|path| {
-            path.match_indices('/')
-                .any(|(at, _)| paths.contains(&path[..at]))
-        }) {
-            return Err(SOURCE_INVALID);
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "snake_case")]
-enum Preview {
-    Current,
-    Superseded,
-    Unavailable,
-    None,
-}
-
-/// A label is not a run verdict: in particular, historical evidence must
-/// not drive the existing publishing/awaiting-review success path.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ReadbackClassification {
-    CurrentPreview,
-    SupersededPreview,
-    UnavailablePreview,
-    NoPreview,
-    LegacyUnknown,
-}
-
-impl ReadbackClassification {
-    fn message(self) -> &'static str {
-        match self {
-            Self::CurrentPreview => {
-                "RustGrid previously accepted this run's source and reports its preview as current"
-            }
-            Self::SupersededPreview => {
-                "RustGrid previously accepted this run's source; its preview has been superseded"
-            }
-            Self::UnavailablePreview => {
-                "RustGrid previously accepted this run's source; its preview is unavailable"
-            }
-            Self::NoPreview => {
-                "RustGrid previously accepted this run's source without creating a new preview"
-            }
-            Self::LegacyUnknown => {
-                "RustGrid previously accepted this run's source; current preview status is unknown"
-            }
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct InterimSubmission {
-    #[serde(flatten)]
-    accepted: AcceptedSubmission,
-    #[serde(default)]
-    preview: Option<Preview>,
-}
-
-impl InterimSubmission {
-    fn classification(&self, head: Option<&str>) -> Step<ReadbackClassification> {
-        if !self.accepted.valid(head) {
-            return Err(SOURCE_INVALID);
-        }
-        match (self.accepted.outcome, self.preview) {
-            (_, None) => Ok(ReadbackClassification::LegacyUnknown),
-            (BuildOutcome::Built, Some(Preview::Current)) => {
-                Ok(ReadbackClassification::CurrentPreview)
-            }
-            (BuildOutcome::Built, Some(Preview::Superseded)) => {
-                Ok(ReadbackClassification::SupersededPreview)
-            }
-            (BuildOutcome::Built, Some(Preview::Unavailable)) => {
-                Ok(ReadbackClassification::UnavailablePreview)
-            }
-            (BuildOutcome::Unchanged, Some(Preview::None)) => Ok(ReadbackClassification::NoPreview),
-            _ => Err(SOURCE_INVALID),
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct InterimSource {
-    #[serde(default)]
-    head: Option<String>,
-    files: Vec<WireFile>,
-    #[serde(default)]
-    submission: Option<InterimSubmission>,
-    #[serde(default)]
-    limits: Option<Limits>,
-}
-
-impl InterimSource {
-    fn parse(body: &[u8]) -> Step<Self> {
-        if body.len() as u64 > MAX_SOURCE_RESPONSE_BYTES {
-            return Err(SOURCE_INVALID);
-        }
-        serde_json::from_slice(body).map_err(|_| SOURCE_INVALID)
-    }
-
-    fn validate(&self) -> Step<(Limits, Option<ReadbackClassification>)> {
-        if self.head.as_deref().is_some_and(|head| !is_revision(head)) {
-            return Err(SOURCE_INVALID);
-        }
-        let limits = self.limits.unwrap_or(Limits::CONSERVATIVE).bounded()?;
-        limits.validate_files(&self.files)?;
-        let classification = if let Some(submission) = &self.submission {
-            // The new explicit receipt has no served tree. The interim
-            // pre-opt-in receipt lacked both limits and preview and may
-            // carry the admitted tree, but proves no current preview.
-            if submission.preview.is_some() && !self.files.is_empty() {
-                return Err(SOURCE_INVALID);
-            }
-            Some(submission.classification(self.head.as_deref())?)
-        } else {
-            None
-        };
-        Ok((limits, classification))
-    }
-}
-
 fn source_body(submission: Value, limits: Value, files: Value) -> Value {
-    serde_json::json!({"head": null, "files": files, "submission": submission, "limits": limits})
+    let head = if files.as_array().is_some_and(|files| !files.is_empty()) {
+        serde_json::json!("c".repeat(40))
+    } else {
+        Value::Null
+    };
+    serde_json::json!({"head": head, "files": files, "submission": submission, "limits": limits})
 }
 
 fn receipt(outcome: &str, preview: Option<&str>) -> Value {
@@ -230,7 +30,15 @@ fn receipt(outcome: &str, preview: Option<&str>) -> Value {
 }
 
 fn validated(value: Value) -> Step<(Limits, Option<ReadbackClassification>)> {
-    InterimSource::parse(&serde_json::to_vec(&value).unwrap())?.validate()
+    let source = decode_source(&serde_json::to_vec(&value).unwrap(), true)?;
+    Ok((
+        source.limits,
+        source
+            .submission
+            .as_ref()
+            .map(AcceptedSubmission::classification)
+            .transpose()?,
+    ))
 }
 
 fn bounds() -> Value {
@@ -239,7 +47,6 @@ fn bounds() -> Value {
 
 #[test]
 fn explicit_receipts_classify_only_the_server_reported_preview() {
-    assert_eq!(GET_QUERY, "?with_submission=true");
     for (outcome, preview, expected, wording) in [
         (
             "built",
@@ -404,4 +211,169 @@ fn tiny_limits_validate_raw_source_and_exact_serialized_body_independently() {
     assert!(!tiny.permits_request(49, "éx", "key1"));
     assert!(!tiny.permits_request(48, "abc", "key1"));
     assert!(!tiny.permits_request(48, "éx", "key12"));
+}
+
+#[test]
+fn actual_opt_in_get_retains_each_typed_receipt_without_posting() {
+    use crate::api::test_support::run_server;
+    let run = Uuid::parse_str("9d3d7ee6-0000-4000-8000-000000000001").unwrap();
+    for (outcome, preview, expected) in [
+        ("built", "current", ReadbackClassification::CurrentPreview),
+        (
+            "built",
+            "superseded",
+            ReadbackClassification::SupersededPreview,
+        ),
+        (
+            "built",
+            "unavailable",
+            ReadbackClassification::UnavailablePreview,
+        ),
+        ("unchanged", "none", ReadbackClassification::NoPreview),
+    ] {
+        let body = source_body(
+            receipt(outcome, Some(preview)),
+            bounds(),
+            serde_json::json!([]),
+        );
+        let (api, requests) = run_server(vec![("200 OK", body.to_string())]);
+        let read = read_source(&api, run, true).unwrap();
+        assert!(read.tree.is_empty());
+        let accepted = read.submission.unwrap();
+        assert_eq!(accepted.classification(), Ok(expected));
+        assert_eq!(accepted.message(), expected.message());
+        let sent: Vec<_> = requests.try_iter().collect();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].starts_with(&format!(
+            "GET /agent-runs/{run}/standard-source?with_submission=true HTTP/1.1\r\n"
+        )));
+        // The adapter deliberately has no transition from a receipt to
+        // a verdict. A historical receipt can never start a second POST.
+    }
+}
+
+#[test]
+fn incompatible_modern_receipts_or_omitted_members_fail_closed() {
+    let modern = source_body(
+        receipt("built", Some("current")),
+        bounds(),
+        serde_json::json!([]),
+    );
+    let body = serde_json::to_vec(&modern).unwrap();
+    assert!(matches!(decode_source(&body, false), Err(SOURCE_INVALID)));
+    for field in ["head", "submission", "limits"] {
+        let mut incomplete = modern.clone();
+        incomplete.as_object_mut().unwrap().remove(field);
+        // Missing submission and modern bounds means no accepted receipt
+        // would be evidenced; a modern omission must still not start work.
+        assert!(matches!(
+            decode_source(&serde_json::to_vec(&incomplete).unwrap(), true),
+            Err(SOURCE_INVALID)
+        ));
+    }
+    let missing_preview = source_body(receipt("built", None), bounds(), serde_json::json!([]));
+    assert_eq!(validated(missing_preview), Err(SOURCE_INVALID));
+    let mut bad_head = source_body(
+        Value::Null,
+        bounds(),
+        serde_json::json!([{"path":"site/a","content_hex":"61"}]),
+    );
+    bad_head["head"] = Value::Null;
+    assert_eq!(validated(bad_head), Err(SOURCE_INVALID));
+}
+
+#[test]
+fn actual_post_checks_exact_json_body_cap_before_request() {
+    use crate::api::test_support::run_server;
+    let run = Uuid::parse_str("9d3d7ee6-0000-4000-8000-000000000001").unwrap();
+    let files = vec![WireFile {
+        path: "site/index.html".into(),
+        content_hex: "61".into(),
+    }];
+    let request = SubmitRequest {
+        expected_head: None,
+        files: &files,
+        summary: "éx",
+        idempotency_key: "test-key-not-a-credential",
+    };
+    let body = serde_json::to_vec(&request).unwrap();
+    let mut limits = Limits::CONSERVATIVE;
+    limits.max_request_bytes = body.len() as u64 - 1;
+    let (api, requests) = run_server(Vec::new());
+    assert_eq!(post(&api, run, &request, limits), Err(TREE_LIMIT));
+    assert_eq!(requests.try_iter().count(), 0);
+
+    limits.max_request_bytes = body.len() as u64;
+    let answer = serde_json::json!({
+        "revision": "a".repeat(40),
+        "release_id": format!("rel_{}", "b".repeat(64)),
+        "outcome": "unchanged",
+        "version_id": null,
+        "replayed": false
+    });
+    let (api, requests) = run_server(vec![("200 OK", answer.to_string())]);
+    assert!(post(&api, run, &request, limits).is_ok());
+    let sent: Vec<_> = requests.try_iter().collect();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].starts_with(&format!(
+        "POST /agent-runs/{run}/standard-source HTTP/1.1\r\n"
+    )));
+    assert!(sent[0].ends_with(std::str::from_utf8(&body).unwrap()));
+}
+
+#[test]
+fn tree_collection_refuses_actual_bytes_files_and_paths_over_negotiated_limits() {
+    let folder = tempfile::tempdir().unwrap();
+    fs::write(folder.path().join("a"), b"12").unwrap();
+    let limits = Limits {
+        max_source_bytes: 2,
+        max_files: 1,
+        max_path_bytes: 1,
+        ..Limits::CONSERVATIVE
+    };
+    assert_eq!(
+        collect_tree(folder.path(), limits).unwrap(),
+        vec![("a".into(), b"12".to_vec())]
+    );
+    fs::write(folder.path().join("a"), b"123").unwrap();
+    assert_eq!(collect_tree(folder.path(), limits), Err(TREE_LIMIT));
+    fs::write(folder.path().join("a"), b"1").unwrap();
+    fs::write(folder.path().join("b"), b"2").unwrap();
+    assert_eq!(collect_tree(folder.path(), limits), Err(TREE_LIMIT));
+    fs::remove_file(folder.path().join("b")).unwrap();
+    fs::rename(folder.path().join("a"), folder.path().join("ab")).unwrap();
+    assert_eq!(collect_tree(folder.path(), limits), Err(TREE_LIMIT));
+}
+
+#[test]
+fn new_backend_refusals_are_fixed_words_and_never_receipts() {
+    for (status, code, expected) in [
+        (
+            StatusCode::CONFLICT,
+            "export_input_erased",
+            EXPORT_INPUT_ERASED,
+        ),
+        (
+            StatusCode::CONFLICT,
+            "standard_submission_exists",
+            SUBMISSION_EXISTS,
+        ),
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "standard_source_too_large",
+            TOO_LARGE,
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "standard_source_unavailable",
+            SOURCE_UNAVAILABLE,
+        ),
+    ] {
+        let body = serde_json::json!({"code":code,"message":"synthetic-private-sentinel","details":{"revision":"synthetic-private-sentinel"}});
+        assert_eq!(
+            refusal(status, &serde_json::to_vec(&body).unwrap(), SOURCE),
+            expected
+        );
+        assert!(!expected.contains("synthetic-private-sentinel"));
+    }
 }

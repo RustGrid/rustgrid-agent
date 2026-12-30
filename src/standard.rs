@@ -17,6 +17,7 @@
 use std::{
     collections::BTreeSet,
     fs,
+    io::Read as _,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -33,6 +34,7 @@ use crate::{
     manifest::{ExecutionManifest, ExecutionPolicy},
 };
 
+use readback::{Limits, Preview, ReadbackClassification, classify_preview};
 pub(crate) type Step<T> = Result<T, &'static str>;
 
 const DISABLED: &str = "Standard builds are disabled on this worker";
@@ -74,14 +76,18 @@ const NOT_FOUND: &str = "Standard source route knows no such run, or Standard wo
 const TOO_LARGE: &str = "Standard site is larger than the server accepts in one request";
 const RATE_LIMITED: &str = "Standard source route is rate limited";
 const UNAVAILABLE: &str = "Standard site builds are not set up (standard_builds_unavailable)";
+const SOURCE_UNAVAILABLE: &str =
+    "Standard source could not be read from its store now (standard_source_unavailable)";
+const SUBMISSION_EXISTS: &str = "RustGrid previously accepted this run's Standard site source; no new work was submitted (standard_submission_exists)";
+const EXPORT_INPUT_ERASED: &str =
+    "Standard source refused: an input was erased (export_input_erased)";
 
 /// The contract's own bounds (rustgrid `standard_sites/site.rs`).
 const MAX_FILES: usize = 10_000;
 const MAX_PATH_BYTES: usize = 900;
-/// The most source this worker holds and submits. The contract allows 250 MB;
-/// the tree travels as hexadecimal inside one JSON body, twice in memory, so
-/// the worker stops far below that.
-const MAX_TREE_BYTES: u64 = 32 * 1024 * 1024;
+/// The worker never grows its absolute limit beyond the final #612 route's
+/// 8 MiB raw source cap, regardless of advertised metadata.
+const MAX_TREE_BYTES: u64 = 8 * 1024 * 1024;
 /// A whole tree as hexadecimal, with room for its paths and punctuation.
 const MAX_SOURCE_RESPONSE_BYTES: u64 = 2 * MAX_TREE_BYTES + 16 * 1024 * 1024;
 const MAX_ANSWER_BYTES: u64 = 64 * 1024;
@@ -108,12 +114,24 @@ struct WireFile {
 #[derive(Debug, Deserialize)]
 struct SourceResponse {
     /// The revision the run builds on; null before the site's first build.
-    #[serde(default)]
-    head: Option<String>,
+    #[serde(default, deserialize_with = "present_option")]
+    head: Option<Option<String>>,
     files: Vec<WireFile>,
     /// The bound run's own accepted submission; absent on legacy servers.
+    #[serde(default, deserialize_with = "present_option")]
+    submission: Option<Option<AcceptedSubmission>>,
     #[serde(default)]
-    submission: Option<AcceptedSubmission>,
+    limits: Option<Limits>,
+}
+
+/// Unlike an ordinary Option, retain the difference between null and an
+/// omitted member: a response advertising the modern contract includes both.
+fn present_option<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
 }
 
 /// The accepted submission from GET is not a POST replay.
@@ -124,6 +142,8 @@ pub(crate) struct AcceptedSubmission {
     pub outcome: BuildOutcome,
     version_id: Option<Uuid>,
     submitted_at: String,
+    #[serde(default)]
+    pub(crate) preview: Option<Preview>,
 }
 
 impl AcceptedSubmission {
@@ -141,9 +161,20 @@ impl AcceptedSubmission {
                 BuildOutcome::Unchanged => self.version_id.is_none(),
             }
             && valid_submission_timestamp(&self.submitted_at)
+            && self.classification().is_ok()
+    }
+
+    fn classification(&self) -> Step<ReadbackClassification> {
+        classify_preview(self.outcome, self.preview)
     }
 
     pub(crate) fn message(&self) -> &'static str {
+        if let Ok(status) = self.classification()
+            && status != ReadbackClassification::LegacyUnknown
+        {
+            return status.message();
+        }
+        // The approved pre-opt-in path reports only the historical build.
         match self.outcome {
             BuildOutcome::Built => {
                 "RustGrid previously accepted this run's Standard site source and built a preview version"
@@ -351,12 +382,33 @@ fn run(
     live()?;
 
     // The read is where RustGrid admits or refuses this worker for this run.
-    let (head, tree, submission) = read_source(api, run)?;
+    // Activation of the opt-in needs a jointly approved historic receipt
+    // settlement path. A modern receipt can report an unavailable/superseded
+    // preview, which the current run-result lifecycle cannot settle honestly.
+    let ReadSource {
+        head,
+        tree,
+        submission,
+        limits,
+    } = read_source(api, run, false)?;
     live()?;
     // The route, not a local journal or model message, attests that this
     // admitted run already submitted. Do not spend or submit a second time.
     if let Some(submission) = submission {
         return Ok(Delivery::Recovered(submission));
+    }
+    // If even the smallest legal request cannot fit these advertised
+    // limits, starting a model session could not produce a submission.
+    let minimum_key = idempotency_key(run, head.as_deref(), &Vec::new(), "x");
+    let minimum = SubmitRequest {
+        expected_head: head.as_deref(),
+        files: &[],
+        summary: "x",
+        idempotency_key: &minimum_key,
+    };
+    let minimum_bytes = serde_json::to_vec(&minimum).map_err(|_| SUBMIT)?;
+    if !limits.permits_request(minimum_bytes.len() as u64, "x", &minimum_key) {
+        return Err(TREE_LIMIT);
     }
     let folder = SiteFolder::create(workspace).map_err(|_| WORKSPACE)?;
     write_tree(&folder.0, &tree).map_err(|_| WORKSPACE)?;
@@ -376,12 +428,12 @@ fn run(
     };
     let summary = summary.trim();
     if summary.is_empty()
-        || summary.chars().count() > MAX_SUMMARY_CHARS
+        || summary.chars().count() as u64 > limits.max_summary_chars
         || summary.chars().any(char::is_control)
     {
         return Err(SUMMARY);
     }
-    let tree = collect_tree(&folder.0)?;
+    let tree = collect_tree(&folder.0, limits)?;
     let leaked = |bytes: &[u8]| api.credential_appears_in(bytes);
     if leaked(summary.as_bytes())
         || tree
@@ -391,51 +443,76 @@ fn run(
         return Err(CREDENTIAL);
     }
     live()?;
-    submit(api, run, head.as_deref(), &tree, summary).map(Delivery::Submitted)
+    submit(api, run, head.as_deref(), &tree, summary, limits).map(Delivery::Submitted)
 }
 
-/// `GET`: the head the run builds on and the tree at it.
-fn read_source(
-    api: &RustGridClient,
-    run: Uuid,
-) -> Step<(Option<String>, Tree, Option<AcceptedSubmission>)> {
+/// A validated read, retaining the typed receipt instead of reducing a
+/// historical acceptance to a fresh delivery or a new model session.
+struct ReadSource {
+    head: Option<String>,
+    tree: Tree,
+    submission: Option<AcceptedSubmission>,
+    limits: Limits,
+}
+
+/// GET: opt-in may return a receipt without files, but no permissions or
+/// lifecycle state are inferred here. Callers must settle that receipt.
+fn read_source(api: &RustGridClient, run: Uuid, with_submission: bool) -> Step<ReadSource> {
     let (status, body) = api
-        .standard_source_call(run, None, MAX_SOURCE_RESPONSE_BYTES)
+        .standard_source_call(run, None, MAX_SOURCE_RESPONSE_BYTES, with_submission)
         .map_err(|_| SOURCE)?;
     if status != StatusCode::OK {
         return Err(refusal(status, &body, SOURCE));
     }
-    let source: SourceResponse = serde_json::from_slice(&body).map_err(|_| SOURCE_INVALID)?;
-    drop(body);
-    if source
-        .head
-        .as_deref()
-        .is_some_and(|head| !is_revision(head))
+    decode_source(&body, with_submission)
+}
+
+fn decode_source(body: &[u8], with_submission: bool) -> Step<ReadSource> {
+    if body.len() as u64 > MAX_SOURCE_RESPONSE_BYTES {
+        return Err(SOURCE_INVALID);
+    }
+    let source: SourceResponse = serde_json::from_slice(body).map_err(|_| SOURCE_INVALID)?;
+    let modern = source.limits.is_some();
+    if modern && (source.head.is_none() || source.submission.is_none()) {
+        return Err(SOURCE_INVALID);
+    }
+    let head = source.head.flatten();
+    let submission = source.submission.flatten();
+    if head.as_deref().is_some_and(|head| !is_revision(head))
+        || (modern && head.is_none() && !source.files.is_empty())
     {
         return Err(SOURCE_INVALID);
     }
-    let mut tree = Tree::with_capacity(source.files.len());
-    let mut total = 0u64;
-    for file in source.files {
-        let bytes = hex::decode(&file.content_hex).map_err(|_| SOURCE_INVALID)?;
-        total = total.saturating_add(bytes.len() as u64);
-        if !is_site_path(&file.path) || total > MAX_TREE_BYTES {
+    let limits = source.limits.unwrap_or(Limits::CONSERVATIVE).bounded()?;
+    limits.validate_files(&source.files)?;
+    if let Some(submission) = &submission {
+        if !submission.valid(head.as_deref()) {
             return Err(SOURCE_INVALID);
         }
+        // The new explicit receipt is available only to an opt-in request.
+        // Old pre-opt-in draft fixtures may carry a legacy receipt and tree,
+        // but cannot assert any preview standing.
+        if (modern || submission.preview.is_some())
+            && (!modern
+                || !with_submission
+                || submission.preview.is_none()
+                || !source.files.is_empty())
+        {
+            return Err(SOURCE_INVALID);
+        }
+    }
+    let mut tree = Tree::with_capacity(source.files.len());
+    for file in source.files {
+        let bytes = hex::decode(&file.content_hex).map_err(|_| SOURCE_INVALID)?;
         tree.push((file.path, bytes));
     }
     tree.sort();
-    if tree.len() > MAX_FILES || !is_consistent(&tree) {
-        return Err(SOURCE_INVALID);
-    }
-    if source
-        .submission
-        .as_ref()
-        .is_some_and(|submission| !submission.valid(source.head.as_deref()))
-    {
-        return Err(SOURCE_INVALID);
-    }
-    Ok((source.head, tree, source.submission))
+    Ok(ReadSource {
+        head,
+        tree,
+        submission,
+        limits,
+    })
 }
 
 /// `POST`: the whole tree, on the head the run read.
@@ -445,6 +522,7 @@ fn submit(
     head: Option<&str>,
     tree: &Tree,
     summary: &str,
+    limits: Limits,
 ) -> Step<Receipt> {
     let key = idempotency_key(run, head, tree, summary);
     let files: Vec<WireFile> = tree
@@ -463,13 +541,25 @@ fn submit(
             summary,
             idempotency_key: &key,
         },
+        limits,
     )
 }
 
-fn post(api: &RustGridClient, run: Uuid, request: &SubmitRequest<'_>) -> Step<Receipt> {
+fn post(
+    api: &RustGridClient,
+    run: Uuid,
+    request: &SubmitRequest<'_>,
+    limits: Limits,
+) -> Step<Receipt> {
+    limits
+        .validate_files(request.files)
+        .map_err(|_| TREE_LIMIT)?;
     let body = serde_json::to_vec(request).map_err(|_| SUBMIT)?;
+    if !limits.permits_request(body.len() as u64, request.summary, request.idempotency_key) {
+        return Err(TREE_LIMIT);
+    }
     let (status, answer) = api
-        .standard_source_call(run, Some(&body), MAX_ANSWER_BYTES)
+        .standard_source_call(run, Some(&body), MAX_ANSWER_BYTES, false)
         .map_err(|_| SUBMIT)?;
     if status != StatusCode::OK {
         return Err(refusal(status, &answer, SUBMIT));
@@ -518,6 +608,10 @@ fn refusal(status: StatusCode, body: &[u8], stage: &'static str) -> &'static str
         (_, "standard_run_not_admitted") => NOT_ADMITTED,
         (_, "standard_source_lineage_unknown") => LINEAGE_UNKNOWN,
         (_, "build_input_erased") => INPUT_ERASED,
+        (_, "export_input_erased") => EXPORT_INPUT_ERASED,
+        (_, "standard_submission_exists") => SUBMISSION_EXISTS,
+        (_, "standard_source_unavailable") => SOURCE_UNAVAILABLE,
+        (_, "standard_source_too_large") => TOO_LARGE,
         (_, "source_head_moved") => HEAD_MOVED,
         (_, "idempotency_key_reused") => KEY_REUSED,
         (_, "site_build_refused") => build_refusal(
@@ -603,16 +697,6 @@ fn is_site_path(path: &str) -> bool {
         })
 }
 
-/// No path twice, and none that is also a folder of another.
-fn is_consistent(tree: &Tree) -> bool {
-    let paths: BTreeSet<&str> = tree.iter().map(|(path, _)| path.as_str()).collect();
-    paths.len() == tree.len()
-        && paths.iter().all(|path| {
-            path.match_indices('/')
-                .all(|(at, _)| !paths.contains(&path[..at]))
-        })
-}
-
 fn write_tree(root: &Path, tree: &Tree) -> std::io::Result<()> {
     for (path, bytes) in tree {
         let target = root.join(path);
@@ -631,8 +715,14 @@ fn write_tree(root: &Path, tree: &Tree) -> std::io::Result<()> {
 /// The folder as a tree: regular files only, sorted by path. A link, a
 /// device or a name the contract does not allow refuses the whole tree; it
 /// is never left out silently.
-fn collect_tree(root: &Path) -> Step<Tree> {
-    fn walk(dir: &Path, prefix: &str, tree: &mut Tree, total: &mut u64) -> Step<()> {
+fn collect_tree(root: &Path, limits: Limits) -> Step<Tree> {
+    fn walk(
+        dir: &Path,
+        prefix: &str,
+        tree: &mut Tree,
+        total: &mut u64,
+        limits: Limits,
+    ) -> Step<()> {
         for entry in fs::read_dir(dir).map_err(|_| TREE)? {
             let entry = entry.map_err(|_| TREE)?;
             let name = entry.file_name();
@@ -646,14 +736,29 @@ fn collect_tree(root: &Path) -> Step<Tree> {
             if !is_site_path(&path) {
                 return Err(TREE);
             }
+            if path.len() as u64 > limits.max_path_bytes {
+                return Err(TREE_LIMIT);
+            }
             if kind.is_dir() {
-                walk(&entry.path(), &path, tree, total)?;
+                walk(&entry.path(), &path, tree, total, limits)?;
             } else if kind.is_file() {
-                *total = total.saturating_add(kind.len());
-                if tree.len() >= MAX_FILES || *total > MAX_TREE_BYTES {
+                let remaining = limits.max_source_bytes.saturating_sub(*total);
+                if tree.len() as u64 >= limits.max_files || kind.len() > remaining {
                     return Err(TREE_LIMIT);
                 }
-                tree.push((path, fs::read(entry.path()).map_err(|_| TREE)?));
+                // Read at most the remaining bound plus one byte, even if a
+                // file changed size between metadata and the read.
+                let mut bytes = Vec::new();
+                fs::File::open(entry.path())
+                    .map_err(|_| TREE)?
+                    .take(remaining.saturating_add(1))
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| TREE)?;
+                if bytes.len() as u64 > remaining {
+                    return Err(TREE_LIMIT);
+                }
+                *total += bytes.len() as u64;
+                tree.push((path, bytes));
             } else {
                 return Err(TREE);
             }
@@ -661,11 +766,12 @@ fn collect_tree(root: &Path) -> Step<Tree> {
         Ok(())
     }
     let mut tree = Tree::new();
-    walk(root, "", &mut tree, &mut 0)?;
+    walk(root, "", &mut tree, &mut 0, limits)?;
     tree.sort();
     Ok(tree)
 }
 
+mod readback;
 #[cfg(test)]
 mod readback_contract;
 pub(crate) mod session;

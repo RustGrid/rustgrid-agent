@@ -148,3 +148,61 @@ fn an_explicit_null_submission_still_runs_and_submits() {
     assert_eq!(run.sessions().len(), 1);
     run.assert_recorded_source_requests();
 }
+
+/// A modern served source without an accepted receipt advertises the limits
+/// even to a legacy/non-opt-in request.
+fn add_limits(get: &mut Value, field: &str, value: u64) {
+    let mut source: Value = serde_json::from_str(get["response_body"].as_str().unwrap()).unwrap();
+    source["submission"] = Value::Null;
+    source["limits"] = json!({
+        "max_source_bytes": 8 * 1024 * 1024,
+        "max_files": 10000,
+        "max_path_bytes": 900,
+        "max_request_bytes": 20 * 1024 * 1024,
+        "max_summary_chars": 300,
+        "max_idempotency_key_bytes": 200,
+    });
+    source["limits"][field] = json!(value);
+    get["response_body"] = json!(source.to_string());
+}
+
+#[test]
+fn an_impossible_advertised_key_bound_refuses_before_any_session() {
+    let run = delivered_with(
+        &["first_build"],
+        TITLE,
+        |tools| stub_agent(tools, FIRST_SITE),
+        |exchanges| {
+            add_limits(&mut exchanges[0], "max_idempotency_key_bytes", 1);
+            exchanges.truncate(1);
+        },
+    );
+    let error = run.execute().unwrap_err().to_string();
+    assert!(error.contains("Standard site is larger than this worker submits"));
+    assert!(run.sessions().is_empty());
+    assert!(
+        !run.requests()
+            .iter()
+            .any(|request| request.path.ends_with("/model-gateway-token"))
+    );
+    run.assert_recorded_source_requests();
+    assert!(!run.site_folder().exists());
+}
+
+#[test]
+fn over_bound_output_never_reaches_the_source_post() {
+    let run = delivered_with(
+        &["first_build"],
+        TITLE,
+        |tools| stub_agent(tools, FIRST_SITE),
+        |exchanges| {
+            add_limits(&mut exchanges[0], "max_source_bytes", 2);
+            exchanges.truncate(1);
+        },
+    );
+    let error = run.execute().unwrap_err().to_string();
+    assert!(error.contains("Standard site is larger than this worker submits"));
+    assert_eq!(run.sessions().len(), 1);
+    run.assert_recorded_source_requests();
+    assert!(!run.site_folder().exists());
+}

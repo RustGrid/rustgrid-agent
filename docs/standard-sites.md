@@ -119,41 +119,38 @@ log has the session's own steps and one `standard_build` step.
 
 ## Restart readback
 
-The additive GET contract in backend draft #612
-(`0733c3e85712c0c59a616ec6ff18b3750a4aa283`) includes the latest accepted
-`submission` belonging to the very run whose authenticated route was read.
-The admitted head and tree still describe the run's inputs, not its output.
-When this member is present and non-null, the worker verifies the source
-answer and submission (revision, release reference, outcome, preview-version
-relationship and UTC timestamp). It ends with that prior delivery before
-creating the site folder, asking for a model gateway token, or submitting
-anything again. Invalid answers fail closed. There is no local inference
-from a previous journal, and a refusal of the GET is never a delivery.
+The final #612 candidate
+(`17678c8d2fbb11c94556cebfc3ac74e1e1ca40a9`) adds the opt-in GET query
+`with_submission=true`. The bound run's own latest accepted submission is
+served with the admitted head but no files. The receipt grants no files,
+publication, or further work. A worker that does not opt in receives
+`409 standard_submission_exists` instead of source to work on again.
 
-Readback reports the known prior outcome, not a new preview or a replayed
-POST. The `standard_build` step records `outcome`, `recovered: true`, and
-`submitted: false` for this attempt; its journal reaches succeeded through
-settlement of publishing and review, without an executing session.
-An absent or null member retains the original processing path, including
-the existing idempotency behaviour on older servers. A prior submission
-is not itself proof that the preview remains available now, or owner
-acceptance of the site.
+The typed source adapter verifies the source answer and submission
+(revision, release reference, outcome, preview-version relationship,
+UTC timestamp and the exact preview status). A receipt's preview can be
+`current`, `superseded`, `unavailable`, or `none`; these are distinct from
+the historical acceptance of the source. A valid receipt is not a new
+submission or a replayed POST. No stale/local journal or agent message
+attests it, and no GET refusal is reinterpreted as delivery. Legacy
+missing metadata is not evidence that a preview remains current.
 
-**Interim revision, not enabled by this worker:** backend #612 comment
-GH8235396891 proposes opting into readback with `with_submission=true`,
-returning the accepted submission without serving the admitted files, a
-separate preview status (current, superseded, unavailable, or none), and
-six limits for source bytes, files, path bytes, request bytes, summary
-characters and idempotency-key bytes. The isolated test-only
-`standard::readback_contract` module qualifies that proposed shape,
-including legacy absence/null, strict receipt classification and bounded
-metadata. It does not change the existing request, filesystem processing,
-or reporting lifecycle. Final integration needs the approved backend
-schema, exact body limits applied to source and POST, and a distinct
-settlement decision for historical or unavailable previews; do not report
-these as a new preview or send them through review just because a prior
-submission exists. A legacy server's advertised or actual limits are not
-inferred from the conservative fallback values.
+**Activation held:** the adapter supports and tests the actual opt-in GET
+but the worker's runner still uses the former non-opt-in request. The
+existing runner settles a recovered submission through publishing and
+awaiting review, appropriate only when the server reports a current
+preview. A superseded, unavailable or absent preview must not be reported
+as new success awaiting review or as a failed historic build. The current
+`execute_claimed` result is a terminal success or error; it does not have
+a historical-only receipt disposition. This needs the jointly reviewed
+settlement decision before enabling the opt-in. The already-approved
+pre-opt-in draft receipt path is retained for compatibility and tests.
+
+The source and POST paths apply the final six limits (next section)
+without treating a legacy server's fallback bounds as advertised server
+capability. Synthetic loopback tests qualify the types and exact request
+shape, including all four preview statuses, but are not a recording or
+joint acceptance of the final backend.
 
 ## A session that changed nothing
 
@@ -232,9 +229,16 @@ of its work, not the route's.
 
 ## Size
 
-The worker holds at most 32 MiB of source for one site. That bound is this
-worker's own and is **to be agreed end to end**: the contract allows
-250 MB, and the server's request body limit allows far less (see below).
+The final #612 worker contract advertises six independent limits: 8 MiB
+raw file bytes, 10,000 files, 900 bytes per path, 20 MiB encoded JSON
+request, 300 summary characters and 200 idempotency-key bytes. The worker
+clamps advertised values to those local ceilings (never increases them),
+rejects incomplete or malformed values, validates the fetched tree before
+writing it, bounds its local reads even if a file grows, and checks the
+actual serialized request length before sending. The source and JSON caps
+are distinct. A legacy server without metadata gets the conservative local
+caps; it may still refuse a request below them (older server-wide body
+limits were smaller). No limits are learned from a refused response.
 
 ## What is not here
 
@@ -277,18 +281,14 @@ to take one, exactly this:
    worker is bootstrapped with this run as its only run, as a disposable
    VM, and with `RUSTGRID_STANDARD_ENABLED=1`. Queue assignment at the
    commit above gives steps to local workers only.
-5. **A restart that keeps the run's build.** The worker supports the
-   accepted-submission readback from draft #612, as described above.
-   Until the backend ships that contract, a legacy server can still
-   replay identical work but refuse different work after the first build
-   moved the head. Joint qualification on the actual backend hand-over
-   remains outstanding; no claim that the draft is deployed.
-6. **One size.** A site may be 250 MB by the contract, but it travels as
-   hexadecimal in one JSON body under the server's request body limit
-   (`HTTP_BODY_LIMIT_BYTES`, 1 MiB in the backend's CI settings), so a site
-   over about half that limit cannot be submitted (`413`). The supported
-   size of a site through this route, the body limit of the route and this
-   worker's bound have to be one agreed number.
+5. **A restart that keeps the run's build.** The final #612 adapter and
+   preview statuses are implemented and covered by synthetic tests; the
+   actual runner opt-in is held for the historical-receipt settlement
+   decision above. A legacy server can still replay identical work.
+6. **One size.** The final #612 source route has its own bounds and the
+   worker clamps to those ceilings and enforces the distinct encoded
+   request bound. The actual joined backend contract still needs
+   qualification; legacy servers' lower limits remain possible.
 7. **The documented answers.** The read answers
    `409 standard_run_not_admitted`, but the OpenAPI lists no `409` for
    `GET`; for `POST` it names only `source_head_moved` and
@@ -336,10 +336,13 @@ and the run user is the account the tests run as, so the command gets the
 run user's shell wrapper without `sudo` in front (a test-only switch in
 `executor.rs`).
 
-The readback runner tests additionally construct synthetic GET responses
-from the older recorded POST outcomes, with the #612 submission shape:
-built, unchanged, malformed and explicit null. They test the real worker
-entry point but are not new recordings from #612.
+The readback runner tests additionally construct synthetic pre-opt-in
+GET responses from the older recorded POST outcomes: built, unchanged,
+malformed and explicit null. The final adapter's synthetic loopback tests
+qualify the opt-in query and explicit preview status, invalid or omitted
+members, exact encoded request cap, bounded tree collection and fixed
+refusal words. They are not new recordings from final #612, and they do
+not activate the runner opt-in or qualify historical settlement.
 
 This does not exercise VM bootstrap, a model, the run user's file
 permissions on a real VM, a real hand-over, or a hosted run. A hosted test
