@@ -1289,6 +1289,19 @@ fn agent_session_timeout(limit: Duration, run_started: Instant, now: Instant) ->
         .max(Duration::from_secs(1))
 }
 
+/// A compact completion-only handoff does not need the longer coding idle
+/// default. Explicit signed idle limits remain authoritative. The active
+/// one-prompt session must drain its own terminal usage; it cannot start a
+/// separate handoff and remains subject to run-level cancellation/ceilings.
+fn session_idle_timeout(
+    policy: &crate::manifest::ExecutionPolicy,
+    long_coding_grace: bool,
+    completion_only: bool,
+    remaining: Duration,
+) -> Duration {
+    policy.agent_idle_timeout_for(long_coding_grace && !completion_only, remaining)
+}
+
 /// Whether a preparation command's error must stop the run rather than
 /// leave one part unprepared. A sandbox executor stops the sandbox on any
 /// command error, and cancellation leaves nothing to carry on in. On a
@@ -2085,15 +2098,19 @@ fn run_agent_session(
     let agent_name = provider.display_name();
     let long_coding_grace = context
         .mission_class
-        .long_coding_grace(&policy.quality_gates);
-    let idle_timeout_for = |remaining| policy.agent_idle_timeout_for(long_coding_grace, remaining);
-    let idle_timeout = idle_timeout_for(agent_session_timeout(
-        context
-            .reporter
-            .run_limit(Duration::from_secs(policy.timeout_seconds)),
-        context.reporter.run_started(),
-        Instant::now(),
-    ));
+        .long_coding_grace(&policy, &context.repo.root);
+    let idle_timeout = session_idle_timeout(
+        &policy,
+        long_coding_grace,
+        false,
+        agent_session_timeout(
+            context
+                .reporter
+                .run_limit(Duration::from_secs(policy.timeout_seconds)),
+            context.reporter.run_started(),
+            Instant::now(),
+        ),
+    );
     let externally_isolated = context.executor.externally_isolated();
     let codex_sandbox_mode = if externally_isolated {
         "danger-full-access"
@@ -2314,7 +2331,12 @@ fn run_agent_session(
             context.reporter.run_started(),
             Instant::now(),
         );
-        let idle_timeout = idle_timeout_for(agent_timeout);
+        let idle_timeout = session_idle_timeout(
+            &policy,
+            long_coding_grace,
+            in_completion_handoff,
+            agent_timeout,
+        );
         last_provider_error.replace(None);
         let result = context.executor.streaming(
             context.executor_handle,
@@ -8995,6 +9017,30 @@ AGENT_EVENTS
         }
         // An attempt counter already past its bound is never retried again.
         assert_eq!(next_idle_attempt(4, AGENT_IDLE_ATTEMPTS), None);
+    }
+
+    #[test]
+    fn compact_completion_handoff_retains_ordinary_idle_default() {
+        let mut policy: crate::manifest::ExecutionPolicy = serde_json::from_value(json!({
+            "policy_version": 1,
+            "codex": {"command": ["codex", "exec", "--json"], "environment_allowlist": []},
+            "quality_gates": [], "timeout_seconds": 12600,
+            "sandbox": {"mode":"workspace_write", "network_access": true, "writable_roots":["."], "approval_policy":"never"}
+        })).unwrap();
+        let remaining = Duration::from_secs(12_600);
+        assert_eq!(
+            session_idle_timeout(&policy, true, false, remaining),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(
+            session_idle_timeout(&policy, true, true, remaining),
+            Duration::from_secs(300)
+        );
+        policy.agent.idle_timeout_seconds = Some(120);
+        assert_eq!(
+            session_idle_timeout(&policy, true, true, remaining),
+            Duration::from_secs(120)
+        );
     }
 
     #[test]

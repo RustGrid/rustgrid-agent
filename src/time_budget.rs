@@ -491,12 +491,16 @@ impl BudgetHandler {
             Some((previous, changed_at)) if previous == work => changed_at,
             _ => now,
         };
-        let last_change = if matches!(
-            sample.phase,
-            Some(RunPhase::Implementing | RunPhase::Repair | RunPhase::Validating)
-        ) || (sample.phase == Some(RunPhase::Gate)
-            && self.rules.coding_stall_after > self.rules.stall_after)
-        {
+        let last_change = if self.rules.coding_stall_after > self.rules.stall_after
+            && matches!(
+                sample.phase,
+                Some(
+                    RunPhase::Implementing
+                        | RunPhase::Repair
+                        | RunPhase::Validating
+                        | RunPhase::Gate
+                )
+            ) {
             last_change.max(sample.phase_started.unwrap_or_default().min(now))
         } else {
             last_change

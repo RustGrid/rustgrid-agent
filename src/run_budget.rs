@@ -779,6 +779,27 @@ mod tests {
     }
 
     #[test]
+    fn small_mission_phase_transition_preserves_original_stall_window() {
+        let clock = ManualClock::default();
+        let budget = run_budget(&clock, 210, 210, 1);
+        budget.set_phase(RunPhase::Implementing);
+        budget.observe(budget.sample());
+        clock.set(minutes(19));
+        budget.set_phase(RunPhase::Repair);
+        assert_eq!(
+            budget.observe(budget.sample()).decision,
+            BudgetDecision::Continue
+        );
+        clock.set(minutes(20));
+        assert_eq!(
+            budget.observe(budget.sample()).decision,
+            BudgetDecision::WindDown {
+                reason: WindDownReason::Stalled
+            }
+        );
+    }
+
+    #[test]
     fn substantive_coding_has_a_full_hour_from_worker_phase_entry_without_fake_progress() {
         let clock = ManualClock::default();
         let budget = run_budget(&clock, 210, 210, 1);
