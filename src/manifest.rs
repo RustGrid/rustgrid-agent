@@ -348,10 +348,21 @@ impl ExecutionPolicy {
     }
 
     pub fn agent_idle_timeout(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(
-            self.agent
-                .idle_timeout_seconds
-                .unwrap_or(self.timeout_seconds.min(300)),
+        self.agent_idle_timeout_for(false, std::time::Duration::from_secs(self.timeout_seconds))
+    }
+
+    /// Only the default idle threshold is longer for substantial coding.
+    /// An explicit signed idle limit and the remaining session budget win.
+    pub fn agent_idle_timeout_for(
+        &self,
+        long_coding_grace: bool,
+        remaining: std::time::Duration,
+    ) -> std::time::Duration {
+        effective_agent_idle_timeout(
+            self.agent.idle_timeout_seconds,
+            self.timeout_seconds,
+            long_coding_grace,
+            remaining,
         )
     }
 
@@ -360,6 +371,27 @@ impl ExecutionPolicy {
             .iter()
             .any(QualityGatePolicy::uses_js_package_manager)
     }
+}
+
+/// Compute an idle duration solely from numeric limits. Reporting callers
+/// must pass only these scalar fields, not the command-bearing policy object.
+pub(crate) fn effective_agent_idle_timeout(
+    explicit_idle_seconds: Option<u64>,
+    hard_timeout_seconds: u64,
+    long_coding_grace: bool,
+    remaining: std::time::Duration,
+) -> std::time::Duration {
+    let default_seconds = if long_coding_grace {
+        crate::mission::LONG_CODING_GRACE.as_secs()
+    } else {
+        300
+    };
+    std::time::Duration::from_secs(
+        explicit_idle_seconds
+            .unwrap_or(default_seconds)
+            .min(hard_timeout_seconds),
+    )
+    .min(remaining)
 }
 
 impl QualityGatePolicy {
@@ -1736,6 +1768,36 @@ mod tests {
 
         policy.quality_gates[0].command = "/usr/local/bin/pnpm test".into();
         assert!(policy.requires_npm_registry());
+    }
+
+    #[test]
+    fn substantial_default_idle_is_hour_but_signed_limits_and_remaining_win() {
+        use std::time::Duration;
+        let mut policy = manifest().policy().unwrap();
+        policy.timeout_seconds = 12_600;
+        assert_eq!(
+            policy.agent_idle_timeout_for(true, Duration::from_secs(12_600)),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(
+            policy.agent_idle_timeout_for(false, Duration::from_secs(12_600)),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            policy.agent_idle_timeout_for(true, Duration::from_secs(17)),
+            Duration::from_secs(17)
+        );
+        policy.agent.idle_timeout_seconds = Some(120);
+        assert_eq!(
+            policy.agent_idle_timeout_for(true, Duration::from_secs(12_600)),
+            Duration::from_secs(120)
+        );
+        policy.agent.idle_timeout_seconds = None;
+        policy.timeout_seconds = 900;
+        assert_eq!(
+            policy.agent_idle_timeout_for(true, Duration::from_secs(12600)),
+            Duration::from_secs(900)
+        );
     }
 
     #[test]

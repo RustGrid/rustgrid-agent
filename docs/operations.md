@@ -868,7 +868,10 @@ in the last 10 minutes, or a gate is running within its command limit) is
 extended by at least one step. While a gate runs, the extension also covers
 the time the gate may still take: up to 1.5× its usual duration, or up to its
 limit when it is past that or has no history yet. A run winds down instead
-when it shows no progress for 20 minutes outside such a gate, fails 3 attempts
+when it shows no progress outside such a gate for 20 minutes on ordinary
+missions, or 60 minutes during implementation/repair and pre-gate preparation
+of substantial coding missions (multi-file/repository-wide, or a non-metadata
+mission with a required, applicable signed gate of at least 45 minutes), fails 3 attempts
 in a row with the same error (a failure the agent is still repairing counts
 once), has the agent's `RUSTGRID_PROGRESS:` estimate rise at two extensions in
 a row, or is 10 minutes from a deadline it cannot extend. An estimate that
@@ -908,8 +911,18 @@ be deleted.
 
 A gate step running within its command limit counts as progress, however long
 it usually takes, so it doesn't make the run look stalled, and the agent's
-next session gets a full stall window after the gate ends. The limit itself
-ends a step that hangs.
+next session gets its usual stall window after the gate ends. For substantial
+missions that window starts at the worker's actual phase entry even if the
+sampler missed the transition. The
+limit itself ends a step that hangs. Substantial coding missions also have a
+60-minute default child-output idle timeout and elapsed-time advisory budget;
+explicit signed idle/advisory limits, remaining session time, run deadline and
+hard ceiling still apply. The 60 minutes are a stall/idle tolerance, not an
+automatic extension, extra retry or spending grant. Compact completion-only retry sessions retain the ordinary default idle
+limit. On the one-prompt route an active session drains its terminal usage
+without starting another prompt, and the same hard ceilings still apply.
+Heartbeats, token growth and self-reported progress do not reset the worker's
+no-progress clock.
 
 A run that winds down is checkpointed: the agent's uncommitted work is
 committed as `WIP: <ticket> checkpoint` and pushed to the run's branch, never

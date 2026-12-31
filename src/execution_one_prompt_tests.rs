@@ -97,6 +97,29 @@ fn run_one_prompt_ending(
     gates: serde_json::Value,
     silent: bool,
 ) -> Ending {
+    run_one_prompt_with_limits(
+        edit,
+        messages,
+        gates,
+        silent,
+        Some(if silent { 1 } else { 600 }),
+        600,
+        None,
+    )
+}
+
+/// The same real claimed-run implementation/session/gate path with a
+/// signed idle override or an omitted default. Captures reported idle without
+/// waiting for an hour or making any provider request.
+fn run_one_prompt_with_limits(
+    edit: &str,
+    messages: &[&str],
+    gates: serde_json::Value,
+    silent: bool,
+    idle_timeout: Option<u64>,
+    timeout: u64,
+    expected_idle: Option<u64>,
+) -> Ending {
     use crate::{
         api::test_support::run_server,
         credentials::{CredentialSource, CredentialStore},
@@ -137,7 +160,7 @@ fn run_one_prompt_ending(
         "base_path": "/agent-gateway/openai"
     })
     .to_string();
-    let (api, _requests) = run_server(vec![("200 OK", token); 512]);
+    let (api, requests) = run_server(vec![("200 OK", token); 512]);
     let journal = RunJournal::create(
         &tools.path().join("journal.json"),
         "fixture-run",
@@ -178,10 +201,10 @@ fn run_one_prompt_ending(
                 "provider": "codex",
                 "command": [program, "exec", "--json", "--model", "gpt-6.3-astra", "-"],
                 "environment_allowlist": ["PATH"],
-                "idle_timeout_seconds": if silent { 1 } else { 600 }
+                "idle_timeout_seconds": idle_timeout
             },
             "quality_gates": gates,
-            "timeout_seconds": 600,
+            "timeout_seconds": timeout,
             "sandbox": {"mode": "workspace_write", "network_access": true, "writable_roots": ["."], "approval_policy": "never"}
         }
     }))
@@ -212,6 +235,25 @@ fn run_one_prompt_ending(
     let sessions =
         std::fs::read_to_string(repo.root.join(".git/stub-sessions")).unwrap_or_default();
     assert_eq!(sessions.lines().count(), 1, "agent sessions");
+    if let Some(expected_idle) = expected_idle {
+        let observed = requests
+            .try_iter()
+            .filter(|request| {
+                request
+                    .lines()
+                    .next()
+                    .is_some_and(|line| line.contains("/steps"))
+            })
+            .filter_map(|request| {
+                serde_json::from_str::<serde_json::Value>(request.lines().last()?).ok()
+            })
+            .find_map(|body| body.get("metadata")?.get("idle_timeout_seconds")?.as_u64());
+        assert_eq!(
+            observed,
+            Some(expected_idle),
+            "actual session step reports effective idle timeout"
+        );
+    }
     match result {
         Ok(ImplementationResult::Committed(commit, _)) => {
             assert_ne!(head(), base);
@@ -241,6 +283,22 @@ fn gate(id: &str, command: &str, required: bool) -> serde_json::Value {
 }
 
 const EDIT: &str = "echo implemented >> tracked.txt";
+
+#[test]
+fn a_substantive_one_prompt_run_uses_the_hour_default_and_preserves_a_short_signed_idle() {
+    for (idle, expected) in [(None, 3600), (Some(120), 120)] {
+        let ending = run_one_prompt_with_limits(
+            EDIT,
+            &[COMPLETE_WITHOUT_VALIDATION],
+            json!([gate("check", "grep -q implemented tracked.txt", true)]),
+            false,
+            idle,
+            12_600,
+            Some(expected),
+        );
+        assert!(matches!(ending, Ending::Committed), "{ending:?}");
+    }
+}
 
 #[test]
 fn a_complete_change_without_focused_validation_is_committed_only_after_a_gate_passes_on_it() {

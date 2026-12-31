@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +16,11 @@ pub enum MissionClass {
     MultiFile,
     RepositoryWide,
 }
+
+/// A substantial coding mission gets a full hour before elapsed-time-only
+/// intervention. This does not grant run time, tokens, cost or extra retries.
+pub const LONG_CODING_GRACE: Duration = Duration::from_secs(60 * 60);
+const LONG_GATE_SECONDS: u64 = 45 * 60;
 
 impl MissionClass {
     pub const fn as_str(self) -> &'static str {
@@ -40,12 +45,46 @@ impl MissionClass {
                 MissionBudget::new(18_000, 14, 24, 100_000, 70_000, 450_000, 16_000, 480_000)
             }
             Self::MultiFile => {
-                MissionBudget::new(40_000, 24, 60, 160_000, 160_000, 900_000, 32_000, 900_000)
+                MissionBudget::new(40_000, 24, 60, 160_000, 160_000, 900_000, 32_000, 3_600_000)
             }
             Self::RepositoryWide => MissionBudget::new(
-                80_000, 40, 120, 200_000, 320_000, 1_800_000, 64_000, 1_800_000,
+                80_000, 40, 120, 200_000, 320_000, 1_800_000, 64_000, 3_600_000,
             ),
         }
+    }
+
+    /// Metadata-only operations never get coding grace. A smaller coding
+    /// mission may still need it when a required, applicable signed gate
+    /// is long. Approved policy commands are always applicable; legacy
+    /// gates retain their existing repository-file applicability check.
+    pub fn long_coding_grace(
+        self,
+        has_approved_policy: bool,
+        gates: &[QualityGatePolicy],
+        repo_root: &Path,
+    ) -> bool {
+        matches!(self, Self::MultiFile | Self::RepositoryWide)
+            || (self != Self::Metadata
+                && gates.iter().any(|gate| {
+                    gate.required
+                        && gate.timeout_seconds >= LONG_GATE_SECONDS
+                        && (has_approved_policy || gate.applies_to(repo_root))
+                }))
+    }
+
+    fn budget_for(self, manifest: &ExecutionManifest, repo_root: &Path) -> MissionBudget {
+        let mut budget = self.budget();
+        if manifest.policy().is_ok_and(|policy| {
+            self.long_coding_grace(
+                policy.quality_gate_policy.is_some(),
+                &policy.quality_gates,
+                repo_root,
+            )
+        }) {
+            budget.max_codex_duration_ms = budget.max_codex_duration_ms.max(3_600_000);
+        }
+        // An explicitly supplied budget is authoritative, even if shorter.
+        budget.override_from(&manifest.run.metadata)
     }
 
     pub const fn tool_bundles(self) -> &'static [ToolBundle] {
@@ -329,7 +368,7 @@ impl MissionProfile {
                 class: MissionClass::Metadata,
                 reason: "validated direct operation".into(),
                 explicit: true,
-                budget: class.budget().override_from(&manifest.run.metadata),
+                budget: class.budget_for(manifest, repo_root),
             };
         }
         if let Some(class) = explicit_class(&manifest.run.metadata) {
@@ -337,7 +376,7 @@ impl MissionProfile {
                 class,
                 reason: "execution manifest override evaluated after checkout".into(),
                 explicit: true,
-                budget: class.budget().override_from(&manifest.run.metadata),
+                budget: class.budget_for(manifest, repo_root),
             };
         }
 
@@ -413,7 +452,7 @@ impl MissionProfile {
                 }
             ),
             explicit: false,
-            budget: class.budget().override_from(&manifest.run.metadata),
+            budget: class.budget_for(manifest, repo_root),
         }
     }
 }
@@ -577,6 +616,103 @@ mod tests {
                 status: "done".into()
             })
         );
+    }
+
+    #[test]
+    fn substantive_missions_and_required_applicable_long_gates_get_hour_but_metadata_does_not() {
+        let root = tempfile::tempdir().unwrap();
+        let mut fixture = manifest(json!({}));
+        fixture.execution_policy = json!({
+            "policy_version": 1,
+            "codex": {"command": ["codex", "exec", "--json"], "environment_allowlist": []},
+            "quality_gates": [], "timeout_seconds": 12600,
+            "sandbox": {"mode":"workspace_write", "network_access": true, "writable_roots":["."], "approval_policy":"never"}
+        });
+        let mut policy = fixture.policy().unwrap();
+        assert!(MissionClass::MultiFile.long_coding_grace(
+            false,
+            &policy.quality_gates,
+            root.path()
+        ));
+        assert!(MissionClass::RepositoryWide.long_coding_grace(
+            false,
+            &policy.quality_gates,
+            root.path()
+        ));
+        assert!(!MissionClass::Configuration.long_coding_grace(
+            false,
+            &policy.quality_gates,
+            root.path()
+        ));
+        policy.quality_gates.push(QualityGatePolicy {
+            id: "backend".into(),
+            command: "cargo xtask ci-gate".into(),
+            timeout_seconds: 5400,
+            required: true,
+        });
+        assert!(MissionClass::SingleFile.long_coding_grace(
+            false,
+            &policy.quality_gates,
+            root.path()
+        ));
+        assert!(!MissionClass::Metadata.long_coding_grace(
+            false,
+            &policy.quality_gates,
+            root.path()
+        ));
+        policy.quality_gates[0].required = false;
+        assert!(!MissionClass::SingleFile.long_coding_grace(
+            false,
+            &policy.quality_gates,
+            root.path()
+        ));
+        policy.quality_gates[0].required = true;
+        policy.quality_gates[0].command = "npm test".into();
+        assert!(!MissionClass::SingleFile.long_coding_grace(
+            false,
+            &policy.quality_gates,
+            root.path()
+        ));
+        // Approved gates are applicable by contract even with no root
+        // package.json; that does not make optional gates required.
+        assert!(MissionClass::SingleFile.long_coding_grace(
+            true,
+            &policy.quality_gates,
+            root.path()
+        ));
+        policy.quality_gates[0].required = false;
+        assert!(!MissionClass::SingleFile.long_coding_grace(
+            true,
+            &policy.quality_gates,
+            root.path()
+        ));
+        policy.quality_gates[0].required = true;
+        std::fs::write(root.path().join("package.json"), "{}").unwrap();
+        assert!(MissionClass::SingleFile.long_coding_grace(
+            false,
+            &policy.quality_gates,
+            root.path()
+        ));
+        assert_eq!(
+            MissionClass::MultiFile.budget().max_codex_duration_ms,
+            3_600_000
+        );
+        assert_eq!(
+            MissionClass::RepositoryWide.budget().max_codex_duration_ms,
+            3_600_000
+        );
+        assert_eq!(
+            MissionClass::Metadata.budget().max_codex_duration_ms,
+            60_000
+        );
+        let shorter = MissionProfile::classify_after_checkout(
+            &ticket("Implement backend"),
+            &manifest(
+                json!({"mission_class":"multi_file","execution_budget":{"max_codex_duration_ms":120000}}),
+            ),
+            root.path(),
+        );
+        assert_eq!(shorter.budget.max_codex_duration_ms, 120_000);
     }
 
     #[test]

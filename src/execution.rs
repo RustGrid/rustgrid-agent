@@ -1289,6 +1289,25 @@ fn agent_session_timeout(limit: Duration, run_started: Instant, now: Instant) ->
         .max(Duration::from_secs(1))
 }
 
+/// A compact completion-only handoff does not need the longer coding idle
+/// default. Explicit signed idle limits remain authoritative. The active
+/// one-prompt session must drain its own terminal usage; it cannot start a
+/// separate handoff and remains subject to run-level cancellation/ceilings.
+fn idle_duration_from_limits(
+    explicit_idle_seconds: Option<u64>,
+    hard_timeout_seconds: u64,
+    long_coding_grace: bool,
+    completion_only: bool,
+    remaining: Duration,
+) -> Duration {
+    crate::manifest::effective_agent_idle_timeout(
+        explicit_idle_seconds,
+        hard_timeout_seconds,
+        long_coding_grace && !completion_only,
+        remaining,
+    )
+}
+
 /// Whether a preparation command's error must stop the run rather than
 /// leave one part unprepared. A sandbox executor stops the sandbox on any
 /// command error, and cancellation leaves nothing to carry on in. On a
@@ -2083,6 +2102,28 @@ fn run_agent_session(
     let policy = context.manifest.policy()?;
     let provider = policy.agent.provider;
     let agent_name = provider.display_name();
+    let long_coding_grace = context.mission_class.long_coding_grace(
+        policy.quality_gate_policy.is_some(),
+        &policy.quality_gates,
+        &context.repo.root,
+    );
+    // Only typed duration fields and the gate-applicability decision enter
+    // timeout reporting; agent command/environment fields stay out.
+    let explicit_idle_seconds = policy.agent.idle_timeout_seconds;
+    let hard_timeout_seconds = policy.timeout_seconds;
+    let idle_timeout = idle_duration_from_limits(
+        explicit_idle_seconds,
+        hard_timeout_seconds,
+        long_coding_grace,
+        false,
+        agent_session_timeout(
+            context
+                .reporter
+                .run_limit(Duration::from_secs(hard_timeout_seconds)),
+            context.reporter.run_started(),
+            Instant::now(),
+        ),
+    );
     let externally_isolated = context.executor.externally_isolated();
     let codex_sandbox_mode = if externally_isolated {
         "danger-full-access"
@@ -2100,7 +2141,7 @@ fn run_agent_session(
         StepStatus::Running,
         message,
         Some(json!({
-            "idle_timeout_seconds": policy.agent_idle_timeout().as_secs(),
+            "idle_timeout_seconds": idle_timeout.as_secs(),
             "max_idle_attempts": AGENT_IDLE_ATTEMPTS,
             "agent_provider": provider.as_str(),
             "codex_sandbox_mode": codex_sandbox_mode,
@@ -2299,9 +2340,16 @@ fn run_agent_session(
         let agent_timeout = agent_session_timeout(
             context
                 .reporter
-                .run_limit(Duration::from_secs(policy.timeout_seconds)),
+                .run_limit(Duration::from_secs(hard_timeout_seconds)),
             context.reporter.run_started(),
             Instant::now(),
+        );
+        let idle_timeout = idle_duration_from_limits(
+            explicit_idle_seconds,
+            hard_timeout_seconds,
+            long_coding_grace,
+            in_completion_handoff,
+            agent_timeout,
         );
         last_provider_error.replace(None);
         let result = context.executor.streaming(
@@ -2312,7 +2360,7 @@ fn run_agent_session(
                 stdin_text: Some(&session_prompt),
                 running: context.running,
                 timeout: agent_timeout,
-                idle_timeout: Some(policy.agent_idle_timeout()),
+                idle_timeout: Some(idle_timeout),
                 output_is_activity: Some(provider.output_is_activity()),
                 max_output_bytes: context.app.config.max_command_output_bytes as usize,
                 environment_allowlist: &policy.agent.environment_allowlist,
@@ -2792,7 +2840,7 @@ fn run_agent_session(
                     return Err(error);
                 }
                 if one_prompt {
-                    let idle_seconds = policy.agent_idle_timeout().as_secs();
+                    let idle_seconds = idle_timeout.as_secs();
                     match one_prompt_silent_action(missing_now.as_deref()) {
                         OnePromptSilentAction::Deliver => {
                             // The latest completion decides whether the agent
@@ -2908,7 +2956,7 @@ fn run_agent_session(
                             Some(json!({
                                 "attempt": attempt,
                                 "max_attempts": idle_attempt_limit,
-                                "idle_timeout_seconds": policy.agent_idle_timeout().as_secs()
+                                "idle_timeout_seconds": idle_timeout.as_secs()
                             })),
                         )?;
                         thread::sleep(delay);
@@ -2929,7 +2977,7 @@ fn run_agent_session(
                             StepStatus::Completed,
                             &format!("{agent_name} declared the work complete and its completion handoff produced no output; continuing with runner-owned quality gates"),
                             Some(json!({
-                                "idle_timeout_seconds": policy.agent_idle_timeout().as_secs(),
+                                "idle_timeout_seconds": idle_timeout.as_secs(),
                                 "changed_paths": changed_paths,
                                 "action": "worker_gates"
                             })),
@@ -2940,7 +2988,7 @@ fn run_agent_session(
                         return Err(RunFailure::HumanIntervention {
                             action: format!(
                                 "{agent_name} declared the implementation complete, but its completion handoff produced no output for {} seconds and no current focused validation covers the change. Nothing was committed or published. Only a worker that keeps its workspace (a local or retained sandbox) still has the completed work; a disposable hosted VM is destroyed with it when the run ends. Review and recover it there if it exists, or run the ticket again with metadata.resume_from_run_id",
-                                policy.agent_idle_timeout().as_secs()
+                                idle_timeout.as_secs()
                             ),
                         }
                         .into());
@@ -8983,6 +9031,31 @@ AGENT_EVENTS
         }
         // An attempt counter already past its bound is never retried again.
         assert_eq!(next_idle_attempt(4, AGENT_IDLE_ATTEMPTS), None);
+    }
+
+    #[test]
+    fn compact_completion_handoff_retains_ordinary_idle_default() {
+        let remaining = Duration::from_secs(12_600);
+        assert_eq!(
+            idle_duration_from_limits(None, 12_600, true, false, remaining),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(
+            idle_duration_from_limits(None, 12_600, true, true, remaining),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            idle_duration_from_limits(Some(120), 12_600, true, true, remaining),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            idle_duration_from_limits(None, 12_600, true, false, Duration::from_secs(17)),
+            Duration::from_secs(17)
+        );
+        assert_eq!(
+            idle_duration_from_limits(None, 900, true, false, remaining),
+            Duration::from_secs(900)
+        );
     }
 
     #[test]
