@@ -74,6 +74,10 @@ const WITH_ENV_FILE: &str = "printf 'SYNTHETIC=1\\n' > site/.env\n";
 const NOTES: &str =
     "printf 'Corner Bakery\\n\\nOpening hours live in site/index.html.\\n' > README.md\n";
 
+fn is_source_route(path: &str) -> bool {
+    path.ends_with("/standard-source") || path.ends_with("/standard-source?with_submission=true")
+}
+
 /// One run as RustGrid hands it over, on its own hosted VM.
 struct Delivered {
     tools: tempfile::TempDir,
@@ -150,7 +154,7 @@ fn delivered_with(
     let (answers, ticket_answer) = (exchanges.clone(), ticket_json.to_string());
     let (api, received) = routed_server(move |request: &Routed| {
         let path = request.path.as_str();
-        if path.ends_with("/standard-source") {
+        if is_source_route(path) {
             let mut next = next.lock().unwrap();
             let exchange = answers
                 .get(*next)
@@ -287,14 +291,19 @@ impl Delivered {
         let sent: Vec<Routed> = self
             .requests()
             .into_iter()
-            .filter(|request| request.path.ends_with("/standard-source"))
+            .filter(|request| is_source_route(&request.path))
             .collect();
         assert_eq!(sent.len(), self.exchanges.len(), "{sent:?}");
         for (sent, recorded) in sent.iter().zip(&self.exchanges) {
             assert_eq!(sent.method, recorded["method"].as_str().unwrap());
+            let query = if sent.method == "GET" {
+                "?with_submission=true"
+            } else {
+                ""
+            };
             assert_eq!(
                 format!("/api/v1{}", sent.path),
-                recorded["path"].as_str().unwrap()
+                format!("{}{query}", recorded["path"].as_str().unwrap())
             );
             assert_eq!(sent.body, recorded["request_body"].as_str().unwrap());
         }
@@ -418,7 +427,7 @@ fn an_admitted_run_has_its_agent_build_the_site_and_rustgrid_builds_it() {
     let submitted = &run
         .requests()
         .into_iter()
-        .rfind(|request| request.path.ends_with("/standard-source"))
+        .rfind(|request| is_source_route(&request.path))
         .unwrap()
         .body;
     assert!(!submitted.contains(".git"), "{submitted}");
@@ -473,7 +482,7 @@ fn a_restarted_run_does_the_same_work_and_rustgrid_replays_its_build() {
     let submissions: Vec<String> = run
         .requests()
         .into_iter()
-        .filter(|request| request.method == "POST" && request.path.ends_with("/standard-source"))
+        .filter(|request| request.method == "POST" && is_source_route(&request.path))
         .map(|request| request.body)
         .collect();
     assert_eq!(submissions.len(), 2);
@@ -648,7 +657,7 @@ fn a_worker_without_the_opt_in_ends_the_run_before_any_site_request() {
     assert!(
         !run.requests()
             .iter()
-            .any(|request| request.path.ends_with("/standard-source"))
+            .any(|request| is_source_route(&request.path))
     );
 }
 

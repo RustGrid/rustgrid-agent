@@ -90,6 +90,9 @@ pub(crate) struct Reporter<'a> {
     /// The run proved that it verifiably left an existing result standing,
     /// so it may end succeeded from verifying.
     ends_unchanged: Cell<bool>,
+    /// A validated Standard receipt with no freshly reviewable preview
+    /// settles the already accepted work without publishing again.
+    ends_historical_receipt: Cell<bool>,
 }
 
 impl<'a> Reporter<'a> {
@@ -131,6 +134,7 @@ impl<'a> Reporter<'a> {
             preserve_ticket_status: Cell::new(false),
             phase: Cell::new(phase),
             ends_unchanged: Cell::new(false),
+            ends_historical_receipt: Cell::new(false),
             sequence: Cell::new(sequence),
             journal: Rc::new(RefCell::new(journal)),
             progress_sequence: Cell::new(progress_sequence),
@@ -476,17 +480,30 @@ impl<'a> Reporter<'a> {
 
     /// Lets this run end succeeded from verifying, with nothing published
     /// and nothing awaiting review. Only a Standard run whose session
-    /// verifiably left an existing site unchanged has the proof; every
-    /// other run reaches success through publishing and review.
+    /// verifiably left an existing site unchanged has the proof. A prior
+    /// accepted receipt has a different proof and settlement below.
     pub(crate) fn end_unchanged(&self, _proof: &crate::standard::LeftUnchanged) {
         self.ends_unchanged.set(true);
     }
 
+    /// A readback of already accepted source with no current preview
+    /// completes from preparing. It does not claim that a session ran
+    /// or that a new publication/review occurred.
+    pub(crate) fn end_historical_receipt(
+        &self,
+        _proof: &crate::standard::HistoricalAcceptedSubmission,
+    ) {
+        self.ends_historical_receipt.set(true);
+    }
+
     pub(crate) fn set_phase(&self, phase: RunPhase) {
+        let ends_historical = phase == RunPhase::Succeeded
+            && self.ends_historical_receipt.get()
+            && self.phase.get() == RunPhase::Preparing;
         let ends_unchanged = phase == RunPhase::Succeeded
             && self.ends_unchanged.get()
             && self.phase.get().can_end_unchanged();
-        if !ends_unchanged && !self.phase.get().can_transition_to(phase) {
+        if !ends_unchanged && !ends_historical && !self.phase.get().can_transition_to(phase) {
             eprintln!(
                 "[warning] ignored invalid run phase transition from {} to {}",
                 self.phase.get().as_str(),
@@ -1342,11 +1359,12 @@ mod tests {
             journal,
             directory.path(),
         );
-        for phase in [
-            RunPhase::Preparing,
-            RunPhase::Executing,
-            RunPhase::Verifying,
-        ] {
+        reporter.set_phase(RunPhase::Preparing);
+        // No validated historical receipt: preparing cannot end succeeded.
+        reporter.set_phase(RunPhase::Succeeded);
+        assert_eq!(reporter.phase(), RunPhase::Preparing);
+        assert_eq!(journal_phase(directory.path()), "preparing");
+        for phase in [RunPhase::Executing, RunPhase::Verifying] {
             reporter.set_phase(phase);
         }
         // A repository run has no proof to show: success is refused, in

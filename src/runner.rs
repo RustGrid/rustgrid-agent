@@ -489,9 +489,19 @@ fn execute_claimed(
                     StepStatus::Completed,
                     submission.message(),
                     Some(
-                        json!({"outcome": submission.outcome, "recovered": true, "submitted": false}),
+                        json!({"outcome": submission.outcome, "recovered": true, "submitted": false, "preview": submission.preview}),
                     ),
                 ),
+                Ok(crate::standard::Delivery::Historical(proof)) => {
+                    let receipt = proof.receipt();
+                    (
+                        StepStatus::Completed,
+                        receipt.message(),
+                        Some(
+                            json!({"outcome": receipt.outcome, "recovered": true, "submitted": false, "preview": receipt.preview}),
+                        ),
+                    )
+                }
                 // Nothing was delivered: the site RustGrid served stands.
                 Ok(crate::standard::Delivery::Unchanged(_)) => (
                     StepStatus::Completed,
@@ -513,6 +523,9 @@ fn execute_claimed(
                 // Nothing was published and nothing new waits for review:
                 // the run ends succeeded from here, and its journal says so.
                 crate::standard::Delivery::Unchanged(proof) => reporter.end_unchanged(&proof),
+                crate::standard::Delivery::Historical(proof) => {
+                    reporter.end_historical_receipt(&proof)
+                }
             }
             return Ok(non_repository_summary(ticket, message.into()));
         }

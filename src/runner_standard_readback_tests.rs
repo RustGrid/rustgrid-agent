@@ -34,7 +34,7 @@ fn a_restart_reads_its_accepted_build_without_a_second_session_or_post() {
     let summary = run.execute().unwrap();
     assert_eq!(
         summary,
-        "RustGrid previously accepted this run's Standard site source and built a preview version"
+        "RustGrid previously accepted this run's Standard site source and built a preview version; current preview status is unknown"
     );
     assert_eq!(run.sessions().len(), 1);
     assert_eq!(
@@ -205,4 +205,130 @@ fn over_bound_output_never_reaches_the_source_post() {
     assert_eq!(run.sessions().len(), 1);
     run.assert_recorded_source_requests();
     assert!(!run.site_folder().exists());
+}
+
+/// Modern receipts never serve the admitted files (even for an existing
+/// site's input head); the final #612 route advertises all six limits.
+fn modern_receipt(exchanges: &mut Vec<Value>, preview: &str) {
+    let mut submission = accepted_from(&exchanges[1]);
+    submission["preview"] = json!(preview);
+    add_limits(&mut exchanges[0], "max_source_bytes", 8 * 1024 * 1024);
+    let mut source: Value =
+        serde_json::from_str(exchanges[0]["response_body"].as_str().unwrap()).unwrap();
+    source["files"] = json!([]);
+    source["submission"] = submission;
+    exchanges[0]["response_body"] = json!(source.to_string());
+    exchanges.truncate(1);
+}
+
+#[test]
+fn modern_receipts_settle_without_a_second_model_or_publication() {
+    for (scenario, preview, outcome, expected, phase) in [
+        (
+            "first_build",
+            "current",
+            "built",
+            "RustGrid previously accepted this run's source and reports its preview as current",
+            "publishing",
+        ),
+        (
+            "first_build",
+            "superseded",
+            "built",
+            "RustGrid previously accepted this run's source; its preview has been superseded",
+            "preparing",
+        ),
+        (
+            "first_build",
+            "unavailable",
+            "built",
+            "RustGrid previously accepted this run's source; its preview is unavailable",
+            "preparing",
+        ),
+        (
+            "unchanged",
+            "none",
+            "unchanged",
+            "RustGrid previously accepted this run's source without creating a new preview",
+            "preparing",
+        ),
+    ] {
+        let run = delivered_with(
+            &[scenario],
+            TITLE,
+            |tools| stub_agent(tools, FIRST_SITE),
+            |exchanges| modern_receipt(exchanges, preview),
+        );
+        assert_eq!(run.execute().unwrap(), expected, "{preview}");
+        assert!(run.sessions().is_empty(), "{preview}");
+        assert!(
+            !run.requests()
+                .iter()
+                .any(|request| request.path.ends_with("/model-gateway-token")
+                    || (request.method == "POST" && is_source_route(&request.path))
+                    || (request.method == "PATCH" && request.path.starts_with("/tickets/"))),
+            "{preview}: readback must not start a session, POST source or change ticket status"
+        );
+        run.assert_recorded_source_requests();
+        assert_eq!(run.phases(), [phase], "{preview}");
+        assert_eq!(run.journal_phase(), "succeeded", "{preview}");
+        assert_eq!(
+            run.ending(),
+            json!({"status":"succeeded","output_summary":expected}),
+            "{preview}"
+        );
+        assert!(!run.site_folder().exists(), "{preview}");
+
+        let steps: Vec<Value> = run
+            .requests()
+            .into_iter()
+            .filter(|request| request.path.ends_with("/steps"))
+            .map(|request| serde_json::from_str(&request.body).unwrap())
+            .collect();
+        assert_eq!(steps.len(), 1, "{preview}");
+        assert_eq!(steps[0]["step_key"], "standard-build-completed");
+        assert_eq!(steps[0]["metadata"]["outcome"], outcome);
+        assert_eq!(steps[0]["metadata"]["preview"], preview);
+        assert_eq!(steps[0]["metadata"]["recovered"], true);
+        assert_eq!(steps[0]["metadata"]["submitted"], false);
+        assert!(steps[0]["metadata"].get("replayed").is_none());
+    }
+}
+
+#[test]
+fn invalid_modern_receipt_never_gets_a_completed_verdict() {
+    let run = delivered_with(
+        &["first_build"],
+        TITLE,
+        |tools| stub_agent(tools, FIRST_SITE),
+        |exchanges| modern_receipt(exchanges, "none"),
+    );
+    let error = run.execute().unwrap_err().to_string();
+    assert_eq!(error, "Standard source answer was not a valid site tree");
+    assert!(run.sessions().is_empty());
+    assert!(
+        !run.requests()
+            .iter()
+            .any(|request| request.path.ends_with("/model-gateway-token"))
+    );
+    run.assert_recorded_source_requests();
+    assert_eq!(run.ending()["status"], "failed");
+    assert_eq!(run.journal_phase(), "blocked");
+}
+
+#[test]
+fn modern_null_submission_processes_source_and_posts_once() {
+    let run = delivered_with(
+        &["first_build"],
+        TITLE,
+        |tools| stub_agent(tools, FIRST_SITE),
+        |exchanges| add_limits(&mut exchanges[0], "max_source_bytes", 8 * 1024 * 1024),
+    );
+    assert!(
+        run.execute()
+            .unwrap()
+            .contains("a new preview version was built")
+    );
+    assert_eq!(run.sessions().len(), 1);
+    run.assert_recorded_source_requests();
 }

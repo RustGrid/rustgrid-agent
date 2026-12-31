@@ -75,7 +75,9 @@ fn attempt_with(api: &RustGridClient, run_id: &str, step: SiteStep<'_>) -> Step<
     )
     .map(|delivery| match delivery {
         Delivery::Submitted(receipt) => Some(receipt),
-        Delivery::Recovered(_) => panic!("legacy fixture cannot attest a recovered submission"),
+        Delivery::Recovered(_) | Delivery::Historical(_) => {
+            panic!("legacy fixture cannot attest a recovered submission")
+        }
         Delivery::Unchanged(_) => None,
     });
     assert!(
@@ -182,9 +184,14 @@ impl Recorded {
                 path,
                 format!("/api/v1/agent-runs/{}/standard-source", self.run)
             );
+            let method = exchange["method"].as_str().unwrap();
+            let query = if method == "GET" {
+                "?with_submission=true"
+            } else {
+                ""
+            };
             let line = format!(
-                "{} {} HTTP/1.1\r\n",
-                exchange["method"].as_str().unwrap(),
+                "{method} {}{query} HTTP/1.1\r\n",
                 path.strip_prefix("/api/v1").unwrap()
             );
             assert!(sent.starts_with(&line), "{sent}");

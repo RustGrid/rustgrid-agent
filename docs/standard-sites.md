@@ -135,16 +135,24 @@ submission or a replayed POST. No stale/local journal or agent message
 attests it, and no GET refusal is reinterpreted as delivery. Legacy
 missing metadata is not evidence that a preview remains current.
 
-**Activation held:** the adapter supports and tests the actual opt-in GET
-but the worker's runner still uses the former non-opt-in request. The
-existing runner settles a recovered submission through publishing and
-awaiting review, appropriate only when the server reports a current
-preview. A superseded, unavailable or absent preview must not be reported
-as new success awaiting review or as a failed historic build. The current
-`execute_claimed` result is a terminal success or error; it does not have
-a historical-only receipt disposition. This needs the jointly reviewed
-settlement decision before enabling the opt-in. The already-approved
-pre-opt-in draft receipt path is retained for compatibility and tests.
+**Worker candidate, not released:** the runner now asks for the opt-in GET.
+A receipt that RustGrid says is `current` uses the existing settlement
+through publishing and awaiting review, without executing a new session.
+For `superseded`, `unavailable`, `none`, or a legacy receipt without
+explicit preview status, a narrowly typed accepted-receipt proof allows
+the local journal to finish from preparing. It uses the existing
+`succeeded` run outcome with a historical summary, without pretending
+there was a fresh publication or review. No ticket status is changed;
+a run without a validated receipt cannot use this proof.
+
+This depends on backend #625's server-derived settlement
+(draft `505e34d16a80110e4bca082e6cb0cdfb4b796e3f`): completing work a
+later preview replaced, or whose preview is gone, must not automatically
+launch another step of the older change or ask the owner to review it.
+The server holds an intermediate change, or reports a replaced last
+step as idle with no retry. A current or unchanged result can progress
+under the normal rules. Final merged backend qualification is required
+before this worker candidate is reviewed for release.
 
 The source and POST paths apply the final six limits (next section)
 without treating a legacy server's fallback bounds as advertised server
@@ -281,10 +289,11 @@ to take one, exactly this:
    worker is bootstrapped with this run as its only run, as a disposable
    VM, and with `RUSTGRID_STANDARD_ENABLED=1`. Queue assignment at the
    commit above gives steps to local workers only.
-5. **A restart that keeps the run's build.** The final #612 adapter and
-   preview statuses are implemented and covered by synthetic tests; the
-   actual runner opt-in is held for the historical-receipt settlement
-   decision above. A legacy server can still replay identical work.
+5. **A restart that keeps the run's build.** The final #612 opt-in adapter
+   and preview statuses have a candidate worker implementation with
+   synthetic runner coverage. Historical settlement depends on final
+   merged #625 backend qualification as described above. A legacy
+   server can still replay identical work.
 6. **One size.** The final #612 source route has its own bounds and the
    worker clamps to those ceilings and enforces the distinct encoded
    request bound. The actual joined backend contract still needs
@@ -341,8 +350,10 @@ GET responses from the older recorded POST outcomes: built, unchanged,
 malformed and explicit null. The final adapter's synthetic loopback tests
 qualify the opt-in query and explicit preview status, invalid or omitted
 members, exact encoded request cap, bounded tree collection and fixed
-refusal words. They are not new recordings from final #612, and they do
-not activate the runner opt-in or qualify historical settlement.
+refusal words. The runner tests also drive the four explicit preview statuses, verify
+no second model token/session/POST or ticket status mutation, and read
+the journal and succeeded summary back. They are not new recordings from
+final #612, and do not qualify the actual backend's #625 settlement.
 
 This does not exercise VM bootstrap, a model, the run user's file
 permissions on a real VM, a real hand-over, or a hosted run. A hosted test

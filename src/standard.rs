@@ -177,7 +177,7 @@ impl AcceptedSubmission {
         // The approved pre-opt-in path reports only the historical build.
         match self.outcome {
             BuildOutcome::Built => {
-                "RustGrid previously accepted this run's Standard site source and built a preview version"
+                "RustGrid previously accepted this run's Standard site source and built a preview version; current preview status is unknown"
             }
             BuildOutcome::Unchanged => {
                 "RustGrid previously accepted this run's Standard site source without creating a new preview version"
@@ -257,13 +257,29 @@ type Tree = Vec<(String, Vec<u8>)>;
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct LeftUnchanged(());
 
+/// Proof of an accepted source submission with no freshly reviewable
+/// preview. Only the validated source adapter can create this proof: a
+/// superseded, unavailable, absent, or unknown preview is historical.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct HistoricalAcceptedSubmission(AcceptedSubmission);
+
+impl HistoricalAcceptedSubmission {
+    pub(crate) fn receipt(&self) -> &AcceptedSubmission {
+        &self.0
+    }
+}
+
 /// How a Standard run that was not refused ended.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum Delivery {
     /// The folder was submitted, and RustGrid answered.
     Submitted(Receipt),
-    /// RustGrid already accepted this run's source; no new session or POST.
+    /// RustGrid already accepted this run's source and reports a current
+    /// preview; no new session or POST.
     Recovered(AcceptedSubmission),
+    /// RustGrid already accepted this run's source with no freshly
+    /// reviewable preview. Historical completion is not publication.
+    Historical(HistoricalAcceptedSubmission),
     /// Nothing was submitted: the site RustGrid served stands as it is.
     Unchanged(LeftUnchanged),
 }
@@ -382,20 +398,23 @@ fn run(
     live()?;
 
     // The read is where RustGrid admits or refuses this worker for this run.
-    // Activation of the opt-in needs a jointly approved historic receipt
-    // settlement path. A modern receipt can report an unavailable/superseded
-    // preview, which the current run-result lifecycle cannot settle honestly.
     let ReadSource {
         head,
         tree,
         submission,
         limits,
-    } = read_source(api, run, false)?;
+    } = read_source(api, run, true)?;
     live()?;
     // The route, not a local journal or model message, attests that this
     // admitted run already submitted. Do not spend or submit a second time.
     if let Some(submission) = submission {
-        return Ok(Delivery::Recovered(submission));
+        return if submission.classification()? == ReadbackClassification::CurrentPreview {
+            Ok(Delivery::Recovered(submission))
+        } else {
+            Ok(Delivery::Historical(HistoricalAcceptedSubmission(
+                submission,
+            )))
+        };
     }
     // If even the smallest legal request cannot fit these advertised
     // limits, starting a model session could not produce a submission.
