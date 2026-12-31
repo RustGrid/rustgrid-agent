@@ -5,6 +5,37 @@ Semantic Versioning.
 
 ## Unreleased
 
+## 1.33.0 - 2026-12-31
+
+### Added
+
+- Implement the opt-in Standard site worker source mode (AGENT-114, #291,
+  #293). A dedicated signed policy and a run-bound disposable hosted worker
+  are required. The ordinary agent session edits a private tree, then the
+  worker submits the bounded source to RustGrid for its managed build. No
+  repository PR or site code execution is needed on this path. A first build
+  without output fails; a verified unchanged existing site completes without
+  submission. On recovery, validate the run's accepted receipt and settle it
+  without a second model session or POST. Only a current preview awaits
+  review; historical receipts finish without implying fresh publication.
+  Requires the matching backend admission, source and settlement contracts.
+  Standard remains off by default; hosted qualification and owner activation
+  are separate from releasing this worker.
+
+### Fixed
+
+- Align the Docker Sandbox configuration example with its existing pinned
+  Codex CLI version (AGENT-108, #290), and validate the already-pinned
+  container CLI integrity mapping. Qualify exactly two approved historical
+  synthetic secret-scan fixtures; no broad credential exception. Ordinary
+  OpenAI API-key Codex eligibility and the sandbox template security gate
+  remain separate qualification requirements.
+
+### Security
+
+- Update the Linux Secret Service dependency zbus to 6.10.0 for
+  RUSTSEC-2026-0740 (#292), with the corresponding locked dependencies.
+
 ## 1.32.0 - 2026-12-29
 
 ### Added
