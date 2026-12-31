@@ -358,18 +358,12 @@ impl ExecutionPolicy {
         long_coding_grace: bool,
         remaining: std::time::Duration,
     ) -> std::time::Duration {
-        let default_seconds = if long_coding_grace {
-            crate::mission::LONG_CODING_GRACE.as_secs()
-        } else {
-            300
-        };
-        std::time::Duration::from_secs(
-            self.agent
-                .idle_timeout_seconds
-                .unwrap_or(default_seconds)
-                .min(self.timeout_seconds),
+        effective_agent_idle_timeout(
+            self.agent.idle_timeout_seconds,
+            self.timeout_seconds,
+            long_coding_grace,
+            remaining,
         )
-        .min(remaining)
     }
 
     pub fn requires_npm_registry(&self) -> bool {
@@ -377,6 +371,27 @@ impl ExecutionPolicy {
             .iter()
             .any(QualityGatePolicy::uses_js_package_manager)
     }
+}
+
+/// Compute an idle duration solely from numeric limits. Reporting callers
+/// must pass only these scalar fields, not the command-bearing policy object.
+pub(crate) fn effective_agent_idle_timeout(
+    explicit_idle_seconds: Option<u64>,
+    hard_timeout_seconds: u64,
+    long_coding_grace: bool,
+    remaining: std::time::Duration,
+) -> std::time::Duration {
+    let default_seconds = if long_coding_grace {
+        crate::mission::LONG_CODING_GRACE.as_secs()
+    } else {
+        300
+    };
+    std::time::Duration::from_secs(
+        explicit_idle_seconds
+            .unwrap_or(default_seconds)
+            .min(hard_timeout_seconds),
+    )
+    .min(remaining)
 }
 
 impl QualityGatePolicy {

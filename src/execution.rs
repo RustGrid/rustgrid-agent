@@ -1294,12 +1294,18 @@ fn agent_session_timeout(limit: Duration, run_started: Instant, now: Instant) ->
 /// one-prompt session must drain its own terminal usage; it cannot start a
 /// separate handoff and remains subject to run-level cancellation/ceilings.
 fn session_idle_timeout(
-    policy: &crate::manifest::ExecutionPolicy,
+    explicit_idle_seconds: Option<u64>,
+    hard_timeout_seconds: u64,
     long_coding_grace: bool,
     completion_only: bool,
     remaining: Duration,
 ) -> Duration {
-    policy.agent_idle_timeout_for(long_coding_grace && !completion_only, remaining)
+    crate::manifest::effective_agent_idle_timeout(
+        explicit_idle_seconds,
+        hard_timeout_seconds,
+        long_coding_grace && !completion_only,
+        remaining,
+    )
 }
 
 /// Whether a preparation command's error must stop the run rather than
@@ -2099,14 +2105,19 @@ fn run_agent_session(
     let long_coding_grace = context
         .mission_class
         .long_coding_grace(&policy, &context.repo.root);
+    // Only the two typed duration fields enter timeout computation and its
+    // reporting path; command/environment fields never cross that boundary.
+    let explicit_idle_seconds = policy.agent.idle_timeout_seconds;
+    let hard_timeout_seconds = policy.timeout_seconds;
     let idle_timeout = session_idle_timeout(
-        &policy,
+        explicit_idle_seconds,
+        hard_timeout_seconds,
         long_coding_grace,
         false,
         agent_session_timeout(
             context
                 .reporter
-                .run_limit(Duration::from_secs(policy.timeout_seconds)),
+                .run_limit(Duration::from_secs(hard_timeout_seconds)),
             context.reporter.run_started(),
             Instant::now(),
         ),
@@ -2327,12 +2338,13 @@ fn run_agent_session(
         let agent_timeout = agent_session_timeout(
             context
                 .reporter
-                .run_limit(Duration::from_secs(policy.timeout_seconds)),
+                .run_limit(Duration::from_secs(hard_timeout_seconds)),
             context.reporter.run_started(),
             Instant::now(),
         );
         let idle_timeout = session_idle_timeout(
-            &policy,
+            explicit_idle_seconds,
+            hard_timeout_seconds,
             long_coding_grace,
             in_completion_handoff,
             agent_timeout,
@@ -9021,25 +9033,26 @@ AGENT_EVENTS
 
     #[test]
     fn compact_completion_handoff_retains_ordinary_idle_default() {
-        let mut policy: crate::manifest::ExecutionPolicy = serde_json::from_value(json!({
-            "policy_version": 1,
-            "codex": {"command": ["codex", "exec", "--json"], "environment_allowlist": []},
-            "quality_gates": [], "timeout_seconds": 12600,
-            "sandbox": {"mode":"workspace_write", "network_access": true, "writable_roots":["."], "approval_policy":"never"}
-        })).unwrap();
         let remaining = Duration::from_secs(12_600);
         assert_eq!(
-            session_idle_timeout(&policy, true, false, remaining),
+            session_idle_timeout(None, 12_600, true, false, remaining),
             Duration::from_secs(3600)
         );
         assert_eq!(
-            session_idle_timeout(&policy, true, true, remaining),
+            session_idle_timeout(None, 12_600, true, true, remaining),
             Duration::from_secs(300)
         );
-        policy.agent.idle_timeout_seconds = Some(120);
         assert_eq!(
-            session_idle_timeout(&policy, true, true, remaining),
+            session_idle_timeout(Some(120), 12_600, true, true, remaining),
             Duration::from_secs(120)
+        );
+        assert_eq!(
+            session_idle_timeout(None, 12_600, true, false, Duration::from_secs(17)),
+            Duration::from_secs(17)
+        );
+        assert_eq!(
+            session_idle_timeout(None, 900, true, false, remaining),
+            Duration::from_secs(900)
         );
     }
 
