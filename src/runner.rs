@@ -656,9 +656,11 @@ fn execute_claimed(
         )?;
         let mission_profile =
             MissionProfile::classify_after_checkout(ticket, &manifest, &repo.root);
-        let long_coding_grace = mission_profile
-            .class
-            .long_coding_grace(&execution_policy, &repo.root);
+        let long_coding_grace = mission_profile.class.long_coding_grace(
+            execution_policy.quality_gate_policy.is_some(),
+            &execution_policy.quality_gates,
+            &repo.root,
+        );
         if long_coding_grace {
             time_budget.set_coding_stall_after(crate::mission::LONG_CODING_GRACE);
         }

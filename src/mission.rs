@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     api::Ticket,
-    manifest::{ExecutionManifest, ExecutionPolicy, QualityGatePolicy},
+    manifest::{ExecutionManifest, QualityGatePolicy},
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -57,22 +57,30 @@ impl MissionClass {
     /// mission may still need it when a required, applicable signed gate
     /// is long. Approved policy commands are always applicable; legacy
     /// gates retain their existing repository-file applicability check.
-    pub fn long_coding_grace(self, policy: &ExecutionPolicy, repo_root: &Path) -> bool {
+    pub fn long_coding_grace(
+        self,
+        has_approved_policy: bool,
+        gates: &[QualityGatePolicy],
+        repo_root: &Path,
+    ) -> bool {
         matches!(self, Self::MultiFile | Self::RepositoryWide)
             || (self != Self::Metadata
-                && policy.quality_gates.iter().any(|gate| {
+                && gates.iter().any(|gate| {
                     gate.required
                         && gate.timeout_seconds >= LONG_GATE_SECONDS
-                        && (policy.quality_gate_policy.is_some() || gate.applies_to(repo_root))
+                        && (has_approved_policy || gate.applies_to(repo_root))
                 }))
     }
 
     fn budget_for(self, manifest: &ExecutionManifest, repo_root: &Path) -> MissionBudget {
         let mut budget = self.budget();
-        if manifest
-            .policy()
-            .is_ok_and(|policy| self.long_coding_grace(&policy, repo_root))
-        {
+        if manifest.policy().is_ok_and(|policy| {
+            self.long_coding_grace(
+                policy.quality_gate_policy.is_some(),
+                &policy.quality_gates,
+                repo_root,
+            )
+        }) {
             budget.max_codex_duration_ms = budget.max_codex_duration_ms.max(3_600_000);
         }
         // An explicitly supplied budget is authoritative, even if shorter.
@@ -621,24 +629,70 @@ mod tests {
             "sandbox": {"mode":"workspace_write", "network_access": true, "writable_roots":["."], "approval_policy":"never"}
         });
         let mut policy = fixture.policy().unwrap();
-        assert!(MissionClass::MultiFile.long_coding_grace(&policy, root.path()));
-        assert!(MissionClass::RepositoryWide.long_coding_grace(&policy, root.path()));
-        assert!(!MissionClass::Configuration.long_coding_grace(&policy, root.path()));
+        assert!(MissionClass::MultiFile.long_coding_grace(
+            false,
+            &policy.quality_gates,
+            root.path()
+        ));
+        assert!(MissionClass::RepositoryWide.long_coding_grace(
+            false,
+            &policy.quality_gates,
+            root.path()
+        ));
+        assert!(!MissionClass::Configuration.long_coding_grace(
+            false,
+            &policy.quality_gates,
+            root.path()
+        ));
         policy.quality_gates.push(QualityGatePolicy {
             id: "backend".into(),
             command: "cargo xtask ci-gate".into(),
             timeout_seconds: 5400,
             required: true,
         });
-        assert!(MissionClass::SingleFile.long_coding_grace(&policy, root.path()));
-        assert!(!MissionClass::Metadata.long_coding_grace(&policy, root.path()));
+        assert!(MissionClass::SingleFile.long_coding_grace(
+            false,
+            &policy.quality_gates,
+            root.path()
+        ));
+        assert!(!MissionClass::Metadata.long_coding_grace(
+            false,
+            &policy.quality_gates,
+            root.path()
+        ));
         policy.quality_gates[0].required = false;
-        assert!(!MissionClass::SingleFile.long_coding_grace(&policy, root.path()));
+        assert!(!MissionClass::SingleFile.long_coding_grace(
+            false,
+            &policy.quality_gates,
+            root.path()
+        ));
         policy.quality_gates[0].required = true;
         policy.quality_gates[0].command = "npm test".into();
-        assert!(!MissionClass::SingleFile.long_coding_grace(&policy, root.path()));
+        assert!(!MissionClass::SingleFile.long_coding_grace(
+            false,
+            &policy.quality_gates,
+            root.path()
+        ));
+        // Approved gates are applicable by contract even with no root
+        // package.json; that does not make optional gates required.
+        assert!(MissionClass::SingleFile.long_coding_grace(
+            true,
+            &policy.quality_gates,
+            root.path()
+        ));
+        policy.quality_gates[0].required = false;
+        assert!(!MissionClass::SingleFile.long_coding_grace(
+            true,
+            &policy.quality_gates,
+            root.path()
+        ));
+        policy.quality_gates[0].required = true;
         std::fs::write(root.path().join("package.json"), "{}").unwrap();
-        assert!(MissionClass::SingleFile.long_coding_grace(&policy, root.path()));
+        assert!(MissionClass::SingleFile.long_coding_grace(
+            false,
+            &policy.quality_gates,
+            root.path()
+        ));
         assert_eq!(
             MissionClass::MultiFile.budget().max_codex_duration_ms,
             3_600_000

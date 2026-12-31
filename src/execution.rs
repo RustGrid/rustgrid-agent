@@ -1293,7 +1293,7 @@ fn agent_session_timeout(limit: Duration, run_started: Instant, now: Instant) ->
 /// default. Explicit signed idle limits remain authoritative. The active
 /// one-prompt session must drain its own terminal usage; it cannot start a
 /// separate handoff and remains subject to run-level cancellation/ceilings.
-fn session_idle_timeout(
+fn idle_duration_from_limits(
     explicit_idle_seconds: Option<u64>,
     hard_timeout_seconds: u64,
     long_coding_grace: bool,
@@ -2102,14 +2102,16 @@ fn run_agent_session(
     let policy = context.manifest.policy()?;
     let provider = policy.agent.provider;
     let agent_name = provider.display_name();
-    let long_coding_grace = context
-        .mission_class
-        .long_coding_grace(&policy, &context.repo.root);
-    // Only the two typed duration fields enter timeout computation and its
-    // reporting path; command/environment fields never cross that boundary.
+    let long_coding_grace = context.mission_class.long_coding_grace(
+        policy.quality_gate_policy.is_some(),
+        &policy.quality_gates,
+        &context.repo.root,
+    );
+    // Only typed duration fields and the gate-applicability decision enter
+    // timeout reporting; agent command/environment fields stay out.
     let explicit_idle_seconds = policy.agent.idle_timeout_seconds;
     let hard_timeout_seconds = policy.timeout_seconds;
-    let idle_timeout = session_idle_timeout(
+    let idle_timeout = idle_duration_from_limits(
         explicit_idle_seconds,
         hard_timeout_seconds,
         long_coding_grace,
@@ -2342,7 +2344,7 @@ fn run_agent_session(
             context.reporter.run_started(),
             Instant::now(),
         );
-        let idle_timeout = session_idle_timeout(
+        let idle_timeout = idle_duration_from_limits(
             explicit_idle_seconds,
             hard_timeout_seconds,
             long_coding_grace,
@@ -9035,23 +9037,23 @@ AGENT_EVENTS
     fn compact_completion_handoff_retains_ordinary_idle_default() {
         let remaining = Duration::from_secs(12_600);
         assert_eq!(
-            session_idle_timeout(None, 12_600, true, false, remaining),
+            idle_duration_from_limits(None, 12_600, true, false, remaining),
             Duration::from_secs(3600)
         );
         assert_eq!(
-            session_idle_timeout(None, 12_600, true, true, remaining),
+            idle_duration_from_limits(None, 12_600, true, true, remaining),
             Duration::from_secs(300)
         );
         assert_eq!(
-            session_idle_timeout(Some(120), 12_600, true, true, remaining),
+            idle_duration_from_limits(Some(120), 12_600, true, true, remaining),
             Duration::from_secs(120)
         );
         assert_eq!(
-            session_idle_timeout(None, 12_600, true, false, Duration::from_secs(17)),
+            idle_duration_from_limits(None, 12_600, true, false, Duration::from_secs(17)),
             Duration::from_secs(17)
         );
         assert_eq!(
-            session_idle_timeout(None, 900, true, false, remaining),
+            idle_duration_from_limits(None, 900, true, false, remaining),
             Duration::from_secs(900)
         );
     }
