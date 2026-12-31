@@ -185,6 +185,12 @@ impl RunBudget {
         self.deadline.clone()
     }
 
+    /// Applied once the worker has classified the checked-out mission.
+    /// Does not move the deadline or manufacture progress.
+    pub fn set_coding_stall_after(&self, grace: Duration) {
+        lock(&self.handler).set_coding_stall_after(grace);
+    }
+
     pub fn set_phase(&self, phase: RunPhase) {
         let now = self.now();
         let mut state = lock(&self.state);
@@ -328,6 +334,7 @@ impl RunBudget {
         ProgressSample {
             at: now,
             phase: state.phase,
+            phase_started: state.phase.map(|_| state.phase_started),
             diff_lines: snapshot.diff_lines,
             changed_files: snapshot.changed_files,
             commits: snapshot.commits,
@@ -769,6 +776,137 @@ mod tests {
         )));
         assert!(decisions.iter().all(|record| record.sample.diff_lines > 0));
         assert!(budget.take_decisions().is_empty(), "published once");
+    }
+
+    #[test]
+    fn substantive_coding_has_a_full_hour_from_worker_phase_entry_without_fake_progress() {
+        let clock = ManualClock::default();
+        let budget = run_budget(&clock, 210, 210, 1);
+        budget.set_phase(RunPhase::Planning);
+        budget.observe(budget.sample());
+        budget.set_coding_stall_after(crate::mission::LONG_CODING_GRACE);
+        // The observed run planned for 6m23s and was stopped at 26m23s.
+        let started = Duration::from_secs(6 * 60 + 23);
+        clock.set(started);
+        budget.set_phase(RunPhase::Implementing);
+        for elapsed in [
+            Duration::from_secs(20 * 60),
+            Duration::from_secs(60 * 60 - 1),
+        ] {
+            clock.set(started + elapsed);
+            // Agent percentages, token activity and repeated phase reports
+            // are not worker-observed repository or test progress.
+            budget.record_agent_text(r#"RUSTGRID_PROGRESS: {"phase":"implementing","done_percent":90,"remaining_minutes":5}"#);
+            budget.record_total_tokens(elapsed.as_secs());
+            budget.set_phase(RunPhase::Implementing);
+            let record = budget.observe(budget.sample());
+            assert_eq!(record.decision, BudgetDecision::Continue);
+            assert!(!record.progressing);
+        }
+        clock.set(started + crate::mission::LONG_CODING_GRACE);
+        assert_eq!(
+            budget.observe(budget.sample()).decision,
+            BudgetDecision::WindDown {
+                reason: WindDownReason::Stalled
+            }
+        );
+        assert_eq!(budget.deadline().current(), minutes(210));
+    }
+
+    #[test]
+    fn substantive_repair_gets_its_own_hour_after_a_cold_long_gate() {
+        let clock = ManualClock::default();
+        let budget = run_budget(&clock, 210, 210, 1);
+        budget.set_coding_stall_after(crate::mission::LONG_CODING_GRACE);
+        budget.set_phase(RunPhase::Implementing);
+        budget.observe(budget.sample());
+        clock.set(minutes(10));
+        budget.set_phase(RunPhase::Gate);
+        // Cold tool/database preparation can precede gate_started. It gets
+        // a bounded phase grace too, not the old 20-minute coding stall.
+        clock.set(minutes(40));
+        let preparing = budget.observe(budget.sample());
+        assert_eq!(preparing.decision, BudgetDecision::Continue);
+        assert!(!preparing.progressing);
+        budget.gate_started("backend", minutes(90));
+        clock.set(minutes(80));
+        let record = budget.observe(budget.sample());
+        assert!(record.progressing, "cold build within signed gate limit");
+        assert_eq!(record.decision, BudgetDecision::Continue);
+        // No sample between the last gate poll and repair entry.
+        clock.set(minutes(90));
+        budget.gate_finished("backend", minutes(50), "", false);
+        budget.set_phase(RunPhase::Repair);
+        clock.set(minutes(149));
+        assert_eq!(
+            budget.observe(budget.sample()).decision,
+            BudgetDecision::Continue
+        );
+        clock.set(minutes(150));
+        assert_eq!(
+            budget.observe(budget.sample()).decision,
+            BudgetDecision::WindDown {
+                reason: WindDownReason::Stalled
+            }
+        );
+    }
+
+    #[test]
+    fn coding_grace_never_overrides_short_deadlines_token_caps_or_looping() {
+        let clock = ManualClock::default();
+        let short = run_budget(&clock, 30, 30, 1);
+        short.set_coding_stall_after(crate::mission::LONG_CODING_GRACE);
+        short.set_phase(RunPhase::Implementing);
+        short.observe(short.sample());
+        clock.set(minutes(21));
+        assert_eq!(
+            short.observe(short.sample()).decision,
+            BudgetDecision::WindDown {
+                reason: WindDownReason::HardCeiling
+            }
+        );
+
+        let clock = ManualClock::default();
+        let capped = RunBudget::new(
+            Box::new(clock.clone()),
+            TimeBudget {
+                soft: minutes(210),
+                ceiling: minutes(210),
+                step: minutes(15),
+                max_total_tokens: Some(100),
+            },
+            RuleConfig::default(),
+            minutes(1),
+        );
+        capped.set_coding_stall_after(crate::mission::LONG_CODING_GRACE);
+        capped.set_phase(RunPhase::Implementing);
+        capped.record_total_tokens(100);
+        assert_eq!(
+            capped.observe(capped.sample()).decision,
+            BudgetDecision::WindDown {
+                reason: WindDownReason::CostCeiling
+            }
+        );
+
+        let clock = ManualClock::default();
+        let looping = run_budget(&clock, 210, 210, 1);
+        looping.set_coding_stall_after(crate::mission::LONG_CODING_GRACE);
+        looping.set_phase(RunPhase::Repair);
+        for at in 0..3 {
+            clock.set(minutes(at));
+            looping.record_error("same-error");
+            let decision = looping.observe(looping.sample()).decision;
+            if at < 2 {
+                assert_eq!(decision, BudgetDecision::Continue);
+            } else {
+                assert_eq!(
+                    decision,
+                    BudgetDecision::WindDown {
+                        reason: WindDownReason::Looping
+                    }
+                );
+            }
+        }
     }
 
     #[test]

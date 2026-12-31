@@ -250,6 +250,10 @@ pub struct ProgressSample {
     /// Time since the run started.
     pub at: Duration,
     pub phase: Option<RunPhase>,
+    /// Actual worker phase entry, not an agent's self-reported phase. This
+    /// makes a coding phase's grace start accurate even between samples.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase_started: Option<Duration>,
     /// `git diff --stat` insertions plus deletions against the base.
     pub diff_lines: u64,
     pub changed_files: u64,
@@ -319,6 +323,8 @@ pub struct RuleConfig {
     pub window: Duration,
     /// No progress for this long stops the run.
     pub stall_after: Duration,
+    /// The coding-phase stall window, independently chosen by mission.
+    pub coding_stall_after: Duration,
     /// The same error signature this many samples in a row stops the run.
     pub repeat_limit: usize,
     /// How close to the current deadline an extension is considered.
@@ -331,6 +337,7 @@ impl Default for RuleConfig {
         Self {
             window: Duration::from_secs(10 * 60),
             stall_after: Duration::from_secs(20 * 60),
+            coding_stall_after: Duration::from_secs(20 * 60),
             repeat_limit: 3,
             near_deadline: Duration::from_secs(15 * 60),
             checkpoint_lead: CHECKPOINT_LEAD,
@@ -427,6 +434,21 @@ impl BudgetHandler {
         }
     }
 
+    pub fn set_coding_stall_after(&mut self, grace: Duration) {
+        self.rules.coding_stall_after = grace.max(self.rules.stall_after);
+    }
+
+    fn stall_after(&self, phase: Option<RunPhase>) -> Duration {
+        if matches!(
+            phase,
+            Some(RunPhase::Implementing | RunPhase::Repair | RunPhase::Validating | RunPhase::Gate)
+        ) {
+            self.rules.coding_stall_after
+        } else {
+            self.rules.stall_after
+        }
+    }
+
     pub fn deadline(&self) -> Duration {
         self.deadline
     }
@@ -469,6 +491,16 @@ impl BudgetHandler {
             Some((previous, changed_at)) if previous == work => changed_at,
             _ => now,
         };
+        let last_change = if matches!(
+            sample.phase,
+            Some(RunPhase::Implementing | RunPhase::Repair | RunPhase::Validating)
+        ) || (sample.phase == Some(RunPhase::Gate)
+            && self.rules.coding_stall_after > self.rules.stall_after)
+        {
+            last_change.max(sample.phase_started.unwrap_or_default().min(now))
+        } else {
+            last_change
+        };
         self.last_work = Some((work, last_change));
         self.note_error(&sample);
         let progressing = self.progressing(&sample);
@@ -483,7 +515,8 @@ impl BudgetHandler {
             });
         }
         self.history.push(sample.clone());
-        let window_start = now.saturating_sub(self.rules.window.max(self.rules.stall_after));
+        let window_start =
+            now.saturating_sub(self.rules.window.max(self.stall_after(sample.phase)));
         self.history
             .retain(|previous| previous.at >= window_start || previous.at == now);
         DecisionRecord {
@@ -562,7 +595,7 @@ impl BudgetHandler {
         {
             return wind_down(WindDownReason::CostCeiling);
         }
-        if now.saturating_sub(last_change) >= self.rules.stall_after
+        if now.saturating_sub(last_change) >= self.stall_after(sample.phase)
             && !sample.gate_running_healthy()
         {
             return wind_down(WindDownReason::Stalled);

@@ -105,7 +105,10 @@ models it serves with the tenant's OpenAI API key:
 
 `agent.provider` is `codex`, `claude` or `gemini` (from 1.21.0; see
 [Gemini CLI runs](gemini-cli.md)), and `agent.idle_timeout_seconds` is
-optional as it is for `codex`. A version `1` policy with an `agent` block, a
+optional as it is for `codex`. If omitted, ordinary missions use a 300-second
+idle limit; substantial coding missions use a 3600-second idle limit, capped
+by the signed run timeout and remaining session time. An explicit idle limit
+always takes precedence. A version `1` policy with an `agent` block, a
 version `2` policy with a `codex` block, an unknown provider, or an unknown
 version is rejected before any work starts. Workers released before version `2`
 reject Claude policies instead of running Codex in their place.

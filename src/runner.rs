@@ -656,6 +656,12 @@ fn execute_claimed(
         )?;
         let mission_profile =
             MissionProfile::classify_after_checkout(ticket, &manifest, &repo.root);
+        let long_coding_grace = mission_profile
+            .class
+            .long_coding_grace(&execution_policy.quality_gates);
+        if long_coding_grace {
+            time_budget.set_coding_stall_after(crate::mission::LONG_CODING_GRACE);
+        }
         let budget = mission_profile.budget;
         let ownership = ExecutionOwnership::default();
         let validation_plan = ValidationPlan::build(
@@ -684,6 +690,7 @@ fn execute_claimed(
                 "max_cumulative_cached_input_tokens": budget.max_cumulative_cached_input_tokens,
                 "max_output_tokens": budget.max_output_tokens,
                 "max_codex_duration_ms": budget.max_codex_duration_ms,
+                "coding_stall_after_seconds": if long_coding_grace { crate::mission::LONG_CODING_GRACE.as_secs() } else { RuleConfig::default().stall_after.as_secs() },
                 "tool_bundles": mission_profile.class.tool_bundles(),
                 "enforcement": "active",
                 "repository_checked_out": true

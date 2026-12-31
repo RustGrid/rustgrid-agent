@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +16,11 @@ pub enum MissionClass {
     MultiFile,
     RepositoryWide,
 }
+
+/// A substantial coding mission gets a full hour before elapsed-time-only
+/// intervention. This does not grant run time, tokens, cost or extra retries.
+pub const LONG_CODING_GRACE: Duration = Duration::from_secs(60 * 60);
+const LONG_GATE_SECONDS: u64 = 45 * 60;
 
 impl MissionClass {
     pub const fn as_str(self) -> &'static str {
@@ -40,12 +45,34 @@ impl MissionClass {
                 MissionBudget::new(18_000, 14, 24, 100_000, 70_000, 450_000, 16_000, 480_000)
             }
             Self::MultiFile => {
-                MissionBudget::new(40_000, 24, 60, 160_000, 160_000, 900_000, 32_000, 900_000)
+                MissionBudget::new(40_000, 24, 60, 160_000, 160_000, 900_000, 32_000, 3_600_000)
             }
             Self::RepositoryWide => MissionBudget::new(
-                80_000, 40, 120, 200_000, 320_000, 1_800_000, 64_000, 1_800_000,
+                80_000, 40, 120, 200_000, 320_000, 1_800_000, 64_000, 3_600_000,
             ),
         }
+    }
+
+    /// Metadata-only operations never get coding grace. A smaller coding
+    /// mission may still need it when the signed repository gate is long.
+    pub fn long_coding_grace(self, gates: &[QualityGatePolicy]) -> bool {
+        matches!(self, Self::MultiFile | Self::RepositoryWide)
+            || (self != Self::Metadata
+                && gates
+                    .iter()
+                    .any(|gate| gate.timeout_seconds >= LONG_GATE_SECONDS))
+    }
+
+    fn budget_for(self, manifest: &ExecutionManifest) -> MissionBudget {
+        let mut budget = self.budget();
+        if manifest
+            .policy()
+            .is_ok_and(|policy| self.long_coding_grace(&policy.quality_gates))
+        {
+            budget.max_codex_duration_ms = budget.max_codex_duration_ms.max(3_600_000);
+        }
+        // An explicitly supplied budget is authoritative, even if shorter.
+        budget.override_from(&manifest.run.metadata)
     }
 
     pub const fn tool_bundles(self) -> &'static [ToolBundle] {
@@ -329,7 +356,7 @@ impl MissionProfile {
                 class: MissionClass::Metadata,
                 reason: "validated direct operation".into(),
                 explicit: true,
-                budget: class.budget().override_from(&manifest.run.metadata),
+                budget: class.budget_for(manifest),
             };
         }
         if let Some(class) = explicit_class(&manifest.run.metadata) {
@@ -337,7 +364,7 @@ impl MissionProfile {
                 class,
                 reason: "execution manifest override evaluated after checkout".into(),
                 explicit: true,
-                budget: class.budget().override_from(&manifest.run.metadata),
+                budget: class.budget_for(manifest),
             };
         }
 
@@ -413,7 +440,7 @@ impl MissionProfile {
                 }
             ),
             explicit: false,
-            budget: class.budget().override_from(&manifest.run.metadata),
+            budget: class.budget_for(manifest),
         }
     }
 }
@@ -577,6 +604,41 @@ mod tests {
                 status: "done".into()
             })
         );
+    }
+
+    #[test]
+    fn substantial_missions_and_long_gate_coding_get_hour_but_metadata_does_not() {
+        let gate = QualityGatePolicy {
+            id: "backend".into(),
+            command: "cargo xtask ci-gate".into(),
+            timeout_seconds: 5400,
+            required: true,
+        };
+        assert!(MissionClass::MultiFile.long_coding_grace(&[]));
+        assert!(MissionClass::RepositoryWide.long_coding_grace(&[]));
+        assert!(MissionClass::SingleFile.long_coding_grace(std::slice::from_ref(&gate)));
+        assert!(!MissionClass::Configuration.long_coding_grace(&[]));
+        assert!(!MissionClass::Metadata.long_coding_grace(&[gate]));
+        assert_eq!(
+            MissionClass::MultiFile.budget().max_codex_duration_ms,
+            3_600_000
+        );
+        assert_eq!(
+            MissionClass::RepositoryWide.budget().max_codex_duration_ms,
+            3_600_000
+        );
+        assert_eq!(
+            MissionClass::Metadata.budget().max_codex_duration_ms,
+            60_000
+        );
+        let shorter = MissionProfile::classify_after_checkout(
+            &ticket("Implement backend"),
+            &manifest(
+                json!({"mission_class":"multi_file","execution_budget":{"max_codex_duration_ms":120000}}),
+            ),
+            Path::new("."),
+        );
+        assert_eq!(shorter.budget.max_codex_duration_ms, 120_000);
     }
 
     #[test]

@@ -2083,6 +2083,17 @@ fn run_agent_session(
     let policy = context.manifest.policy()?;
     let provider = policy.agent.provider;
     let agent_name = provider.display_name();
+    let long_coding_grace = context
+        .mission_class
+        .long_coding_grace(&policy.quality_gates);
+    let idle_timeout_for = |remaining| policy.agent_idle_timeout_for(long_coding_grace, remaining);
+    let idle_timeout = idle_timeout_for(agent_session_timeout(
+        context
+            .reporter
+            .run_limit(Duration::from_secs(policy.timeout_seconds)),
+        context.reporter.run_started(),
+        Instant::now(),
+    ));
     let externally_isolated = context.executor.externally_isolated();
     let codex_sandbox_mode = if externally_isolated {
         "danger-full-access"
@@ -2100,7 +2111,7 @@ fn run_agent_session(
         StepStatus::Running,
         message,
         Some(json!({
-            "idle_timeout_seconds": policy.agent_idle_timeout().as_secs(),
+            "idle_timeout_seconds": idle_timeout.as_secs(),
             "max_idle_attempts": AGENT_IDLE_ATTEMPTS,
             "agent_provider": provider.as_str(),
             "codex_sandbox_mode": codex_sandbox_mode,
@@ -2303,6 +2314,7 @@ fn run_agent_session(
             context.reporter.run_started(),
             Instant::now(),
         );
+        let idle_timeout = idle_timeout_for(agent_timeout);
         last_provider_error.replace(None);
         let result = context.executor.streaming(
             context.executor_handle,
@@ -2312,7 +2324,7 @@ fn run_agent_session(
                 stdin_text: Some(&session_prompt),
                 running: context.running,
                 timeout: agent_timeout,
-                idle_timeout: Some(policy.agent_idle_timeout()),
+                idle_timeout: Some(idle_timeout),
                 output_is_activity: Some(provider.output_is_activity()),
                 max_output_bytes: context.app.config.max_command_output_bytes as usize,
                 environment_allowlist: &policy.agent.environment_allowlist,
@@ -2792,7 +2804,7 @@ fn run_agent_session(
                     return Err(error);
                 }
                 if one_prompt {
-                    let idle_seconds = policy.agent_idle_timeout().as_secs();
+                    let idle_seconds = idle_timeout.as_secs();
                     match one_prompt_silent_action(missing_now.as_deref()) {
                         OnePromptSilentAction::Deliver => {
                             // The latest completion decides whether the agent
@@ -2908,7 +2920,7 @@ fn run_agent_session(
                             Some(json!({
                                 "attempt": attempt,
                                 "max_attempts": idle_attempt_limit,
-                                "idle_timeout_seconds": policy.agent_idle_timeout().as_secs()
+                                "idle_timeout_seconds": idle_timeout.as_secs()
                             })),
                         )?;
                         thread::sleep(delay);
@@ -2929,7 +2941,7 @@ fn run_agent_session(
                             StepStatus::Completed,
                             &format!("{agent_name} declared the work complete and its completion handoff produced no output; continuing with runner-owned quality gates"),
                             Some(json!({
-                                "idle_timeout_seconds": policy.agent_idle_timeout().as_secs(),
+                                "idle_timeout_seconds": idle_timeout.as_secs(),
                                 "changed_paths": changed_paths,
                                 "action": "worker_gates"
                             })),
@@ -2940,7 +2952,7 @@ fn run_agent_session(
                         return Err(RunFailure::HumanIntervention {
                             action: format!(
                                 "{agent_name} declared the implementation complete, but its completion handoff produced no output for {} seconds and no current focused validation covers the change. Nothing was committed or published. Only a worker that keeps its workspace (a local or retained sandbox) still has the completed work; a disposable hosted VM is destroyed with it when the run ends. Review and recover it there if it exists, or run the ticket again with metadata.resume_from_run_id",
-                                policy.agent_idle_timeout().as_secs()
+                                idle_timeout.as_secs()
                             ),
                         }
                         .into());
