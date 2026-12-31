@@ -5,6 +5,15 @@ Semantic Versioning.
 
 ## Unreleased
 
+### Fixed
+
+- After interrupting an Agents API adapter (AGENT-121), cancel the existing
+  input and make bounded best-effort usage reads before telemetry finalization
+  and session deletion. Only a confirmed keyed input and unambiguous root
+  authorize accounting. Preserve the timeout or cancellation verdict, retain
+  previously observed progress if terminal counters remain unavailable, and
+  never infer missing token counts or a final invoiced charge.
+
 ## 1.33.0 - 2026-12-31
 
 ### Added

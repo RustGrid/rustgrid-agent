@@ -422,6 +422,81 @@ impl Gateway {
         .map(drop)
     }
 
+    /// Stop the existing input first, then make at most two short reads of
+    /// its existing root. This is safe even if cancellation was uncertain:
+    /// the provider may already have ended the turn. No session creation,
+    /// input, reconnect or retry is permitted on this path.
+    pub(crate) fn cancel_and_observe_usage(
+        &self,
+        key: &str,
+        observe: bool,
+        expected_root_binding: Option<&str>,
+    ) -> (std::result::Result<(), GatewayError>, Option<String>) {
+        let cancelled = self.cancel(key);
+        let usage = observe
+            .then(|| self.interrupted_usage(expected_root_binding))
+            .flatten();
+        (cancelled, usage)
+    }
+
+    fn interrupted_usage(&self, expected_root_binding: Option<&str>) -> Option<String> {
+        // Unlike admission, teardown is bounded. An incomplete list cannot
+        // establish one root, so don't guess or walk an unbounded page chain.
+        let path = format!("session/turns?order=desc&limit={TURN_PAGE_LIMIT}");
+        let page = self
+            .send(
+                self.request(&self.http, reqwest::Method::GET, &path)
+                    .timeout(USAGE_READ_TIMEOUT),
+            )
+            .ok()?;
+        if page["has_more"] != false {
+            return None;
+        }
+        let mut roots = page["data"]
+            .as_array()?
+            .iter()
+            .filter(|turn| turn["subagent_id"].is_null());
+        let root = roots.next()?;
+        if roots.next().is_some() {
+            return None;
+        }
+        let id = root["id"].as_str()?;
+        let binding = root_turn_binding(id)?;
+        if expected_root_binding.is_some_and(|expected| expected != binding) {
+            return None;
+        }
+        let listed = interrupt_observation(root, id);
+        let latest = match self.get_turn_usage(id) {
+            Ok(turn) if !usage_matches_root(&turn, id) => return None,
+            Ok(turn) => interrupt_observation(&turn, id),
+            Err(_) => None,
+        };
+        // A stale active read cannot displace a confirmed terminal snapshot.
+        // Prefer a complete whole snapshot if equal totals and terminal state
+        // are observed; never mix the token splits of different observations.
+        let (usage, terminal) = match (listed, latest) {
+            (Some(listed), Some(latest)) if listed.1 && !latest.1 => listed,
+            (Some(listed), Some(latest))
+                if listed.1 == latest.1
+                    && listed.0.get("cached_input_tokens").is_some()
+                    && latest.0.get("cached_input_tokens").is_none()
+                    && listed.0["input_tokens"] == latest.0["input_tokens"]
+                    && listed.0["output_tokens"] == latest.0["output_tokens"] =>
+            {
+                listed
+            }
+            (_, Some(latest)) => latest,
+            (Some(listed), None) => listed,
+            (None, None) => return None,
+        };
+        let mut usage = usage;
+        usage["agents_api_interrupt_readback"] = json!(true);
+        Some(
+            json!({"type": "agents_api.turn_usage", "usage": usage, "terminal": terminal})
+                .to_string(),
+        )
+    }
+
     pub(crate) fn get_session(&self) -> std::result::Result<Value, GatewayError> {
         self.send(self.request(&self.http, reqwest::Method::GET, "session"))
     }
@@ -576,6 +651,22 @@ fn check_id(id: &str) -> std::result::Result<(), GatewayError> {
     Ok(())
 }
 
+/// A private, opaque binding for supervisor accounting continuity. Never
+/// send the provider's raw turn identifier in a normalized event.
+pub(crate) fn root_turn_binding(id: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    check_id(id).ok()?;
+    Some(hex::encode(Sha256::digest(id.as_bytes())))
+}
+
+fn root_binding_line(kind: &str, id: Option<&str>) -> String {
+    let mut event = json!({"type":kind});
+    if let Some(binding) = id.and_then(root_turn_binding) {
+        event["root_turn_sha256"] = json!(binding);
+    }
+    event.to_string()
+}
+
 fn retry_after(response: &Response) -> Option<Duration> {
     response
         .headers()
@@ -713,8 +804,8 @@ impl Translator {
         match kind {
             "agent.session.turn.created" if !subagent => match (&self.root_turn, turn_id) {
                 (None, Some(id)) => {
+                    lines.push(root_binding_line("turn.started", Some(&id)));
                     self.root_turn = Some(id);
-                    lines.push(json!({"type": "turn.started"}).to_string());
                 }
                 (Some(root), Some(id)) if *root != id => {
                     return (
@@ -1135,6 +1226,15 @@ pub(crate) fn drive(
         ));
     }
 
+    // Only the confirmed, keyed input authorizes supervisor accounting
+    // readback. A refused/ambiguous or different prompt never emits this.
+    writeln!(
+        out,
+        "{}",
+        root_binding_line("agents_api.input_accepted", translator.root_turn.as_deref())
+    )?;
+    out.flush()?;
+
     let end = match follow_turn(
         gateway,
         &mut server,
@@ -1307,13 +1407,35 @@ fn resolve_or_stop(
     if translator.root_turn.is_none()
         && let Ok(Root::One(id)) = session_root(gateway)
     {
+        writeln!(
+            out,
+            "{}",
+            root_binding_line("agents_api.root_observed", Some(&id))
+        )?;
+        out.flush()?;
         translator.root_turn = Some(id);
     }
     if let Some(end) = root_end(gateway, translator).ok().flatten() {
         let end = finish_recovered(gateway, translator, end, out)?;
         return report(gateway, translator, end, out);
     }
-    Err(stop(gateway, input_key, SESSION_UNRESOLVED, why))
+    // This path is reached only after the input was confirmed. Cancel first,
+    // then retain an accessible root's usage before the failure verdict.
+    let binding = translator.root_turn.as_deref().and_then(root_turn_binding);
+    let (cancelled, observation) =
+        gateway.cancel_and_observe_usage(&format!("{input_key}-cancel"), true, binding.as_deref());
+    if let Err(error) = cancelled {
+        eprintln!("[agents-api] cancel failed ({error})");
+    }
+    if let Some(line) = observation {
+        writeln!(out, "{line}")?;
+        out.flush()?;
+    }
+    Err(GatewayError::new(
+        SESSION_UNRESOLVED,
+        format!("{why}; the Agents API turn was cancelled and no further input is sent"),
+    )
+    .into())
 }
 
 /// Cancels the session's work, keyed, and ends the run for a person.
@@ -1379,7 +1501,7 @@ fn follow_turn(
         }
         if searching && translator.root_turn.is_none() && last_search.elapsed() >= TICK {
             last_search = Instant::now();
-            if let Some(end) = recovered_end(gateway, translator)? {
+            if let Some(end) = recovered_end(gateway, translator, out)? {
                 return finish_recovered(gateway, translator, end, out);
             }
             if let Some(end) = turn_overdue(translator, sent) {
@@ -1434,7 +1556,7 @@ fn follow_turn(
                 wait_for_open(events, generation)?;
                 searching = true;
                 last_search = Instant::now();
-                if let Some(end) = recovered_end(gateway, translator)? {
+                if let Some(end) = recovered_end(gateway, translator, out)? {
                     return finish_recovered(gateway, translator, end, out);
                 }
                 if let Some(end) = turn_overdue(translator, sent) {
@@ -1465,6 +1587,19 @@ fn report_usage_progress(
 
 // The endpoint itself names the root. Be conservative if a gateway
 // returns explicit contradictory identity fields.
+/// A complete token pair from the root resource, with its actual lifecycle
+/// state. Unknown/nonterminal status is never promoted into terminal usage.
+fn interrupt_observation(turn: &Value, id: &str) -> Option<(Value, bool)> {
+    if !usage_matches_root(turn, id) {
+        return None;
+    }
+    let terminal = matches!(
+        turn["status"].as_str(),
+        Some("completed" | "failed" | "cancelled")
+    );
+    Some((codex_usage(&turn["usage"])?, terminal))
+}
+
 fn usage_matches_root(turn: &Value, id: &str) -> bool {
     turn.get("id")
         .is_none_or(|value| value.as_str() == Some(id))
@@ -1556,7 +1691,11 @@ fn wait_for_open(events: &Receiver<StreamMessage>, generation: u32) -> Result<()
 
 /// After a reconnect: whether the root turn, or the session, ended while
 /// the stream was down.
-fn recovered_end(gateway: &Gateway, translator: &mut Translator) -> Result<Option<TurnEnd>> {
+fn recovered_end(
+    gateway: &Gateway,
+    translator: &mut Translator,
+    out: &mut dyn Write,
+) -> Result<Option<TurnEnd>> {
     let session = gateway.get_session()?;
     if session["status"] == "failed" {
         return Ok(Some(failure(
@@ -1576,7 +1715,15 @@ fn recovered_end(gateway: &Gateway, translator: &mut Translator) -> Result<Optio
     if translator.root_turn.is_none() {
         match session_root(gateway)? {
             Root::None => return Ok(None),
-            Root::One(id) => translator.root_turn = Some(id),
+            Root::One(id) => {
+                writeln!(
+                    out,
+                    "{}",
+                    root_binding_line("agents_api.root_observed", Some(&id))
+                )?;
+                out.flush()?;
+                translator.root_turn = Some(id);
+            }
             Root::Ambiguous(message) => {
                 return Ok(Some(TurnEnd::Failed {
                     code: TURN_AMBIGUOUS.into(),

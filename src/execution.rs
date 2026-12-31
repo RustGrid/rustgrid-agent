@@ -2551,11 +2551,22 @@ fn run_agent_session(
         if let Some(token) = &agents_api_token
             && !matches!(&result, Ok(exit) if exit.status.success())
         {
-            cancel_agents_api_turn(
+            let (observe, binding) = {
+                let session = telemetry.borrow();
+                (
+                    session.permits_interrupted_agents_api_usage(),
+                    session.agents_api_root_binding().map(str::to_owned),
+                )
+            };
+            if let Some(line) = cancel_agents_api_turn(
                 context,
                 token,
                 &crate::agents_api::input_key(&context.manifest.run.id),
-            );
+                observe,
+                binding.as_deref(),
+            ) {
+                telemetry.borrow_mut().observe_line(&line);
+            }
         }
         let outcome = match &result {
             Ok(exit) if exit.status.success() => SessionOutcome::Succeeded,
@@ -3194,18 +3205,32 @@ fn agents_api_session_allowed(
 /// Cancels the run's active Agents API turn after an interrupted attempt.
 /// Best effort: RustGrid also cancels and deletes the session when the run
 /// ends.
-fn cancel_agents_api_turn(context: &AgentContext<'_>, token: &ModelGatewayToken, input_key: &str) {
-    let result =
-        crate::agents_api::Gateway::new(&context.api.agents_api_gateway_url(), &token.token)
-            .map_err(|error| error.to_string())
-            .and_then(|gateway| {
-                gateway
-                    .cancel(&format!("{input_key}-cancel"))
-                    .map_err(|error| error.to_string())
-            });
-    if let Err(error) = result {
+fn cancel_agents_api_turn(
+    context: &AgentContext<'_>,
+    token: &ModelGatewayToken,
+    input_key: &str,
+    observe: bool,
+    expected_root_binding: Option<&str>,
+) -> Option<String> {
+    let gateway = match crate::agents_api::Gateway::new(
+        &context.api.agents_api_gateway_url(),
+        &token.token,
+    ) {
+        Ok(gateway) => gateway,
+        Err(error) => {
+            eprintln!("[warning] could not cancel the Agents API turn: {error}");
+            return None;
+        }
+    };
+    let (cancelled, observation) = gateway.cancel_and_observe_usage(
+        &format!("{input_key}-cancel"),
+        observe,
+        expected_root_binding,
+    );
+    if let Err(error) = cancelled {
         eprintln!("[warning] could not cancel the Agents API turn: {error}");
     }
+    observation
 }
 
 /// Starts the receiver for Codex's per-response usage and resolves how Codex

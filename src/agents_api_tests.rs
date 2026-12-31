@@ -970,6 +970,20 @@ fn the_event_order_openai_sends_completes_with_the_root_turns_usage() {
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .collect::<Vec<_>>();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line["type"] == "agents_api.input_accepted")
+    );
+    let root_marker = lines
+        .iter()
+        .find(|line| line["type"] == "turn.started")
+        .unwrap();
+    assert_eq!(
+        root_marker["root_turn_sha256"],
+        root_turn_binding("turn_root").unwrap()
+    );
+    assert!(!root_marker.to_string().contains("turn_root"));
     let messages = lines
         .iter()
         .filter(|line| line["item"]["type"] == "agent_message")
@@ -1540,6 +1554,10 @@ fn a_different_prompt_after_a_completed_one_never_reports_its_turn() {
     assert!(agent_messages(&b_output).is_empty(), "{b_output}");
     assert!(commands(&b_output).is_empty(), "{b_output}");
     assert!(!b_output.contains("turn.completed"), "{b_output}");
+    assert!(
+        !b_output.contains("agents_api.input_accepted"),
+        "{b_output}"
+    );
     let keys = input_sends(&mock)
         .into_iter()
         .filter_map(|send| send.idempotency_key)
@@ -1575,6 +1593,10 @@ fn a_different_prompt_whose_send_fails_never_reports_the_sessions_turn() {
     assert_eq!(failure_code(&b), SESSION_UNRESOLVED);
     assert!(agent_messages(&b_output).is_empty(), "{b_output}");
     assert!(!b_output.contains("turn.completed"), "{b_output}");
+    assert!(
+        !b_output.contains("agents_api.input_accepted"),
+        "{b_output}"
+    );
     assert_eq!(
         mock.count("GET", "session/turns/turn_root"),
         0,
@@ -1926,4 +1948,229 @@ fn malformed_counts_do_not_overflow_or_manufacture_a_cache_split() {
     let partial = codex_usage(&usage_counts(1, 2, 3)).expect("the valid components remain");
     assert_eq!(partial["total_tokens"], 4);
     assert!(partial.get("cached_input_tokens").is_none());
+}
+
+#[test]
+fn killed_adapter_cancels_then_recovers_terminal_usage_without_changing_timeout() {
+    use crate::telemetry::{
+        ModelCallStatus, SessionOutcome, UsageSource, interrupted_agents_api_usage_fixture,
+    };
+    let mut script = Script::new(vec![]);
+    script.turn_list = [json!({"has_more": false, "data": [
+        {"id":"turn_sub", "subagent_id":"sub", "status":"completed", "usage":usage_counts(800, 700, 500)},
+        {"id":"turn_root", "subagent_id":null, "status":"in_progress", "usage":null},
+    ]})].into();
+    script.turns = [json!({"id":"turn_root", "subagent_id":null, "status":"cancelled", "usage":usage_counts(140, 50, 25), "private_payload":"DO_NOT_REPORT"})].into();
+    let mock = Mock::start(script).expect("isolated loopback mock must bind");
+    let lines = concat!(
+        r#"{"type":"agents_api.input_accepted"}"#,
+        "\n",
+        r#"{"type":"turn.started"}"#,
+        "\n",
+        r#"{"type":"agents_api.turn_usage","usage":{"input_tokens":100,"cached_input_tokens":30,"output_tokens":20}}"#
+    );
+    let (rows, legacy) =
+        interrupted_agents_api_usage_fixture(&mock.gateway(), lines, SessionOutcome::Timeout);
+    let last = &rows.last().unwrap().1;
+    assert!(matches!(last.status, ModelCallStatus::Timeout));
+    assert!(matches!(
+        last.usage_source,
+        UsageSource::ProviderReported | UsageSource::WorkerCalculated
+    ));
+    assert_eq!(last.model, "gpt-6.3-astra");
+    assert_eq!(last.total_tokens, Some(165));
+    assert_eq!(last.cached_input_tokens, Some(50));
+    assert_eq!(legacy.unwrap().input_tokens, 140);
+    assert_eq!(
+        last.provider_usage_payload.as_ref().unwrap()["agents_api_interrupt_readback"],
+        true
+    );
+    assert!(
+        !serde_json::to_string(last)
+            .unwrap()
+            .contains("DO_NOT_REPORT")
+    );
+    assert!(
+        rows.windows(2)
+            .all(|pair| pair[0].0 < pair[1].0 && pair[0].1.id == pair[1].1.id)
+    );
+    let requests = mock.requests();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|r| (r.method.as_str(), r.path.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("POST", "session/events"),
+            ("GET", "session/turns"),
+            ("GET", "session/turns/turn_root")
+        ]
+    );
+    assert!(requests[0].body.contains("agent.session.input.cancel"));
+    assert_eq!(input_sends(&mock).len(), 0);
+}
+
+#[test]
+fn interrupted_usage_does_not_invent_final_counts_or_cache_splits() {
+    use crate::telemetry::{
+        ModelCallStatus, SessionOutcome, UsageSource, interrupted_agents_api_usage_fixture,
+    };
+    for (status, usage, expected_total, expected_cached, terminal) in [
+        (
+            "in_progress",
+            usage_counts(25, 4, 7),
+            Some(32),
+            Some(4),
+            false,
+        ),
+        (
+            "cancelled",
+            json!({"input_tokens":25,"output_tokens":7}),
+            Some(32),
+            None,
+            true,
+        ),
+        ("cancelled", usage_counts(0, 0, 0), Some(0), Some(0), true),
+        ("cancelled", Value::Null, None, None, false),
+    ] {
+        let mut script = Script::new(vec![]);
+        script.turn_list = [json!({"has_more":false,"data":[{"id":"turn_root","subagent_id":null,"status":"in_progress"}]})].into();
+        script.turns = [json!({"id":"turn_root","status":status,"usage":usage})].into();
+        let mock = Mock::start(script).expect("isolated loopback mock must bind");
+        let (rows, legacy) = interrupted_agents_api_usage_fixture(
+            &mock.gateway(),
+            r#"{"type":"agents_api.input_accepted"}"#,
+            SessionOutcome::Cancelled,
+        );
+        let row = &rows.last().unwrap().1;
+        assert!(matches!(row.status, ModelCallStatus::Cancelled));
+        assert_eq!(row.total_tokens, expected_total);
+        assert_eq!(row.cached_input_tokens, expected_cached);
+        assert_eq!(legacy.is_some(), terminal && expected_cached.is_some());
+        if !terminal {
+            assert!(matches!(row.usage_source, UsageSource::Unavailable));
+            if expected_total.is_some() {
+                assert_eq!(
+                    row.provider_usage_payload.as_ref().unwrap()["agents_api_terminal_observation"],
+                    false
+                );
+            }
+        }
+        assert_eq!(input_sends(&mock).len(), 0);
+    }
+}
+
+#[test]
+fn interrupted_readback_requires_confirmed_input_and_an_unambiguous_root() {
+    use crate::telemetry::{SessionOutcome, UsageSource, interrupted_agents_api_usage_fixture};
+    for (lines, page, reads) in [
+        ("", json!({"has_more":false,"data":[root("turn_root")]}), 0),
+        (
+            r#"{"type":"agents_api.input_accepted"}"#,
+            json!({"has_more":true,"data":[root("turn_root")]}),
+            1,
+        ),
+        (
+            r#"{"type":"agents_api.input_accepted"}"#,
+            json!({"has_more":false,"data":[root("one"),root("two")]}),
+            1,
+        ),
+        (
+            r#"{"type":"agents_api.input_accepted"}"#,
+            json!({"has_more":false,"data":[{"subagent_id":null}]}),
+            1,
+        ),
+    ] {
+        let mut script = Script::new(vec![]);
+        script.turn_list = [page].into();
+        let mock = Mock::start(script).expect("isolated loopback mock must bind");
+        let (rows, legacy) =
+            interrupted_agents_api_usage_fixture(&mock.gateway(), lines, SessionOutcome::Timeout);
+        assert!(legacy.is_none());
+        assert!(matches!(
+            rows.last().unwrap().1.usage_source,
+            UsageSource::Unavailable
+        ));
+        assert_eq!(mock.requests().len(), reads + 1);
+        assert_eq!(input_sends(&mock).len(), 0);
+    }
+}
+
+#[test]
+fn missing_or_conflicting_readback_retains_prior_progress_as_unconfirmed() {
+    use crate::telemetry::{SessionOutcome, UsageSource, interrupted_agents_api_usage_fixture};
+    for (status, turn) in [
+        (404, json!({"error":"deleted"})),
+        (
+            200,
+            json!({"id":"other_root","status":"cancelled","usage":usage_counts(99,0,1)}),
+        ),
+    ] {
+        let mut script = Script::new(vec![]);
+        script.turn_list = [json!({"has_more":false,"data":[root("turn_root")]})].into();
+        script.turn_statuses = [status].into();
+        script.turns = [turn].into();
+        let mock = Mock::start(script).expect("isolated loopback mock must bind");
+        let lines = concat!(
+            r#"{"type":"agents_api.input_accepted"}"#,
+            "\n",
+            r#"{"type":"turn.started"}"#,
+            "\n",
+            r#"{"type":"agents_api.turn_usage","usage":{"input_tokens":11,"cached_input_tokens":2,"output_tokens":3}}"#
+        );
+        let (rows, legacy) =
+            interrupted_agents_api_usage_fixture(&mock.gateway(), lines, SessionOutcome::Timeout);
+        let row = &rows.last().unwrap().1;
+        assert_eq!(row.total_tokens, Some(14));
+        assert!(matches!(row.usage_source, UsageSource::Unavailable));
+        assert_eq!(
+            row.provider_usage_payload.as_ref().unwrap()["agents_api_terminal_observation"],
+            false
+        );
+        assert!(legacy.is_none());
+    }
+}
+
+#[test]
+fn interruption_binds_the_confirmed_root_without_exposing_its_id() {
+    use crate::telemetry::{SessionOutcome, UsageSource, interrupted_agents_api_usage_fixture};
+    let input = root_binding_line("agents_api.input_accepted", None);
+    let root_marker = root_binding_line("turn.started", Some("turn_original"));
+    assert!(!root_marker.contains("turn_original"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&root_marker).unwrap()["root_turn_sha256"],
+        root_turn_binding("turn_original").unwrap()
+    );
+    let lines = format!(
+        "{input}\n{root_marker}\n{{\"type\":\"agents_api.turn_usage\",\"usage\":{{\"input_tokens\":10,\"cached_input_tokens\":2,\"output_tokens\":3}}}}"
+    );
+    for (listed, expected_reads, valid) in
+        [("turn_original", 3, true), ("turn_replacement", 2, false)]
+    {
+        let mut script = Script::new(vec![]);
+        script.turn_list = [json!({"has_more":false,"data":[root(listed)]})].into();
+        script.turns =
+            [json!({"id":listed,"status":"cancelled","usage":usage_counts(20,4,5)})].into();
+        let mock = Mock::start(script).expect("isolated loopback mock must bind");
+        let (rows, legacy) =
+            interrupted_agents_api_usage_fixture(&mock.gateway(), &lines, SessionOutcome::Timeout);
+        let row = &rows.last().unwrap().1;
+        assert_eq!(mock.requests().len(), expected_reads);
+        assert_eq!(input_sends(&mock).len(), 0);
+        assert_eq!(row.total_tokens, Some(if valid { 25 } else { 13 }));
+        assert_eq!(legacy.is_some(), valid);
+        if !valid {
+            assert!(matches!(row.usage_source, UsageSource::Unavailable));
+            assert_eq!(
+                row.provider_usage_payload.as_ref().unwrap()["agents_api_terminal_observation"],
+                false
+            );
+        }
+        assert!(
+            !serde_json::to_string(row)
+                .unwrap()
+                .contains("root_turn_sha256"),
+            "opaque binding is worker-local"
+        );
+    }
 }
