@@ -5,9 +5,24 @@ Semantic Versioning.
 
 ## Unreleased
 
+## 1.34.0 - 2026-12-31
+
+### Changed
+
+- Give substantial coding missions a bounded 60-minute no-progress grace and
+  default child-output idle threshold (AGENT-122, #296). This applies to
+  multi-file/repository-wide missions, or other non-metadata missions with a
+  required, applicable signed gate of at least 45 minutes. Existing gate
+  command limits, shorter signed limits, remaining session time, hard run
+  ceilings, cost/token limits, cancellation and repeated-error handling still
+  apply. Ordinary small missions and compact completion handoffs retain their
+  existing idle default; heartbeats and self-reported estimates alone do not
+  grant more time. Timeout diagnostics contain typed durations, not agent
+  command or environment data.
+
 ### Fixed
 
-- After interrupting an Agents API adapter (AGENT-121), cancel the existing
+- After interrupting an Agents API adapter (AGENT-121, #295), cancel the existing
   input and make bounded best-effort usage reads before telemetry finalization
   and session deletion. Only a confirmed keyed input and unambiguous root
   authorize accounting. Preserve the timeout or cancellation verdict, retain
