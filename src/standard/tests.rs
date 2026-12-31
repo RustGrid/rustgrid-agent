@@ -75,6 +75,9 @@ fn attempt_with(api: &RustGridClient, run_id: &str, step: SiteStep<'_>) -> Step<
     )
     .map(|delivery| match delivery {
         Delivery::Submitted(receipt) => Some(receipt),
+        Delivery::Recovered(_) | Delivery::Historical(_) => {
+            panic!("legacy fixture cannot attest a recovered submission")
+        }
         Delivery::Unchanged(_) => None,
     });
     assert!(
@@ -121,7 +124,7 @@ fn never(_: &Path) -> Step<String> {
 }
 
 fn listing(folder: &Path) -> Vec<String> {
-    collect_tree(folder)
+    collect_tree(folder, Limits::CONSERVATIVE)
         .unwrap()
         .into_iter()
         .map(|(path, _)| path)
@@ -181,9 +184,14 @@ impl Recorded {
                 path,
                 format!("/api/v1/agent-runs/{}/standard-source", self.run)
             );
+            let method = exchange["method"].as_str().unwrap();
+            let query = if method == "GET" {
+                "?with_submission=true"
+            } else {
+                ""
+            };
             let line = format!(
-                "{} {} HTTP/1.1\r\n",
-                exchange["method"].as_str().unwrap(),
+                "{method} {}{query} HTTP/1.1\r\n",
                 path.strip_prefix("/api/v1").unwrap()
             );
             assert!(sent.starts_with(&line), "{sent}");
@@ -356,7 +364,7 @@ fn recorded_key_used_for_another_request_is_refused() {
 fn resubmit_under_first_key(api: &RustGridClient, run_id: &str) -> Step<Receipt> {
     let folder = tempfile::tempdir().unwrap();
     first_site(folder.path()).unwrap();
-    let tree = collect_tree(folder.path()).unwrap();
+    let tree = collect_tree(folder.path(), Limits::CONSERVATIVE).unwrap();
     let run = Uuid::parse_str(run_id).unwrap();
     let key = idempotency_key(run, None, &tree, FIRST_SUMMARY);
     let files: Vec<WireFile> = tree
@@ -375,6 +383,7 @@ fn resubmit_under_first_key(api: &RustGridClient, run_id: &str) -> Step<Receipt>
             summary: "Another summary under the same key",
             idempotency_key: &key,
         },
+        Limits::CONSERVATIVE,
     )
 }
 

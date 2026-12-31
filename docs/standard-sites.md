@@ -92,7 +92,9 @@ attempt to the next.
    this very run. `source_mode: standard` in the run's metadata alone
    selects this path only to be refused on it, so an incomplete hand-over
    never falls through to repository work.
-2. Reads the source. A refusal ends the run (above).
+2. Reads the source. A refusal ends the run (above). If the response also
+   includes the admitted run's accepted `submission`, validates it and ends
+   with that delivery instead (see restart readback below).
 3. Checks the tree it was served (paths by the contract's rule, which also
    keeps every file inside the site's folder; valid hexadecimal; no path
    twice or both file and folder) and writes it into the run's private site
@@ -114,6 +116,49 @@ session), verifying (the folder is checked), publishing (it is submitted),
 then awaiting review (the preview RustGrid built waits for the site's
 owner) and succeeded; or failed, blocked, cancelled or timed out. The step
 log has the session's own steps and one `standard_build` step.
+
+## Restart readback
+
+The final #612 candidate
+(`17678c8d2fbb11c94556cebfc3ac74e1e1ca40a9`) adds the opt-in GET query
+`with_submission=true`. The bound run's own latest accepted submission is
+served with the admitted head but no files. The receipt grants no files,
+publication, or further work. A worker that does not opt in receives
+`409 standard_submission_exists` instead of source to work on again.
+
+The typed source adapter verifies the source answer and submission
+(revision, release reference, outcome, preview-version relationship,
+UTC timestamp and the exact preview status). A receipt's preview can be
+`current`, `superseded`, `unavailable`, or `none`; these are distinct from
+the historical acceptance of the source. A valid receipt is not a new
+submission or a replayed POST. No stale/local journal or agent message
+attests it, and no GET refusal is reinterpreted as delivery. Legacy
+missing metadata is not evidence that a preview remains current.
+
+**Worker candidate, not released:** the runner now asks for the opt-in GET.
+A receipt that RustGrid says is `current` uses the existing settlement
+through publishing and awaiting review, without executing a new session.
+For `superseded`, `unavailable`, `none`, or a legacy receipt without
+explicit preview status, a narrowly typed accepted-receipt proof allows
+the local journal to finish from preparing. It uses the existing
+`succeeded` run outcome with a historical summary, without pretending
+there was a fresh publication or review. No ticket status is changed;
+a run without a validated receipt cannot use this proof.
+
+This depends on backend #625's server-derived settlement
+(draft `505e34d16a80110e4bca082e6cb0cdfb4b796e3f`): completing work a
+later preview replaced, or whose preview is gone, must not automatically
+launch another step of the older change or ask the owner to review it.
+The server holds an intermediate change, or reports a replaced last
+step as idle with no retry. A current or unchanged result can progress
+under the normal rules. Final merged backend qualification is required
+before this worker candidate is reviewed for release.
+
+The source and POST paths apply the final six limits (next section)
+without treating a legacy server's fallback bounds as advertised server
+capability. Synthetic loopback tests qualify the types and exact request
+shape, including all four preview statuses, but are not a recording or
+joint acceptance of the final backend.
 
 ## A session that changed nothing
 
@@ -192,9 +237,16 @@ of its work, not the route's.
 
 ## Size
 
-The worker holds at most 32 MiB of source for one site. That bound is this
-worker's own and is **to be agreed end to end**: the contract allows
-250 MB, and the server's request body limit allows far less (see below).
+The final #612 worker contract advertises six independent limits: 8 MiB
+raw file bytes, 10,000 files, 900 bytes per path, 20 MiB encoded JSON
+request, 300 summary characters and 200 idempotency-key bytes. The worker
+clamps advertised values to those local ceilings (never increases them),
+rejects incomplete or malformed values, validates the fetched tree before
+writing it, bounds its local reads even if a file grows, and checks the
+actual serialized request length before sending. The source and JSON caps
+are distinct. A legacy server without metadata gets the conservative local
+caps; it may still refuse a request below them (older server-wide body
+limits were smaller). No limits are learned from a refused response.
 
 ## What is not here
 
@@ -237,22 +289,15 @@ to take one, exactly this:
    worker is bootstrapped with this run as its only run, as a disposable
    VM, and with `RUSTGRID_STANDARD_ENABLED=1`. Queue assignment at the
    commit above gives steps to local workers only.
-5. **A restart that keeps the run's build.** A worker that starts the same
-   run again reads the head the run was admitted on and runs its session
-   again. If the work is the same, the key is the same and the first build
-   is replayed. A model need not repeat itself: different work carries
-   another key on a head the run's own first build has since moved, and is
-   refused with `source_head_moved` although that build stands. The read
-   should therefore say when the run already has an accepted submission
-   (its receipt), so that the worker ends with it instead of running the
-   model again. Until then a restart after a successful submission may
-   fail a run whose build stands.
-6. **One size.** A site may be 250 MB by the contract, but it travels as
-   hexadecimal in one JSON body under the server's request body limit
-   (`HTTP_BODY_LIMIT_BYTES`, 1 MiB in the backend's CI settings), so a site
-   over about half that limit cannot be submitted (`413`). The supported
-   size of a site through this route, the body limit of the route and this
-   worker's bound have to be one agreed number.
+5. **A restart that keeps the run's build.** The final #612 opt-in adapter
+   and preview statuses have a candidate worker implementation with
+   synthetic runner coverage. Historical settlement depends on final
+   merged #625 backend qualification as described above. A legacy
+   server can still replay identical work.
+6. **One size.** The final #612 source route has its own bounds and the
+   worker clamps to those ceilings and enforces the distinct encoded
+   request bound. The actual joined backend contract still needs
+   qualification; legacy servers' lower limits remain possible.
 7. **The documented answers.** The read answers
    `409 standard_run_not_admitted`, but the OpenAPI lists no `409` for
    `GET`; for `POST` it names only `source_head_moved` and
@@ -299,6 +344,16 @@ opt-in is set for the test's thread instead of the process environment;
 and the run user is the account the tests run as, so the command gets the
 run user's shell wrapper without `sudo` in front (a test-only switch in
 `executor.rs`).
+
+The readback runner tests additionally construct synthetic pre-opt-in
+GET responses from the older recorded POST outcomes: built, unchanged,
+malformed and explicit null. The final adapter's synthetic loopback tests
+qualify the opt-in query and explicit preview status, invalid or omitted
+members, exact encoded request cap, bounded tree collection and fixed
+refusal words. The runner tests also drive the four explicit preview statuses, verify
+no second model token/session/POST or ticket status mutation, and read
+the journal and succeeded summary back. They are not new recordings from
+final #612, and do not qualify the actual backend's #625 settlement.
 
 This does not exercise VM bootstrap, a model, the run user's file
 permissions on a real VM, a real hand-over, or a hosted run. A hosted test

@@ -471,6 +471,12 @@ fn execute_claimed(
                 &context.workspace_root.join(&workspace_id),
                 &mut site_step,
             );
+            // A recovered submission has already passed publishing at the
+            // server. Record its delivery without pretending a session ran
+            // or that this attempt submitted another build.
+            if matches!(&result, Ok(crate::standard::Delivery::Recovered(_))) {
+                reporter.set_phase(RunPhase::Publishing);
+            }
             // Fixed words and the typed outcome only: nothing RustGrid or
             // the site wrote reaches the step log.
             let (status, message, outcome) = match &result {
@@ -479,6 +485,23 @@ fn execute_claimed(
                     receipt.message(),
                     Some(json!({"outcome": receipt.outcome, "replayed": receipt.replayed})),
                 ),
+                Ok(crate::standard::Delivery::Recovered(submission)) => (
+                    StepStatus::Completed,
+                    submission.message(),
+                    Some(
+                        json!({"outcome": submission.outcome, "recovered": true, "submitted": false, "preview": submission.preview}),
+                    ),
+                ),
+                Ok(crate::standard::Delivery::Historical(proof)) => {
+                    let receipt = proof.receipt();
+                    (
+                        StepStatus::Completed,
+                        receipt.message(),
+                        Some(
+                            json!({"outcome": receipt.outcome, "recovered": true, "submitted": false, "preview": receipt.preview}),
+                        ),
+                    )
+                }
                 // Nothing was delivered: the site RustGrid served stands.
                 Ok(crate::standard::Delivery::Unchanged(_)) => (
                     StepStatus::Completed,
@@ -493,12 +516,16 @@ fn execute_claimed(
             }
             match result.map_err(anyhow::Error::msg)? {
                 // The preview RustGrid built waits for the site's owner.
-                crate::standard::Delivery::Submitted(_) => {
+                crate::standard::Delivery::Submitted(_)
+                | crate::standard::Delivery::Recovered(_) => {
                     reporter.set_phase(RunPhase::AwaitingReview);
                 }
                 // Nothing was published and nothing new waits for review:
                 // the run ends succeeded from here, and its journal says so.
                 crate::standard::Delivery::Unchanged(proof) => reporter.end_unchanged(&proof),
+                crate::standard::Delivery::Historical(proof) => {
+                    reporter.end_historical_receipt(&proof)
+                }
             }
             return Ok(non_repository_summary(ticket, message.into()));
         }
