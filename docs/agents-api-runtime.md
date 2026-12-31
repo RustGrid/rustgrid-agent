@@ -196,7 +196,23 @@ running.
   telemetry update instead of failing the model verdict. A lost/recreated
   journal may have stale revisions refused by the backend (the stable ID still
   prevents a duplicate row), so reconciliation is unavailable in that case.
-  No historical per-execution rows from older workers are rewritten. At a known terminal turn the
+  No historical per-execution rows from older workers are rewritten. When
+  the supervisor kills the adapter, it first cancels the existing input, then
+  (only if the adapter confirmed that keyed input) attempts at most one
+  complete turn-list page and one root-resource read, each bounded to two
+  seconds. A missing, ambiguous or paginated root is not inferred, nor is a
+  new session or input sent. The previously observed root, if known, must
+  still match an opaque SHA-256 binding (locally checkpointed, never the raw
+  provider turn ID); a different sole root is also refused. The confirmed
+  terminal observation, if present,
+  updates the same aggregate before the original timeout/cancel/failure
+  verdict. An active snapshot remains incomplete, and missing readback keeps
+  prior observed progress without asserting a final cost. Post-cancel
+  readback is marked `agents_api_interrupt_readback` in the sanitized usage
+  payload. The same bounded readback is attempted after a confirmed input
+  loses its stream and cannot otherwise recover its terminal result. This
+  does not revive or extend a run, and the session is still deleted normally.
+  At a known terminal turn the
   worker makes up to four short readbacks, one second apart when accounting
   is missing or incomplete; a failure that may leave the root running gets
   only one short read so cancellation is not delayed. A confirmed terminal
