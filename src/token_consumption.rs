@@ -101,6 +101,52 @@ mod tests {
         assert_eq!(consumption.total_tokens().unwrap(), 160);
     }
 
+    fn consumption_after_one_turn() -> TokenConsumption {
+        let mut consumption = TokenConsumption::default();
+        assert!(consumption
+            .observe_codex_jsonl(
+                r#"{"type":"turn.completed","usage":{"input_tokens":12,"cached_input_tokens":4,"output_tokens":3}}"#,
+            )
+            .unwrap());
+        assert_eq!(
+            consumption,
+            TokenConsumption {
+                input_tokens: 12,
+                cached_input_tokens: 4,
+                output_tokens: 3,
+            }
+        );
+        consumption
+    }
+
+    #[test]
+    fn ignores_malformed_json_and_completed_turns_without_usage() {
+        let mut consumption = consumption_after_one_turn();
+        let before = consumption;
+
+        assert!(!consumption.observe_codex_jsonl("{").unwrap());
+        assert_eq!(consumption, before);
+        assert!(
+            !consumption
+                .observe_codex_jsonl(r#"{"type":"turn.completed"}"#)
+                .unwrap()
+        );
+        assert_eq!(consumption, before);
+    }
+
+    #[test]
+    fn accepts_zero_usage_without_changing_accumulated_counts() {
+        let mut consumption = consumption_after_one_turn();
+        let before = consumption;
+
+        assert!(consumption
+            .observe_codex_jsonl(
+                r#"{"type":"turn.completed","usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0}}"#,
+            )
+            .unwrap());
+        assert_eq!(consumption, before);
+    }
+
     #[test]
     fn rejects_inconsistent_provider_usage() {
         let error = TokenConsumption::default()
