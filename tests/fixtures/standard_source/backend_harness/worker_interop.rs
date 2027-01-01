@@ -133,21 +133,36 @@ async fn serve_the_source_route_for_the_worker() {
             json!({ "run_id": site.run, "token": bare(&token) }),
         );
     }
-    if modern {
+    let erasure = if modern {
         let a3 = world.another_run(&a).await;
         let token = world.worker_credential(a3.worker).await;
         workers.insert(
             "a3".to_owned(),
             json!({ "run_id": a3.run, "token": bare(&token) }),
         );
-    }
+        // Independent synthetic workspace with the exact ADD-730 fixture
+        // input shape; it must be recorded before the real admission.
+        let e = world.site(&world.owner, "eee-interop").await;
+        let upload = seed_input(&world, &e, "interop-erased-input").await;
+        world.deliver(&e).await.unwrap();
+        let token = world.worker_credential(e.worker).await;
+        workers.insert(
+            "erasure".to_owned(),
+            json!({ "run_id": e.run, "token": bare(&token) }),
+        );
+        Some((e.workspace, upload))
+    } else {
+        None
+    };
     let log: Log = Arc::default();
     let fixture = {
         let app = world.app.clone();
         let tenant = world.tenant;
         let marks = log.clone();
         let snapshot = log.clone();
-        axum::Router::new()
+        let owner_router = world.router.clone();
+        let owner_auth = world.owner.auth.clone();
+        let mut fixture = axum::Router::new()
             .route(
                 "/fixture/admit/{run}",
                 post(move |UrlPath(run): UrlPath<Uuid>| {
@@ -184,7 +199,38 @@ async fn serve_the_source_route_for_the_worker() {
                         StatusCode::NO_CONTENT
                     }
                 }),
-            )
+            );
+        if let Some((workspace, upload)) = erasure {
+            // No caller-supplied workspace, upload, owner credential or key:
+            // this action invokes the real owner's erasure route for just the
+            // pre-seeded synthetic case. The real router, not a row edit or
+            // a fixture response, decides whether the erasure succeeds.
+            let uri = format!(
+                "/api/v1/standard-workspaces/{workspace}/conversation/uploads/{upload}/erase"
+            );
+            fixture = fixture.route(
+                "/fixture/erase-seeded-input",
+                post(move || {
+                    let router = owner_router.clone();
+                    let auth = owner_auth.clone();
+                    let uri = uri.clone();
+                    async move {
+                        let request = axum::http::Request::builder()
+                            .method("POST")
+                            .uri(uri)
+                            .header("authorization", auth)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({"idempotency_key": "interop-erase-seeded-input"})
+                                    .to_string(),
+                            ))
+                            .unwrap();
+                        call(&router, request).await.status()
+                    }
+                }),
+            );
+        }
+        fixture
     };
     let router = world
         .router

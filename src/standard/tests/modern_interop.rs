@@ -235,5 +235,43 @@ fn live_modern_backend_interoperability() {
     assert_ne!(newer.release_id, first.release_id);
     recovered("a", "receipt_superseded", &first, Preview::Superseded);
     recovered("a3", "receipt_newer_current", &newer, Preview::Current);
+
+    // Erasure wins over an already accepted receipt. Another workspace's
+    // draft must remain readable after the owner's real erasure route.
+    action("scenario/erasure_first_build");
+    let erased = attempt(
+        &worker("erasure"),
+        &run_of("erasure"),
+        Some(&mut first_site),
+    )
+    .unwrap();
+    assert_eq!(erased.outcome, BuildOutcome::Built);
+    recovered("erasure", "erasure_before", &erased, Preview::Current);
+    action("erase-seeded-input");
+    action("scenario/erasure_refused");
+    let before = snapshot().len();
+    let result = deliver(&worker("erasure"), &run_of("erasure"), &mut |_| {
+        panic!("a run whose admitted input was erased must not build again")
+    });
+    assert_eq!(result, Err(EXPORT_INPUT_ERASED));
+    let exchanges = snapshot();
+    let calls = &exchanges[before..];
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["method"], "GET");
+    assert_eq!(
+        calls[0]["path"],
+        format!("/api/v1/agent-runs/{}/standard-source", run_of("erasure"))
+    );
+    assert_eq!(calls[0]["query"], "with_submission=true");
+    assert_eq!(calls[0]["status"], 409);
+    let response = calls[0]["response_body"].as_str().unwrap();
+    let refusal: Value = serde_json::from_str(response).unwrap();
+    assert_eq!(refusal["code"], "export_input_erased");
+    assert!(refusal.get("files").is_none());
+    assert!(refusal.get("submission").is_none());
+    assert!(!response.contains(&erased.revision));
+    assert!(!response.contains(&erased.release_id));
+    assert!(!response.contains(&erased.version_id.unwrap().to_string()));
+    recovered("a3", "erasure_neighbor_current", &newer, Preview::Current);
     action("scenario/end");
 }

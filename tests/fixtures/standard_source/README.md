@@ -106,8 +106,12 @@ must produce exactly one opted-in GET, no second edit callback or source POST,
 no served files beside the receipt, unchanged revision/release/version
 identity, and the typed current/historical result. The sequence covers
 unadmitted and cross-worker refusals, first build and current recovery, changed
-source with unchanged release (no preview), and later-preview supersession.
-It does not prove the actual hosted run-user boundary, live Linux worker,
-owner-facing end-state projection, unavailable/erased receipt cases or return
-race; those require independent qualification on the actual backend and worker.
+source with unchanged release (no preview), later-preview supersession, and
+actual owner erasure of a pre-seeded admitted input in a separate synthetic
+workspace. After the real erasure route, readback must refuse with no identity
+or source data, no second callback or POST; the neighboring workspace receipt
+must still be current. It does not prove the actual hosted run-user boundary,
+live Linux worker, owner-facing end-state projection, unavailable receipt cases
+or return race; those require independent qualification on the actual backend
+and worker.
 No current backend capture or passed result is asserted by adding the test.
