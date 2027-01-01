@@ -14,8 +14,9 @@ Semantic Versioning.
   The check sends up to 2,000 distinct, non-skipped test identifiers with
   `test_ids_total`, or the total alone above that count. An absent, unsafe,
   incomplete, malformed or credential-shaped report omits both fields;
-  it never changes the command's verdict. The repository must enable JUnit
-  in its nextest configuration. This is the run's unverified statement,
+  it never changes the command's verdict. The RustGrid backend repository
+  already enables JUnit in `.config/nextest.toml`; other repositories need
+  equivalent configuration. This is the run's unverified statement,
   not independent proof of which tests actually executed.
 
 ## 1.34.0 - 2026-12-31

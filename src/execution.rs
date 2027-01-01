@@ -6603,6 +6603,7 @@ mod tests {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum JunitFixture {
         Fresh,
+        Large,
         PriorRetry,
         Invalid,
     }
@@ -6671,6 +6672,11 @@ mod tests {
             None => "",
             Some(JunitFixture::Fresh) => {
                 "mkdir -p target/nextest/ci; printf '%s' '<testsuite><testcase name=\"kept\" classname=\"fixture\"/><testcase name=\"omitted\"><skipped/></testcase></testsuite>' > target/nextest/ci/junit.xml"
+            }
+            Some(JunitFixture::Large) => {
+                // 2,001 distinct completed tests: the gate's actual output
+                // crosses the backend list cap, not just a serializer mock.
+                "mkdir -p target/llvm-cov-target/nextest/ci; { printf '%s' '<testsuite>'; i=1; while [ \"$i\" -le 2001 ]; do printf '<testcase classname=\"fixture\" name=\"test_%04d\"/>' \"$i\"; i=$((i + 1)); done; printf '%s' '</testsuite>'; } > target/llvm-cov-target/nextest/ci/junit.xml"
             }
             Some(JunitFixture::PriorRetry) => {
                 "if [ ! -f .git/junit-retry ]; then mkdir -p target/nextest/ci; printf '%s' '<testsuite><testcase name=\"earlier\"/></testsuite>' > target/nextest/ci/junit.xml; touch .git/junit-retry; echo 'temporary failure in name resolution'; exit 1; fi"
@@ -6911,6 +6917,9 @@ AGENT_EVENTS
             if junit == Some(JunitFixture::Fresh) && expected == "passed" {
                 assert_eq!(check["test_ids"], json!(["fixture kept"]));
                 assert_eq!(check["test_ids_total"], 1);
+            } else if junit == Some(JunitFixture::Large) && expected == "passed" {
+                assert!(check.get("test_ids").is_none());
+                assert_eq!(check["test_ids_total"], 2_001);
             } else {
                 assert!(check.get("test_ids").is_none());
                 assert!(check.get("test_ids_total").is_none());
@@ -7236,6 +7245,7 @@ AGENT_EVENTS
     fn approved_gate_reports_only_fresh_valid_final_attempt_junit_without_changing_verdict() {
         for (case, expected_runs) in [
             (JunitFixture::Fresh, 1),
+            (JunitFixture::Large, 1),
             (JunitFixture::PriorRetry, 2),
             (JunitFixture::Invalid, 1),
         ] {

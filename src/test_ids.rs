@@ -4,15 +4,16 @@
 //! The only report the worker reads is cargo-nextest's JUnit XML, which
 //! nextest writes under `<target-dir>/nextest/<profile>/` when the
 //! repository's `.config/nextest.toml` gives the profile a `junit` path
-//! (`cargo llvm-cov nextest` writes it under `target/llvm-cov-target/`). The
-//! worker does not turn it on: a repository without it reports no tests.
+//! (`cargo llvm-cov nextest` writes it under `target/llvm-cov-target/`).
+//! RustGrid's backend repository already enables this; the worker does not
+//! turn it on for other repositories. Without a report, test IDs are omitted.
 //!
 //! A report is an unverified runner statement, not independent proof that
 //! a test executed. The worker snapshots candidates immediately before each
 //! command attempt and reads only new/changed reports with times inside that
 //! attempt. Unchanged earlier/agent-planted reports are excluded. This does
-//! not prove a report written by repository-controlled code is truthful. When a report the gate wrote cannot be read, is not JUnit, or
-//! names a test outside RustGrid's bounds, the gate lists no tests at all:
+//! not prove a report written by repository-controlled code is truthful.
+//! When a report cannot be read, is not JUnit, or names a test outside RustGrid's bounds, the gate lists no tests at all:
 //! never part of a list, never a guess. The list is the run's own statement;
 //! RustGrid stores it unverified.
 
