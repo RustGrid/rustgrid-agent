@@ -273,5 +273,155 @@ fn live_modern_backend_interoperability() {
     assert!(!response.contains(&erased.release_id));
     assert!(!response.contains(&erased.version_id.unwrap().to_string()));
     recovered("a3", "erasure_neighbor_current", &newer, Preview::Current);
+
+    // Same-head source return: a run admitted on the first revision reads
+    // it and begins its callback. The owner restores that revision after a
+    // second build, before the stale run POSTs. Expected head matches the
+    // returned revision exactly; only the real generation fence refuses it.
+    let return_state = || -> Value {
+        http.get(format!("{fixture}/source-return-state"))
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    action("scenario/source_return_first");
+    let first = attempt(
+        &worker("return_first"),
+        &run_of("return_first"),
+        Some(&mut first_site),
+    )
+    .unwrap();
+    assert_eq!(first.outcome, BuildOutcome::Built);
+    assert_eq!(return_state()["generation"], 1);
+    action(&format!("admit/{}", run_of("return_stale")));
+    action(&format!("admit/{}", run_of("return_second")));
+    action("scenario/source_return_second");
+    let second = attempt(
+        &worker("return_second"),
+        &run_of("return_second"),
+        Some(&mut |folder| {
+            write(
+                folder,
+                "site/index.html",
+                "<!doctype html><h1>Before restore</h1>",
+            );
+            Ok("Second version".into())
+        }),
+    )
+    .unwrap();
+    assert_eq!(second.outcome, BuildOutcome::Built);
+    assert_ne!(first.revision, second.revision);
+    let before = return_state();
+    assert_eq!(before["head"], second.revision);
+    assert_eq!(before["generation"], 2);
+    assert!(before["returned_generation"].is_null());
+    assert_eq!(before["revisions"], 2);
+    assert_eq!(before["builds"], 2);
+    assert_eq!(before["versions"], 2);
+    assert_eq!(before["draft"], json!(second.version_id));
+
+    action("scenario/source_return_stale");
+    let start = snapshot().len();
+    let mut returned = None;
+    let mut callbacks = 0;
+    let refused = deliver(
+        &worker("return_stale"),
+        &run_of("return_stale"),
+        &mut |folder| {
+            callbacks += 1;
+            assert_eq!(
+                fs::read_to_string(folder.join("site/index.html")).unwrap(),
+                HOME
+            );
+            assert_eq!(return_state(), before);
+            // Real owner route is invoked while the worker's callback is in
+            // progress, after GET but before POST. No timing sleeps or row edits.
+            let response = http
+                .post(format!("{fixture}/restore-seeded-source"))
+                .send()
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            let state = return_state();
+            assert_eq!(state["head"], first.revision);
+            assert_eq!(state["generation"], 3);
+            assert_eq!(state["returned_generation"], 3);
+            assert_eq!(state["revisions"], before["revisions"]);
+            assert_eq!(state["builds"], before["builds"]);
+            assert_eq!(state["versions"], 3);
+            assert_ne!(state["draft"], json!(first.version_id));
+            assert_ne!(state["draft"], json!(second.version_id));
+            returned = Some(state);
+            write(
+                folder,
+                "site/index.html",
+                "<!doctype html><h1>Stale worker must not win</h1>",
+            );
+            Ok(Some("Stale edit".into()))
+        },
+    );
+    assert_eq!(callbacks, 1);
+    assert_eq!(refused, Err(HEAD_MOVED));
+    let returned = returned.expect("owner restore completed before submission");
+    assert_eq!(return_state(), returned);
+    let exchanges = snapshot();
+    let calls = &exchanges[start..];
+    assert_eq!(calls.len(), 2);
+    let stale_path = format!(
+        "/api/v1/agent-runs/{}/standard-source",
+        run_of("return_stale")
+    );
+    assert_eq!(calls[0]["path"], stale_path);
+    assert_eq!(calls[0]["method"], "GET");
+    assert_eq!(calls[0]["query"], "with_submission=true");
+    assert_eq!(calls[0]["status"], 200);
+    let read: Value = serde_json::from_str(calls[0]["response_body"].as_str().unwrap()).unwrap();
+    assert_eq!(read["head"], first.revision);
+    assert!(read["submission"].is_null());
+    assert_eq!(calls[1]["path"], stale_path);
+    assert_eq!(calls[1]["method"], "POST");
+    assert_eq!(calls[1]["status"], 409);
+    let sent: Value = serde_json::from_str(calls[1]["request_body"].as_str().unwrap()).unwrap();
+    assert_eq!(sent["expected_head"], returned["head"]);
+    let refused: Value = serde_json::from_str(calls[1]["response_body"].as_str().unwrap()).unwrap();
+    assert_eq!(refused["code"], "source_head_moved");
+
+    // A genuinely new admission on the restored source is allowed to build.
+    action(&format!("admit/{}", run_of("return_fresh")));
+    action("scenario/source_return_fresh");
+    let fresh = attempt(
+        &worker("return_fresh"),
+        &run_of("return_fresh"),
+        Some(&mut |folder| {
+            assert_eq!(
+                fs::read_to_string(folder.join("site/index.html")).unwrap(),
+                HOME
+            );
+            write(
+                folder,
+                "site/index.html",
+                "<!doctype html><h1>Fresh worker after restore</h1>",
+            );
+            Ok("Fresh edit".into())
+        }),
+    )
+    .unwrap();
+    assert_eq!(fresh.outcome, BuildOutcome::Built);
+    let state = return_state();
+    assert_eq!(state["head"], fresh.revision);
+    assert_eq!(state["generation"], 4);
+    assert_eq!(state["returned_generation"], 3);
+    assert_eq!(state["revisions"], 3);
+    assert_eq!(state["builds"], 3);
+    assert_eq!(state["versions"], 4);
+    assert_eq!(state["draft"], json!(fresh.version_id));
+    recovered(
+        "return_fresh",
+        "source_return_fresh_current",
+        &fresh,
+        Preview::Current,
+    );
     action("scenario/end");
 }

@@ -64,6 +64,46 @@ async fn record(State(log): State<Log>, request: Request, next: Next) -> Respons
     Response::from_parts(parts, Body::from(answered))
 }
 
+/// Read only the fixed synthetic return site's durable state. The same
+/// head/revision/build/version observations are used in source_return.rs.
+async fn return_state(pool: &PgPool, tenant: Uuid, workspace: StandardWorkspaceId) -> Value {
+    let (head, generation, returned_generation, draft, revisions, builds, versions): (Option<String>, i64, Option<i64>, Option<Uuid>, i64, i64, i64) = sqlx::query_as(
+        "SELECT s.head_revision, s.generation, s.returned_generation, w.latest_preview_version_id, \
+         (SELECT count(*) FROM standard_site_revisions WHERE tenant_id = $1 AND workspace_id = $2), \
+         (SELECT count(*) FROM standard_site_builds WHERE tenant_id = $1 AND workspace_id = $2), \
+         (SELECT count(*) FROM standard_workspace_versions WHERE tenant_id = $1 AND workspace_id = $2) \
+         FROM standard_site_sources s JOIN standard_workspaces w ON w.tenant_id = s.tenant_id AND w.id = s.workspace_id \
+         WHERE s.tenant_id = $1 AND s.workspace_id = $2")
+        .bind(tenant).bind(workspace.into_uuid()).fetch_one(pool).await.unwrap();
+    json!({"head":head,"generation":generation,"returned_generation":returned_generation,"draft":draft,"revisions":revisions,"builds":builds,"versions":versions})
+}
+
+/// The exact accepted version from a designated fixture run; no version
+/// identifier is accepted from the worker or caller of the restore action.
+async fn return_version(
+    pool: &PgPool,
+    tenant: Uuid,
+    workspace: StandardWorkspaceId,
+    run: Uuid,
+) -> Uuid {
+    let versions: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT version_id FROM standard_site_builds \
+        WHERE tenant_id = $1 AND workspace_id = $2 AND run_id = $3 AND outcome = 'built'",
+    )
+    .bind(tenant)
+    .bind(workspace.into_uuid())
+    .bind(run)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        versions.len(),
+        1,
+        "one accepted build per designated fixture run"
+    );
+    versions[0]
+}
+
 #[tokio::test]
 #[ignore = "served by hand for rustgrid-agent's interoperability capture"]
 async fn serve_the_source_route_for_the_worker() {
@@ -154,6 +194,30 @@ async fn serve_the_source_route_for_the_worker() {
     } else {
         None
     };
+    let source_return = if modern {
+        // Independent source generation race. Admission of all but the first
+        // run happens on request, so the exact pre/post-return head is real.
+        let first = world.site(&world.owner, "rrr-interop").await;
+        let second = world.another_run(&first).await;
+        let stale = world.another_run(&first).await;
+        let fresh = world.another_run(&first).await;
+        world.deliver(&first).await.unwrap();
+        for (name, site) in [
+            ("return_first", &first),
+            ("return_second", &second),
+            ("return_stale", &stale),
+            ("return_fresh", &fresh),
+        ] {
+            let token = world.worker_credential(site.worker).await;
+            workers.insert(
+                name.to_owned(),
+                json!({"run_id":site.run,"token":bare(&token)}),
+            );
+        }
+        Some((first.workspace, first.run, second.run))
+    } else {
+        None
+    };
     let log: Log = Arc::default();
     let fixture = {
         let app = world.app.clone();
@@ -229,6 +293,37 @@ async fn serve_the_source_route_for_the_worker() {
                     }
                 }),
             );
+        }
+        if let Some((workspace, first, second)) = source_return {
+            let pool = world.pool().clone();
+            let state_pool = pool.clone();
+            let router = world.router.clone();
+            let auth = world.owner.auth.clone();
+            fixture = fixture
+                .route("/fixture/source-return-state", axum::routing::get(move || {
+                    let pool = state_pool.clone();
+                    async move { axum::Json(tenancy::scoped(tenant, return_state(&pool, tenant, workspace)).await) }
+                }))
+                .route("/fixture/restore-seeded-source", post(move || {
+                    let pool = pool.clone();
+                    let router = router.clone();
+                    let auth = auth.clone();
+                    async move {
+                        let (version, expected) = tenancy::scoped(tenant, async {
+                            (return_version(&pool, tenant, workspace, first).await,
+                             return_version(&pool, tenant, workspace, second).await)
+                        }).await;
+                        assert_ne!(version, expected);
+                        // Exact owner route from source_return.rs, not a row
+                        // edit. It moves only the seeded fixture's draft.
+                        let uri = format!("/api/v1/standard-workspaces/{workspace}/versions/{version}/restore-draft");
+                        let request = axum::http::Request::builder()
+                            .method("POST").uri(uri).header("authorization", auth)
+                            .header("content-type", "application/json")
+                            .body(Body::from(json!({"expected_draft_version_id":expected,"idempotency_key":"interop-restore-seeded-source"}).to_string())).unwrap();
+                        call(&router, request).await.status()
+                    }
+                }));
         }
         fixture
     };

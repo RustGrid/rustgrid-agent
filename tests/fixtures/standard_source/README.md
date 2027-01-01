@@ -110,8 +110,17 @@ source with unchanged release (no preview), later-preview supersession, and
 actual owner erasure of a pre-seeded admitted input in a separate synthetic
 workspace. After the real erasure route, readback must refuse with no identity
 or source data, no second callback or POST; the neighboring workspace receipt
-must still be current. It does not prove the actual hosted run-user boundary,
-live Linux worker, owner-facing end-state projection, unavailable receipt cases
-or return race; those require independent qualification on the actual backend
-and worker.
+must still be current. It also exercises the original head being restored
+through the real owner route while a worker callback is in flight: the stale
+worker's POST names the same restored head and must be refused by generation,
+with no new accepted build or draft, whereas a newly admitted worker reads the
+restored source and can build. The fixture's read-only state snapshots check
+actual source generation and revision/build/version counts. These new assertions
+require a fresh joined run; they are not part of the earlier capture.
+It does not prove the actual hosted run-user boundary, live Linux worker,
+owner-facing end-state projection or unavailable receipt cases. No supported
+owner operation removes a single version while retaining its build's foreign
+key; existing backend fault-injection tests cover that exceptional state and
+worker synthetic cases cover its historical readback, not a real production
+path. This fixture does not relax constraints.
 No current backend capture or passed result is asserted by adding the test.
