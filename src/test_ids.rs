@@ -526,7 +526,7 @@ impl Parser<'_> {
         rest = &rest[name_end..];
         let mut attributes = Vec::new();
         loop {
-            let trimmed = rest.trim_start_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+            let trimmed = rest.trim_start_matches([' ', '\t', '\r', '\n']);
             let separated = trimmed.len() != rest.len();
             rest = trimmed;
             if let Some(after) = rest.strip_prefix("/>") {
