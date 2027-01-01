@@ -80,6 +80,7 @@ fn modern_capture_source_transport_refuses_redirect() {
     );
 }
 
+#[cfg(unix)]
 fn deliver(api: &RustGridClient, run_id: &str, step: SiteStep<'_>) -> Step<Delivery> {
     let manifest = manifest(run_id, &policy(), json!({}));
     manifest.validate(run_id, "ticket").unwrap();
@@ -98,6 +99,7 @@ fn deliver(api: &RustGridClient, run_id: &str, step: SiteStep<'_>) -> Step<Deliv
     delivery
 }
 
+#[cfg(unix)]
 fn expected_receipt(delivery: Delivery, receipt: &Receipt, preview: Preview) {
     let accepted = match (delivery, preview) {
         (Delivery::Recovered(accepted), Preview::Current) => accepted,
@@ -116,6 +118,7 @@ fn expected_receipt(delivery: Delivery, receipt: &Receipt, preview: Preview) {
 
 /// The real router must see exactly one opted-in GET on every restart; a
 /// synthetic step that panics proves no second builder callback ran.
+#[cfg(unix)]
 #[test]
 #[ignore = "needs a disposable real backend harness in modern receipt mode"]
 fn live_modern_backend_interoperability() {
