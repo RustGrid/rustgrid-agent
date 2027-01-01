@@ -1,0 +1,4 @@
+# Exactly two historical synthetic redaction-test fixtures, owner-approved
+# 2026-12-29 under AGENT-108. No credential, wildcard, or rule exception.
+b072876175a1e7d1133994031067dead3fa8ae80:src/personal_api.rs:generic-api-key:698
+eebdddb41e00afeebae9b203fb380d1ea8f79445:src/agent_exit.rs:generic-api-key:421

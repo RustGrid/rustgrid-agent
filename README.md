@@ -271,7 +271,10 @@ compatibility and cannot override a claimed run. `executor.claude_version` and
 `executor.claude_template` pin Claude Code the same way and are verified with
 `claude --version`. `executor.gemini_version` and `executor.gemini_template`
 pin Gemini CLI and are verified with `gemini --version`; see
-[Gemini CLI runs](docs/gemini-cli.md).
+[Gemini CLI runs](docs/gemini-cli.md). A run whose signed policy pins its own
+Codex CLI (`agent.codex_version`) runs a Codex reporting exactly that version
+or is refused; see
+[Codex CLI pinned per gateway route](docs/operations.md#codex-cli-pinned-per-gateway-route).
 
 RustGrid also owns the quality gates, timeouts, environment allowlist, required
 GitHub workflows, repository binding, and sandbox policy in each manifest. See

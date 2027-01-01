@@ -69,9 +69,19 @@ pub struct RepositoryRef {
     pub full_name: String,
 }
 
+/// What a pull request is right now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullRequestState {
+    pub draft: bool,
+    pub head_sha: String,
+}
+
 #[derive(Debug, Deserialize)]
 struct PullRequestDetails {
     head: PullRequestHead,
+    /// Missing means unconfirmed, so it reads as not a draft.
+    #[serde(default)]
+    draft: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -532,6 +542,29 @@ impl GitHubClient {
         let details: PullRequestDetails =
             serde_json::from_str(&text).context("GitHub returned an invalid pull request")?;
         Ok(details.head.sha)
+    }
+
+    /// Whether the pull request is a draft, and its head commit, as GitHub
+    /// reports them now.
+    pub fn pull_request_state(&self, repo: &RepoConfig, number: u64) -> Result<PullRequestState> {
+        let url = format!(
+            "{}/repos/{}/{}/pulls/{number}",
+            self.api_base_url, repo.owner, repo.name
+        );
+        let response = self.send_once("read pull request", || {
+            self.http
+                .get(&url)
+                .bearer_auth(self.token.as_str())
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+        })?;
+        let text = read_response("read pull request", response)?;
+        let details: PullRequestDetails =
+            serde_json::from_str(&text).context("GitHub returned an invalid pull request")?;
+        Ok(PullRequestState {
+            draft: details.draft,
+            head_sha: details.head.sha,
+        })
     }
 
     fn workflow_jobs(&self, repo: &RepoConfig, run_id: u64) -> Result<Vec<WorkflowJob>> {

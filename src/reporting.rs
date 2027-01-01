@@ -2,6 +2,7 @@ use std::{
     cell::{Cell, RefCell},
     io::IsTerminal,
     path::Path,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicI64, Ordering},
@@ -66,11 +67,13 @@ pub(crate) struct Reporter<'a> {
     preserve_ticket_status: Cell<bool>,
     phase: Cell<RunPhase>,
     sequence: Cell<u64>,
-    journal: RefCell<RunJournal>,
+    journal: Rc<RefCell<RunJournal>>,
     progress_sequence: Cell<u64>,
     run_started: std::time::Instant,
     phase_started: RefCell<std::time::Instant>,
     token_consumption: Cell<TokenConsumption>,
+    agents_api_accounting: Cell<bool>,
+    agents_api_legacy_available: Cell<bool>,
     telemetry: Option<TelemetryEmitter>,
     agent_provider: AgentProvider,
     /// The ticket's status when the run started, restored when an unsuccessful run
@@ -78,8 +81,18 @@ pub(crate) struct Reporter<'a> {
     initial_ticket_status: Option<String>,
     conflict_resolution_attempts: Cell<u32>,
     repository_gate_skips: RefCell<Vec<String>>,
+    /// A recovered attempt may already have gate reports; do not infer that
+    /// a later early stop means none ran. Fresh attempts mark when reporting
+    /// or execution begins.
+    approved_gate_evidence_started: Cell<bool>,
     /// The run's elastic time budget, fed the run's phase and token use.
     time_budget: Option<Arc<RunBudget>>,
+    /// The run proved that it verifiably left an existing result standing,
+    /// so it may end succeeded from verifying.
+    ends_unchanged: Cell<bool>,
+    /// A validated Standard receipt with no freshly reviewable preview
+    /// settles the already accepted work without publishing again.
+    ends_historical_receipt: Cell<bool>,
 }
 
 impl<'a> Reporter<'a> {
@@ -95,7 +108,12 @@ impl<'a> Reporter<'a> {
         let progress_sequence = journal.progress_sequence;
         let sequence = journal.last_sequence;
         let phase = journal.phase;
-        let token_consumption = journal.token_consumption;
+        let agents_api_accounting = journal.agents_api_usage.is_some();
+        let recovered_usage = journal
+            .agents_api_usage
+            .as_ref()
+            .and_then(|state| state.legacy_snapshot());
+        let token_consumption = recovered_usage.unwrap_or(journal.token_consumption);
         let telemetry = TelemetryEmitter::start(
             api.clone(),
             workspace_root.join(".telemetry-outbox"),
@@ -115,19 +133,32 @@ impl<'a> Reporter<'a> {
             ticket_row_version: Cell::new(ticket_row_version),
             preserve_ticket_status: Cell::new(false),
             phase: Cell::new(phase),
+            ends_unchanged: Cell::new(false),
+            ends_historical_receipt: Cell::new(false),
             sequence: Cell::new(sequence),
-            journal: RefCell::new(journal),
+            journal: Rc::new(RefCell::new(journal)),
             progress_sequence: Cell::new(progress_sequence),
             run_started: std::time::Instant::now(),
             phase_started: RefCell::new(std::time::Instant::now()),
             token_consumption: Cell::new(token_consumption),
+            agents_api_accounting: Cell::new(agents_api_accounting),
+            agents_api_legacy_available: Cell::new(recovered_usage.is_some()),
             telemetry,
             agent_provider: AgentProvider::default(),
             initial_ticket_status: None,
             conflict_resolution_attempts: Cell::new(0),
             repository_gate_skips: RefCell::new(Vec::new()),
+            approved_gate_evidence_started: Cell::new(sequence != 0),
             time_budget: None,
         }
+    }
+
+    pub(crate) fn mark_approved_gate_evidence_started(&self) {
+        self.approved_gate_evidence_started.set(true);
+    }
+
+    pub(crate) fn approved_gate_evidence_started(&self) -> bool {
+        self.approved_gate_evidence_started.get()
     }
 
     /// Feeds the run's phase and token use to its elastic time budget, and
@@ -228,12 +259,9 @@ impl<'a> Reporter<'a> {
         phase_name: &str,
         attempt_number: u32,
         retry_of_call_id: Option<uuid::Uuid>,
+        agents_api_model: Option<&str>,
     ) -> AgentTelemetrySession {
-        let (vendor, model) = match provider {
-            AgentProvider::Codex => codex_provider_and_model(args),
-            AgentProvider::Claude => claude_vendor_and_model(args),
-            AgentProvider::Gemini => crate::agent::gemini_vendor_and_model(args),
-        };
+        let (vendor, model) = telemetry_model_identity(provider, args, agents_api_model);
         let context_estimates = serde_json::Map::from_iter([
             (
                 "ctx_known_est_tokens".into(),
@@ -255,20 +283,50 @@ impl<'a> Reporter<'a> {
             ("mission_class".into(), json!(mission_class.as_str())),
             ("ctx_ambient_config_loaded".into(), json!(false)),
         ]);
-        AgentTelemetrySession::start(
-            AgentInvocation {
-                run_id: self.run_id.to_owned(),
-                agent_name: provider.display_name().to_owned(),
-                execution_sequence: self.sequence.get(),
-                phase_name: phase_name.to_owned(),
-                provider: vendor,
-                model,
-                attempt_number,
-                retry_of_call_id,
-                context_estimates,
-            },
-            self.telemetry.clone(),
-        )
+        if agents_api_model.is_some() {
+            self.agents_api_accounting.set(true);
+        }
+        let invocation = AgentInvocation {
+            run_id: self.run_id.to_owned(),
+            agent_name: provider.display_name().to_owned(),
+            execution_sequence: self.sequence.get(),
+            phase_name: phase_name.to_owned(),
+            provider: vendor,
+            model,
+            attempt_number,
+            retry_of_call_id,
+            context_estimates,
+            agents_api: agents_api_model.is_some(),
+        };
+        if invocation.agents_api {
+            AgentTelemetrySession::start_with_agents_api_journal(
+                invocation,
+                self.telemetry.clone(),
+                Some(Rc::clone(&self.journal)),
+            )
+        } else {
+            AgentTelemetrySession::start(invocation, self.telemetry.clone())
+        }
+    }
+
+    /// The one root's known cumulative value replaces any earlier attempt's
+    /// value. Unknown/missing splits must never be reported as a zero receipt.
+    pub(crate) fn record_agents_api_token_consumption(&self, snapshot: Option<TokenConsumption>) {
+        self.agents_api_accounting.set(true);
+        let Some(counts) = snapshot else {
+            self.agents_api_legacy_available.set(false);
+            return;
+        };
+        if let Err(error) = self.journal.borrow_mut().record_token_consumption(counts) {
+            eprintln!("[warning] could not persist Agents API cumulative accounting: {error:#}");
+            self.agents_api_legacy_available.set(false);
+            return;
+        }
+        self.token_consumption.set(counts);
+        self.agents_api_legacy_available.set(true);
+        if let Some(budget) = &self.time_budget {
+            budget.record_total_tokens(counts.total_tokens().unwrap_or(u64::MAX));
+        }
     }
 
     pub(crate) fn record_token_consumption_delta(&self, delta: TokenConsumption) -> Result<()> {
@@ -420,8 +478,32 @@ impl<'a> Reporter<'a> {
             .with_context(|| format!("could not report step {name} to RustGrid"))
     }
 
+    /// Lets this run end succeeded from verifying, with nothing published
+    /// and nothing awaiting review. Only a Standard run whose session
+    /// verifiably left an existing site unchanged has the proof. A prior
+    /// accepted receipt has a different proof and settlement below.
+    pub(crate) fn end_unchanged(&self, _proof: &crate::standard::LeftUnchanged) {
+        self.ends_unchanged.set(true);
+    }
+
+    /// A readback of already accepted source with no current preview
+    /// completes from preparing. It does not claim that a session ran
+    /// or that a new publication/review occurred.
+    pub(crate) fn end_historical_receipt(
+        &self,
+        _proof: &crate::standard::HistoricalAcceptedSubmission,
+    ) {
+        self.ends_historical_receipt.set(true);
+    }
+
     pub(crate) fn set_phase(&self, phase: RunPhase) {
-        if !self.phase.get().can_transition_to(phase) {
+        let ends_historical = phase == RunPhase::Succeeded
+            && self.ends_historical_receipt.get()
+            && self.phase.get() == RunPhase::Preparing;
+        let ends_unchanged = phase == RunPhase::Succeeded
+            && self.ends_unchanged.get()
+            && self.phase.get().can_end_unchanged();
+        if !ends_unchanged && !ends_historical && !self.phase.get().can_transition_to(phase) {
             eprintln!(
                 "[warning] ignored invalid run phase transition from {} to {}",
                 self.phase.get().as_str(),
@@ -463,13 +545,26 @@ impl<'a> Reporter<'a> {
     }
 
     pub(crate) fn report_token_consumption(&self) -> Result<()> {
-        self.api
+        if self.agents_api_accounting.get() && !self.agents_api_legacy_available.get() {
+            // The detailed row carries the explicit unknown/partial result.
+            // Legacy totals cannot distinguish that from an actual zero.
+            return Ok(());
+        }
+        let result = self
+            .api
             .report_token_consumption(
                 self.run_id,
                 self.agent_provider.as_str(),
                 self.token_consumption.get(),
             )
-            .context("could not report final token consumption to RustGrid")
+            .context("could not report final token consumption to RustGrid");
+        if self.agents_api_accounting.get()
+            && let Err(error) = &result
+        {
+            eprintln!("[warning] Agents API final legacy accounting unavailable: {error:#}");
+            return Ok(());
+        }
+        result
     }
 
     pub(crate) fn record_executor(&self, kind: &str, id: &str, state: &str) -> Result<()> {
@@ -910,6 +1005,21 @@ fn step_api_metadata(event: &LifecycleEvent) -> serde_json::Value {
     event.data.clone()
 }
 
+/// The hidden session subcommand has no CLI model flag; the run-scoped
+/// gateway token holds the server-approved identity for Agents API.
+fn telemetry_model_identity(
+    provider: AgentProvider,
+    args: &[String],
+    agents_api_model: Option<&str>,
+) -> (String, String) {
+    match (provider, agents_api_model) {
+        (AgentProvider::Codex, Some(model)) => ("openai".to_owned(), model.to_owned()),
+        (AgentProvider::Codex, None) => codex_provider_and_model(args),
+        (AgentProvider::Claude, _) => claude_vendor_and_model(args),
+        (AgentProvider::Gemini, _) => crate::agent::gemini_vendor_and_model(args),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -1224,6 +1334,49 @@ mod tests {
                 .all(|r| r.starts_with("POST /agent-runs/run-1/steps ")),
             "{steps:?}"
         );
+    }
+
+    /// The journal's phase as a later worker process would read it.
+    fn journal_phase(directory: &std::path::Path) -> String {
+        let journal: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(directory.join("journal.json")).unwrap())
+                .unwrap();
+        journal["phase"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn an_ordinary_run_cannot_end_succeeded_from_verifying() {
+        let (api, requests) = crate::api::test_support::run_server(Vec::new());
+        let directory = tempfile::tempdir().unwrap();
+        let journal =
+            RunJournal::create(&directory.path().join("journal.json"), "run-1", "t-1").unwrap();
+        let reporter = Reporter::new(
+            &api,
+            "run-1",
+            Arc::new(AtomicI64::new(1)),
+            "t-1",
+            1,
+            journal,
+            directory.path(),
+        );
+        reporter.set_phase(RunPhase::Preparing);
+        // No validated historical receipt: preparing cannot end succeeded.
+        reporter.set_phase(RunPhase::Succeeded);
+        assert_eq!(reporter.phase(), RunPhase::Preparing);
+        assert_eq!(journal_phase(directory.path()), "preparing");
+        for phase in [RunPhase::Executing, RunPhase::Verifying] {
+            reporter.set_phase(phase);
+        }
+        // A repository run has no proof to show: success is refused, in
+        // memory and in the journal, until it published and was reviewed.
+        reporter.set_phase(RunPhase::Succeeded);
+        assert_eq!(reporter.phase(), RunPhase::Verifying);
+        assert_eq!(journal_phase(directory.path()), "verifying");
+        reporter.set_phase(RunPhase::Publishing);
+        reporter.set_phase(RunPhase::AwaitingReview);
+        reporter.set_phase(RunPhase::Succeeded);
+        assert_eq!(journal_phase(directory.path()), "succeeded");
+        assert!(requests.try_recv().is_err());
     }
 
     #[test]
@@ -1672,5 +1825,62 @@ mod tests {
         assert_eq!(metadata["phase_elapsed_ms"], 7);
         assert!(metadata.get("data").is_none());
         assert!(metadata.get("event_type").is_none());
+    }
+    #[test]
+    fn agents_api_model_is_the_gateway_token_not_the_hidden_command() {
+        let hidden = vec!["rustgrid-agent".into(), "agents-api-session".into()];
+        assert_eq!(
+            telemetry_model_identity(AgentProvider::Codex, &hidden, Some("gpt-6.3-astra")),
+            ("openai".into(), "gpt-6.3-astra".into())
+        );
+        assert_eq!(
+            telemetry_model_identity(AgentProvider::Codex, &hidden, None),
+            ("openai".into(), "unknown".into())
+        );
+    }
+    #[test]
+    fn agents_api_legacy_final_replaces_a_replayed_root_and_skips_unknown() {
+        use crate::api::test_support::run_server;
+        let (api, requests) = run_server(vec![("204 No Content", String::new())]);
+        let directory = tempfile::tempdir().unwrap();
+        let journal =
+            RunJournal::create(&directory.path().join("journal.json"), "run-1", "ticket").unwrap();
+        let reporter = Reporter::new(
+            &api,
+            "run-1",
+            Arc::new(AtomicI64::new(1)),
+            "ticket",
+            1,
+            journal,
+            directory.path(),
+        );
+        reporter.record_agents_api_token_consumption(Some(TokenConsumption {
+            input_tokens: 40,
+            cached_input_tokens: 10,
+            output_tokens: 20,
+        }));
+        reporter.record_agents_api_token_consumption(Some(TokenConsumption {
+            input_tokens: 70,
+            cached_input_tokens: 15,
+            output_tokens: 30,
+        }));
+        assert_eq!(reporter.token_consumption.get().input_tokens, 70);
+        assert_eq!(
+            reporter.journal.borrow().token_consumption.output_tokens,
+            30
+        );
+        reporter.record_agents_api_token_consumption(None);
+        reporter.report_token_consumption().unwrap();
+        assert_eq!(
+            requests.try_iter().count(),
+            0,
+            "missing usage never claims zero or a final partial total"
+        );
+        reporter.record_agents_api_token_consumption(Some(TokenConsumption::default()));
+        reporter.report_token_consumption().unwrap();
+        let request = requests.recv().unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(request.rsplit_once("\r\n").unwrap().1).unwrap();
+        assert_eq!(body["total_tokens"], 0);
     }
 }

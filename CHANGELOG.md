@@ -7,22 +7,324 @@ Semantic Versioning.
 
 ### Added
 
-- A quality-gate result names the tests the gate ran (ADD-652), read from
-  the cargo-nextest JUnit XML the gate wrote under `target/nextest/<profile>/`
-  or `target/llvm-cov-target/nextest/<profile>/`. The check sends
-  `test_ids` (each `<binary-id> <test-name>`, skipped tests left out) with
-  `test_ids_total`, or `test_ids_total` alone when the gate ran more than
-  2,000 tests. Only a report written while the gate ran counts, not one
-  already in the workspace. When there is none, or one cannot be read or
-  names a test RustGrid would refuse (blank, over 300 characters, or with a
-  control character), the check names no tests: never part of a list. The
-  worker does not turn JUnit on; a repository's `.config/nextest.toml` does,
-  with a `junit` path for the profile the gate uses. RustGrid 3.80.0 stores
-  the list as the run's own, unverified statement; an older server keeps the
-  members in the stored check unread.
+- A quality-gate check may report the tests named by a fresh cargo-nextest
+  JUnit report (ADD-652). On Unix workers with checkout-visible reports,
+  use the final completed command attempt's bounded, newly written XML
+  under `target/nextest/<profile>/` or `target/llvm-cov-target/nextest/<profile>/`.
+  The check sends up to 2,000 distinct, non-skipped test identifiers with
+  `test_ids_total`, or the total alone above that count. An absent, unsafe,
+  incomplete, malformed or credential-shaped report omits both fields;
+  it never changes the command's verdict. The repository must enable JUnit
+  in its nextest configuration. This is the run's unverified statement,
+  not independent proof of which tests actually executed.
+
+## 1.34.0 - 2026-12-31
+
+### Changed
+
+- Give substantial coding missions a bounded 60-minute no-progress grace and
+  default child-output idle threshold (AGENT-122, #296). This applies to
+  multi-file/repository-wide missions, or other non-metadata missions with a
+  required, applicable signed gate of at least 45 minutes. Existing gate
+  command limits, shorter signed limits, remaining session time, hard run
+  ceilings, cost/token limits, cancellation and repeated-error handling still
+  apply. Ordinary small missions and compact completion handoffs retain their
+  existing idle default; heartbeats and self-reported estimates alone do not
+  grant more time. Timeout diagnostics contain typed durations, not agent
+  command or environment data.
+
+### Fixed
+
+- After interrupting an Agents API adapter (AGENT-121, #295), cancel the existing
+  input and make bounded best-effort usage reads before telemetry finalization
+  and session deletion. Only a confirmed keyed input and unambiguous root
+  authorize accounting. Preserve the timeout or cancellation verdict, retain
+  previously observed progress if terminal counters remain unavailable, and
+  never infer missing token counts or a final invoiced charge.
+
+## 1.33.0 - 2026-12-31
+
+### Added
+
+- Implement the opt-in Standard site worker source mode (AGENT-114, #291,
+  #293). A dedicated signed policy and a run-bound disposable hosted worker
+  are required. The ordinary agent session edits a private tree, then the
+  worker submits the bounded source to RustGrid for its managed build. No
+  repository PR or site code execution is needed on this path. A first build
+  without output fails; a verified unchanged existing site completes without
+  submission. On recovery, validate the run's accepted receipt and settle it
+  without a second model session or POST. Only a current preview awaits
+  review; historical receipts finish without implying fresh publication.
+  Requires the matching backend admission, source and settlement contracts.
+  Standard remains off by default; hosted qualification and owner activation
+  are separate from releasing this worker.
+
+### Fixed
+
+- Align the Docker Sandbox configuration example with its existing pinned
+  Codex CLI version (AGENT-108, #290), and validate the already-pinned
+  container CLI integrity mapping. Qualify exactly two approved historical
+  synthetic secret-scan fixtures; no broad credential exception. Ordinary
+  OpenAI API-key Codex eligibility and the sandbox template security gate
+  remain separate qualification requirements.
 
 ### Security
 
+- Update the Linux Secret Service dependency zbus to 6.10.0 for
+  RUSTSEC-2026-0740 (#292), with the corresponding locked dependencies.
+
+## 1.32.0 - 2026-12-29
+
+### Added
+
+- Honor an explicitly approved repository local-only completion policy
+  (AGENT-119). Required local gates must pass on the delivered source tree,
+  including recovery; GitHub workflow evaluation is recorded as not run.
+  GitHub merge checks and protection remain independent. Requires backend
+  capability-aware admission and a signed explicit policy; omission retains
+  the existing GitHub-required completion behavior.
+- Report available cumulative root-turn token usage during and at the end of
+  self-hosted OpenAI Agents API runs (AGENT-118). Bounded readback obtains
+  delayed usage, and durable revisions replace rather than add repeated
+  observations after worker restart. Use the approved model identity; never
+  invent missing or unavailable token counts. The provider may not expose
+  per-call usage, and estimates are not actual invoiced charges. Ambiguous
+  aggregate pricing requires the corresponding backend pricing guard.
+
+## 1.31.1 - 2026-12-28
+
+### Fixed
+
+- Preserve valid root-turn token usage from the Agents API completion event
+  when the final turn resource's usage is absent or incomplete (AGENT-116).
+  A valid final resource still takes precedence; when neither source contains
+  valid input and output counts, usage remains unavailable. This does not
+  reconstruct historical usage or establish promotional-credit settlement.
+
+## 1.31.0 - 2026-12-27
+
+### Added
+
+- While a quality gate runs, the run's activity shows about once a minute how
+  long it has run, the attempt, the current stage, and test counts for
+  `cargo xtask ci-gate` (AGENT-111). Counts from a finished test stage are
+  marked as earlier. Every update carries the time it was observed and the ID
+  of its gate run, which the gate's result carries too, so an update that
+  arrives late can be told apart from current progress.
+- A quality gate stopped at its time limit without an approved policy is now
+  reported as failed in the run's activity.
+- A run that ends on a failed quality gate tries to save its code first
+  (AGENT-112). The changes are pushed to a separate branch,
+  `<branch>-failed-gate-<commit>`, with a draft pull request that says it is
+  not ready to merge and shows the failed gate's output. This is best effort,
+  and the run's message says what happened: the pull request is called a draft
+  and linked to the ticket only once GitHub shows a draft with exactly that
+  commit, and if the push or the pull request fails, the message says so and
+  names the branch if the code is known to be there. If the run's branch
+  already has an open pull request, that one is left unchanged and no second
+  one is opened. Without eligible changes nothing is published. A run that is
+  stopped publishes nothing further, but a request already sent to GitHub
+  can't be taken back. The run still ends failed. Until now the code stayed on
+  the machine, and a hosted run lost it. See [saving the code when a gate
+  fails](docs/operations.md#saving-the-code-when-a-gate-fails).
+
+## 1.30.0 - 2026-12-27
+
+### Added
+
+- The worker applies a repository's approved quality gate policy and reports
+  the `quality_gate_policy` capability. It runs exactly the approved gates,
+  checks the approved tooling (`rust`, `node`, `python`, `go`, `postgres`)
+  before the first prompt, and reports each result with the policy's version
+  and hash and the tree it tested. A gate that never started is reported as
+  `not_run`. With an approved policy the run timeout is a hard limit that the
+  elastic time budget doesn't extend, and a gate starts only if its whole
+  approved timeout fits. Runs without an approved policy choose their gates
+  as before.
+
+### Security
+
+- `keyring` is replaced by `keyring-core` and its platform stores, which moves
+  the Linux Secret Service adapter to zbus 6 and clears RUSTSEC-2026-0724.
+  Credentials keep their service and account names. Reading credentials saved
+  by an earlier version from a real store is not verified yet.
+
+### Fixed
+
+- On a disposable hosted VM, stopping or timing out a command now works. The
+  command runs through sudo as another user, and the worker's kill ended only
+  sudo. The command ran on and held its output open, and the worker waited
+  for it to end by itself: a run stopped during a long gate never reported
+  anything and ended as `the hosted server stopped responding`. The command's processes
+  are now killed through sudo as that user, and a command that still doesn't
+  end no longer holds the run for more than about 20 seconds.
+
+- A run stopped at its deadline or by a shutdown keeps renewing its lease
+  while the worker checkpoints and reports it. If the worker hasn't reported
+  how the run ended after 5 minutes (1 minute on a shutdown), the supervisor
+  tries to report it with the reason, instead of leaving the run silent until
+  its lease expires. That needs the VM alive and RustGrid reachable.
+
+- The elastic time budget no longer winds down a run whose gate is still
+  running within its command limit. An extension is at least one full step
+  and covers the gate's remaining time, where an agent estimate of 0 minutes
+  used to allow 1 minute. Only an estimate that rose at two extensions in a
+  row counts as growing; one that stays at 0 does not. Two decisions are never
+  made within a sample interval, or within a minute if that is shorter. A gate step's
+  duration history is used once it holds 3 passing runs; until then its limit
+  is at least the cold-cache allowance.
+
+- Time budget decisions made while a gate runs show in the run's activity at
+  once, not only after the gate.
+
+## 1.29.3 - 2026-12-27
+
+### Fixed
+
+- On a disposable hosted VM, quality-gate commands run through the captured
+  executor now receive the run's extra environment, such as `DATABASE_URL`.
+  sudo keeps only the variables set on its own command line, so a gate's
+  database migrations failed on a fresh database. Docker Sandboxes still get
+  these variables through their env file.
+
+- On the OpenAI Agents API route, which takes one prompt per run, a failed
+  worker gate or a failed required GitHub check no longer asks the agent for
+  a repair, which the route refuses. The run ends for a person with the
+  gate's or check's own diagnostics.
+
+- A refused second prompt on that route is reported as
+  `agents_api_one_prompt_only`, saying that the run needed a second prompt
+  and none was sent. It used to say that the session's spend cap or state
+  could not be verified.
+
+- `rustgrid-agent api` prints valid JSON after redaction. A JSON response is
+  redacted member by member: string values under credential-like member
+  names are hidden whole, at any depth, while numbers, booleans and null keep
+  their type and value, so usage counts such as `input_tokens` stay numbers.
+  Member names that redact alike no longer overwrite each other.
+
+## 1.29.2 - 2026-12-26
+
+### Fixed
+
+- On the OpenAI Agents API route an idle timeout no longer tries a compact
+  handoff prompt, which the route refuses (`agents_api_repair_unsupported`).
+  The worker decides from the agent's latest completion message, as after a
+  clean exit; with none, the idle timeout fails the run. Silent-handoff
+  messages on every route no longer promise that a retained workspace holds
+  the work.
+
+- On the OpenAI Agents API route, a session that ended cleanly without
+  complete delivery evidence no longer tries a completion handoff, which that
+  route refuses (it takes one prompt per run). The run used to end with
+  "the Agents API session's spend cap or state could not be verified". When
+  the agent left a diff and declared the implementation complete, and only
+  its focused validation is missing, the worker's quality gates now validate
+  the change. It is committed only if a gate ran in full and passed on the
+  final tree and those gates cover every changed path; otherwise, or when the
+  agent's latest completion message is incomplete, the run ends for a person
+  and nothing is committed.
+
+## 1.29.1 - 2026-12-26
+
+### Fixed
+
+- The backend gate's Postgres now starts on RustGrid-hosted VMs, which have
+  no Docker. Where Docker is missing or its daemon does not answer, the
+  worker runs the pinned image's major version natively from the root-owned
+  `/usr/lib/postgresql/<major>/bin` that the VM's bootstrap installs from
+  PGDG: as the gate's own user, in a private directory, on a random loopback
+  port with password logins and no Unix socket. The gate's preparation step
+  reports which server ran. Before this change, hosted runs skipped every
+  part of `cargo xtask ci-gate` that needs Postgres ("sh: docker: not found").
+- On hosted VMs, `cargo sqlx prepare` in the gate no longer cleans the whole
+  target directory and rebuilds the workspace from scratch ("Failed minimal
+  recompile setup … Failed to update mtime"). The worker clones the
+  repository as its own user and the gate runs as the run user, which could
+  edit those files but not set their times. Before each gate, the run user
+  now takes over the checkout files it does not own (outside `.git` and
+  `target`), keeping their content, mode and times. Each copy goes to an
+  exclusively created temporary file. A file it cannot take over ends the
+  run as an infrastructure failure, not a repair attempt.
+- A failed gate's step records the signal that ended it (`signal`), so a gate
+  stopped by SIGTERM is told apart from one the OOM killer ended.
+
+- Docker Sandbox runs on Rust repositories no longer stop with "a plain shell
+  runs rustc 'not found'" after the toolchain installs. Every command the
+  worker runs in a sandbox now has the sandbox user's Cargo `bin` directory
+  first on `PATH`, as on hosted VMs; a template's own `PATH` (Docker's Claude
+  template, for one) need not contain it (AGENT-106).
+
+## 1.29.0 - 2026-12-25
+
+### Added
+
+- A gateway Codex run whose signed policy names a Codex CLI version
+  (`agent.codex_version`, which RustGrid sets for hosted runs) runs a Codex
+  reporting exactly that version, from `PATH` or from the absolute paths in
+  `RUSTGRID_CODEX_EXECUTABLES`, and is stopped for human intervention before
+  the agent starts when there is none. A Docker Sandbox takes only a pin equal
+  to `executor.codex_version`. Runs without the field are unchanged.
+  RustGrid refuses a hosted VM's agent older than this release when the
+  run's route needs a Codex CLI other than the one on `PATH`. (AGENT-108)
+
+### Fixed
+
+- The worker container keeps a Codex CLI that runs on xAI: Codex 0.144.4 is on
+  `PATH` again (`CODEX_PATH_VERSION`), and the build's `CODEX_VERSION`
+  (0.180.0 by default) is installed beside it under `/opt/codex-openai` for
+  runs pinned to it. When the two are equal only the `PATH` CLI is installed.
+  Both are the npm registry's tarballs checked against pinned sha512
+  integrity, and no npm install script runs. (AGENT-108)
+
+## 1.28.0 - 2026-12-25
+
+### Changed
+
+- The worker container and the Playwright sandbox template install Codex CLI
+  0.180.0, at or above the minimums OpenAI gives for GPT-6.3 Astra and GPT-6.2
+  Sol with a ChatGPT sign-in. The default `executor.template` and
+  `codex_version` are unchanged until a template with
+  that version is published: Docker Sandbox workers on the defaults still run
+  Codex 0.142.4. (AGENT-108)
+
+## 1.27.0 - 2026-12-24
+
+### Added
+
+- Runs on Rust repositories (a root `Cargo.toml`, `rust-toolchain` or
+  `rust-toolchain.toml`) get a working toolchain before the agent starts, with
+  the same steps on cloud VMs and in local Docker Sandboxes: a
+  checksum-verified `rustup` if missing, the pinned toolchain with its
+  components and targets, and locked crates, under the run's `CARGO_HOME` and
+  `RUSTUP_HOME` (the isolated `/opt/rust` on hosted VMs, otherwise the run
+  user's own home).
+  No system package is installed and nothing is written to `/usr/local/bin`:
+  the executor image must provide `cc` and `pkg-config`, and a run without
+  them stops before the agent starts, naming the missing tool. A repository
+  that pins none gets Rust 1.100.1. Three Rust download hosts are allowed for
+  that sandbox only. (AGENT-106)
+
+### Changed
+
+- A Rust toolchain that cannot be installed now stops a cloud or Docker
+  Sandbox run before the agent starts, with the reason, instead of letting the
+  agent write code nobody compiled. (AGENT-106)
+- When both toolchain files exist, `rust-toolchain` is used, as rustup does.
+  The worker previously read `rust-toolchain.toml`. (AGENT-106)
+- A toolchain file whose channel, profile, component or target is not one
+  rustup names, such as `--foo` or `1.94;id`, now stops the run with the
+  reason instead of reaching `rustup`. (AGENT-106)
+
+## 1.26.0 - 2026-12-23
+
+### Security
+
+- The container image replaces npm's bundled `http-cache-semantics` 4.2.0
+  with 4.3.0 (GHSA-f27v-pv5m-c5g6, High), the same way it already patches
+  npm's `brace-expansion`, `ip-address`, `tar` and `undici`; the build checks
+  the installed version and the npm smoke install still has to pass. The
+  scan itself is unchanged.
 - The sandbox template image (AGENT-103) moves to Playwright 1.66.1
   (`chromium-1260`, Chromium 161.0.8219.4) and to the
   `docker.io/docker/sandbox-templates` `codex-docker-0.11.0` base
@@ -48,6 +350,88 @@ Semantic Versioning.
   so far. It also removes the base's `clipboard-bridge`, which nothing in the
   image or the worker uses. The smoke record now includes `npm_version`. The
   scan itself is unchanged.
+
+### Added
+
+- Codex through the OpenAI Agents API with a self-hosted executor
+  (RUSTGRID-200), for an API organization whose ChatGPT API Credits benefit
+  refuses Codex CLI on an API key. A version 2 Codex policy that RustGrid
+  signs with `agent.runtime` `agents_api_self_hosted` and an
+  `agent.exec_server_command` runs the hidden `rustgrid-agent
+  agents-api-session` in place of `codex exec`, under the same sandbox user,
+  timeouts and idle watchdog. It asks RustGrid's run-scoped gateway
+  (`/agent-gateway/openai-agents`) for the run's one session, starts `codex
+  exec-server --remote … --environment-id …` in the workspace with only the
+  workspace's Agents environment key (`CODEX_API_KEY`) and none of
+  RustGrid's variables, opens the event stream, sends the prompt once under
+  an idempotency key per attempt, and prints Codex `--json` events, so
+  completion, validation evidence and usage accounting are unchanged. Only
+  the root turn's `agent.session.turn.completed` counts as success; a failed
+  or cancelled turn, a failed session or environment, a dropped stream that
+  does not recover, or an exec-server that exits fails the attempt with
+  OpenAI's code. A dropped stream is reopened and the turn read back, never
+  re-sent. Usage comes from the root turn (`input_tokens`, cached, output,
+  reasoning); missing usage stays unknown. A reached spend limit
+  (`session_budget_exceeded`, new exit cause `spend_limit_reached`), an
+  exhausted credit balance (`credit_balance_exhausted`) and an ineligible
+  organization (`codex_agents_api_ineligible`) end the run for a person and
+  are never retried. The worker cancels a turn it interrupted (timeout, stop,
+  worker-owned command) and deletes the session when the run ends. A policy
+  with an unknown `runtime`, or an exec-server command that is not `codex
+  exec-server` or carries connection flags, is refused, never run on the
+  CLI; a policy without `runtime` is the CLI route, byte-compatible with
+  earlier snapshots. The runtime runs only on executors that run commands on
+  the host (hosted VMs, the local executor), not in Docker Sandboxes.
+  RustGrid assigns such runs only to workers at the release that ships this.
+  A session takes exactly one input, ever, bound to the exact prompt: its
+  digest is the SHA-256 of the canonical input body (hex, first 32), sent
+  as `X-RustGrid-Input-Digest` and in the `Idempotency-Key`
+  (`<run>-input-<digest>`), so only a byte-equivalent replay (a restarted
+  worker) is deduplicated and may reach the session's turn; RustGrid's
+  `codex_agents_api_input_already_sent` (another digest) ends the run for a
+  person, as do `codex_agents_api_binding_changed` (the session's OpenAI
+  connection or key changed) and `codex_agents_api_session_ended` (RustGrid
+  tore the session down). The session's one root turn, read from every page of its turns,
+  is the run's turn; two, or one without an id, end the run for a person
+  (`agents_api_turn_ambiguous`). Text, commands, usage and the turn's end
+  count only from events naming that turn: an unbound turn end only makes
+  the worker read the turn's resource, and unbound text and items are
+  dropped. After a drop that hid `turn.created`, the worker waits up to
+  five minutes for the turn to appear (`agents_api_turn_not_found`); a
+  recovered final message must name it. A send that fails without a
+  definite answer cancels the turn and stops the run for a person
+  (`agents_api_session_unresolved`), never reporting the session's turn;
+  after a confirmed send, a refused or lost stream or an error reports the
+  turn only if its resource shows it ended, and otherwise stops the same
+  way, with no further input. RustGrid's
+  `codex_agents_api_session_unresolved`,
+  `codex_agents_api_spend_cap_unverified`,
+  `codex_agents_api_spend_ceiling_too_small` and
+  `codex_agents_api_raw_gateway_refused` end the run for a person (new exit
+  cause `agents_api_unverified`); `codex_agents_api_spend_cap_reached` is
+  `spend_limit_reached`. An unknown `spend_control.consumed` is never
+  reported as zero. On this route a run sends one prompt: a validation,
+  CI or gate repair prompt, or a later attempt with a different prompt,
+  ends the run for a person (`agents_api_repair_unsupported`) before
+  anything reaches the gateway, reporting nothing of the earlier turn.
+
+- A guarded recovery that RustGrid pinned to the commit a person reviewed
+  (ADD-689, RustGrid contract 3.93.0) starts from exactly that commit. The
+  worker reads it from `execution_policy.start_commit`, which the policy
+  hash covers, fetches the starting branch, checks that the commit is on it
+  (a branch that moved on from it is fine), checks the branch out at that
+  commit and verifies `HEAD` before the agent starts. A commit it cannot
+  fetch, or one no longer on the branch because the branch was rewritten,
+  ends the run for a person (`failure_kind` `human_intervention`, new
+  `start_commit_failure` `unreachable` or `not_on_branch`) before anything
+  is checked out or pushed. The worker reports the new `run_start_commit`
+  heartbeat capability, so RustGrid hands such a run only to a worker that
+  enforces it. RustGrid also names the commit in
+  `metadata.starting_point.commit` (accepted now), and the worker refuses a
+  manifest whose policy and metadata do not name the same commit, as one
+  served by a RustGrid release without start commits does. Older workers
+  refuse the unknown field, so no version combination starts a pinned run
+  from the branch's head.
 
 ## 1.25.0 - 2026-12-20
 

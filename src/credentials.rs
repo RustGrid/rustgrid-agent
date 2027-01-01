@@ -1,10 +1,11 @@
 use std::{
     env, fs,
     path::{Path, PathBuf},
+    sync::{Arc, LazyLock},
 };
 
 use anyhow::{Context, Result, bail};
-use keyring::Entry;
+use keyring_core::{CredentialStore as NativeCredentialStore, Entry, Error as KeyringError};
 use sha2::{Digest, Sha256};
 
 const KEYRING_SERVICE: &str = "com.rustgrid.agent";
@@ -111,7 +112,7 @@ impl CredentialStore {
         if !self.force_fallback {
             let fallback_exists = self.fallback_path.exists();
             match self.entry()?.delete_credential() {
-                Ok(()) | Err(keyring::Error::NoEntry) => {}
+                Ok(()) | Err(KeyringError::NoEntry) => {}
                 Err(error) if fallback_exists => eprintln!(
                     "[warning] OS keychain cleanup failed ({error}); removing the active private-file fallback"
                 ),
@@ -129,8 +130,53 @@ impl CredentialStore {
     }
 
     fn entry(&self) -> Result<Entry> {
-        Entry::new(KEYRING_SERVICE, &self.account).context("could not initialize the OS keychain")
+        native_entry(KEYRING_SERVICE, &self.account).context("could not initialize the OS keychain")
     }
+}
+
+// Match the old keyring v1 facade's one-time native store initialization.
+// This must never select a mock/in-memory credential store or alter the
+// service/account identifiers used to read existing credentials.
+static NATIVE_STORE: LazyLock<keyring_core::Result<Arc<NativeCredentialStore>>> =
+    LazyLock::new(init_native_store);
+
+fn native_entry(service: &str, account: &str) -> keyring_core::Result<Entry> {
+    entry_from_store(&NATIVE_STORE, service, account)
+}
+
+fn entry_from_store(
+    store: &keyring_core::Result<Arc<NativeCredentialStore>>,
+    service: &str,
+    account: &str,
+) -> keyring_core::Result<Entry> {
+    // Entry::new in the former facade called this same builder with no
+    // modifiers. Holding our platform default directly avoids changing any
+    // process-global default (including those of other consumers).
+    store
+        .as_ref()
+        .map_err(|_| KeyringError::NoDefaultStore)?
+        .build(service, account, None)
+}
+
+fn init_native_store() -> keyring_core::Result<Arc<NativeCredentialStore>> {
+    #[cfg(target_os = "macos")]
+    let store = apple_native_keyring_store::keychain::Store::new()?;
+    #[cfg(target_os = "windows")]
+    let store = windows_native_keyring_store::Store::new()?;
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    ))]
+    let store = zbus_secret_service_keyring_store::Store::new()?;
+    #[cfg(all(any(unix, windows), not(any(target_os = "ios", target_os = "android"))))]
+    {
+        Ok(store)
+    }
+    #[cfg(not(all(any(unix, windows), not(any(target_os = "ios", target_os = "android")))))]
+    Err(KeyringError::Invalid(
+        "platform".to_owned(),
+        "OS credential store is unsupported on this platform".to_owned(),
+    ))
 }
 
 fn account_name(kind: &str, instance_api_url: &str, installation_id: &str) -> String {
@@ -278,6 +324,42 @@ mod tests {
         assert!(account.starts_with("worker-"));
         assert!(!account.contains("rustgrid.com"));
         assert!(!account.contains("00000000"));
+    }
+
+    #[test]
+    fn native_entry_keeps_the_existing_service_and_account_and_crud_contract() {
+        // No real native store or process-global default is opened. Use an
+        // isolated in-memory test store with synthetic data only.
+        let store: keyring_core::Result<Arc<NativeCredentialStore>> =
+            Ok(keyring_core::mock::Store::new().unwrap());
+        let account = account_name("personal", "https://example.invalid/api/v1", "fixture");
+        let entry = entry_from_store(&store, KEYRING_SERVICE, &account).unwrap();
+        let mock = entry
+            .as_any()
+            .downcast_ref::<keyring_core::mock::Cred>()
+            .unwrap();
+        assert_eq!(mock.specifiers.0, "com.rustgrid.agent");
+        assert_eq!(mock.specifiers.1, account);
+        assert!(matches!(entry.get_password(), Err(KeyringError::NoEntry)));
+        entry.set_password("synthetic-credential-fixture").unwrap();
+        assert_eq!(
+            entry.get_password().unwrap(),
+            "synthetic-credential-fixture"
+        );
+        entry.delete_credential().unwrap();
+        assert!(matches!(entry.get_password(), Err(KeyringError::NoEntry)));
+    }
+
+    #[test]
+    fn native_store_initialization_failure_remains_no_default_store() {
+        let store: keyring_core::Result<Arc<NativeCredentialStore>> = Err(KeyringError::Invalid(
+            "fixture".into(),
+            "synthetic initialization error".into(),
+        ));
+        assert!(matches!(
+            entry_from_store(&store, KEYRING_SERVICE, "synthetic-account"),
+            Err(KeyringError::NoDefaultStore)
+        ));
     }
 
     #[test]

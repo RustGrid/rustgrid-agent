@@ -32,6 +32,27 @@ configuration error; update the version and template digest together. Claude
 Code runs follow the same rule with `claude_template` and `claude_version`; a
 worker without them stops Claude runs for human intervention. Gemini CLI runs
 follow it with `gemini_template` and `gemini_version`.
+
+### Codex CLI pinned per gateway route
+
+RustGrid can name, in a gateway Codex run's signed policy, the exact Codex CLI
+that run needs (`agent.codex_version`, AGENT-108). It does so for hosted runs,
+whose VMs install one Codex per route: the OpenAI key's newest models need a
+newer Codex than xAI accepts, since Codex 0.180.0 sends `namespace` tools xAI
+refuses. The worker then runs a Codex that reports exactly
+`codex-cli <version>` and stops the run for human intervention, before the
+agent starts, when none does. It looks at the policy's program on `PATH`, then
+each absolute path in `RUSTGRID_CODEX_EXECUTABLES` (separated like `PATH`). A
+Docker Sandbox runs only its template's Codex, so a pin other than
+`executor.codex_version` is refused the same way. A policy without the field
+runs its command as before, whatever is installed.
+
+The worker container puts Codex 0.144.4 on `PATH` (`CODEX_PATH_VERSION`), the
+version that runs on both routes, and the build's `CODEX_VERSION` (0.180.0)
+under `/opt/codex-openai`, named in `RUSTGRID_CODEX_EXECUTABLES`. Each is the
+npm registry's platform tarball checked against its sha512 integrity, pinned
+in the Dockerfile; a version without a pinned integrity fails the build. With
+both set to the same version only one is installed.
 JavaScript workspaces always receive registry admission, including when signed
 gates invoke npm indirectly.
 Before Codex starts, a detected npm, pnpm, Yarn, or Bun lockfile is hydrated
@@ -133,6 +154,77 @@ Playwright or a real download. Not established: whether a sandbox stopped by
 a timed-out install or launch check starts again, and whether the launch
 check passes for a working Chromium. Validate on a disposable worker before
 relying on this.
+
+### Rust toolchains for runs
+
+When a repository has a root `Cargo.toml`, `rust-toolchain` or
+`rust-toolchain.toml`, the worker makes its Rust toolchain ready before the
+coding agent starts. RustGrid cloud VMs and local Docker Sandboxes run the
+same steps, whatever the quality gates are. Other repositories get no Rust
+install and no extra network access.
+
+- **Version.** The toolchain file's `channel` is installed with its `profile`,
+  `components` and `targets`; rustfmt and clippy are added when the toolchain
+  ships them. A full version such as `1.94.0` gives exactly that version. A
+  floating channel such as `1.94` or `stable` gives its newest release at the
+  time of the run. A repository that names no channel gets Rust `1.100.1`. If
+  both toolchain files exist, `rust-toolchain` is used, as rustup does.
+- **Install.** A missing `rustup` is installed at a version pinned in the
+  worker and refused unless it matches its pinned SHA-256. It goes into the
+  run user's own home (`CARGO_HOME` and `RUSTUP_HOME`, by default `~/.cargo`
+  and `~/.rustup`), as do the toolchain and the crates. The worker installs no
+  system packages, uses no `sudo`, and writes nothing to `/usr/local/bin` or
+  any other system directory.
+- **Executor image.** The executor image must provide `cc` and `pkg-config`
+  (on Debian and Ubuntu, the `build-essential` and `pkg-config` packages).
+  The worker checks for both first: if either is missing, the run stops
+  before anything is downloaded and before the agent starts, with a reason
+  that names the missing tool. Neither image is defined in this repository:
+  the cloud VM image is provisioned by RustGrid's hosted-agent setup, and
+  Docker Sandboxes use the configured `sandbox.template` (Docker's own, by
+  default). Check that a new image or template provides both before a worker
+  uses it for Rust repositories.
+- **Validation.** Channels, profiles, components and targets must look like
+  the ones rustup names: a channel is `stable`, `beta`, `nightly`, `X.Y` or
+  `X.Y.Z`, optionally dated `-YYYY-MM-DD`, optionally followed by a host
+  triple; a profile is `minimal`, `default` or `complete`; a component is
+  lowercase letters, digits, `-` and `_`; a target is a target triple. No
+  value may start with `-`. A toolchain file with any other value stops the
+  run before any install, with the value and the reason.
+- **Path.** Plain `cargo` and `rustc`, also in a login shell (`sh -l`), are
+  checked to be that toolchain, and the run stops with the reason if they
+  are not. The run user's Cargo `bin` directory is first on every command's
+  `PATH`, after a gate's own tool directory; empty `PATH` entries are dropped.
+  A login shell gets it from the profile entry the rustup installer writes.
+- **Network.** A Docker Sandbox may additionally reach
+  `static.rust-lang.org`, `index.crates.io` and `static.crates.io` on port 443.
+  The rule covers that sandbox only and disappears with it.
+- **Report.** The `rust_toolchain` step gives the installed version as
+  `toolchain_version`.
+- **Failure.** Each step is tried three times. If the toolchain is still not
+  ready, or its file names none the worker can install (such as a local
+  `path`), the run stops before the agent starts and gives the reason. If only
+  `cargo fetch --locked` fails, for example on an outdated `Cargo.lock`, the
+  `rust_crates` step fails, the agent is told, and the run continues.
+- **Local executor.** The development-only `local` executor never installs
+  `rustup` or system packages on the host. It uses the host's `rustup` for a
+  pinned toolchain and otherwise tells the agent that Rust is unavailable.
+
+The real installation can be checked on a Linux machine with `cc`,
+`pkg-config` and `curl` in `/usr/bin`. The test keeps `HOME`, `CARGO_HOME`,
+`RUSTUP_HOME` and `TMPDIR` inside one temporary directory, puts neither Rust,
+`sudo` nor `ln` on `PATH`, and fails if `/usr/local/bin`, `/usr/bin`,
+`/etc/profile.d` or the real home's Cargo directory and shell profiles
+changed:
+
+```sh
+cargo test --locked --lib installs_real_toolchains -- --ignored
+```
+
+That does not cover a sandbox's network rules or a whole run. To certify a
+worker, run a ticket in a small Rust repository on a cloud worker and on a
+local `docker_sandbox` worker, and compare `toolchain_version` in their
+`rust_toolchain` steps.
 
 ### Chromium from a digest-pinned sandbox template
 
@@ -357,10 +449,15 @@ What the image contains:
   workflow's default is
   `docker.io/docker/sandbox-templates@sha256:982f4518e7e5544e92a23e7fb7eaca9cd5ce9c7178782155a628c92ed723d9de`,
   the `codex-docker-0.11.0` (and, when it was pinned, `codex-docker`) tag on
-  Ubuntu 26.04. It is newer than the template `sandbox.template` defaults to,
-  so its embedded Codex CLI may differ from the default `codex_version`:
-  a worker that uses the image sets `codex_version` to the Codex CLI the image
-  holds, as for any template.
+  Ubuntu 26.04.
+- Codex CLI 0.180.0 in place of the base's 0.165.0, which is too old for
+  GPT-6.3 Astra (0.177.1 with a ChatGPT sign-in) and GPT-6.2 Sol (0.166.0).
+  The tarball for each platform comes from
+  `https://registry.npmjs.org/@openai/codex/` and is checked with
+  `sha512sum -c` against the `sha512` integrity the registry lists for it,
+  pinned in the Dockerfile. It is newer than the default `codex_version`,
+  which matches the default `executor.template`: a worker that uses this image
+  sets `template` to its digest and `codex_version` to `0.180.0` together.
 - The base's installed apt packages, upgraded from the base's own apt sources
   (Ubuntu, Docker and GitHub CLI) with `apt-get upgrade`, which installs and
   removes nothing.
@@ -376,7 +473,7 @@ What the image contains:
   `npx` and `corepack` are removed before the release is unpacked into
   `/usr/local`, and the build checks that the new `node`, `npm` and `npx` are
   the only ones on `PATH`. The base installs no global npm packages (its Codex
-  CLI is a standalone binary), so none is reinstalled.
+  CLI is a standalone binary, replaced as above), so none is reinstalled.
 - npm 11.21.3 in place of the npm 10.9.9 that Node.js 22.24.0 bundles, whose
   own dependencies had fixable vulnerabilities. The tarball comes from
   `https://registry.npmjs.org/npm/-/npm-11.21.3.tgz` and is checked with
@@ -405,7 +502,8 @@ What the image contains:
   build fails if the base or the running Node disagrees with it.
 - No repository code, no credential and no `PLAYWRIGHT_BROWSERS_PATH`
   setting: a sandbox started from the image behaves like one from the base
-  (with newer apt packages, the newer Node.js and no Go toolchain) until
+  (with newer apt packages, the newer Node.js and Codex CLI, and no Go
+  toolchain) until
   something points Playwright at the browsers path.
 
 The build fails unless Chromium starts headless and renders a page with the
@@ -747,6 +845,17 @@ supervisor stops a run at the budget's moving deadline, never past its
 ceiling, and still stops it at once when its lease is lost or the worker is
 shut down; a SIGTERM drain and hosted `exit_after_run` behave as before.
 
+A run stopped at its deadline or by a shutdown keeps its lease while the
+worker checkpoints it and reports how it ended. If the worker has not done so
+after 5 minutes (1 minute on a shutdown), the supervisor reports the run
+itself, as failed (cancelled on a shutdown), with the reason, trying up to 5 times. A run
+that lost its lease reports nothing, since another worker may hold it.
+
+Stopping a run kills its current command. On a disposable VM the command
+belongs to the `run_as` user, so the worker kills its processes through sudo
+as that user. A command that survives this for 20 seconds is logged and left
+behind, so the run still ends with a report.
+
 A run's budget has a soft deadline (the run's timeout), extensions in steps
 of `run_extension_step_seconds` (default 900) and a hard ceiling,
 `run_ceiling_seconds` (default three times the soft deadline, at most 4
@@ -755,19 +864,26 @@ hours). A manifest's optional `time_budget` (`soft_seconds`, `max_seconds`,
 or the token cost ceiling: a run that reaches the token ceiling winds down.
 
 Near the deadline, a run that is progressing (its diff grew or tests improved
-in the last 10 minutes, or its gate is within 1.5× its usual duration) is
-extended by `min(step, remaining × 1.3)`, where the remaining time comes from
-the gate's measured duration or the agent's `RUSTGRID_PROGRESS:` estimate. A gate
-that is still running with no measured duration yet (a cold cache) counts as
-progressing, bounded by its own limit. A run winds down instead when it shows
-no progress for 20 minutes outside such a gate, fails 3 attempts in a row
-with the same error (a failure the agent is still repairing counts once), has its estimate stop shrinking for two
-extensions in a row, or is 10 minutes from a deadline it cannot extend. Each
-decision is recorded with the sample it was based on.
+in the last 10 minutes, or a gate is running within its command limit) is
+extended by at least one step. While a gate runs, the extension also covers
+the time the gate may still take: up to 1.5× its usual duration, or up to its
+limit when it is past that or has no history yet. A run winds down instead
+when it shows no progress outside such a gate for 20 minutes on ordinary
+missions, or 60 minutes during implementation/repair and pre-gate preparation
+of substantial coding missions (multi-file/repository-wide, or a non-metadata
+mission with a required, applicable signed gate of at least 45 minutes), fails 3 attempts
+in a row with the same error (a failure the agent is still repairing counts
+once), has the agent's `RUSTGRID_PROGRESS:` estimate rise at two extensions in
+a row, or is 10 minutes from a deadline it cannot extend. An estimate that
+stays the same, such as 0 minutes once the agent is done, is not rising, and
+estimates don't count while a gate runs. Each decision is recorded with the
+sample it was based on.
 
 The worker samples each run every `run_sample_interval_seconds` (default
 60), and always again at the checkpoint time 10 minutes before the current
-deadline, so a long interval cannot carry a run past its ceiling. A sample
+deadline, so a long interval cannot carry a run past its ceiling. Two
+decisions are never closer than one interval, or one minute if the interval is
+longer. A sample
 holds the run's phase (from its worker events), its diff and commits against
 the base branch (leaving out paths that were dirty before the agent
 started), the test counts its gates last reported (a compile failure that
@@ -784,19 +900,29 @@ Gate-step durations are kept per repository and step, the last 20 of each, in
 step's command limit comes from it, and its duration is recorded when it
 passes. A failing step often stops early, so its duration isn't recorded. A
 step's limit is
-p90 × 1.5 of its history, or three times the configured limit on its first
-run (cold cache), and never below the configured limit. Deleting the file
+p90 × 1.5 of its history. Until the history holds 3 passing runs, the limit is
+at least three times the configured limit (cold cache). It is never below the
+configured limit. Deleting the file
 resets the history; a corrupt file is ignored and starts empty. Parallel
 runs update the file under a lock on `duration-history-v2.json.lock`, and it is
 bounded to 256 repositories with 64 steps each. Versions before 1.19.2 wrote
 `duration-history.json`, which also held failures. It's no longer read and can
 be deleted.
 
-A gate step running within 1.5× its usual duration (or with no history yet)
-counts as progress, so it doesn't make the run look stalled, and the agent's
-next session gets a full stall window after the gate ends. A step far past its
-usual duration doesn't count, and the run winds down as stalled once
-`stall_after` passes with nothing changing.
+A gate step running within its command limit counts as progress, however long
+it usually takes, so it doesn't make the run look stalled, and the agent's
+next session gets its usual stall window after the gate ends. For substantial
+missions that window starts at the worker's actual phase entry even if the
+sampler missed the transition. The
+limit itself ends a step that hangs. Substantial coding missions also have a
+60-minute default child-output idle timeout and elapsed-time advisory budget;
+explicit signed idle/advisory limits, remaining session time, run deadline and
+hard ceiling still apply. The 60 minutes are a stall/idle tolerance, not an
+automatic extension, extra retry or spending grant. Compact completion-only retry sessions retain the ordinary default idle
+limit. On the one-prompt route an active session drains its terminal usage
+without starting another prompt, and the same hard ceilings still apply.
+Heartbeats, token growth and self-reported progress do not reset the worker's
+no-progress clock.
 
 A run that winds down is checkpointed: the agent's uncommitted work is
 committed as `WIP: <ticket> checkpoint` and pushed to the run's branch, never
@@ -847,6 +973,52 @@ ending run released its claim; the watcher then picks it up like any
 assigned run. When the create is refused or fails, the worker logs it,
 comments on the ticket, and the run ends with its checkpoint message. A
 continued draft pull request stays a draft until a person marks it ready.
+
+### Saving the code when a gate fails
+
+A run that ends on a failed quality gate still ends failed, but its code is
+saved first. The changes are committed as `WIP: <ticket> checkpoint`, with the
+same rules as a checkpoint: no secrets, build output or paths that were dirty
+before the agent started. The commit is pushed to a branch of its own,
+`<branch>-failed-gate-<commit>`, never to the run's branch or the default
+branch.
+
+A draft pull request is opened from that branch. It starts with a notice that
+it is not ready to merge, with the failed gate's output (redacted and cut to
+12,000 characters) and the result of each gate. The worker then reads it back.
+Only when GitHub shows a draft whose head is the saved commit does the run
+call it a draft and link it to the ticket. Otherwise the run's message says
+that this isn't confirmed. Either way it names the branch and the commit, and
+the outcome is reported as a `failed_gate_checkpoint` step.
+
+An open pull request of the run's branch, draft or not, never gets this code:
+it could be marked ready between a check and the push. It keeps its commits,
+body and state, no second pull request is opened, and the run's message names
+the branch that has the code. When a required GitHub check fails, the code is
+in the run's pull request already. That one is left unchanged too, and the
+run's message says not to merge it.
+
+This happens when the run's repair attempts are used up, or when its route
+takes one prompt per run and so can't repair. A hosted run also saves its code
+when a gate times out, runs out of memory, lacks something on the machine, or
+the agent declines to change anything, because its machine is destroyed. A
+worker that keeps its workspace leaves those changes there, and running the
+ticket again picks them up.
+
+Nothing is published after the run was cancelled, lost its lease, reached its
+deadline or was stopped with the worker, or when the agent changed nothing.
+This is checked again before each change, so a run stopped halfway starts
+nothing more, and the step names the branch if the code was already pushed.
+The check is best effort: a push or request already sent to GitHub can't be
+taken back and may still take effect. If the lease was lost, only the worker's
+log says so. If saving fails, the run's
+message says why next to the gate failure.
+
+To go on, start a run from the saved branch with `starting_point`. When it
+passes, it removes the notice; the pull request stays a draft until a person
+marks it ready. A run that starts afresh doesn't use the saved branch, so close
+its pull request and delete the branch once they aren't needed. No follow-up
+run starts by itself.
 
 ## Health and alerts
 
@@ -1066,7 +1238,21 @@ sandbox the way the repository's CI does before each run of the gate:
   `TEST_DB_PER_PROCESS=1` for the gate. The port is read only from a marker
   line the start script prints, so `docker pull` output is never mistaken
   for it. The container is removed after each run
-  of the gate, also when the gate errors or the run is cancelled;
+  of the gate, also when the gate errors or the run is cancelled.
+  Where Docker is not installed or its daemon does not answer, as on
+  RustGrid-hosted VMs, the worker runs the image tag's major version natively
+  instead: only `/usr/lib/postgresql/<major>/bin` (where Debian, Ubuntu and
+  PGDG packages install it, root-owned) is used, never a `pg_ctl` found on
+  `PATH`, and the server must report that major version. It runs as the
+  user the gate runs as, from a 0700 directory of its own under `$TMPDIR`
+  (`/tmp` by default), with password (SCRAM) logins, listening on
+  `127.0.0.1` only, on a random port, with no Unix socket; it is stopped and
+  its directory removed when the container would be. The step's
+  `postgres_server` names what ran: `docker <image>`, or the native server's
+  `postgres --version`. A native server matches the pinned image's major
+  version, not its exact build: the image digest pins the build only where
+  Docker runs it. An image pinned by digest with no version in its tag runs
+  only in Docker;
 - it sets CI's `NEXTEST_TEST_THREADS=4`, `NEXTEST_PROFILE=ci` and
   `TEST_DB_MAX_CONNECTIONS=20`.
 - it gets the workflow's top-level `env:`, as CI's jobs do: its Cargo
@@ -1095,6 +1281,21 @@ is set inside the run user's shell, since sudo's `secure_path` would replace
 it. The cache and `bin` directories are writable only by the worker, except
 on `disposable_vm`, where the worker's group (the run user's) can write them
 too. The gate itself is not told where the cache is.
+
+On `disposable_vm` the worker clones and writes the repository as its own
+user, and every gate runs as the run user, which edits those files through
+the shared group but cannot set their times. Before each gate the run user
+therefore takes over every regular file outside `.git` and `target` that it
+does not own: it copies the file (content, mode and times kept) to a
+temporary sibling that `mktemp` creates exclusively, and renames the copy
+over it. No existing file is overwritten, and a failed step removes only the
+temporary file it created. Without that, `cargo sqlx prepare`'s minimal
+recompile fails to set `src/lib.rs`'s mtime, cleans the whole target
+directory and rebuilds the workspace from scratch. A file it cannot take
+over is a fault of the VM's setup, not of the change: a failed
+`worktree_ownership` step (`classification: infrastructure`) ends the run
+as an infrastructure failure, without running the gate or spending a
+repair attempt on it.
 
 Every preparation step and every attempt of the gate ends before the run's own
 deadline, less two minutes for reporting and cleanup. A step that no longer

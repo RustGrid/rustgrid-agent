@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     agent::AgentProvider,
-    command::{self, CommandOutput, StreamingCommand},
+    command::{self, CommandOutput, ProcessOwner, SUDO, StreamingCommand},
     config::ExecutorConfig,
     reporting::console_event,
     run_error::RunFailure,
@@ -142,9 +142,6 @@ pub(crate) enum Executor {
     },
 }
 
-/// Absolute so the lookup does not depend on a cleared child `PATH`.
-const SUDO: &str = "/usr/bin/sudo";
-
 pub(crate) struct RunCommand<'a> {
     pub args: &'a [String],
     pub cwd: &'a Path,
@@ -175,11 +172,50 @@ impl Executor {
         matches!(self, Self::Local | Self::DisposableVm { .. })
     }
 
+    /// Whose processes this executor's commands are, for stopping them.
+    fn process_owner(&self) -> ProcessOwner<'_> {
+        match self {
+            Self::DisposableVm { run_as } => ProcessOwner::SudoUser(run_as),
+            Self::Local | Self::DockerSandbox { .. } => ProcessOwner::Worker,
+        }
+    }
+
     /// Whether this executor can start a disposable Postgres for a
     /// verification job that asks for one. None of the current executors can,
     /// so such jobs report an error instead of a failed check.
     pub(crate) const fn provides_postgres(&self) -> bool {
         false
+    }
+
+    /// The Codex to run for a policy that pins a Codex CLI version
+    /// (AGENT-108), checked before the agent starts. On the host it is the
+    /// first Codex reporting exactly that version (see
+    /// [`crate::codex_cli`]); a Docker Sandbox runs the template's Codex,
+    /// verified against `codex_version` when the sandbox is prepared, so it
+    /// must be that version. None runs the policy's command as it is; an
+    /// error is the run's refusal.
+    pub(crate) fn pinned_codex_program(
+        &self,
+        policy: &crate::manifest::ExecutionPolicy,
+    ) -> Result<Option<String>> {
+        let Some(version) = policy.pinned_codex_version() else {
+            return Ok(None);
+        };
+        match self {
+            Self::DockerSandbox { codex_version, .. } if codex_version == version => Ok(None),
+            Self::DockerSandbox { codex_version, .. } => Err(RunFailure::HumanIntervention {
+                action: format!(
+                    "This run's policy pins Codex CLI {version} for its model gateway route, and this worker's Docker Sandbox template has Codex {codex_version} (executor.codex_version). Set executor.template to a digest-pinned template with Codex {version} and executor.codex_version to {version} together, restart the worker, then retry"
+                ),
+            }
+            .into()),
+            Self::Local | Self::DisposableVm { .. } => {
+                let program = policy.agent.command.first().map_or("codex", String::as_str);
+                crate::codex_cli::pinned_codex(version, program)
+                    .map(|path| Some(path.display().to_string()))
+                    .map_err(|action| RunFailure::HumanIntervention { action }.into())
+            }
+        }
     }
 
     pub(crate) fn sandbox_name_for_run(run_id: &str) -> String {
@@ -597,6 +633,7 @@ impl Executor {
                     &[]
                 },
                 limits: self.runs_on_host().then_some(request.limits).flatten(),
+                owner: self.process_owner(),
                 on_quiet: request.on_quiet,
             },
             on_line,
@@ -621,6 +658,16 @@ impl Executor {
         command_text: &str,
         request: RunCommand<'_>,
     ) -> Result<CommandOutput> {
+        self.captured_with_progress(handle, command_text, request, None)
+    }
+
+    pub(crate) fn captured_with_progress(
+        &self,
+        handle: &ExecutionHandle,
+        command_text: &str,
+        request: RunCommand<'_>,
+        progress: Option<crate::gate_progress::Output>,
+    ) -> Result<CommandOutput> {
         let args = command::parse(command_text)?;
         let wrapped = self.wrap(
             handle,
@@ -636,7 +683,7 @@ impl Executor {
             request.cwd,
             request.max_workspace_bytes,
         );
-        let result = command::capture_cancellable_with_tick(
+        let result = command::capture_cancellable_observed(
             &shlex::try_join(wrapped.args.iter().map(String::as_str))
                 .context("could not encode executor command")?,
             request.cwd,
@@ -644,8 +691,19 @@ impl Executor {
             request.timeout,
             request.max_output_bytes,
             self.runs_on_host().then_some(request.environment_allowlist),
+            // Docker Sandboxes receive these through the protected env file;
+            // on a disposable VM, sudo keeps them only if they are set here.
+            if self.runs_on_host() {
+                request.extra_environment
+            } else {
+                &[]
+            },
             self.runs_on_host().then_some(request.limits).flatten(),
+            self.process_owner(),
+            None,
+            &mut |_| {},
             request.on_quiet,
+            progress,
         );
         let quota_exceeded = monitor.finish();
         if quota_exceeded {
@@ -680,6 +738,27 @@ impl Executor {
             }
             _ => Ok(format!("127.0.0.1:{port}")),
         }
+    }
+
+    /// Allows exactly `hosts` for this handle's sandbox. The rule disappears
+    /// with the sandbox. Other executors have no network policy of their own.
+    pub(crate) fn allow_hosts(
+        &self,
+        handle: &ExecutionHandle,
+        hosts: &[&str],
+        cwd: &Path,
+        running: &AtomicBool,
+    ) -> Result<()> {
+        let (Self::DockerSandbox { command, .. }, ExecutionHandle::DockerSandbox { name, .. }) =
+            (self, handle)
+        else {
+            return Ok(());
+        };
+        let hosts = hosts
+            .iter()
+            .map(|host| (*host).to_owned())
+            .collect::<Vec<_>>();
+        add_sandbox_allow_rule(command, name, &hosts, cwd, running)
     }
 
     pub(crate) fn destroy(&self, handle: &ExecutionHandle, cwd: &Path) -> Result<()> {
@@ -759,14 +838,15 @@ impl Executor {
                 wrapped.extend(["-w".into(), cwd.display().to_string()]);
                 wrapped.push(name.clone());
                 let env_file = TemporaryEnvFile::create(cwd, allowlist, extra_environment)?;
+                wrapped.extend(["sh".into(), "-c".into()]);
                 if let Some(file) = &env_file {
                     wrapped.extend([
-                        "sh".into(),
-                        "-c".into(),
-                        "set -a; . \"$1\"; set +a; shift; exec \"$@\"".into(),
+                        SANDBOX_RUN_WITH_ENV.into(),
                         "rustgrid-env".into(),
                         file.path.display().to_string(),
                     ]);
+                } else {
+                    wrapped.extend([SANDBOX_RUN.into(), "rustgrid-run".into()]);
                 }
                 wrapped.extend_from_slice(args);
                 Ok(PreparedCommand {
@@ -776,6 +856,18 @@ impl Executor {
             }
             _ => bail!("executor handle does not match configured executor"),
         }
+    }
+}
+
+/// For tests that drive a whole disposable-VM run on a machine without a
+/// run user or passwordless sudo.
+#[cfg(test)]
+pub(crate) mod test_support {
+    thread_local! {
+        /// The run user is the account the test runs as: its commands get
+        /// the run user's shell wrapper without the `sudo` in front of it.
+        pub(crate) static RUN_USER_IS_THIS_ACCOUNT: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
     }
 }
 
@@ -810,12 +902,17 @@ fn run_as_user(
     if !preserved.is_empty() {
         wrapped.push(format!("--preserve-env={}", preserved.join(",")));
     }
+    wrapped.push("--".into());
+    #[cfg(test)]
+    if test_support::RUN_USER_IS_THIS_ACCOUNT.with(std::cell::Cell::get) {
+        // Everything after `sudo ... --` is kept as it is.
+        wrapped.clear();
+    }
     let path = extra_environment
         .iter()
         .find(|(name, _)| name == "PATH")
         .map(|(_, value)| value.clone());
     wrapped.extend([
-        "--".into(),
         "/bin/sh".into(),
         "-c".into(),
         if path.is_some() {
@@ -830,9 +927,27 @@ fn run_as_user(
     wrapped
 }
 
-const RUN_AS_USER: &str = "umask 002; exec \"$@\"";
-/// As `RUN_AS_USER`, with `$1` as `PATH`.
-const RUN_AS_USER_WITH_PATH: &str = "umask 002; PATH=$1; export PATH; shift; exec \"$@\"";
+/// In a Docker Sandbox, as on a disposable VM, the sandbox user's own Cargo
+/// `bin` directory goes first on `PATH`: the worker installs Rust there, and
+/// a template's `PATH` need not contain it. `sbx exec` runs commands with the
+/// template's `PATH`, which the run's environment file never overrides. The
+/// directory is moved to the front if the template already lists it later,
+/// so a template's own `cargo` or `rustc` never shadows the installed
+/// toolchain; empty entries, which would mean the current directory, are
+/// dropped.
+const SANDBOX_RUN: &str = "cargo=\"${CARGO_HOME:-$HOME/.cargo}/bin\"; rest=; set -f; IFS=:; for entry in ${PATH:-}; do [ -n \"$entry\" ] && [ \"$entry\" != \"$cargo\" ] || continue; rest=\"${rest:+$rest:}$entry\"; done; unset IFS; set +f; PATH=\"$cargo${rest:+:$rest}\"; export PATH; exec \"$@\"";
+/// As `SANDBOX_RUN`, after exporting the run's environment file `$1`, so a
+/// `CARGO_HOME` it sets is the one used.
+const SANDBOX_RUN_WITH_ENV: &str = "set -a; . \"$1\"; set +a; shift; cargo=\"${CARGO_HOME:-$HOME/.cargo}/bin\"; rest=; set -f; IFS=:; for entry in ${PATH:-}; do [ -n \"$entry\" ] && [ \"$entry\" != \"$cargo\" ] || continue; rest=\"${rest:+$rest:}$entry\"; done; unset IFS; set +f; PATH=\"$cargo${rest:+:$rest}\"; export PATH; exec \"$@\"";
+
+/// The run user's own Cargo `bin` directory goes first on `PATH`: the worker
+/// installs Rust there, and sudo's `secure_path` does not contain it.
+const RUN_AS_USER: &str = "umask 002; cargo=\"${CARGO_HOME:-$HOME/.cargo}/bin\"; PATH=\"$cargo${PATH:+:$PATH}\"; export PATH; exec \"$@\"";
+/// As `RUN_AS_USER`, with `$1` as `PATH`. Its first entry, the gate's own tool
+/// directory, stays ahead of the Cargo `bin` directory. Empty entries, which
+/// would mean the current directory, are dropped, and the Cargo `bin`
+/// directory appears once.
+const RUN_AS_USER_WITH_PATH: &str = "umask 002; cargo=\"${CARGO_HOME:-$HOME/.cargo}/bin\"; path=; set -f; IFS=:; for entry in $1; do [ -n \"$entry\" ] && [ \"$entry\" != \"$cargo\" ] || continue; if [ -z \"$path\" ]; then path=\"$entry:$cargo\"; else path=\"$path:$entry\"; fi; done; unset IFS; set +f; PATH=\"${path:-$cargo}\"; export PATH; shift; exec \"$@\"";
 
 /// Variables that describe the worker's own account. `sudo -H` gives the run
 /// user its own; carrying the worker's across would point npm, git and the
@@ -1059,7 +1174,7 @@ pub(crate) fn check_claude_template(
     result
 }
 
-/// Adds sandbox-scoped allow rules. Re-adding an existing rule is a no-op.
+/// Allows `hosts` and the browser installation hosts for one sandbox.
 fn allow_sandbox_hosts(
     command: &str,
     name: &str,
@@ -1073,6 +1188,17 @@ fn allow_sandbox_hosts(
             hosts.push((*host).to_owned());
         }
     }
+    add_sandbox_allow_rule(command, name, &hosts, workspace, running)
+}
+
+/// Adds sandbox-scoped allow rules. Re-adding an existing rule is a no-op.
+fn add_sandbox_allow_rule(
+    command: &str,
+    name: &str,
+    hosts: &[String],
+    workspace: &Path,
+    running: &AtomicBool,
+) -> Result<()> {
     let args = [
         "policy".to_owned(),
         "allow".to_owned(),
@@ -1472,6 +1598,129 @@ mod tests {
         }
     }
 
+    fn codex_policy(
+        program: &str,
+        codex_version: Option<&str>,
+    ) -> crate::manifest::ExecutionPolicy {
+        let mut agent = serde_json::json!({
+            "provider": "codex",
+            "command": [program, "exec", "--json"],
+            "environment_allowlist": ["PATH"]
+        });
+        if let Some(version) = codex_version {
+            agent["codex_version"] = version.into();
+        }
+        serde_json::from_value(serde_json::json!({
+            "policy_version": 2,
+            "agent": agent,
+            "quality_gates": [],
+            "timeout_seconds": 3600,
+            "sandbox": {"mode":"workspace_write","network_access":true,"writable_roots":["."],"approval_policy":"never"}
+        }))
+        .unwrap()
+    }
+
+    fn sandbox_executor(codex_version: &str) -> Executor {
+        Executor::DockerSandbox {
+            command: "sbx".into(),
+            template: "default".into(),
+            codex_version: codex_version.into(),
+            claude_template: None,
+            claude_version: None,
+            gemini_template: None,
+            gemini_version: None,
+            cpus: 4,
+            memory: "8g".into(),
+        }
+    }
+
+    /// A script named `codex` that reports `line`, in its own directory.
+    #[cfg(unix)]
+    fn fake_codex(dir: &Path, line: &str) -> String {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join("codex");
+        std::fs::write(&path, format!("#!/bin/sh\necho '{line}'\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.display().to_string()
+    }
+
+    /// AGENT-108: a run pinned to a Codex CLI runs exactly that one on the
+    /// host, or is refused before the agent starts; a run from a RustGrid
+    /// release without pins runs its command as before.
+    #[cfg(unix)]
+    #[test]
+    fn a_pinned_codex_runs_only_if_this_host_has_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let openai = fake_codex(&dir.path().join("openai"), "codex-cli 0.180.0");
+        for executor in [
+            Executor::Local,
+            Executor::DisposableVm {
+                run_as: "rustgrid-run".into(),
+            },
+        ] {
+            assert_eq!(
+                executor
+                    .pinned_codex_program(&codex_policy(&openai, Some("0.180.0")))
+                    .unwrap(),
+                Some(openai.clone())
+            );
+            let refused = executor
+                .pinned_codex_program(&codex_policy(&openai, Some("0.144.4")))
+                .unwrap_err();
+            let failure = refused
+                .downcast_ref::<RunFailure>()
+                .expect("a typed refusal");
+            assert!(
+                matches!(failure, RunFailure::HumanIntervention { action }
+                    if action.contains("pins Codex CLI 0.144.4")
+                        && action.contains("reports \"codex-cli 0.180.0\"")),
+                "{failure}"
+            );
+            let missing = dir.path().join("missing/codex").display().to_string();
+            let refused = executor
+                .pinned_codex_program(&codex_policy(&missing, Some("0.180.0")))
+                .unwrap_err();
+            assert!(refused.to_string().contains("not found"), "{refused:#}");
+            // No pin: the command runs as signed, whatever is installed.
+            assert_eq!(
+                executor
+                    .pinned_codex_program(&codex_policy(&missing, None))
+                    .unwrap(),
+                None
+            );
+        }
+    }
+
+    /// A Docker Sandbox runs its template's Codex, which preparation
+    /// verifies against `codex_version`; a run pinned to another is
+    /// refused, and the defaults are not changed for it.
+    #[test]
+    fn a_docker_sandbox_takes_only_a_run_pinned_to_its_template_codex() {
+        let executor = sandbox_executor("0.144.4");
+        assert_eq!(
+            executor
+                .pinned_codex_program(&codex_policy("codex", Some("0.144.4")))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            executor
+                .pinned_codex_program(&codex_policy("codex", None))
+                .unwrap(),
+            None
+        );
+        let refused = executor
+            .pinned_codex_program(&codex_policy("codex", Some("0.180.0")))
+            .unwrap_err();
+        assert!(
+            matches!(refused.downcast_ref::<RunFailure>(),
+                Some(RunFailure::HumanIntervention { action })
+                    if action.contains("0.180.0") && action.contains("executor.codex_version")),
+            "{refused:#}"
+        );
+    }
+
     #[test]
     fn sandbox_names_are_stable_and_safe() {
         assert_eq!(sandbox_name("run/123?").len(), 41);
@@ -1635,7 +1884,18 @@ mod tests {
             command.args[0..4],
             ["sbx", "exec", "-w", workspace.to_str().unwrap()]
         );
-        assert_eq!(command.args[4..], ["rustgrid-test", "cargo", "test"]);
+        assert_eq!(
+            command.args[4..],
+            [
+                "rustgrid-test",
+                "sh",
+                "-c",
+                SANDBOX_RUN,
+                "rustgrid-run",
+                "cargo",
+                "test"
+            ]
+        );
 
         let interactive = executor
             .wrap(
@@ -1764,6 +2024,40 @@ esac
 
     #[cfg(unix)]
     #[test]
+    fn extra_hosts_are_allowed_exactly_and_only_for_the_runs_sandbox() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path();
+        write_sandbox_fixture(workspace, "printf '%s\\n' \"$0 $*\" >> calls\n");
+        let executor = Executor::DockerSandbox {
+            command: "/bin/sh".into(),
+            template: "pinned-template".into(),
+            codex_version: "1.2.3".into(),
+            claude_template: None,
+            claude_version: None,
+            gemini_template: None,
+            gemini_version: None,
+            cpus: 1,
+            memory: "1g".into(),
+        };
+        let handle = ExecutionHandle::retained_sandbox("rustgrid-one");
+        let running = AtomicBool::new(true);
+        let hosts = crate::rust_toolchain::DOWNLOAD_HOSTS;
+        executor
+            .allow_hosts(&handle, hosts, workspace, &running)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(workspace.join("calls")).unwrap(),
+            "policy allow network --sandbox rustgrid-one static.rust-lang.org:443,index.crates.io:443,static.crates.io:443\n"
+        );
+        assert!(
+            !BROWSER_INSTALL_HOSTS
+                .iter()
+                .any(|host| hosts.contains(host))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn browser_policy_failure_preserves_retained_sandbox_and_prevents_execution() {
         let directory = tempfile::tempdir().unwrap();
         let workspace = directory.path();
@@ -1860,7 +2154,7 @@ esac
                 "--",
                 "/bin/sh",
                 "-c",
-                "umask 002; exec \"$@\"",
+                RUN_AS_USER,
                 "rustgrid-run",
                 "claude",
                 "--print",
@@ -1882,7 +2176,13 @@ esac
             )],
         );
         assert!(args.contains(&"--preserve-env=PATH".to_owned()), "{args:?}");
-        assert!(!args.iter().any(|arg| arg.contains("HOME")), "{args:?}");
+        // The shell script itself reads the run user's own HOME.
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg != RUN_AS_USER && arg.contains("HOME")),
+            "{args:?}"
+        );
     }
 
     #[test]
@@ -1909,15 +2209,160 @@ esac
         let output = std::process::Command::new("/bin/sh")
             .args(&args[script - 1..])
             .env("PATH", "/usr/bin:/bin")
+            .env("HOME", "/home/run")
+            .env_remove("CARGO_HOME")
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         assert_eq!(
             String::from_utf8(output.stdout).unwrap().trim(),
-            "/run/gate-tools/bin:/usr/bin:/bin"
+            "/run/gate-tools/bin:/home/run/.cargo/bin:/usr/bin:/bin"
         );
-        let without = run_as_user("rustgrid-run", &["true".into()], &[], &[]);
-        assert!(without.contains(&RUN_AS_USER.to_owned()));
+    }
+
+    #[test]
+    fn disposable_vm_never_puts_an_empty_entry_on_path() {
+        let path_for = |path: &str| {
+            let args = run_as_user(
+                "rustgrid-run",
+                &[
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf '%s' \"$PATH\"".into(),
+                ],
+                &[],
+                &[("PATH".into(), path.into())],
+            );
+            let script = args.iter().position(|arg| arg == "-c").unwrap();
+            let output = std::process::Command::new("/bin/sh")
+                .args(&args[script..])
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", "/home/run")
+                .env_remove("CARGO_HOME")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{path:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let cargo = "/home/run/.cargo/bin";
+        for (given, expected) in [
+            ("", cargo.to_owned()),
+            (":", cargo.to_owned()),
+            ("/tools", format!("/tools:{cargo}")),
+            ("/tools:", format!("/tools:{cargo}")),
+            (":/tools", format!("/tools:{cargo}")),
+            ("/tools::/usr/bin:", format!("/tools:{cargo}:/usr/bin")),
+            (cargo, cargo.to_owned()),
+            (
+                &format!("/tools:{cargo}:/usr/bin"),
+                format!("/tools:{cargo}:/usr/bin"),
+            ),
+            ("/a*:/usr/bin", format!("/a*:{cargo}:/usr/bin")),
+        ] {
+            let path = path_for(given);
+            assert_eq!(path, expected, "{given:?}");
+            assert!(path.split(':').all(|entry| !entry.is_empty()), "{path}");
+        }
+    }
+
+    #[test]
+    fn disposable_vm_puts_the_run_users_cargo_on_path() {
+        let args = run_as_user(
+            "rustgrid-run",
+            &["printenv".into(), "PATH".into()],
+            &[],
+            &[],
+        );
+        let script = args.iter().position(|arg| arg == "-c").unwrap();
+        let output = std::process::Command::new("/bin/sh")
+            .args(&args[script..])
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", "/home/run")
+            .env_remove("CARGO_HOME")
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim(),
+            "/home/run/.cargo/bin:/usr/bin:/bin"
+        );
+    }
+
+    #[test]
+    fn sandbox_commands_put_the_sandbox_users_cargo_on_path() {
+        // AGENT-106: Docker's Claude template has no Cargo `bin` on `PATH`,
+        // so the toolchain the worker installed was not found.
+        let run = |script: &str, extra: &[&str], path: &str, cargo_home: Option<&str>| {
+            let mut command = std::process::Command::new("/bin/sh");
+            command
+                .args(["-c", script])
+                .args(extra)
+                .args(["/bin/sh", "-c", "printf '%s' \"$PATH\""])
+                .env("PATH", path)
+                .env("HOME", "/home/agent")
+                .env_remove("CARGO_HOME");
+            if let Some(cargo_home) = cargo_home {
+                command.env("CARGO_HOME", cargo_home);
+            }
+            String::from_utf8(command.output().unwrap().stdout)
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+        assert_eq!(
+            run(
+                SANDBOX_RUN,
+                &["rustgrid-run"],
+                "/usr/local/bin:/usr/bin:/bin",
+                None
+            ),
+            "/home/agent/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+        );
+        // Moved ahead of a template's own Rust, listed once, and never with
+        // an empty entry (the current directory).
+        assert_eq!(
+            run(
+                SANDBOX_RUN,
+                &["rustgrid-run"],
+                "/usr/local/bin:/usr/bin:/home/agent/.cargo/bin",
+                None
+            ),
+            "/home/agent/.cargo/bin:/usr/local/bin:/usr/bin"
+        );
+        assert_eq!(
+            run(
+                SANDBOX_RUN,
+                &["rustgrid-run"],
+                "::/home/agent/.cargo/bin:/usr/bin::/home/agent/.cargo/bin:",
+                None
+            ),
+            "/home/agent/.cargo/bin:/usr/bin"
+        );
+        assert_eq!(
+            run(SANDBOX_RUN, &["rustgrid-run"], "", None),
+            "/home/agent/.cargo/bin"
+        );
+        assert_eq!(
+            run(
+                SANDBOX_RUN,
+                &["rustgrid-run"],
+                "/usr/bin",
+                Some("/opt/cargo")
+            ),
+            "/opt/cargo/bin:/usr/bin"
+        );
+        // A CARGO_HOME from the run's environment file is the one used.
+        let directory = tempfile::tempdir().unwrap();
+        let env_file = directory.path().join("env");
+        fs::write(&env_file, "CARGO_HOME='/run/cargo'\n").unwrap();
+        assert_eq!(
+            run(
+                SANDBOX_RUN_WITH_ENV,
+                &["rustgrid-env", env_file.to_str().unwrap()],
+                "/usr/bin",
+                None
+            ),
+            "/run/cargo/bin:/usr/bin"
+        );
     }
 
     #[test]
@@ -1986,5 +2431,42 @@ esac
             assert!(is_sandbox_environment_control(name), "accepted {name}");
         }
         assert!(!is_sandbox_environment_control("CI"));
+    }
+
+    /// A disposable VM's sudo keeps only the variables set on sudo itself, so
+    /// a captured command (the gate's migrations, the gate) must receive the
+    /// worker's extra environment, as a streamed one does.
+    #[test]
+    fn a_captured_host_command_receives_the_extra_environment() {
+        let directory = tempfile::tempdir().unwrap();
+        let running = AtomicBool::new(true);
+        let allowlist = vec!["PATH".to_owned()];
+        let extra = vec![(
+            "RUSTGRID_TEST_DATABASE_URL".to_owned(),
+            "postgres://gate@127.0.0.1:5432/gate".to_owned(),
+        )];
+        let output = Executor::Local
+            .captured(
+                &ExecutionHandle::Local,
+                "sh -c 'printf %s \"$RUSTGRID_TEST_DATABASE_URL\"'",
+                RunCommand {
+                    args: &[],
+                    cwd: directory.path(),
+                    stdin_text: None,
+                    running: &running,
+                    timeout: Duration::from_secs(10),
+                    idle_timeout: None,
+                    output_is_activity: None,
+                    max_output_bytes: 64 * 1024,
+                    environment_allowlist: &allowlist,
+                    extra_environment: &extra,
+                    limits: None,
+                    max_workspace_bytes: u64::MAX,
+                    on_quiet: None,
+                },
+            )
+            .unwrap();
+        assert!(output.status.success(), "{}", output.stderr);
+        assert_eq!(output.stdout, "postgres://gate@127.0.0.1:5432/gate");
     }
 }

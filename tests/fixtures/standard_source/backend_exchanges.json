@@ -1,0 +1,166 @@
+{
+ "source": {
+  "what": "Exchanges on the Standard source route between this worker and the real RustGrid backend, recorded by the backend. See README.md beside this file.",
+  "backend_repository": "RustGrid/rustgrid",
+  "backend_commit": "7f4952036a38695af2af60e17f4b83dfb6aa50ce",
+  "backend_route": "crates/ticket-http/src/agents/standard_source.rs",
+  "backend_harness": "apps/ticket-cmd/tests/it/standard_sites_it.rs (World) with tests/fixtures/standard_source/backend_harness/worker_interop.rs",
+  "worker_test": "standard::tests::live_backend_interoperability",
+  "worker_base_commit": "3ce5069fee5e9cabf56cc149549ce561454d0833",
+  "database": "PostgreSQL 18.7, private throwaway instance",
+  "captured_on": "2026-12-29",
+  "recorded": "method, path, request body, status and response body, as text; no header, so no credential"
+ },
+ "scenarios": {
+  "denied_not_admitted": {
+   "run_id": "84c81b91-d567-4d9a-95dc-8de322b5d1b8",
+   "exchanges": [
+    {
+     "method": "GET",
+     "path": "/api/v1/agent-runs/84c81b91-d567-4d9a-95dc-8de322b5d1b8/standard-source",
+     "request_body": "",
+     "status": 409,
+     "response_body": "{\"code\":\"standard_run_not_admitted\",\"message\":\"this run was not admitted to its site before its inputs were delivered, so it cannot build a Standard site\",\"request_id\":\"a8e182ee-7a0d-416a-aff2-83cbd1bd5277\",\"error\":\"this run was not admitted to its site before its inputs were delivered, so it cannot build a Standard site\",\"where_\":\"http.standard_source.read\"}"
+    }
+   ]
+  },
+  "denied_not_bound": {
+   "run_id": "84c81b91-d567-4d9a-95dc-8de322b5d1b8",
+   "exchanges": [
+    {
+     "method": "GET",
+     "path": "/api/v1/agent-runs/84c81b91-d567-4d9a-95dc-8de322b5d1b8/standard-source",
+     "request_body": "",
+     "status": 403,
+     "response_body": "{\"code\":\"standard_source_not_bound\",\"message\":\"this credential cannot reach a site through this run\",\"request_id\":\"8720af92-2818-4e88-9e41-b03cb7ee2865\",\"error\":\"this credential cannot reach a site through this run\",\"where_\":\"http.standard_source.read\"}"
+    }
+   ]
+  },
+  "first_build": {
+   "run_id": "0e577de3-637c-4363-babc-ab97c59767da",
+   "exchanges": [
+    {
+     "method": "GET",
+     "path": "/api/v1/agent-runs/0e577de3-637c-4363-babc-ab97c59767da/standard-source",
+     "request_body": "",
+     "status": 200,
+     "response_body": "{\"head\":null,\"files\":[]}"
+    },
+    {
+     "method": "POST",
+     "path": "/api/v1/agent-runs/0e577de3-637c-4363-babc-ab97c59767da/standard-source",
+     "request_body": "{\"expected_head\":null,\"files\":[{\"path\":\"README.md\",\"content_hex\":\"436f726e65722042616b6572790a\"},{\"path\":\"rustgrid-site.json\",\"content_hex\":\"7b22666f726d6174223a312c226275696c646572223a22737461746963222c226f7574707574223a2273697465227d\"},{\"path\":\"site/index.html\",\"content_hex\":\"3c21646f63747970652068746d6c3e3c7469746c653e436f726e65722042616b6572793c2f7469746c653e3c68313e436f726e65722042616b6572793c2f68313e3c6120687265663d2268747470733a2f2f626f6f6b696e672e6578616d706c652f636f726e65722d62616b657279223e426f6f6b2061207461626c653c2f613e0a\"}],\"summary\":\"The bakery's first site, with its booking link\",\"idempotency_key\":\"standard-source-0e577de3-637c-4363-babc-ab97c59767da-e058d090ac4dbe40a81f68585070bfd326de9411c9f25b27b2619958e2da6feb\"}",
+     "status": 200,
+     "response_body": "{\"revision\":\"67b97b4aef949b7e812dfda8e28d5a092d6dc32e\",\"release_id\":\"rel_75d4f5bfc505f8d10d540f9628714fe6e81bdeca5895cb5a2718de2320ab2ef9\",\"outcome\":\"built\",\"version_id\":\"6f22ddcf-d456-4201-a924-64ac7ed69a2c\",\"replayed\":false}"
+    }
+   ]
+  },
+  "retry_replays": {
+   "run_id": "0e577de3-637c-4363-babc-ab97c59767da",
+   "exchanges": [
+    {
+     "method": "GET",
+     "path": "/api/v1/agent-runs/0e577de3-637c-4363-babc-ab97c59767da/standard-source",
+     "request_body": "",
+     "status": 200,
+     "response_body": "{\"head\":null,\"files\":[]}"
+    },
+    {
+     "method": "POST",
+     "path": "/api/v1/agent-runs/0e577de3-637c-4363-babc-ab97c59767da/standard-source",
+     "request_body": "{\"expected_head\":null,\"files\":[{\"path\":\"README.md\",\"content_hex\":\"436f726e65722042616b6572790a\"},{\"path\":\"rustgrid-site.json\",\"content_hex\":\"7b22666f726d6174223a312c226275696c646572223a22737461746963222c226f7574707574223a2273697465227d\"},{\"path\":\"site/index.html\",\"content_hex\":\"3c21646f63747970652068746d6c3e3c7469746c653e436f726e65722042616b6572793c2f7469746c653e3c68313e436f726e65722042616b6572793c2f68313e3c6120687265663d2268747470733a2f2f626f6f6b696e672e6578616d706c652f636f726e65722d62616b657279223e426f6f6b2061207461626c653c2f613e0a\"}],\"summary\":\"The bakery's first site, with its booking link\",\"idempotency_key\":\"standard-source-0e577de3-637c-4363-babc-ab97c59767da-e058d090ac4dbe40a81f68585070bfd326de9411c9f25b27b2619958e2da6feb\"}",
+     "status": 200,
+     "response_body": "{\"revision\":\"67b97b4aef949b7e812dfda8e28d5a092d6dc32e\",\"release_id\":\"rel_75d4f5bfc505f8d10d540f9628714fe6e81bdeca5895cb5a2718de2320ab2ef9\",\"outcome\":\"built\",\"version_id\":\"6f22ddcf-d456-4201-a924-64ac7ed69a2c\",\"replayed\":true}"
+    }
+   ]
+  },
+  "key_reused": {
+   "run_id": "0e577de3-637c-4363-babc-ab97c59767da",
+   "exchanges": [
+    {
+     "method": "POST",
+     "path": "/api/v1/agent-runs/0e577de3-637c-4363-babc-ab97c59767da/standard-source",
+     "request_body": "{\"expected_head\":null,\"files\":[{\"path\":\"README.md\",\"content_hex\":\"436f726e65722042616b6572790a\"},{\"path\":\"rustgrid-site.json\",\"content_hex\":\"7b22666f726d6174223a312c226275696c646572223a22737461746963222c226f7574707574223a2273697465227d\"},{\"path\":\"site/index.html\",\"content_hex\":\"3c21646f63747970652068746d6c3e3c7469746c653e436f726e65722042616b6572793c2f7469746c653e3c68313e436f726e65722042616b6572793c2f68313e3c6120687265663d2268747470733a2f2f626f6f6b696e672e6578616d706c652f636f726e65722d62616b657279223e426f6f6b2061207461626c653c2f613e0a\"}],\"summary\":\"Another summary under the same key\",\"idempotency_key\":\"standard-source-0e577de3-637c-4363-babc-ab97c59767da-e058d090ac4dbe40a81f68585070bfd326de9411c9f25b27b2619958e2da6feb\"}",
+     "status": 409,
+     "response_body": "{\"code\":\"idempotency_key_reused\",\"message\":\"the idempotency key was already used for a different request\",\"request_id\":\"f54d1813-1ed6-494d-9a1b-4e013295fe10\",\"error\":\"the idempotency key was already used for a different request\",\"where_\":\"http.standard_source.submit\"}"
+    }
+   ]
+  },
+  "unchanged": {
+   "run_id": "546b9338-276b-4b38-9d92-b3b1b154f72e",
+   "exchanges": [
+    {
+     "method": "GET",
+     "path": "/api/v1/agent-runs/546b9338-276b-4b38-9d92-b3b1b154f72e/standard-source",
+     "request_body": "",
+     "status": 200,
+     "response_body": "{\"head\":\"67b97b4aef949b7e812dfda8e28d5a092d6dc32e\",\"files\":[{\"path\":\"README.md\",\"content_hex\":\"436f726e65722042616b6572790a\"},{\"path\":\"rustgrid-site.json\",\"content_hex\":\"7b22666f726d6174223a312c226275696c646572223a22737461746963222c226f7574707574223a2273697465227d\"},{\"path\":\"site/index.html\",\"content_hex\":\"3c21646f63747970652068746d6c3e3c7469746c653e436f726e65722042616b6572793c2f7469746c653e3c68313e436f726e65722042616b6572793c2f68313e3c6120687265663d2268747470733a2f2f626f6f6b696e672e6578616d706c652f636f726e65722d62616b657279223e426f6f6b2061207461626c653c2f613e0a\"}]}"
+    },
+    {
+     "method": "POST",
+     "path": "/api/v1/agent-runs/546b9338-276b-4b38-9d92-b3b1b154f72e/standard-source",
+     "request_body": "{\"expected_head\":\"67b97b4aef949b7e812dfda8e28d5a092d6dc32e\",\"files\":[{\"path\":\"README.md\",\"content_hex\":\"436f726e65722042616b6572790a0a4f70656e696e6720686f757273206c69766520696e20736974652f696e6465782e68746d6c2e0a\"},{\"path\":\"rustgrid-site.json\",\"content_hex\":\"7b22666f726d6174223a312c226275696c646572223a22737461746963222c226f7574707574223a2273697465227d\"},{\"path\":\"site/index.html\",\"content_hex\":\"3c21646f63747970652068746d6c3e3c7469746c653e436f726e65722042616b6572793c2f7469746c653e3c68313e436f726e65722042616b6572793c2f68313e3c6120687265663d2268747470733a2f2f626f6f6b696e672e6578616d706c652f636f726e65722d62616b657279223e426f6f6b2061207461626c653c2f613e0a\"}],\"summary\":\"Notes for whoever changes the site next\",\"idempotency_key\":\"standard-source-546b9338-276b-4b38-9d92-b3b1b154f72e-18cf712166d11d52c7b496452dfa8773182cdda0f271693bfcb8310109ef7045\"}",
+     "status": 200,
+     "response_body": "{\"revision\":\"479b4b5ef754c866fd7b119ea647100b78952c67\",\"release_id\":\"rel_75d4f5bfc505f8d10d540f9628714fe6e81bdeca5895cb5a2718de2320ab2ef9\",\"outcome\":\"unchanged\",\"version_id\":null,\"replayed\":false}"
+    }
+   ]
+  },
+  "head_moved_setup": {
+   "run_id": "bedc4c94-ff08-4df5-9d32-208f3e3a098b",
+   "exchanges": [
+    {
+     "method": "GET",
+     "path": "/api/v1/agent-runs/bedc4c94-ff08-4df5-9d32-208f3e3a098b/standard-source",
+     "request_body": "",
+     "status": 200,
+     "response_body": "{\"head\":null,\"files\":[]}"
+    },
+    {
+     "method": "POST",
+     "path": "/api/v1/agent-runs/bedc4c94-ff08-4df5-9d32-208f3e3a098b/standard-source",
+     "request_body": "{\"expected_head\":null,\"files\":[{\"path\":\"README.md\",\"content_hex\":\"436f726e65722042616b6572790a\"},{\"path\":\"rustgrid-site.json\",\"content_hex\":\"7b22666f726d6174223a312c226275696c646572223a22737461746963222c226f7574707574223a2273697465227d\"},{\"path\":\"site/index.html\",\"content_hex\":\"3c21646f63747970652068746d6c3e3c7469746c653e436f726e65722042616b6572793c2f7469746c653e3c68313e436f726e65722042616b6572793c2f68313e3c6120687265663d2268747470733a2f2f626f6f6b696e672e6578616d706c652f636f726e65722d62616b657279223e426f6f6b2061207461626c653c2f613e0a\"}],\"summary\":\"The bakery's first site, with its booking link\",\"idempotency_key\":\"standard-source-bedc4c94-ff08-4df5-9d32-208f3e3a098b-e058d090ac4dbe40a81f68585070bfd326de9411c9f25b27b2619958e2da6feb\"}",
+     "status": 200,
+     "response_body": "{\"revision\":\"e8f985848118852ed2b99e0dc8b9fe236f8779de\",\"release_id\":\"rel_75d4f5bfc505f8d10d540f9628714fe6e81bdeca5895cb5a2718de2320ab2ef9\",\"outcome\":\"built\",\"version_id\":\"57ba981f-3596-4eec-bd7d-5e0a13bb7c0b\",\"replayed\":false}"
+    }
+   ]
+  },
+  "head_moved": {
+   "run_id": "006b3adc-3f32-478a-9dc3-8e912a8883d7",
+   "exchanges": [
+    {
+     "method": "GET",
+     "path": "/api/v1/agent-runs/006b3adc-3f32-478a-9dc3-8e912a8883d7/standard-source",
+     "request_body": "",
+     "status": 200,
+     "response_body": "{\"head\":null,\"files\":[]}"
+    },
+    {
+     "method": "POST",
+     "path": "/api/v1/agent-runs/006b3adc-3f32-478a-9dc3-8e912a8883d7/standard-source",
+     "request_body": "{\"expected_head\":null,\"files\":[{\"path\":\"README.md\",\"content_hex\":\"436f726e65722042616b6572790a\"},{\"path\":\"rustgrid-site.json\",\"content_hex\":\"7b22666f726d6174223a312c226275696c646572223a22737461746963222c226f7574707574223a2273697465227d\"},{\"path\":\"site/index.html\",\"content_hex\":\"3c21646f63747970652068746d6c3e3c7469746c653e436f726e65722042616b6572793c2f7469746c653e3c68313e436f726e65722042616b6572793c2f68313e3c6120687265663d2268747470733a2f2f626f6f6b696e672e6578616d706c652f636f726e65722d62616b657279223e426f6f6b2061207461626c653c2f613e0a\"}],\"summary\":\"The bakery's first site, with its booking link\",\"idempotency_key\":\"standard-source-006b3adc-3f32-478a-9dc3-8e912a8883d7-e058d090ac4dbe40a81f68585070bfd326de9411c9f25b27b2619958e2da6feb\"}",
+     "status": 409,
+     "response_body": "{\"code\":\"source_head_moved\",\"message\":\"the site's source moved since this run read it\",\"request_id\":\"aed3b23b-adc3-4600-9ac1-2e888a506c14\",\"error\":\"the site's source moved since this run read it\",\"where_\":\"http.standard_source.submit\"}"
+    }
+   ]
+  },
+  "build_refused": {
+   "run_id": "006b3adc-3f32-478a-9dc3-8e912a8883d7",
+   "exchanges": [
+    {
+     "method": "GET",
+     "path": "/api/v1/agent-runs/006b3adc-3f32-478a-9dc3-8e912a8883d7/standard-source",
+     "request_body": "",
+     "status": 200,
+     "response_body": "{\"head\":null,\"files\":[]}"
+    },
+    {
+     "method": "POST",
+     "path": "/api/v1/agent-runs/006b3adc-3f32-478a-9dc3-8e912a8883d7/standard-source",
+     "request_body": "{\"expected_head\":null,\"files\":[{\"path\":\"README.md\",\"content_hex\":\"436f726e65722042616b6572790a\"},{\"path\":\"rustgrid-site.json\",\"content_hex\":\"7b22666f726d6174223a312c226275696c646572223a22737461746963222c226f7574707574223a2273697465227d\"},{\"path\":\"site/.env\",\"content_hex\":\"53594e5448455449433d310a\"},{\"path\":\"site/index.html\",\"content_hex\":\"3c21646f63747970652068746d6c3e3c7469746c653e436f726e65722042616b6572793c2f7469746c653e3c68313e436f726e65722042616b6572793c2f68313e3c6120687265663d2268747470733a2f2f626f6f6b696e672e6578616d706c652f636f726e65722d62616b657279223e426f6f6b2061207461626c653c2f613e0a\"}],\"summary\":\"The bakery's first site, with its booking link\",\"idempotency_key\":\"standard-source-006b3adc-3f32-478a-9dc3-8e912a8883d7-34e808716e585c975ae851d5191903b56769eff74e436537178ad88a67f8d4a5\"}",
+     "status": 400,
+     "response_body": "{\"code\":\"site_build_refused\",\"message\":\"credentials, keys, logs and dependency folders are not kept in a site\",\"request_id\":\"561d7b10-e3ba-49bd-b9a4-f3227376b419\",\"error\":\"credentials, keys, logs and dependency folders are not kept in a site\",\"where_\":\"http.standard_source.submit\",\"details\":{\"path\":\"site/.env\",\"reason\":\"forbidden_file\"}}"
+    }
+   ]
+  }
+ }
+}

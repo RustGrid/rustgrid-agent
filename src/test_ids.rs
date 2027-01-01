@@ -7,17 +7,18 @@
 //! (`cargo llvm-cov nextest` writes it under `target/llvm-cov-target/`). The
 //! worker does not turn it on: a repository without it reports no tests.
 //!
-//! A report counts only when the gate wrote it: the worker lists the
-//! candidate files before the gate runs, and takes a file only if it is new
-//! or changed since and was last written while the gate ran. A report the
-//! agent left in the workspace, or one from an earlier gate, is not this
-//! gate's. When a report the gate wrote cannot be read, is not JUnit, or
+//! A report is an unverified runner statement, not independent proof that
+//! a test executed. The worker snapshots candidates immediately before each
+//! command attempt and reads only new/changed reports with times inside that
+//! attempt. Unchanged earlier/agent-planted reports are excluded. This does
+//! not prove a report written by repository-controlled code is truthful. When a report the gate wrote cannot be read, is not JUnit, or
 //! names a test outside RustGrid's bounds, the gate lists no tests at all:
 //! never part of a list, never a guess. The list is the run's own statement;
 //! RustGrid stores it unverified.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -28,8 +29,14 @@ pub const MAX_TEST_ID_CHARS: usize = 300;
 /// The most identifier text one report carries, so a list within the count
 /// bound cannot push the gate report past the API's body limit.
 const MAX_TEST_ID_BYTES: usize = 256 * 1024;
-/// The largest JUnit file the worker reads.
+/// Maximum total JUnit bytes read for one attempt, not per file.
 const MAX_REPORT_BYTES: u64 = 32 * 1024 * 1024;
+/// Bound both directory scans and parser storage for untrusted reports.
+const MAX_SCAN_ENTRIES: usize = 4096;
+const MAX_CANDIDATES: usize = 128;
+const MAX_DISTINCT_IDS: usize = 100_000;
+const MAX_XML_DEPTH: usize = 128;
+const MAX_ATTRIBUTES: usize = 64;
 /// The most JUnit files one gate's tests are read from.
 const MAX_REPORTS: usize = 16;
 /// How far a file's time may be from the gate's start or end and still count.
@@ -47,146 +54,287 @@ pub enum ReportedTests {
     Counted(usize),
 }
 
-/// The JUnit files present before a gate ran, with when each was last
-/// written and its length.
+/// A stored snapshot of file metadata. Identity is compared before/after
+/// opening so an agent-controlled path substitution is never read as the
+/// discovered report. On Unix we also refuse multi-link regular files.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Stamp {
+    modified: SystemTime,
+    length: u64,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+fn stamp(metadata: &fs::Metadata) -> Option<Stamp> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    Some(Stamp {
+        modified: metadata.modified().ok()?,
+        length: metadata.len(),
+        #[cfg(unix)]
+        device: metadata.dev(),
+        #[cfg(unix)]
+        inode: metadata.ino(),
+        #[cfg(unix)]
+        changed: (metadata.ctime(), metadata.ctime_nsec()),
+    })
+}
+
+/// The JUnit files present immediately before one command attempt. A failed
+/// or oversized initial scan means we cannot establish freshness; omit.
 #[derive(Debug, Default)]
 pub struct ReportSnapshot {
-    files: BTreeMap<PathBuf, (SystemTime, u64)>,
+    files: Option<BTreeMap<PathBuf, Stamp>>,
+    // Open the checkout itself before running the command, and never read
+    // data by resolving an arbitrary pathname after that command runs.
+    root: Option<fs::File>,
 }
 
 impl ReportSnapshot {
-    /// The candidate reports in the checkout at `root` now.
     pub fn take(root: &Path) -> Self {
-        Self {
-            files: candidate_reports(root)
+        let handle = open_root(root);
+        let files = handle.as_ref().and_then(|_| {
+            candidate_reports(root)?
                 .into_iter()
-                .filter_map(|path| {
-                    let metadata = fs::symlink_metadata(&path).ok()?;
-                    Some((path, (metadata.modified().ok()?, metadata.len())))
+                .map(|path| {
+                    let metadata = fs::symlink_metadata(root.join(&path)).ok()?;
+                    Some((path, stamp(&metadata)?))
                 })
-                .collect(),
+                .collect()
+        });
+        Self {
+            files,
+            root: handle,
         }
     }
 
-    /// The tests in the reports the gate wrote between `started` and
-    /// `finished`, or `None` when it wrote none or one cannot be used.
     pub fn tests_since(
         &self,
         root: &Path,
         started: SystemTime,
         finished: SystemTime,
     ) -> Option<ReportedTests> {
-        // File times can lag the clock by a tick of the file system.
+        let files = self.files.as_ref()?;
+        let handle = self.root.as_ref()?;
         let started = started.checked_sub(CLOCK_SLACK).unwrap_or(started);
-        let finished = finished + CLOCK_SLACK;
+        let finished = finished.checked_add(CLOCK_SLACK)?;
         let mut written = Vec::new();
-        for path in candidate_reports(root) {
-            let metadata = fs::symlink_metadata(&path).ok()?;
-            let modified = metadata.modified().ok()?;
-            if self.files.get(&path) == Some(&(modified, metadata.len())) {
+        let mut total_bytes = 0u64;
+        for path in candidate_reports(root)? {
+            let metadata = fs::symlink_metadata(root.join(&path)).ok()?;
+            let state = stamp(&metadata)?;
+            if files.get(&path) == Some(&state) {
                 continue;
             }
-            if modified < started || modified > finished {
+            if state.modified < started || state.modified > finished {
                 continue;
             }
-            written.push((path, metadata));
+            if !metadata.is_file() || !single_link(&metadata) {
+                return None;
+            }
+            total_bytes = total_bytes.checked_add(state.length)?;
+            if total_bytes > MAX_REPORT_BYTES || written.len() >= MAX_REPORTS {
+                return None;
+            }
+            written.push((path, state));
         }
-        if written.is_empty() || written.len() > MAX_REPORTS {
+        if written.is_empty() {
             return None;
         }
         let mut ids = BTreeSet::new();
-        for (path, metadata) in written {
-            if !metadata.is_file() || metadata.len() > MAX_REPORT_BYTES {
+        for (path, expected) in written {
+            let mut file = open_report(handle, &path)?;
+            let before = file.metadata().ok()?;
+            if !before.is_file() || !single_link(&before) || stamp(&before)? != expected {
                 return None;
             }
-            let text = fs::read_to_string(&path).ok()?;
+            let mut text = String::new();
+            // Even a concurrent append cannot exceed the validated length.
+            (&mut file)
+                .take(expected.length.checked_add(1)?)
+                .read_to_string(&mut text)
+                .ok()?;
+            let after = file.metadata().ok()?;
+            if text.len() as u64 != expected.length
+                || !single_link(&after)
+                || stamp(&after)? != expected
+            {
+                return None;
+            }
             ids.extend(junit_test_ids(&text)?);
+            if ids.len() > MAX_DISTINCT_IDS {
+                return None;
+            }
         }
         bounded(ids)
     }
 }
 
-/// What RustGrid is sent for these identifiers: the list, the count alone
-/// when there are more than it takes, or nothing when an identifier is
-/// outside its bounds (it refuses a report with one, and a list without it
-/// would be partial).
+/// Open only a regular, single-link file below an already-open checkout.
+/// Every component is opened relative to its parent fd with O_NOFOLLOW;
+/// symlink_metadata followed by path-based read would be a TOCTOU boundary.
+#[cfg(unix)]
+fn open_root(root: &Path) -> Option<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root)
+        .ok()
+}
+
+#[cfg(unix)]
+fn open_report(root: &fs::File, relative: &Path) -> Option<fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let mut parent = root.try_clone().ok()?;
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        let std::path::Component::Normal(name) = component else {
+            return None;
+        };
+        let name = CString::new(name.as_bytes()).ok()?;
+        let directory = components.peek().is_some();
+        let flags = libc::O_RDONLY
+            | libc::O_NOFOLLOW
+            | libc::O_CLOEXEC
+            | libc::O_NONBLOCK
+            | if directory { libc::O_DIRECTORY } else { 0 };
+        // SAFETY: parent is an open fd; CString is NUL-terminated; no create
+        // flag is set; a successful fd is immediately owned and closed by RAII.
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: openat returned a new fd not owned by another Rust object.
+        parent = fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    }
+    Some(parent)
+}
+
+#[cfg(unix)]
+fn single_link(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    metadata.nlink() == 1
+}
+
+// A platform without this anchored no-follow reader reports no test names,
+// rather than weakening the checkout boundary. The command still runs.
+#[cfg(not(unix))]
+fn open_root(_root: &Path) -> Option<fs::File> {
+    None
+}
+#[cfg(not(unix))]
+fn open_report(_root: &fs::File, _relative: &Path) -> Option<fs::File> {
+    None
+}
+#[cfg(not(unix))]
+fn single_link(_metadata: &fs::Metadata) -> bool {
+    false
+}
+
+/// IDs are kept as given, with no truncation or invented substitutions;
+/// reject any detected credential-shaped ID rather than transmit it.
+fn valid_id(id: &str) -> bool {
+    !id.trim().is_empty()
+        && id.chars().count() <= MAX_TEST_ID_CHARS
+        && !id.chars().any(char::is_control)
+        && crate::trace::redact::redact(id) == id
+        && crate::error::redact_diagnostic(id.to_owned()) == id
+}
+
 fn bounded(ids: BTreeSet<String>) -> Option<ReportedTests> {
-    if ids.is_empty() {
+    if ids.is_empty() || !ids.iter().all(|id| valid_id(id)) {
         return None;
     }
     if ids.len() > MAX_TEST_IDS {
         return Some(ReportedTests::Counted(ids.len()));
     }
-    let valid = ids.iter().all(|id| {
-        !id.trim().is_empty()
-            && id.chars().count() <= MAX_TEST_ID_CHARS
-            && !id.chars().any(char::is_control)
-    });
-    let bytes: usize = ids.iter().map(String::len).sum();
-    (valid && bytes <= MAX_TEST_ID_BYTES).then(|| ReportedTests::Listed(ids.into_iter().collect()))
+    let ids: Vec<_> = ids.into_iter().collect();
+    // Bound serialized text, including JSON escaping, rather than raw bytes.
+    (serde_json::to_vec(&ids).ok()?.len() <= MAX_TEST_ID_BYTES)
+        .then_some(ReportedTests::Listed(ids))
 }
 
-/// The `.xml` files nextest may have written for the checkout at `root`:
-/// under `target/nextest/<profile>/` and `target/<dir>/nextest/<profile>/`
-/// (`llvm-cov-target`), a few levels deep. Symbolic links are not followed.
-fn candidate_reports(root: &Path) -> Vec<PathBuf> {
+/// The nextest XML candidates. Refuse an incomplete walk (entry or depth
+/// bounds) rather than report a partial list. Paths are relative to the
+/// checkout; content reads later use the anchored directory fd.
+fn candidate_reports(root: &Path) -> Option<Vec<PathBuf>> {
     let target = root.join("target");
-    if !is_real_dir(&target) {
-        return Vec::new();
+    match fs::symlink_metadata(&target) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
     }
+    let mut budget = MAX_SCAN_ENTRIES;
     let mut nextest_dirs = vec![target.join("nextest")];
     nextest_dirs.extend(
-        real_dirs(&target)
+        real_dirs(&target, &mut budget)?
             .into_iter()
             .map(|dir| dir.join("nextest")),
     );
     let mut reports = Vec::new();
-    for profile in nextest_dirs
-        .iter()
-        .filter(|dir| is_real_dir(dir))
-        .flat_map(|dir| real_dirs(dir))
-    {
-        collect_xml(&profile, MAX_REPORT_DEPTH, &mut reports);
+    for nextest in nextest_dirs {
+        for profile in real_dirs(&nextest, &mut budget)? {
+            collect_xml(&profile, MAX_REPORT_DEPTH, &mut reports, &mut budget)?;
+        }
     }
-    reports.sort();
-    reports
+    let mut relative = reports
+        .into_iter()
+        .map(|p| Some(p.strip_prefix(root).ok()?.to_path_buf()))
+        .collect::<Option<Vec<_>>>()?;
+    relative.sort();
+    relative.dedup();
+    Some(relative)
 }
 
-fn is_real_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+fn entries(dir: &Path, budget: &mut usize) -> Option<Vec<fs::DirEntry>> {
+    match fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Some(Vec::new()), // symlink directories are not followed
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    }
+    let mut listed = Vec::new();
+    for item in fs::read_dir(dir).ok()? {
+        *budget = budget.checked_sub(1)?;
+        listed.push(item.ok()?);
+    }
+    Some(listed)
 }
 
-/// The directories in `dir`, not links to directories.
-fn real_dirs(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    entries
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .map(|entry| entry.path())
-        .collect()
+fn real_dirs(dir: &Path, budget: &mut usize) -> Option<Vec<PathBuf>> {
+    let mut dirs = Vec::new();
+    for entry in entries(dir, budget)? {
+        if entry.file_type().ok()?.is_dir() {
+            dirs.push(entry.path());
+        }
+    }
+    Some(dirs)
 }
 
-fn collect_xml(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.filter_map(Result::ok) {
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
+fn collect_xml(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, budget: &mut usize) -> Option<()> {
+    for entry in entries(dir, budget)? {
+        let kind = entry.file_type().ok()?;
         let path = entry.path();
         if kind.is_dir() && depth > 1 {
-            collect_xml(&path, depth - 1, out);
+            collect_xml(&path, depth - 1, out, budget)?;
         } else if (kind.is_file() || kind.is_symlink())
             && path.extension().is_some_and(|ext| ext == "xml")
         {
-            // A link is listed so that one the gate writes is seen, and then
-            // refused as not a plain file.
+            if out.len() >= MAX_CANDIDATES {
+                return None;
+            }
             out.push(path);
         }
     }
+    Some(())
 }
 
 /// The identifiers of the tests a JUnit report says ran, each
@@ -215,10 +363,13 @@ pub fn junit_test_ids(text: &str) -> Option<BTreeSet<String>> {
                     root_seen = true;
                 }
                 if name == "testcase" {
-                    if case.is_some() {
+                    if case.is_some() || stack.last().is_none_or(|parent| parent != "testsuite") {
                         return None;
                     }
                     let id = test_id(&attributes)?;
+                    if !valid_id(&id) || ids.len() >= MAX_DISTINCT_IDS {
+                        return None;
+                    }
                     if closed {
                         ids.insert(id);
                     } else {
@@ -231,6 +382,9 @@ pub fn junit_test_ids(text: &str) -> Option<BTreeSet<String>> {
                     *skipped = true;
                 }
                 if !closed {
+                    if stack.len() >= MAX_XML_DEPTH {
+                        return None;
+                    }
                     stack.push(name);
                 }
             }
@@ -260,10 +414,11 @@ fn test_id(attributes: &[(String, String)]) -> Option<String> {
         attributes
             .iter()
             .find(|(name, _)| name == key)
-            .map(|(_, value)| value.trim())
+            .map(|(_, value)| value.as_str())
     };
-    let name = get("name").filter(|name| !name.is_empty())?;
+    let name = get("name").filter(|name| !name.trim().is_empty())?;
     Some(match get("classname").filter(|class| !class.is_empty()) {
+        Some(class) if class.trim().is_empty() => return None,
         Some(class) => format!("{class} {name}"),
         None => name.to_owned(),
     })
@@ -367,7 +522,10 @@ impl Parser<'_> {
             }
             let equals = rest.find('=')?;
             let key = rest[..equals].trim();
-            if !is_name(key) || attributes.iter().any(|(seen, _)| seen == key) {
+            if attributes.len() >= MAX_ATTRIBUTES
+                || !is_name(key)
+                || attributes.iter().any(|(seen, _)| seen == key)
+            {
                 return None;
             }
             rest = rest[equals + 1..].trim_start();
@@ -395,6 +553,9 @@ fn is_name(name: &str) -> bool {
 /// `text` with its entity and character references replaced, or `None` for
 /// an unknown or malformed one, or a character XML does not allow.
 fn decode(text: &str) -> Option<String> {
+    if !text.chars().all(xml_char) {
+        return None;
+    }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find('&') {
@@ -431,6 +592,7 @@ fn xml_char(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::time::Duration;
 
     const NEXTEST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -537,15 +699,27 @@ mod tests {
         assert_eq!(bounded(set(vec!["a".into(), too_long])), None);
         assert_eq!(bounded(set(vec!["a".into(), " ".into()])), None);
         assert_eq!(bounded(set(vec!["a".into(), "b\u{1b}[31m".into()])), None);
+        // Count-only evidence must validate every reported name, too.
+        let mut too_many: Vec<String> =
+            (0..=MAX_TEST_IDS).map(|i| format!("valid{i:05}")).collect();
+        too_many.push("x".repeat(MAX_TEST_ID_CHARS + 1));
+        assert_eq!(bounded(set(too_many)), None);
+        let synthetic_credential_shaped = ["password=", "fixture-only"].concat();
+        assert_eq!(
+            bounded(set(vec!["a".into(), synthetic_credential_shaped])),
+            None
+        );
         let heavy: Vec<String> = (0..1_000).map(|i| format!("{i:0>290}")).collect();
         assert_eq!(bounded(set(heavy)), None);
     }
 
+    #[cfg(unix)]
     fn write(path: &Path, text: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
     }
 
+    #[cfg(unix)]
     fn set_modified(path: &Path, at: SystemTime) {
         fs::File::options()
             .write(true)
@@ -555,6 +729,7 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(unix)]
     fn scratch(name: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
             "rustgrid-agent-test-ids-{name}-{}",
@@ -564,6 +739,7 @@ mod tests {
         root
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_reports_the_gate_wrote_while_it_ran_count() {
         let root = scratch("fresh");
@@ -597,6 +773,7 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_unreadable_report_the_gate_wrote_lists_nothing() {
         let root = scratch("unreadable");
@@ -604,7 +781,7 @@ mod tests {
         let started = SystemTime::now() - Duration::from_secs(1);
         write(
             &root.join("target/nextest/default/junit.xml"),
-            "<testsuites><testcase name='a'/></testsuites>",
+            "<testsuite><testcase name='a'/></testsuite>",
         );
         write(&root.join("target/nextest/default/other.xml"), "<truncated");
         let finished = SystemTime::now() + Duration::from_secs(1);
@@ -612,6 +789,7 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn no_report_lists_nothing() {
         let root = scratch("none");
@@ -638,5 +816,58 @@ mod tests {
         let finished = SystemTime::now() + Duration::from_secs(1);
         assert_eq!(snapshot.tests_since(&root, started, finished), None);
         fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod boundary_tests {
+    use super::*;
+    use std::{os::unix::fs::symlink, time::Duration};
+
+    #[test]
+    fn links_cannot_cross_the_open_checkout_boundary() {
+        let checkout = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let relative = Path::new("target/nextest/ci/junit.xml");
+        let report = outside.path().join("fixture.xml");
+        fs::write(&report, "<testsuite><testcase name='fixture'/></testsuite>").unwrap();
+        let parent = checkout
+            .path()
+            .join(relative)
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        fs::create_dir_all(&parent).unwrap();
+        let snapshot = ReportSnapshot::take(checkout.path());
+        let before = SystemTime::now() - Duration::from_secs(1);
+        fs::hard_link(&report, checkout.path().join(relative)).unwrap();
+        assert!(
+            snapshot
+                .tests_since(checkout.path(), before, SystemTime::now())
+                .is_none()
+        );
+        fs::remove_file(checkout.path().join(relative)).unwrap();
+        fs::remove_dir(&parent).unwrap();
+        symlink(outside.path(), &parent).unwrap();
+        let handle = snapshot.root.as_ref().unwrap();
+        assert!(open_report(handle, &relative.with_file_name("fixture.xml")).is_none());
+    }
+
+    #[test]
+    fn incomplete_snapshot_cannot_report_a_partial_list() {
+        let checkout = tempfile::tempdir().unwrap();
+        let folder = checkout.path().join("target/nextest/ci");
+        fs::create_dir_all(&folder).unwrap();
+        for index in 0..=MAX_CANDIDATES {
+            fs::write(folder.join(format!("{index}.xml")), "<testsuite/>").unwrap();
+        }
+        let snapshot = ReportSnapshot::take(checkout.path());
+        assert!(snapshot.files.is_none());
+        let before = SystemTime::now() - Duration::from_secs(1);
+        assert!(
+            snapshot
+                .tests_since(checkout.path(), before, SystemTime::now())
+                .is_none()
+        );
     }
 }

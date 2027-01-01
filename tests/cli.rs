@@ -927,3 +927,41 @@ fn verify_prints_the_verification_result() {
     assert_eq!(result["commands"].as_array().unwrap().len(), 1);
     assert_eq!(result["commands"][0]["exit_code"], 1);
 }
+
+#[test]
+fn the_agents_api_session_command_needs_the_workers_environment_and_reports_a_turn_failure() {
+    // Run without the worker's settings (and without any worker config): the
+    // command loads no configuration or credential, and fails as an agent
+    // turn would, so the session loop classifies it like any other.
+    let output = Command::new(env!("CARGO_BIN_EXE_rustgrid-agent"))
+        .arg("agents-api-session")
+        .env_remove("RUSTGRID_AGENTS_API_URL")
+        .env_remove("RUSTGRID_MODEL_GATEWAY_TOKEN")
+        .env("HOME", "/nonexistent")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("rustgrid-agent should run");
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let event: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(event["type"], "turn.failed");
+    assert!(
+        event["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("RUSTGRID_AGENTS_API_URL is not set")
+    );
+}
+
+#[test]
+fn the_agents_api_session_command_is_hidden_from_help() {
+    let output = Command::new(env!("CARGO_BIN_EXE_rustgrid-agent"))
+        .arg("--help")
+        .output()
+        .expect("rustgrid-agent should run");
+    assert!(
+        !String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("agents-api-session")
+    );
+}

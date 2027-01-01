@@ -127,6 +127,17 @@ impl RunPhase {
     }
 }
 
+impl RunPhase {
+    /// Whether a run in this phase may end succeeded without publishing
+    /// anything: only from verifying, and only for a run that holds the
+    /// proof that it verifiably left an existing result standing (see
+    /// `Reporter::end_unchanged`). [`Self::can_transition_to`] never
+    /// allows it, so no other run can skip publishing and review.
+    pub(crate) const fn can_end_unchanged(self) -> bool {
+        matches!(self, Self::Verifying)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct LifecycleEvent {
     pub schema_version: u8,
@@ -171,6 +182,35 @@ impl LifecycleEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn success_is_reached_through_review_and_unchanged_only_from_verifying() {
+        let phases = [
+            RunPhase::Claimed,
+            RunPhase::Preparing,
+            RunPhase::Executing,
+            RunPhase::Verifying,
+            RunPhase::Publishing,
+            RunPhase::AwaitingReview,
+            RunPhase::Succeeded,
+            RunPhase::Blocked,
+            RunPhase::Failed,
+            RunPhase::Cancelled,
+            RunPhase::TimedOut,
+        ];
+        for phase in phases {
+            assert_eq!(
+                phase.can_transition_to(RunPhase::Succeeded),
+                phase == RunPhase::AwaitingReview,
+                "{phase:?}"
+            );
+            assert_eq!(
+                phase.can_end_unchanged(),
+                phase == RunPhase::Verifying,
+                "{phase:?}"
+            );
+        }
+    }
 
     #[test]
     fn lifecycle_event_has_replay_fields() {

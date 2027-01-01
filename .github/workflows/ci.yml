@@ -26,7 +26,7 @@ jobs:
 
       - name: Build and smoke-test the pinned release container
         env:
-          CODEX_VERSION: 0.144.4
+          CODEX_VERSION: 0.180.0
           CLAUDE_CODE_VERSION: 2.1.251
           NPM_VERSION: 12.0.1
           RUST_BUILDER_IMAGE: rust:1.94-bookworm@sha256:6ae102bdbf528294bc79ad6e1fae682f6f7c2a6e6621506ba959f9685b308a55

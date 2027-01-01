@@ -1369,6 +1369,10 @@ mod tests {
             panic!("expected Docker Sandbox executor");
         };
         assert_eq!(codex_version, "0.142.4");
+        let example: serde_json::Value =
+            serde_json::from_str(include_str!("../.rustgrid-agent.example.json")).unwrap();
+        assert_eq!(example["executor"]["template"], default_sandbox_template());
+        assert_eq!(example["executor"]["codex_version"], codex_version);
         assert!(validate_codex_version("0.144").is_err());
         assert!(validate_codex_version("latest").is_err());
     }

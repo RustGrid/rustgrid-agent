@@ -9,7 +9,9 @@ use crate::{
     architecture::ArchitectureContext,
     config::RepoConfig,
     error::ManifestError,
-    starting_point::{StartingPoint, ensure_not_default_branch},
+    starting_point::{
+        START_COMMIT_POLICY_KEY, StartingPoint, ensure_not_default_branch, is_full_commit,
+    },
 };
 
 pub type ManifestResult<T> = std::result::Result<T, ManifestValidationError>;
@@ -70,10 +72,15 @@ pub struct ExecutionManifest {
     pub ticket_id: String,
     pub ticket_key: String,
     pub ticket_title: String,
+    #[serde(default)]
     pub repository_id: u64,
+    #[serde(default)]
     pub repository: String,
+    #[serde(default)]
     pub clone_url: String,
+    #[serde(default)]
     pub web_base_url: String,
+    #[serde(default)]
     pub installation_id: u64,
     #[serde(default)]
     pub default_branch: Option<String>,
@@ -140,6 +147,12 @@ fn default_attempt() -> u32 {
     1
 }
 
+/// Worker heartbeat capability for consuming approved repository policies
+/// and reporting their typed evidence (RUSTGRID-203 / AGENT-109).
+pub const QUALITY_GATE_POLICY_CAPABILITY: &str = "quality_gate_policy";
+/// Independently advertised: older policy-aware workers still wait for CI.
+pub const LOCAL_GATES_ONLY_COMPLETION_CAPABILITY: &str = "local_gates_only_completion";
+
 /// The signed run policy. Version 1 names its agent block `codex`; version 2
 /// carries a provider-tagged `agent` block. Both normalize to [`AgentPolicy`].
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -148,6 +161,7 @@ pub struct ExecutionPolicy {
     pub policy_version: u32,
     pub agent: AgentPolicy,
     pub quality_gates: Vec<QualityGatePolicy>,
+    pub quality_gate_policy: Option<QualityGatePolicyProvenance>,
     pub timeout_seconds: u64,
     pub sandbox: SandboxPolicy,
 }
@@ -159,6 +173,31 @@ pub struct AgentPolicy {
     pub environment_allowlist: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_seconds: Option<u64>,
+    /// How the agent runs (RUSTGRID-200). Absent is the CLI on the worker;
+    /// a value this worker does not know fails the policy, so a run is never
+    /// silently moved to another route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<AgentRuntime>,
+    /// The `codex exec-server` command for the Agents API runtime, without
+    /// `--remote` and `--environment-id`, which the worker adds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_server_command: Option<Vec<String>>,
+    /// The exact Codex CLI a gateway Codex run needs for its route
+    /// (AGENT-108). The worker runs a Codex reporting exactly this version
+    /// or refuses the run before the agent starts; absent, it runs the
+    /// command as before. See [`crate::codex_cli`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_version: Option<String>,
+}
+
+/// Where a signed Codex policy runs its model. `Cli` runs `codex exec` on the
+/// worker; `AgentsApiSelfHosted` runs an OpenAI Agents API session whose
+/// commands execute here through `codex exec-server`.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRuntime {
+    Cli,
+    AgentsApiSelfHosted,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -177,6 +216,8 @@ struct WireExecutionPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     agent: Option<AgentPolicy>,
     quality_gates: Vec<QualityGatePolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quality_gate_policy: Option<QualityGatePolicyProvenance>,
     timeout_seconds: u64,
     sandbox: SandboxPolicy,
 }
@@ -191,6 +232,9 @@ impl TryFrom<WireExecutionPolicy> for ExecutionPolicy {
                 command: codex.command,
                 environment_allowlist: codex.environment_allowlist,
                 idle_timeout_seconds: codex.idle_timeout_seconds,
+                runtime: None,
+                exec_server_command: None,
+                codex_version: None,
             },
             (2, None, Some(agent)) => agent,
             (1 | 2, _, _) => {
@@ -207,6 +251,7 @@ impl TryFrom<WireExecutionPolicy> for ExecutionPolicy {
             policy_version: wire.policy_version,
             agent,
             quality_gates: wire.quality_gates,
+            quality_gate_policy: wire.quality_gate_policy,
             timeout_seconds: wire.timeout_seconds,
             sandbox: wire.sandbox,
         })
@@ -233,9 +278,48 @@ impl From<ExecutionPolicy> for WireExecutionPolicy {
             codex,
             agent,
             quality_gates: policy.quality_gates,
+            quality_gate_policy: policy.quality_gate_policy,
             timeout_seconds: policy.timeout_seconds,
             sandbox: policy.sandbox,
         }
+    }
+}
+
+/// Run-completion authority in the signed repository approval. The default
+/// preserves all previous workers' external-check behaviour.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompletionMode {
+    #[default]
+    GithubRequiredChecks,
+    LocalGatesOnly,
+}
+
+impl CompletionMode {
+    fn is_default(&self) -> bool {
+        *self == Self::GithubRequiredChecks
+    }
+}
+
+/// Repository policy provenance inside the hashed execution policy. The
+/// repository-specific approval version is distinct from the wire protocol.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct QualityGatePolicyProvenance {
+    pub source: String,
+    pub version: i32,
+    pub policy_sha256: String,
+    pub repository_id: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tooling: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_checks: Vec<String>,
+    #[serde(default, skip_serializing_if = "CompletionMode::is_default")]
+    pub completion_mode: CompletionMode,
+}
+
+impl QualityGatePolicyProvenance {
+    pub(crate) fn needs_postgres(&self) -> bool {
+        self.tooling.iter().any(|name| name == "postgres")
     }
 }
 
@@ -256,11 +340,29 @@ pub struct SandboxPolicy {
 }
 
 impl ExecutionPolicy {
+    /// Never infer local-only from an empty check list, failed CI, or a label.
+    pub fn completion_mode(&self) -> CompletionMode {
+        self.quality_gate_policy
+            .as_ref()
+            .map_or_else(CompletionMode::default, |policy| policy.completion_mode)
+    }
+
     pub fn agent_idle_timeout(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(
-            self.agent
-                .idle_timeout_seconds
-                .unwrap_or(self.timeout_seconds.min(300)),
+        self.agent_idle_timeout_for(false, std::time::Duration::from_secs(self.timeout_seconds))
+    }
+
+    /// Only the default idle threshold is longer for substantial coding.
+    /// An explicit signed idle limit and the remaining session budget win.
+    pub fn agent_idle_timeout_for(
+        &self,
+        long_coding_grace: bool,
+        remaining: std::time::Duration,
+    ) -> std::time::Duration {
+        effective_agent_idle_timeout(
+            self.agent.idle_timeout_seconds,
+            self.timeout_seconds,
+            long_coding_grace,
+            remaining,
         )
     }
 
@@ -269,6 +371,27 @@ impl ExecutionPolicy {
             .iter()
             .any(QualityGatePolicy::uses_js_package_manager)
     }
+}
+
+/// Compute an idle duration solely from numeric limits. Reporting callers
+/// must pass only these scalar fields, not the command-bearing policy object.
+pub(crate) fn effective_agent_idle_timeout(
+    explicit_idle_seconds: Option<u64>,
+    hard_timeout_seconds: u64,
+    long_coding_grace: bool,
+    remaining: std::time::Duration,
+) -> std::time::Duration {
+    let default_seconds = if long_coding_grace {
+        crate::mission::LONG_CODING_GRACE.as_secs()
+    } else {
+        300
+    };
+    std::time::Duration::from_secs(
+        explicit_idle_seconds
+            .unwrap_or(default_seconds)
+            .min(hard_timeout_seconds),
+    )
+    .min(remaining)
 }
 
 impl QualityGatePolicy {
@@ -305,6 +428,10 @@ impl QualityGatePolicy {
 }
 
 impl ExecutionManifest {
+    pub(crate) fn is_standard(&self) -> bool {
+        crate::standard::selected(&self.execution_policy, &self.run.metadata)
+    }
+
     pub fn fresh_start(&self) -> ManifestResult<bool> {
         self.fresh_start_impl().map_err(|error| {
             ManifestValidationError::from_anyhow(ManifestError::InvalidSignature, error)
@@ -353,6 +480,49 @@ impl ExecutionManifest {
         })
     }
 
+    /// The commit the run must start from (a guarded recovery's reviewed
+    /// commit, ADD-689). RustGrid names it twice: in
+    /// `execution_policy.start_commit`, which the policy hash covers, and in
+    /// `metadata.starting_point.commit`. Both or neither, and the same
+    /// commit, or the manifest is refused: a RustGrid release that predates
+    /// start commits passes the metadata on but leaves the policy without
+    /// it, and such a run must not start from the branch's head. `None` when
+    /// neither names one.
+    pub fn start_commit(&self) -> ManifestResult<Option<String>> {
+        self.start_commit_impl().map_err(|error| {
+            ManifestValidationError::from_anyhow(ManifestError::InvalidPolicy, error)
+        })
+    }
+
+    fn start_commit_impl(&self) -> Result<Option<String>> {
+        let policy = match self.execution_policy.get(START_COMMIT_POLICY_KEY) {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(commit)) if is_full_commit(commit) => {
+                Some(commit.clone())
+            }
+            Some(_) => bail!(
+                "execution policy {START_COMMIT_POLICY_KEY} must be a full lower-case commit id"
+            ),
+        };
+        let starting_point = StartingPoint::from_metadata(&self.run.metadata)?;
+        let pinned = starting_point
+            .as_ref()
+            .and_then(|start| start.commit.clone());
+        match (policy, pinned) {
+            (None, None) => Ok(None),
+            (Some(policy), Some(pinned)) if policy == pinned => Ok(Some(policy)),
+            (Some(policy), Some(pinned)) => bail!(
+                "execution policy {START_COMMIT_POLICY_KEY} {policy} is not the run's pinned commit {pinned}"
+            ),
+            (None, Some(pinned)) => bail!(
+                "the run is pinned to commit {pinned}, but its execution policy names no {START_COMMIT_POLICY_KEY}: the manifest was served or first read by a RustGrid release without start commits, and the run must not start from the branch's head"
+            ),
+            (Some(policy), None) => bail!(
+                "execution policy {START_COMMIT_POLICY_KEY} {policy} needs a starting_point branch pinned to it"
+            ),
+        }
+    }
+
     fn starting_point_impl(&self) -> Result<Option<StartingPoint>> {
         let Some(starting_point) = StartingPoint::from_metadata(&self.run.metadata)? else {
             return Ok(None);
@@ -388,7 +558,7 @@ impl ExecutionManifest {
         if self.run.attempt == 0 {
             bail!("execution manifest run attempt must be at least 1");
         }
-        if self.run.input_prompt.trim().is_empty() {
+        if !self.is_standard() && self.run.input_prompt.trim().is_empty() {
             bail!("execution manifest run input_prompt cannot be empty");
         }
         if self.attachments.len() > 100 {
@@ -424,6 +594,72 @@ impl ExecutionManifest {
             ("project_id", self.project_id.as_str()),
             ("project_key", self.project_key.as_str()),
             ("ticket_key", self.ticket_key.as_str()),
+        ] {
+            if value.trim().is_empty() {
+                bail!("execution manifest field {name} cannot be empty");
+            }
+        }
+        if self.is_standard() {
+            if self.resume_from_run_id()?.is_some() || self.starting_point()?.is_some() {
+                bail!("Standard builds cannot adopt repository work");
+            }
+        } else {
+            self.validate_repository_binding()?;
+        }
+        let actual_hash = hex::encode(Sha256::digest(self.execution_policy.to_string().as_bytes()));
+        if actual_hash != self.execution_policy_sha256 {
+            bail!("execution policy hash does not match the manifest payload");
+        }
+        let policy = self.policy()?;
+        policy.validate()?;
+        if policy
+            .quality_gate_policy
+            .as_ref()
+            .is_some_and(|approved| approved.repository_id != self.repository_id)
+        {
+            bail!("approved quality gate policy is for a different repository");
+        }
+        // A hosted admission pins both the repository and version. Under
+        // legacy enforcement an older worker may have snapshotted legacy gates
+        // despite the admission pin. The signed snapshot is authoritative;
+        // never invent approved provenance for that legitimate legacy run.
+        let metadata_pin = |key| self.run.metadata.get(key).filter(|v| !v.is_null());
+        match (
+            metadata_pin("quality_gate_policy_version"),
+            metadata_pin("quality_gate_policy_repository_id"),
+        ) {
+            (None, None) => {}
+            (Some(version), Some(repository)) => {
+                let valid_version = version
+                    .as_i64()
+                    .and_then(|v| i32::try_from(v).ok())
+                    .filter(|v| *v > 0);
+                if valid_version.is_none()
+                    || repository.as_u64() != Some(self.repository_id)
+                    || policy
+                        .quality_gate_policy
+                        .as_ref()
+                        .is_some_and(|approved| Some(approved.version) != valid_version)
+                {
+                    bail!(
+                        "run's pinned quality gate policy does not match signed repository or provenance"
+                    );
+                }
+            }
+            _ => bail!("run's quality gate policy pin requires both version and repository"),
+        }
+        self.start_commit()?;
+        if let Some(architecture) = &self.architecture {
+            architecture
+                .validate(run_id)
+                .context("execution manifest contains an invalid architecture contract")?;
+        }
+        self.normalized_required_workflows()?;
+        Ok(())
+    }
+
+    fn validate_repository_binding(&self) -> Result<()> {
+        for (name, value) in [
             ("repository", self.repository.as_str()),
             ("clone_url", self.clone_url.as_str()),
             ("web_base_url", self.web_base_url.as_str()),
@@ -440,18 +676,7 @@ impl ExecutionManifest {
         if web.host_str() != clone.host_str() {
             bail!("execution manifest clone_url and web_base_url hosts must match");
         }
-        let actual_hash = hex::encode(Sha256::digest(self.execution_policy.to_string().as_bytes()));
-        if actual_hash != self.execution_policy_sha256 {
-            bail!("execution policy hash does not match the manifest payload");
-        }
-        self.policy()?.validate()?;
-        if let Some(architecture) = &self.architecture {
-            architecture
-                .validate(run_id)
-                .context("execution manifest contains an invalid architecture contract")?;
-        }
         self.repo_config()?;
-        self.normalized_required_workflows()?;
         Ok(())
     }
 
@@ -560,6 +785,61 @@ impl ExecutionPolicy {
         {
             bail!("execution policy contains an empty command, gate id, or timeout");
         }
+        if let Some(approved) = &self.quality_gate_policy {
+            let mut ids = HashSet::new();
+            if approved.source != "approved"
+                || approved.version <= 0
+                || approved.repository_id == 0
+                || approved.policy_sha256.len() != 64
+                || !approved
+                    .policy_sha256
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                || self.timeout_seconds < 60
+                || self.quality_gates.len() > 20
+                || !self.quality_gates.iter().any(|gate| gate.required)
+                || self.quality_gates.iter().any(|gate| {
+                    gate.timeout_seconds < 30
+                        || gate.command.chars().count() > 1024
+                        || gate.command.chars().any(char::is_control)
+                        || gate.id.len() > 64
+                        || !gate
+                            .id
+                            .bytes()
+                            .next()
+                            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+                        || !gate.id.bytes().all(|byte| {
+                            byte.is_ascii_lowercase()
+                                || byte.is_ascii_digit()
+                                || matches!(byte, b'-' | b'_')
+                        })
+                        || !ids.insert(gate.id.as_str())
+                        || matches!(
+                            gate.id.as_str(),
+                            "repository_gate" | "repository_gate_partial"
+                        )
+                        || gate.timeout_seconds > self.timeout_seconds
+                        || (gate
+                            .command
+                            .contains(crate::repository_gate::CI_GATE_COMMAND)
+                            && gate.timeout_seconds < 2700)
+                })
+            {
+                bail!("invalid approved repository quality gate policy");
+            }
+            // Fail before dispatching the model if the worker has no known
+            // provisioning contract for an approved tooling requirement.
+            if approved.tooling.iter().any(|name| {
+                !matches!(
+                    name.as_str(),
+                    "rust" | "node" | "python" | "go" | "postgres"
+                )
+            }) {
+                bail!("approved quality gate policy requests unsupported worker tooling");
+            }
+        }
+        self.validate_runtime()?;
+        self.validate_codex_version()?;
         match agent.provider {
             AgentProvider::Codex => {
                 validate_codex_command(&agent.command)?;
@@ -602,6 +882,76 @@ impl ExecutionPolicy {
     /// policies keep using the worker's own Codex login.
     pub fn uses_model_gateway(&self) -> bool {
         self.policy_version >= 2
+    }
+
+    /// Whether the run drives an OpenAI Agents API session with a
+    /// self-hosted `codex exec-server` instead of running `codex exec`.
+    pub fn uses_agents_api(&self) -> bool {
+        self.agent.runtime == Some(AgentRuntime::AgentsApiSelfHosted)
+    }
+
+    /// The Codex CLI version this run's policy pins (AGENT-108), if any.
+    pub fn pinned_codex_version(&self) -> Option<&str> {
+        self.agent.codex_version.as_deref()
+    }
+
+    /// A pinned Codex CLI is an exact version on a version 2 Codex policy on
+    /// the CLI runtime: the only policy that runs `codex exec` through the
+    /// model gateway. Anything else fails the policy rather than run
+    /// another CLI than the one named.
+    fn validate_codex_version(&self) -> Result<()> {
+        let Some(version) = self.pinned_codex_version() else {
+            return Ok(());
+        };
+        if self.agent.provider != AgentProvider::Codex
+            || !self.uses_model_gateway()
+            || self.uses_agents_api()
+            || !crate::codex_cli::is_exact_version(version)
+        {
+            bail!(
+                "execution policy codex_version must be an exact Codex CLI version on a gateway Codex CLI policy"
+            );
+        }
+        Ok(())
+    }
+
+    /// The Agents API runtime is a version 2 Codex policy with an
+    /// exec-server command; the CLI runtime carries none.
+    fn validate_runtime(&self) -> Result<()> {
+        let exec_server = self.agent.exec_server_command.as_deref();
+        if !self.uses_agents_api() {
+            if exec_server.is_some() {
+                bail!("execution policy names an exec-server command for the CLI runtime");
+            }
+            return Ok(());
+        }
+        let Some(command) = exec_server else {
+            bail!("the Agents API runtime requires an exec-server command");
+        };
+        let program_is_codex = command.first().is_some_and(|program| {
+            std::path::Path::new(program)
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                == Some("codex")
+        });
+        if self.policy_version != 2
+            || self.agent.provider != AgentProvider::Codex
+            || !program_is_codex
+            || command.get(1).map(String::as_str) != Some("exec-server")
+            || command.len() > 32
+            || command.iter().any(|part| {
+                let lower = part.to_ascii_lowercase();
+                part.trim().is_empty()
+                    || ["--remote", "--environment-id", "--listen", "--ws-"]
+                        .iter()
+                        .any(|flag| lower.starts_with(flag))
+            })
+        {
+            bail!(
+                "the Agents API runtime requires a version 2 Codex policy whose exec-server command is `codex exec-server` without connection flags"
+            );
+        }
+        Ok(())
     }
 
     /// The hardened agent command line. The worker, not the signed policy, owns
@@ -1020,7 +1370,7 @@ fn is_gemini_settings_environment_name(name: &str) -> bool {
         || normalized == "SEATBELT_PROFILE"
 }
 
-fn is_sensitive_environment_name(name: &str) -> bool {
+pub(crate) fn is_sensitive_environment_name(name: &str) -> bool {
     let normalized = name.trim().to_ascii_uppercase();
     normalized == "SSH_AUTH_SOCK"
         || normalized.contains("TOKEN")
@@ -1114,6 +1464,144 @@ mod tests {
     }
 
     #[test]
+    fn approved_repository_policy_is_hashed_preserved_and_repository_bound() {
+        let mut run = manifest();
+        let approved = serde_json::json!({"source":"approved", "version":3,
+            "policy_sha256":"a".repeat(64), "repository_id":7,
+            "tooling":["rust", "postgres"], "required_checks":["CI"]});
+        run.execution_policy["quality_gate_policy"] = approved.clone();
+        let hash = |run: &mut ExecutionManifest| {
+            run.execution_policy_sha256 =
+                hex::encode(Sha256::digest(run.execution_policy.to_string().as_bytes()));
+        };
+        hash(&mut run);
+        assert!(run.validate("run-1", "ticket-1").is_ok());
+        run.run.metadata["quality_gate_policy_version"] = serde_json::json!(3);
+        run.run.metadata["quality_gate_policy_repository_id"] = serde_json::json!(7);
+        assert!(run.validate("run-1", "ticket-1").is_ok());
+        run.run.metadata["quality_gate_policy_version"] = serde_json::json!(2);
+        assert!(run.validate("run-1", "ticket-1").is_err());
+        run.run.metadata["quality_gate_policy_version"] = serde_json::json!(3);
+        let policy = run.policy().unwrap();
+        assert!(
+            policy
+                .quality_gate_policy
+                .as_ref()
+                .unwrap()
+                .needs_postgres()
+        );
+        assert_eq!(
+            serde_json::to_value(policy).unwrap()["quality_gate_policy"],
+            approved
+        );
+        // Changing approval after the hash was issued is not accepted.
+        run.execution_policy["quality_gate_policy"]["version"] = serde_json::json!(4);
+        assert!(run.validate("run-1", "ticket-1").is_err());
+        hash(&mut run);
+        run.run.metadata["quality_gate_policy_version"] = serde_json::json!(4);
+        assert!(run.validate("run-1", "ticket-1").is_ok());
+        run.repository_id = 8;
+        assert!(run.validate("run-1", "ticket-1").is_err());
+        let legacy = manifest().policy().unwrap();
+        assert!(
+            serde_json::to_value(legacy)
+                .unwrap()
+                .get("quality_gate_policy")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn local_only_completion_is_explicit_and_covered_by_the_signed_policy() {
+        let mut run = manifest();
+        run.required_workflows = vec!["CI".into()];
+        run.execution_policy["quality_gate_policy"] = serde_json::json!({
+            "source":"approved", "version":3, "policy_sha256":"a".repeat(64),
+            "repository_id":7, "tooling":[], "required_checks":[]
+        });
+        let hash = |run: &mut ExecutionManifest| {
+            run.execution_policy_sha256 =
+                hex::encode(Sha256::digest(run.execution_policy.to_string().as_bytes()));
+        };
+        hash(&mut run);
+        assert!(run.validate("run-1", "ticket-1").is_ok());
+        assert_eq!(
+            run.policy().unwrap().completion_mode(),
+            CompletionMode::GithubRequiredChecks
+        );
+        run.execution_policy["quality_gate_policy"]["completion_mode"] =
+            serde_json::json!("local_gates_only");
+        assert!(run.validate("run-1", "ticket-1").is_err());
+        hash(&mut run);
+        assert!(run.validate("run-1", "ticket-1").is_ok());
+        assert_eq!(
+            run.policy().unwrap().completion_mode(),
+            CompletionMode::LocalGatesOnly
+        );
+        run.execution_policy["quality_gates"][0]["required"] = serde_json::json!(false);
+        hash(&mut run);
+        assert!(run.validate("run-1", "ticket-1").is_err());
+        run.execution_policy["quality_gates"][0]["required"] = serde_json::json!(true);
+        run.execution_policy["quality_gate_policy"]["completion_mode"] =
+            serde_json::json!("unknown");
+        hash(&mut run);
+        assert!(run.validate("run-1", "ticket-1").is_err());
+    }
+
+    #[test]
+    fn backend_null_legacy_pin_and_complete_admission_pin_are_compatible() {
+        let mut run = manifest();
+        run.run.metadata = serde_json::json!({"quality_gate_policy_version": null});
+        run.execution_policy_sha256 =
+            hex::encode(Sha256::digest(run.execution_policy.to_string().as_bytes()));
+        assert!(run.validate("run-1", "ticket-1").is_ok());
+        assert!(run.policy().unwrap().quality_gate_policy.is_none());
+        // Backend may sign a legacy snapshot for an older worker under
+        // legacy enforcement even when the hosted admission pinned a policy.
+        run.run.metadata = serde_json::json!({"quality_gate_policy_version": 3, "quality_gate_policy_repository_id": 7});
+        assert!(run.validate("run-1", "ticket-1").is_ok());
+        assert!(run.policy().unwrap().quality_gate_policy.is_none());
+        run.run.metadata["quality_gate_policy_repository_id"] = serde_json::json!(8);
+        assert!(run.validate("run-1", "ticket-1").is_err());
+        run.run.metadata["quality_gate_policy_repository_id"] = serde_json::Value::Null;
+        for malformed_or_unmatched in [
+            serde_json::json!(1),
+            serde_json::json!(0),
+            serde_json::json!("1"),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+        ] {
+            run.run.metadata["quality_gate_policy_version"] = malformed_or_unmatched;
+            assert!(run.validate("run-1", "ticket-1").is_err());
+        }
+    }
+
+    #[test]
+    fn approved_policy_refuses_invalid_or_unsupported_prerequisites_and_budget() {
+        let mut run = manifest();
+        run.execution_policy["quality_gate_policy"] = serde_json::json!({
+            "source":"approved", "version":1, "policy_sha256":"a".repeat(64), "repository_id":7,
+            "tooling":["rust"]});
+        let valid = run.policy().unwrap();
+        assert!(valid.validate().is_ok());
+        let mut unsupported = valid.clone();
+        unsupported
+            .quality_gate_policy
+            .as_mut()
+            .unwrap()
+            .tooling
+            .push("unsupported-tool".to_owned());
+        assert!(unsupported.validate().is_err());
+        let mut gate = valid.clone();
+        gate.quality_gates[0].command = "cargo xtask ci-gate".to_owned();
+        assert!(gate.validate().is_err());
+        gate.quality_gates[0].timeout_seconds = 2700;
+        assert!(gate.validate().is_ok());
+        gate.quality_gates[0].required = false;
+        assert!(gate.validate().is_err());
+    }
+
+    #[test]
     fn accepts_only_explicit_later_attempt_recovery_lineage() {
         let mut retry = manifest();
         retry.run.attempt = 2;
@@ -1145,6 +1633,88 @@ mod tests {
             "resume_from_run_id": "run-previous"
         });
         assert!(fresh.resume_from_run_id().is_err());
+    }
+
+    #[test]
+    fn reads_the_start_commit_from_the_hashed_policy() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let mut run = manifest();
+        let hashed = |run: &mut ExecutionManifest| {
+            run.execution_policy_sha256 =
+                hex::encode(Sha256::digest(run.execution_policy.to_string().as_bytes()));
+        };
+        run.run.metadata = serde_json::json!({"starting_point": {"branch": "agent/rg-1-fix"}});
+        hashed(&mut run);
+        // An unpinned run is unchanged.
+        assert_eq!(run.start_commit().unwrap(), None);
+        assert!(run.validate("run-1", "ticket-1").is_ok());
+
+        // As this RustGrid serves a pinned run: both places, one commit.
+        run.run.metadata = serde_json::json!({"starting_point": {
+            "branch": "agent/rg-1-fix", "commit": commit
+        }});
+        run.execution_policy["start_commit"] = serde_json::json!(commit);
+        // The hash covers it: a start commit added after hashing is refused.
+        assert!(run.validate("run-1", "ticket-1").is_err());
+        hashed(&mut run);
+        assert!(run.validate("run-1", "ticket-1").is_ok());
+        assert_eq!(run.start_commit().unwrap().as_deref(), Some(commit));
+
+        // A later read by a RustGrid release that predates start commits
+        // serializes the policy without the key but keeps the stored hash.
+        let snapshot_hash = run.execution_policy_sha256.clone();
+        run.execution_policy
+            .as_object_mut()
+            .unwrap()
+            .remove("start_commit");
+        run.execution_policy_sha256 = snapshot_hash;
+        assert!(run.validate("run-1", "ticket-1").is_err());
+        // The first read by such a release hashes a policy without it.
+        hashed(&mut run);
+        let error = run.validate("run-1", "ticket-1").unwrap_err();
+        assert_eq!(error.kind, ManifestError::InvalidPolicy);
+        assert!(run.start_commit().unwrap_err().to_string().contains(commit));
+
+        let other = "1123456789abcdef0123456789abcdef01234567";
+        for (policy, metadata) in [
+            // The two names disagree.
+            (
+                serde_json::json!(other),
+                serde_json::json!({"starting_point": {"branch": "agent/rg-1-fix", "commit": commit}}),
+            ),
+            // A policy commit without the metadata pin.
+            (
+                serde_json::json!(commit),
+                serde_json::json!({"starting_point": {"branch": "agent/rg-1-fix"}}),
+            ),
+            (serde_json::json!(commit), serde_json::json!({})),
+            // Malformed commits.
+            (
+                serde_json::json!(commit.to_ascii_uppercase()),
+                serde_json::json!({"starting_point": {"branch": "agent/rg-1-fix", "commit": commit}}),
+            ),
+            (serde_json::json!(7), serde_json::json!({})),
+            (
+                serde_json::Value::Null,
+                serde_json::json!({"starting_point": {"branch": "agent/rg-1-fix", "commit": &commit[..39]}}),
+            ),
+            // A pin needs a branch.
+            (
+                serde_json::json!(commit),
+                serde_json::json!({"starting_point": {
+                    "patch_attachment_id": "7f1c2a0e-3b4d-4c5e-8f60-718293a4b5c6",
+                    "commit": commit
+                }}),
+            ),
+        ] {
+            run.execution_policy["start_commit"] = policy.clone();
+            run.run.metadata = metadata.clone();
+            hashed(&mut run);
+            assert!(
+                run.validate("run-1", "ticket-1").is_err(),
+                "{policy} {metadata}"
+            );
+        }
     }
 
     #[test]
@@ -1198,6 +1768,36 @@ mod tests {
 
         policy.quality_gates[0].command = "/usr/local/bin/pnpm test".into();
         assert!(policy.requires_npm_registry());
+    }
+
+    #[test]
+    fn substantial_default_idle_is_hour_but_signed_limits_and_remaining_win() {
+        use std::time::Duration;
+        let mut policy = manifest().policy().unwrap();
+        policy.timeout_seconds = 12_600;
+        assert_eq!(
+            policy.agent_idle_timeout_for(true, Duration::from_secs(12_600)),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(
+            policy.agent_idle_timeout_for(false, Duration::from_secs(12_600)),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            policy.agent_idle_timeout_for(true, Duration::from_secs(17)),
+            Duration::from_secs(17)
+        );
+        policy.agent.idle_timeout_seconds = Some(120);
+        assert_eq!(
+            policy.agent_idle_timeout_for(true, Duration::from_secs(12_600)),
+            Duration::from_secs(120)
+        );
+        policy.agent.idle_timeout_seconds = None;
+        policy.timeout_seconds = 900;
+        assert_eq!(
+            policy.agent_idle_timeout_for(true, Duration::from_secs(12600)),
+            Duration::from_secs(900)
+        );
     }
 
     #[test]
@@ -1625,6 +2225,58 @@ mod tests {
         serde_json::from_value(value).unwrap()
     }
 
+    /// AGENT-108: a pinned Codex CLI is an exact version on a gateway Codex
+    /// policy on the CLI runtime, and survives the policy's round trip.
+    #[test]
+    fn only_a_gateway_codex_cli_policy_pins_a_codex_version() {
+        let mut value = claude_policy();
+        value["agent"] = serde_json::json!({
+            "provider": "codex",
+            "command": ["codex", "exec", "--json"],
+            "environment_allowlist": ["PATH", "HOME"],
+            "codex_version": "0.180.0"
+        });
+        let pinned: ExecutionPolicy = serde_json::from_value(value.clone()).unwrap();
+        pinned.validate().unwrap();
+        assert_eq!(pinned.pinned_codex_version(), Some("0.180.0"));
+        assert_eq!(serde_json::to_value(&pinned).unwrap(), value);
+        // Unpinned policies keep their JSON, so their hashes do not change.
+        let unpinned = gateway_codex_policy(&["codex", "exec", "--json"]);
+        assert_eq!(unpinned.pinned_codex_version(), None);
+        assert!(
+            serde_json::to_value(&unpinned).unwrap()["agent"]
+                .get("codex_version")
+                .is_none()
+        );
+
+        for version in ["0.180", "latest", "0.180.0-alpha.1", " 0.180.0", ""] {
+            let mut bad = value.clone();
+            bad["agent"]["codex_version"] = version.into();
+            let bad: ExecutionPolicy = serde_json::from_value(bad).unwrap();
+            assert!(bad.validate().is_err(), "{version:?}");
+        }
+        let mut claude = claude_policy();
+        claude["agent"]["codex_version"] = "0.180.0".into();
+        let claude: ExecutionPolicy = serde_json::from_value(claude).unwrap();
+        assert!(claude.validate().is_err());
+        let mut agents_api = agents_api_policy(serde_json::json!({}));
+        agents_api["agent"]["codex_version"] = "0.180.0".into();
+        let agents_api: ExecutionPolicy = serde_json::from_value(agents_api).unwrap();
+        assert!(
+            agents_api
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("codex_version")
+        );
+        // A version 1 policy has nowhere to put one: its `codex` block
+        // drops unknown fields, so worker-login Codex is never pinned.
+        let mut legacy = manifest().execution_policy;
+        legacy["codex"]["codex_version"] = "0.180.0".into();
+        let legacy: ExecutionPolicy = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.pinned_codex_version(), None);
+    }
+
     #[test]
     fn only_version_two_policies_use_the_model_gateway() {
         let legacy: ExecutionPolicy = serde_json::from_value(manifest().execution_policy).unwrap();
@@ -1632,6 +2284,100 @@ mod tests {
         let claude: ExecutionPolicy = serde_json::from_value(claude_policy()).unwrap();
         assert!(claude.uses_model_gateway());
         assert!(gateway_codex_policy(&["codex", "exec", "--json"]).uses_model_gateway());
+    }
+
+    fn agents_api_policy(extra: serde_json::Value) -> serde_json::Value {
+        let mut value = claude_policy();
+        value["agent"] = serde_json::json!({
+            "provider": "codex",
+            "command": ["codex", "exec", "--json"],
+            "environment_allowlist": ["PATH", "HOME"],
+            "runtime": "agents_api_self_hosted",
+            "exec_server_command": ["/opt/codex-agents/bin/codex", "exec-server"]
+        });
+        if let (Some(agent), Some(extra)) = (value["agent"].as_object_mut(), extra.as_object()) {
+            for (key, field) in extra {
+                agent.insert(key.clone(), field.clone());
+            }
+        }
+        value
+    }
+
+    #[test]
+    fn approved_policy_round_trips_with_agents_api_version_two_runtime() {
+        let mut run = manifest();
+        run.execution_policy = agents_api_policy(serde_json::json!({}));
+        run.execution_policy["quality_gate_policy"] = serde_json::json!({
+            "source": "approved", "version": 2, "policy_sha256": "a".repeat(64),
+            "repository_id": 7, "tooling": ["rust"]
+        });
+        run.run.metadata = serde_json::json!({"quality_gate_policy_version": 2, "quality_gate_policy_repository_id": 7});
+        run.execution_policy_sha256 =
+            hex::encode(Sha256::digest(run.execution_policy.to_string().as_bytes()));
+        run.validate("run-1", "ticket-1").unwrap();
+        let policy = run.policy().unwrap();
+        assert!(policy.uses_agents_api());
+        assert_eq!(serde_json::to_value(policy).unwrap(), run.execution_policy);
+    }
+
+    #[test]
+    fn a_policy_without_a_runtime_keeps_the_cli_route() {
+        let policy = gateway_codex_policy(&["codex", "exec", "--json"]);
+        assert!(policy.validate().is_ok());
+        assert!(!policy.uses_agents_api());
+        assert_eq!(policy.agent.runtime, None);
+        assert_eq!(policy.agent.exec_server_command, None);
+        let round_trip = serde_json::to_value(&policy).unwrap();
+        assert!(
+            round_trip["agent"].get("runtime").is_none(),
+            "CLI snapshots stay byte-compatible"
+        );
+        let legacy: ExecutionPolicy = serde_json::from_value(manifest().execution_policy).unwrap();
+        assert!(!legacy.uses_agents_api());
+    }
+
+    #[test]
+    fn the_agents_api_runtime_is_an_explicit_version_two_codex_policy() {
+        let policy: ExecutionPolicy =
+            serde_json::from_value(agents_api_policy(serde_json::json!({}))).unwrap();
+        policy.validate().unwrap();
+        assert!(policy.uses_agents_api());
+        assert!(policy.uses_model_gateway());
+        let explicit_cli: ExecutionPolicy = serde_json::from_value(agents_api_policy(
+            serde_json::json!({"runtime": "cli", "exec_server_command": null}),
+        ))
+        .unwrap();
+        explicit_cli.validate().unwrap();
+        assert!(!explicit_cli.uses_agents_api());
+    }
+
+    #[test]
+    fn an_unknown_runtime_is_refused_instead_of_running_the_cli() {
+        let parsed = serde_json::from_value::<ExecutionPolicy>(agents_api_policy(
+            serde_json::json!({"runtime": "agents_api_hosted_sandbox"}),
+        ));
+        assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn an_agents_api_policy_must_name_a_plain_exec_server_for_codex() {
+        for extra in [
+            serde_json::json!({"exec_server_command": null}),
+            serde_json::json!({"exec_server_command": ["codex"]}),
+            serde_json::json!({"exec_server_command": ["bash", "exec-server"]}),
+            serde_json::json!({"exec_server_command": ["codex", "exec-server", "--remote", "wss://x"]}),
+            serde_json::json!({"exec_server_command": ["codex", "exec-server", "--environment-id=e"]}),
+            serde_json::json!({"exec_server_command": ["codex", "exec-server", "--listen", "ws://0.0.0.0:1"]}),
+            serde_json::json!({"provider": "claude", "command": ["claude", "-p"]}),
+        ] {
+            let policy: ExecutionPolicy =
+                serde_json::from_value(agents_api_policy(extra.clone())).unwrap();
+            assert!(policy.validate().is_err(), "{extra}");
+        }
+        let cli_with_exec_server: ExecutionPolicy =
+            serde_json::from_value(agents_api_policy(serde_json::json!({"runtime": null})))
+                .unwrap();
+        assert!(cli_with_exec_server.validate().is_err());
     }
 
     #[test]

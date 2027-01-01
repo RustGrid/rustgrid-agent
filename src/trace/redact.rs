@@ -47,12 +47,23 @@ static SECRET_ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("secret assignment regex must compile")
 });
+/// A member name whose value is a credential, such as `password` or
+/// `access_token`: the name part of [`QUOTED_SECRET_PAIR`].
+const SECRET_MEMBER_NAME: &str = r"[a-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|private[_-]?key|credential)[a-z0-9_-]*";
 static QUOTED_SECRET_PAIR: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)("[a-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|private[_-]?key|credential)[a-z0-9_-]*"\s*:\s*)"[^"\n]*""#,
-    )
-    .expect("quoted secret pair regex must compile")
+    Regex::new(&format!(r#"(?i)("{SECRET_MEMBER_NAME}"\s*:\s*)"[^"\n]*""#))
+        .expect("quoted secret pair regex must compile")
 });
+static SECRET_MEMBER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"(?i)^{SECRET_MEMBER_NAME}$")).expect("secret member regex must compile")
+});
+
+/// Whether a structured member named `name` holds a credential, as
+/// [`redact`]'s quoted-pair rule decides for `"name": "value"` in text. For
+/// callers that redact parsed JSON member by member.
+pub fn is_secret_member_name(name: &str) -> bool {
+    SECRET_MEMBER.is_match(name)
+}
 
 /// Replaces credential-shaped values in free text with `[REDACTED]`.
 pub fn redact(value: &str) -> String {
@@ -103,6 +114,33 @@ mod tests {
             let expected = expand(case["expected"].as_str().unwrap());
             assert_eq!(redact(&input), expected, "input: {input}");
         }
+    }
+
+    /// The member-name check and the quoted-pair rule agree on every name.
+    #[test]
+    fn secret_member_names_match_the_quoted_pair_rule() {
+        for name in [
+            "password",
+            "db_password",
+            "Client-Secret",
+            "access_token",
+            "apiKey",
+            "api-key",
+            "private_key",
+            "credentials",
+            "name",
+            "region",
+            "tokenizer",
+            "id",
+            "key",
+        ] {
+            let pair = format!(r#""{name}": "value""#);
+            assert_eq!(is_secret_member_name(name), redact(&pair) != pair, "{name}");
+        }
+        assert!(
+            !is_secret_member_name("my password"),
+            "a name with a space is not a member name the rule matches"
+        );
     }
 
     #[test]

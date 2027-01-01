@@ -9,7 +9,12 @@
 //! cached archive on every use, is refused unless its checksum matches. When
 //! the workflow runs a Postgres service, a disposable container of the same
 //! official or digest-pinned image is started under a name and host port of
-//! its own and migrated before the gate runs.
+//! its own and migrated before the gate runs. Where Docker is not usable, as
+//! on RustGrid-hosted VMs (where Docker access would be root-equivalent for
+//! the coding agent's user), the same major version of PostgreSQL is run
+//! natively from the root-owned `/usr/lib/postgresql/<major>/bin` the VM's
+//! bootstrap installs from PGDG, under a private directory, socket and
+//! loopback port of its own.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -22,6 +27,13 @@ pub(crate) const CACHE_ENV: &str = "RUSTGRID_GATE_TOOLS_CACHE";
 pub(crate) const BIN_ENV: &str = "RUSTGRID_GATE_TOOLS_BIN";
 /// The line of [`PostgresPlan::start_command`]'s output that carries the port.
 const PORT_MARKER: &str = "RUSTGRID_PG_PORT=";
+/// The line of [`PostgresPlan::start_command`]'s output that names the server
+/// it started: the Docker image, or the native server's `postgres --version`.
+const SERVER_MARKER: &str = "RUSTGRID_PG_SERVER=";
+/// Where Debian and Ubuntu's PostgreSQL packages (PGDG's included) install
+/// each major version's binaries. Root-owned, unlike anything on the run
+/// user's `PATH`, so only these binaries are ever run natively.
+const NATIVE_POSTGRES_ROOT: &str = "/usr/lib/postgresql";
 /// Largest workflow file the worker reads.
 pub(crate) const MAX_WORKFLOW_BYTES: usize = 256 * 1024;
 /// Exit code of an install script whose download did not match its checksum.
@@ -109,6 +121,11 @@ pub(crate) struct ToolInstall {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PostgresPlan {
     pub image: String,
+    /// The image tag's major version (`18` for `postgres:18.7-alpine@sha256:…`),
+    /// which a native server must match; `None` when the tag names none.
+    major: Option<u32>,
+    /// [`NATIVE_POSTGRES_ROOT`]; tests point it at a server of their own.
+    native_root: String,
     user: String,
     password: String,
     database: String,
@@ -139,6 +156,30 @@ pub(crate) fn published_port(output: &str) -> Option<u16> {
         .filter(|port| *port != 0)
 }
 
+/// The server [`PostgresPlan::start_command`] started, from its marker line.
+pub(crate) fn started_server(output: &str) -> Option<String> {
+    output
+        .lines()
+        .rev()
+        .find_map(|line| line.trim().strip_prefix(SERVER_MARKER))
+        .map(str::trim)
+        .filter(|server| !server.is_empty())
+        .map(|server| server.chars().take(200).collect())
+}
+
+/// The major version a `postgres` image's tag names: `18` for
+/// `postgres:18.7-alpine@sha256:…`, `16` for `docker.io/library/postgres:16`.
+fn image_major(image: &str) -> Option<u32> {
+    let name = image.split('@').next().unwrap_or(image);
+    let last = name.rsplit('/').next().unwrap_or(name);
+    let tag = last.split_once(':')?.1;
+    let digits = tag
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>();
+    digits.parse().ok().filter(|major| *major > 0)
+}
+
 impl PostgresPlan {
     pub(crate) fn url(&self, port: u16) -> String {
         format!(
@@ -157,34 +198,104 @@ impl PostgresPlan {
         ]
     }
 
-    /// Starts a fresh container on a random loopback port, waits until it
-    /// accepts connections and prints the port Docker chose after
-    /// [`PORT_MARKER`]. `docker run`'s own output, such as the progress of
-    /// pulling the image, is shown only when it fails.
+    /// Starts a fresh Postgres on a random loopback port, waits until it
+    /// accepts connections and prints the server after [`SERVER_MARKER`] and
+    /// the port after [`PORT_MARKER`].
+    ///
+    /// A usable Docker runs the pinned image in a container named
+    /// `container`; `docker run`'s own output, such as the progress of
+    /// pulling the image, is shown only when it fails. Without one, the
+    /// image's major version runs natively from [`NATIVE_POSTGRES_ROOT`], as
+    /// the user the command runs as, from a private (0700) directory named
+    /// after `container`, listening on loopback TCP only (no Unix socket)
+    /// with a password. When neither is available, the script says why.
     pub(crate) fn start_command(&self, container: &str) -> String {
         let Self {
             image,
             user,
             password,
             database,
+            ..
         } = self;
-        format!(
-            "set -eu\n\
+        let docker = format!(
+            "docker_postgres() {{\n\
              docker rm -f {container} >/dev/null 2>&1 || true\n\
              log=\"$(mktemp)\"\n\
              if ! docker run -d --name {container} -e POSTGRES_USER={user} -e POSTGRES_PASSWORD={password} -e POSTGRES_DB={database} -p 127.0.0.1::5432 {image} >/dev/null 2>\"$log\"; then cat \"$log\" >&2; rm -f \"$log\"; exit 1; fi\n\
              rm -f \"$log\"\n\
              for _ in $(seq 1 60); do\n\
-             \x20 if docker exec {container} pg_isready -h 127.0.0.1 -U {user} -d {database} >/dev/null 2>&1; then echo \"{PORT_MARKER}$(docker port {container} 5432/tcp | head -n 1)\"; exit 0; fi\n\
+             \x20 if docker exec {container} pg_isready -h 127.0.0.1 -U {user} -d {database} >/dev/null 2>&1; then echo \"{SERVER_MARKER}docker {image}\"; echo \"{PORT_MARKER}$(docker port {container} 5432/tcp | head -n 1)\"; exit 0; fi\n\
              \x20 sleep 1\n\
              done\n\
              echo 'Postgres did not accept connections within 60 seconds' >&2\n\
+             exit 1\n\
+             }}\n"
+        );
+        let Some(major) = self.major else {
+            return format!(
+                "set -eu\n{docker}\
+                 if command -v docker >/dev/null 2>&1; then docker_postgres; fi\n\
+                 echo 'Docker is not installed, and {image} names no major version to run natively' >&2\n\
+                 exit 1\n"
+            );
+        };
+        let bin = format!("{}/{major}/bin", self.native_root);
+        let create_database = if database == "postgres" {
+            String::new()
+        } else {
+            format!(
+                "\x20   if ! PGPASSWORD={password} \"$bin/createdb\" -h 127.0.0.1 -p \"$port\" -U {user} {database} 2>\"$dir/createdb.log\"; then cat \"$dir/createdb.log\" >&2; exit 1; fi\n"
+            )
+        };
+        format!(
+            "set -eu\n{docker}\
+             native_postgres() {{\n\
+             bin={bin}\n\
+             # A valid locale: macOS's postmaster refuses to start without one.\n\
+             export LC_ALL=C\n\
+             version=\"$(\"$bin/postgres\" --version)\"\n\
+             case \"$version\" in *\"(PostgreSQL) {major}.\"*|*\"(PostgreSQL) {major} \"*) ;; *) echo \"$bin/postgres is $version, not PostgreSQL {major}\" >&2; exit 1;; esac\n\
+             dir=\"${{TMPDIR:-/tmp}}/{container}\"\n\
+             mkdir -m 700 \"$dir\"\n\
+             printf '%s\\n' '{password}' > \"$dir/password\"\n\
+             if ! \"$bin/initdb\" -D \"$dir/data\" -U {user} --pwfile=\"$dir/password\" --auth=scram-sha-256 --encoding=UTF8 --locale=C >\"$dir/initdb.log\" 2>&1; then rm -f \"$dir/password\"; tail -n 5 \"$dir/initdb.log\" >&2; exit 1; fi\n\
+             rm -f \"$dir/password\"\n\
+             printf \"listen_addresses = '127.0.0.1'\\nunix_socket_directories = ''\\n\" >> \"$dir/data/postgresql.conf\"\n\
+             for _ in $(seq 1 20); do\n\
+             \x20 port=$((49152 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 16384))\n\
+             \x20 : > \"$dir/server.log\"\n\
+             \x20 if \"$bin/pg_ctl\" -D \"$dir/data\" -l \"$dir/server.log\" -w -t 60 -o \"-p $port\" start >/dev/null 2>&1; then\n\
+             {create_database}\
+             \x20   echo \"{SERVER_MARKER}$version\"; echo \"{PORT_MARKER}127.0.0.1:$port\"; exit 0\n\
+             \x20 fi\n\
+             \x20 # Another port only when this one was taken.\n\
+             \x20 grep -q 'already in use' \"$dir/server.log\" || break\n\
+             done\n\
+             echo \"PostgreSQL {major} did not start: $(grep -m 1 -E 'FATAL|PANIC' \"$dir/server.log\" || tail -n 1 \"$dir/server.log\")\" >&2\n\
+             exit 1\n\
+             }}\n\
+             if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then docker_postgres; fi\n\
+             if [ -x {bin}/pg_ctl ]; then native_postgres; fi\n\
+             if command -v docker >/dev/null 2>&1; then docker_postgres; fi\n\
+             echo 'neither Docker nor PostgreSQL {major} ({bin}) is installed' >&2\n\
              exit 1\n"
         )
     }
 
-    pub(crate) fn stop_command(container: &str) -> String {
-        format!("docker rm -f {container} >/dev/null 2>&1 || true")
+    /// Removes what [`Self::start_command`] started under `container`: the
+    /// container, or the native server and its directory.
+    pub(crate) fn stop_command(&self, container: &str) -> String {
+        let docker = format!("docker rm -f {container} >/dev/null 2>&1 || true");
+        match self.major {
+            None => docker,
+            Some(major) => format!(
+                "{docker}\n\
+                 dir=\"${{TMPDIR:-/tmp}}/{container}\"\n\
+                 if [ -d \"$dir/data\" ]; then {root}/{major}/bin/pg_ctl -D \"$dir/data\" -m immediate -w stop >/dev/null 2>&1 || true; fi\n\
+                 rm -rf \"$dir\"\n",
+                root = self.native_root
+            ),
+        }
     }
 }
 
@@ -715,6 +826,8 @@ fn postgres_plan(image: String, values: &HashMap<String, String>) -> Result<Post
             .unwrap_or_else(|| "postgres".to_owned())
     };
     let plan = PostgresPlan {
+        major: image_major(&image),
+        native_root: NATIVE_POSTGRES_ROOT.to_owned(),
         image,
         user: setting("POSTGRES_USER"),
         password: setting("POSTGRES_PASSWORD"),
@@ -925,10 +1038,13 @@ mod tests {
                 "echo \"{PORT_MARKER}$(docker port {container} 5432/tcp | head -n 1)\""
             )));
             assert!(start.contains(&format!("{} >/dev/null 2>\"$log\"", postgres.image)));
-            assert_eq!(
-                PostgresPlan::stop_command(container),
-                format!("docker rm -f {container} >/dev/null 2>&1 || true")
-            );
+            let stop = postgres.stop_command(container);
+            assert!(stop.starts_with(&format!(
+                "docker rm -f {container} >/dev/null 2>&1 || true\n"
+            )));
+            // A native server lives in a directory of its own, too.
+            assert!(stop.contains(&format!("dir=\"${{TMPDIR:-/tmp}}/{container}\"\n")));
+            assert!(start.contains(&format!("dir=\"${{TMPDIR:-/tmp}}/{container}\"\n")));
         }
         assert_eq!(
             published_port("RUSTGRID_PG_PORT=127.0.0.1:49153\n"),
@@ -937,6 +1053,190 @@ mod tests {
         assert_eq!(published_port(""), None);
         assert_eq!(published_port("RUSTGRID_PG_PORT=127.0.0.1:0"), None);
         assert_eq!(published_port("RUSTGRID_PG_PORT="), None);
+    }
+
+    #[test]
+    fn reads_the_major_version_from_the_image_tag() {
+        for (image, major) in [
+            (
+                format!("postgres:18.7-alpine@sha256:{SHA}").as_str(),
+                Some(18),
+            ),
+            ("postgres:16.4-alpine", Some(16)),
+            ("docker.io/library/postgres:16", Some(16)),
+            ("postgres:latest", None),
+            ("postgres", None),
+            (format!("postgres@sha256:{SHA}").as_str(), None),
+            ("postgres:0", None),
+        ] {
+            assert_eq!(image_major(image), major, "{image}");
+        }
+    }
+
+    #[test]
+    fn without_a_usable_docker_runs_the_pinned_major_natively_from_root_owned_binaries() {
+        let postgres = GatePlan::parse(&workflow()).postgres.unwrap().unwrap();
+        let start = postgres.start_command("rustgrid-gate-postgres-x");
+        // Docker first when its daemon answers, then the native server, then
+        // Docker again to report why it failed, then why nothing could run.
+        let docker_usable = start
+            .find("if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then docker_postgres; fi")
+            .unwrap();
+        let native = start
+            .find("if [ -x /usr/lib/postgresql/16/bin/pg_ctl ]; then native_postgres; fi")
+            .unwrap();
+        let docker_error = start
+            .find("if command -v docker >/dev/null 2>&1; then docker_postgres; fi")
+            .unwrap();
+        let neither = start
+            .find("neither Docker nor PostgreSQL 16 (/usr/lib/postgresql/16/bin) is installed")
+            .unwrap();
+        assert!(docker_usable < native && native < docker_error && docker_error < neither);
+        // Only the root-owned binaries, never one found on the run user's PATH.
+        assert!(start.contains("bin=/usr/lib/postgresql/16/bin\n"));
+        for program in ["initdb", "pg_ctl", "createdb"] {
+            assert!(!start.contains(&format!(" {program} ")), "{program}");
+        }
+        // The server must report the image's major version.
+        assert!(start.contains("*\"(PostgreSQL) 16.\"*|*\"(PostgreSQL) 16 \"*) ;;"));
+        // Password authentication, loopback TCP only, no Unix socket.
+        assert!(start.contains("-U app --pwfile=\"$dir/password\" --auth=scram-sha-256"));
+        assert!(start.contains("listen_addresses = '127.0.0.1'\\nunix_socket_directories = ''"));
+        assert!(start.contains("mkdir -m 700 \"$dir\"\n"));
+        // The workflow's database, which initdb does not create.
+        assert!(start.contains("-U app app_test 2>"));
+        let default_database = workflow().replace("POSTGRES_DB: app_test", "POSTGRES_DB: postgres");
+        let postgres = GatePlan::parse(&default_database)
+            .postgres
+            .unwrap()
+            .unwrap();
+        assert!(!postgres.start_command("c").contains("createdb\" -h"));
+        assert!(
+            postgres.stop_command("c").contains(
+                "/usr/lib/postgresql/16/bin/pg_ctl -D \"$dir/data\" -m immediate -w stop"
+            )
+        );
+    }
+
+    #[test]
+    fn an_image_with_no_major_version_runs_only_in_docker() {
+        let digest_only =
+            workflow().replace("postgres:16.4-alpine", &format!("postgres@sha256:{SHA}"));
+        let postgres = GatePlan::parse(&digest_only).postgres.unwrap().unwrap();
+        let start = postgres.start_command("c");
+        assert!(!start.contains("native_postgres"));
+        assert!(start.contains("names no major version to run natively"));
+        assert_eq!(
+            postgres.stop_command("c"),
+            "docker rm -f c >/dev/null 2>&1 || true"
+        );
+    }
+
+    #[test]
+    fn reads_the_server_from_its_marker() {
+        let output = "RUSTGRID_PG_SERVER=postgres (PostgreSQL) 18.1 (Ubuntu 18.1-1.pgdg24.04+1)\n\
+                      RUSTGRID_PG_PORT=127.0.0.1:50000\n";
+        assert_eq!(
+            started_server(output).as_deref(),
+            Some("postgres (PostgreSQL) 18.1 (Ubuntu 18.1-1.pgdg24.04+1)")
+        );
+        assert_eq!(published_port(output), Some(50000));
+        assert_eq!(started_server("RUSTGRID_PG_SERVER=\n"), None);
+        assert_eq!(started_server("noise"), None);
+    }
+
+    /// Starts, uses and stops a real native server with the scripts the
+    /// worker runs, with a `docker` that always fails. Runs where PostgreSQL
+    /// is installed: `RUSTGRID_TEST_POSTGRES_ROOT` names a directory holding
+    /// `<major>/bin` (Homebrew: a link to `opt/postgresql@18/bin`), else
+    /// `/usr/lib/postgresql/<major>/bin` as Debian and Ubuntu install it.
+    #[test]
+    fn a_native_server_starts_takes_password_logins_and_stops() {
+        let root = std::env::var("RUSTGRID_TEST_POSTGRES_ROOT")
+            .unwrap_or_else(|_| NATIVE_POSTGRES_ROOT.to_owned());
+        let Some(major) = std::fs::read_dir(&root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+            .find(|major| Path::new(&format!("{root}/{major}/bin/pg_ctl")).exists())
+        else {
+            eprintln!("skipped: no PostgreSQL under {root}");
+            return;
+        };
+        let workflow = workflow().replace("postgres:16.4-alpine", &format!("postgres:{major}"));
+        let mut postgres = GatePlan::parse(&workflow).postgres.unwrap().unwrap();
+        postgres.native_root = root.clone();
+        let stubs = tempfile::tempdir().unwrap();
+        let docker = stubs.path().join("docker");
+        std::fs::write(&docker, "#!/bin/sh\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Short, so nothing depends on the length of the host's TMPDIR.
+        let tmp = tempfile::Builder::new()
+            .prefix("rg")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let run = |script: &str| {
+            std::process::Command::new("sh")
+                .args(["-c", script])
+                .env("PATH", format!("{}:/usr/bin:/bin", stubs.path().display()))
+                .env("TMPDIR", tmp.path())
+                .output()
+                .unwrap()
+        };
+        let container = postgres_container();
+        let started = run(&postgres.start_command(&container));
+        let output = format!(
+            "{}{}",
+            String::from_utf8_lossy(&started.stdout),
+            String::from_utf8_lossy(&started.stderr)
+        );
+        let stop = || run(&postgres.stop_command(&container));
+        if !started.status.success() {
+            stop();
+            panic!("native Postgres did not start: {output}");
+        }
+        let server = started_server(&output).unwrap();
+        assert!(
+            server.contains(&format!("(PostgreSQL) {major}.")),
+            "{server}"
+        );
+        let port = published_port(&output).unwrap();
+        let dir = tmp.path().join(&container);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        assert!(!dir.join("password").exists());
+        let psql = |password: &str| {
+            std::process::Command::new(format!("{root}/{major}/bin/psql"))
+                .args([
+                    "-h",
+                    "127.0.0.1",
+                    "-p",
+                    &port.to_string(),
+                    "-U",
+                    "app",
+                    "-d",
+                    "app_test",
+                ])
+                .args(["-tAc", "select current_database()"])
+                .env("PGPASSWORD", password)
+                .output()
+                .unwrap()
+        };
+        let login = psql("app");
+        let wrong = psql("wrong");
+        stop();
+        assert_eq!(String::from_utf8_lossy(&login.stdout).trim(), "app_test");
+        assert!(!wrong.status.success(), "a wrong password is refused");
+        assert!(!dir.exists(), "stopping removes the server's directory");
     }
 
     #[test]

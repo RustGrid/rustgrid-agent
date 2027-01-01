@@ -32,6 +32,9 @@ pub const HISTORY_LIMIT: usize = 20;
 /// Multiplier on a gate step's configured limit when it has no history yet,
 /// so a cold build cache is not cut off at the flat limit.
 pub const COLD_CACHE_FACTOR: u32 = 3;
+/// Passing runs of a gate step before its history replaces the cold-cache
+/// allowance: one or two durations say little about the next run.
+pub const HISTORY_MIN_SAMPLES: usize = 3;
 /// Version 2 holds only passing runs. Version 1 (`duration-history.json`)
 /// also held failures that ended a gate early, which made a full gate look
 /// overdue, so it is not read.
@@ -247,6 +250,10 @@ pub struct ProgressSample {
     /// Time since the run started.
     pub at: Duration,
     pub phase: Option<RunPhase>,
+    /// Actual worker phase entry, not an agent's self-reported phase. This
+    /// makes a coding phase's grace start accurate even between samples.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase_started: Option<Duration>,
     /// `git diff --stat` insertions plus deletions against the base.
     pub diff_lines: u64,
     pub changed_files: u64,
@@ -264,6 +271,8 @@ pub struct ProgressSample {
     /// on a cold cache with no history).
     pub gate_elapsed: Option<Duration>,
     pub gate_expected: Option<Duration>,
+    /// The running gate step's own command limit, which ends it.
+    pub gate_limit: Option<Duration>,
     pub total_tokens: u64,
     pub agent_estimate: Option<AgentEstimate>,
 }
@@ -285,18 +294,26 @@ impl ProgressSample {
         }
     }
 
-    /// A running gate is not a stall while it is within 1.5× its usual
-    /// duration, or while it has no measured duration yet (a cold cache): its
-    /// own per-command limit bounds it then.
+    /// A running gate is the run's remaining work, never a stall, while it is
+    /// within its own command limit. A step with no known limit counts while
+    /// it is within 1.5× its usual duration or has none measured yet.
     fn gate_running_healthy(&self) -> bool {
-        self.gate_within_usual() || (self.gate_elapsed.is_some() && self.gate_expected.is_none())
+        match (self.gate_elapsed, self.gate_limit) {
+            (Some(elapsed), Some(limit)) => elapsed <= limit,
+            (Some(_), None) => self.gate_expected.is_none() || self.gate_within_usual(),
+            (None, _) => false,
+        }
     }
 
+    /// How long the running gate may still take: up to 1.5× its usual
+    /// duration, or up to its limit once it is past that or has no history.
     fn gate_remaining(&self) -> Option<Duration> {
-        match (self.gate_elapsed, self.gate_expected) {
-            (Some(elapsed), Some(expected)) => Some(scaled(expected, 1.5).saturating_sub(elapsed)),
-            _ => None,
-        }
+        let elapsed = self.gate_elapsed?;
+        self.gate_expected
+            .map(|expected| scaled(expected, 1.5))
+            .filter(|usual| *usual > elapsed)
+            .or(self.gate_limit)
+            .map(|end| end.saturating_sub(elapsed))
     }
 }
 
@@ -306,6 +323,8 @@ pub struct RuleConfig {
     pub window: Duration,
     /// No progress for this long stops the run.
     pub stall_after: Duration,
+    /// The coding-phase stall window, independently chosen by mission.
+    pub coding_stall_after: Duration,
     /// The same error signature this many samples in a row stops the run.
     pub repeat_limit: usize,
     /// How close to the current deadline an extension is considered.
@@ -318,6 +337,7 @@ impl Default for RuleConfig {
         Self {
             window: Duration::from_secs(10 * 60),
             stall_after: Duration::from_secs(20 * 60),
+            coding_stall_after: Duration::from_secs(20 * 60),
             repeat_limit: 3,
             near_deadline: Duration::from_secs(15 * 60),
             checkpoint_lead: CHECKPOINT_LEAD,
@@ -380,6 +400,7 @@ pub struct Extension {
     pub at: Duration,
     pub by: Duration,
     pub reason: String,
+    /// The agent's remaining estimate then; none while a gate was running.
     estimate: Option<Duration>,
 }
 
@@ -388,7 +409,8 @@ pub struct BudgetHandler {
     rules: RuleConfig,
     deadline: Duration,
     extensions: Vec<Extension>,
-    non_shrinking_extensions: u32,
+    /// Extensions in a row at which the agent's estimate had grown.
+    growing_extensions: u32,
     last_work: Option<((u64, u64, u64, u64), Duration)>,
     /// Latest error signature with the attempt count it was seen at, and how
     /// many attempts in a row failed with it.
@@ -404,11 +426,26 @@ impl BudgetHandler {
             rules,
             deadline: budget.soft,
             extensions: Vec::new(),
-            non_shrinking_extensions: 0,
+            growing_extensions: 0,
             last_work: None,
             last_error: None,
             error_repeats: 0,
             history: Vec::new(),
+        }
+    }
+
+    pub fn set_coding_stall_after(&mut self, grace: Duration) {
+        self.rules.coding_stall_after = grace.max(self.rules.stall_after);
+    }
+
+    fn stall_after(&self, phase: Option<RunPhase>) -> Duration {
+        if matches!(
+            phase,
+            Some(RunPhase::Implementing | RunPhase::Repair | RunPhase::Validating | RunPhase::Gate)
+        ) {
+            self.rules.coding_stall_after
+        } else {
+            self.rules.stall_after
         }
     }
 
@@ -454,6 +491,20 @@ impl BudgetHandler {
             Some((previous, changed_at)) if previous == work => changed_at,
             _ => now,
         };
+        let last_change = if self.rules.coding_stall_after > self.rules.stall_after
+            && matches!(
+                sample.phase,
+                Some(
+                    RunPhase::Implementing
+                        | RunPhase::Repair
+                        | RunPhase::Validating
+                        | RunPhase::Gate
+                )
+            ) {
+            last_change.max(sample.phase_started.unwrap_or_default().min(now))
+        } else {
+            last_change
+        };
         self.last_work = Some((work, last_change));
         self.note_error(&sample);
         let progressing = self.progressing(&sample);
@@ -468,7 +519,8 @@ impl BudgetHandler {
             });
         }
         self.history.push(sample.clone());
-        let window_start = now.saturating_sub(self.rules.window.max(self.rules.stall_after));
+        let window_start =
+            now.saturating_sub(self.rules.window.max(self.stall_after(sample.phase)));
         self.history
             .retain(|previous| previous.at >= window_start || previous.at == now);
         DecisionRecord {
@@ -498,10 +550,13 @@ impl BudgetHandler {
         grew || sample.gate_running_healthy()
     }
 
+    /// The agent's estimate of its remaining work. It says nothing about a
+    /// gate the worker is running, which is then what remains.
     fn remaining_estimate(sample: &ProgressSample) -> Option<Duration> {
-        sample
-            .gate_remaining()
-            .or_else(|| sample.agent_estimate.as_ref()?.remaining())
+        if sample.gate_running_healthy() {
+            return None;
+        }
+        sample.agent_estimate.as_ref()?.remaining()
     }
 
     /// Counts attempts in a row that failed with the same error signature.
@@ -544,7 +599,7 @@ impl BudgetHandler {
         {
             return wind_down(WindDownReason::CostCeiling);
         }
-        if now.saturating_sub(last_change) >= self.rules.stall_after
+        if now.saturating_sub(last_change) >= self.stall_after(sample.phase)
             && !sample.gate_running_healthy()
         {
             return wind_down(WindDownReason::Stalled);
@@ -573,23 +628,31 @@ impl BudgetHandler {
         }
         let estimate = Self::remaining_estimate(sample);
         let previous_estimate = self.extensions.last().and_then(|last| last.estimate);
-        let shrinking = match (previous_estimate, estimate) {
-            (Some(previous), Some(current)) => current < previous,
-            _ => true,
-        };
-        let non_shrinking = if shrinking {
-            0
+        // Growing means a larger estimate than at the last extension. One
+        // that stays the same, such as 0 once the agent is done, is not.
+        let growing = matches!(
+            (previous_estimate, estimate),
+            (Some(previous), Some(current)) if current > previous
+        );
+        self.growing_extensions = if growing {
+            self.growing_extensions + 1
         } else {
-            self.non_shrinking_extensions + 1
+            0
         };
-        if non_shrinking >= 2 {
+        if self.growing_extensions >= 2 {
             return wind_down(WindDownReason::EstimateGrowing);
         }
-        self.non_shrinking_extensions = non_shrinking;
-        let wanted = estimate
-            .map(|remaining| scaled(remaining, 1.3).min(self.budget.step))
-            .unwrap_or(self.budget.step)
-            .max(Duration::from_secs(60));
+        // A progressing run gets at least a full step, and a running gate
+        // enough to finish in, so one extension covers it.
+        let wanted = sample
+            .gate_remaining()
+            .map(|remaining| {
+                now.saturating_add(remaining)
+                    .saturating_add(self.rules.near_deadline)
+                    .saturating_sub(self.deadline)
+            })
+            .unwrap_or_default()
+            .max(self.budget.step);
         let by = Duration::from_secs(wanted.min(room).as_secs());
         if by.is_zero() {
             return BudgetDecision::Continue;
@@ -744,16 +807,27 @@ impl DurationHistory {
         self.percentile(repository, step, 90)
     }
 
-    /// The usual duration of a gate step, its p90: what
-    /// [`ProgressSample::gate_expected`] takes. The extension rule allows a
-    /// gate 1.5× this before it stops counting as progress.
-    pub fn expected(&self, repository: &str, step: &str) -> Option<Duration> {
-        self.p90(repository, step)
+    /// Whether a step has enough durations for its history to be used.
+    fn measured(&self, repository: &str, step: &str) -> bool {
+        let name = |text: &str| text.chars().take(HISTORY_MAX_NAME).collect::<String>();
+        self.repositories
+            .get(&name(repository))
+            .and_then(|steps| steps.get(&name(step)))
+            .is_some_and(|durations| durations.len() >= HISTORY_MIN_SAMPLES)
     }
 
-    /// Elastic limit for a gate step: p90 × 1.5 from history, or the
-    /// configured limit × [`COLD_CACHE_FACTOR`] on the first run. Never below
-    /// the configured limit, and never above `ceiling`.
+    /// The usual duration of a gate step, its p90, once it has
+    /// [`HISTORY_MIN_SAMPLES`]: what [`ProgressSample::gate_expected`] takes.
+    pub fn expected(&self, repository: &str, step: &str) -> Option<Duration> {
+        self.measured(repository, step)
+            .then(|| self.p90(repository, step))
+            .flatten()
+    }
+
+    /// Elastic limit for a gate step: p90 × 1.5 from history, and at least
+    /// the configured limit × [`COLD_CACHE_FACTOR`] until the step has
+    /// [`HISTORY_MIN_SAMPLES`]. Never below the configured limit, and never
+    /// above `ceiling`.
     pub fn elastic_limit(
         &self,
         repository: &str,
@@ -761,10 +835,16 @@ impl DurationHistory {
         configured: Duration,
         ceiling: Duration,
     ) -> Duration {
+        let allowance = if self.measured(repository, step) {
+            Duration::ZERO
+        } else {
+            configured.saturating_mul(COLD_CACHE_FACTOR)
+        };
         let elastic = self
             .p90(repository, step)
             .map(|p90| scaled(p90, 1.5))
-            .unwrap_or_else(|| configured.saturating_mul(COLD_CACHE_FACTOR));
+            .unwrap_or_default()
+            .max(allowance);
         elastic.min(ceiling.max(configured)).max(configured)
     }
 }
@@ -890,6 +970,81 @@ fn excluded_from_checkpoint(root: &Path, path: &str) -> bool {
     build_output || secret
 }
 
+/// The run has nothing of its own to save.
+#[derive(Debug)]
+pub struct NothingToCheckpoint {
+    pub detail: String,
+}
+
+impl std::fmt::Display for NothingToCheckpoint {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "nothing to checkpoint: {}", self.detail)
+    }
+}
+
+impl std::error::Error for NothingToCheckpoint {}
+
+/// The work in progress, committed locally and not yet pushed.
+pub(crate) struct CommittedWork {
+    pub commit: String,
+    pub wip_committed: bool,
+    pub skipped_paths: Vec<String>,
+}
+
+/// Commits the work in progress as `WIP: <ticket> checkpoint` on the run's
+/// branch, without pushing it. Refuses the default branch, whether the
+/// manifest's or the remote's, and never commits paths that were dirty before
+/// the agent started or that look like secrets or build output.
+pub(crate) fn commit_work(
+    repo: &crate::git::Repo,
+    ticket_key: &str,
+    branch: &str,
+    default_branch: &str,
+    baseline: &BTreeSet<String>,
+    github_token: &str,
+    web_base_url: &str,
+) -> anyhow::Result<CommittedWork> {
+    use anyhow::{Context, bail};
+
+    crate::starting_point::ensure_not_default_branch(branch, default_branch)?;
+    let remote_default = repo
+        .remote_default_branch(github_token, web_base_url)
+        .context("could not check the checkpoint branch against the default branch")?;
+    crate::starting_point::ensure_not_default_branch(branch, &remote_default)?;
+    let current = crate::command::checked("git", ["branch", "--show-current"], &repo.root)?;
+    if current != branch {
+        bail!(
+            "checkpoint expected branch {} but the workspace is on {current:?}",
+            branch
+        );
+    }
+    let (skipped_paths, paths): (Vec<String>, Vec<String>) = repo
+        .new_agent_paths(baseline)?
+        .into_iter()
+        .partition(|path| excluded_from_checkpoint(&repo.root, path));
+    let wip_committed = !paths.is_empty();
+    let commit = if wip_committed {
+        repo.commit_paths(&paths, &format!("WIP: {} checkpoint", ticket_key))?
+    } else {
+        let head = crate::command::checked("git", ["rev-parse", "HEAD"], &repo.root)?;
+        let base = format!("refs/remotes/origin/{remote_default}..HEAD");
+        if crate::command::checked("git", ["rev-list", "--count", &base], &repo.root)
+            .is_ok_and(|count| count == "0")
+        {
+            return Err(NothingToCheckpoint {
+                detail: format!("the run's branch has no work beyond {remote_default}"),
+            }
+            .into());
+        }
+        head
+    };
+    Ok(CommittedWork {
+        commit,
+        wip_committed,
+        skipped_paths,
+    })
+}
+
 /// Commits the work in progress as `WIP: <ticket> checkpoint`, pushes it to
 /// the run's branch, and opens a draft pull request or updates the open one.
 /// Never pushes to the default branch, whether the manifest's or the
@@ -903,37 +1058,21 @@ pub fn checkpoint(
     github_token: &str,
     web_base_url: &str,
 ) -> anyhow::Result<Checkpoint> {
-    use anyhow::{Context, bail};
+    use anyhow::Context;
 
-    crate::starting_point::ensure_not_default_branch(request.branch, request.default_branch)?;
-    let remote_default = repo
-        .remote_default_branch(github_token, web_base_url)
-        .context("could not check the checkpoint branch against the default branch")?;
-    crate::starting_point::ensure_not_default_branch(request.branch, &remote_default)?;
-    let current = crate::command::checked("git", ["branch", "--show-current"], &repo.root)?;
-    if current != request.branch {
-        bail!(
-            "checkpoint expected branch {} but the workspace is on {current:?}",
-            request.branch
-        );
-    }
-    let (skipped_paths, paths): (Vec<String>, Vec<String>) = repo
-        .new_agent_paths(request.baseline)?
-        .into_iter()
-        .partition(|path| excluded_from_checkpoint(&repo.root, path));
-    let wip_committed = !paths.is_empty();
-    let commit = if wip_committed {
-        repo.commit_paths(&paths, &format!("WIP: {} checkpoint", request.ticket_key))?
-    } else {
-        let head = crate::command::checked("git", ["rev-parse", "HEAD"], &repo.root)?;
-        let base = format!("refs/remotes/origin/{remote_default}..HEAD");
-        if crate::command::checked("git", ["rev-list", "--count", &base], &repo.root)
-            .is_ok_and(|count| count == "0")
-        {
-            bail!("nothing to checkpoint: the run's branch has no work beyond {remote_default}");
-        }
-        head
-    };
+    let CommittedWork {
+        commit,
+        wip_committed,
+        skipped_paths,
+    } = commit_work(
+        repo,
+        request.ticket_key,
+        request.branch,
+        request.default_branch,
+        request.baseline,
+        github_token,
+        web_base_url,
+    )?;
     repo.push_with_lease(
         request.branch,
         &commit,
@@ -1317,7 +1456,7 @@ mod tests {
     }
 
     #[test]
-    fn extensions_are_sized_by_the_remaining_estimate() {
+    fn a_progressing_run_is_never_extended_by_less_than_a_step() {
         let mut handler = BudgetHandler::new(budget(60, 180), RuleConfig::default());
         handler.observe(sample(40, 100));
         let mut near = sample(46, 200);
@@ -1330,9 +1469,110 @@ mod tests {
         let record = handler.observe(near);
         assert!(matches!(
             record.decision,
-            BudgetDecision::Extend { by, .. } if by == Duration::from_secs(390)
+            BudgetDecision::Extend { by, .. } if by == minutes(15)
         ));
-        assert_eq!(record.deadline, minutes(60) + Duration::from_secs(390));
+        assert_eq!(record.deadline, minutes(75));
+    }
+
+    fn agent_done(mut sample: ProgressSample) -> ProgressSample {
+        sample.agent_estimate = parse_agent_estimate(
+            r#"RUSTGRID_PROGRESS: {"phase":"validating","done_percent":100,"remaining_minutes":0,"blockers":[]}"#,
+        );
+        assert!(sample.agent_estimate.is_some());
+        sample
+    }
+
+    #[test]
+    fn an_estimate_flat_at_zero_is_not_growing() {
+        let mut handler = BudgetHandler::new(budget(60, 240), RuleConfig::default());
+        for at in 40..=200 {
+            let record = handler.observe(agent_done(sample(at, at * 10)));
+            assert!(
+                !matches!(record.decision, BudgetDecision::WindDown { .. }),
+                "{record:?}"
+            );
+        }
+        assert!(handler.extensions().len() >= 3);
+        assert!(handler.extensions().iter().all(|e| e.by >= minutes(15)));
+    }
+
+    /// Observes a gate from minute `start` for `length` minutes, sampled
+    /// every minute after the agent said it had nothing left to do.
+    fn observe_gate(
+        handler: &mut BudgetHandler,
+        start: u64,
+        length: u64,
+        expected: Option<Duration>,
+        limit: Duration,
+    ) {
+        for at in 0..start {
+            handler.observe(sample(at, at.min(5) * 10 + at / 9));
+        }
+        for at in start..=start + length {
+            assert!(minutes(at) < handler.deadline(), "stopped at {at} min");
+            let mut gate = agent_done(sample(at, 60));
+            gate.phase = Some(RunPhase::Gate);
+            gate.gate_elapsed = Some(minutes(at - start));
+            gate.gate_expected = expected;
+            gate.gate_limit = Some(limit);
+            let record = handler.observe(gate);
+            assert!(
+                !matches!(record.decision, BudgetDecision::WindDown { .. }),
+                "{record:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_extension_covers_a_cold_gate_that_starts_near_the_deadline() {
+        // A 35-minute cold gate from minute 55 of a 75-minute deadline.
+        let mut handler = BudgetHandler::new(budget(75, 180), RuleConfig::default());
+        observe_gate(&mut handler, 55, 35, None, minutes(135));
+        assert_eq!(handler.extensions().len(), 1, "{:?}", handler.extensions());
+        assert!(handler.deadline() <= minutes(180));
+    }
+
+    #[test]
+    fn the_gate_of_run_1096101e_is_extended_instead_of_wound_down() {
+        // RUSTGRID-198: the agent finished at minute 2 with 0 min left and
+        // the backend gate ran from minute 5 on a server with no history. It
+        // used to get two 1-minute extensions and then a wind-down.
+        let mut handler = BudgetHandler::new(budget(60, 180), RuleConfig::default());
+        observe_gate(&mut handler, 5, 100, None, minutes(135));
+        assert_eq!(handler.extensions().len(), 1, "{:?}", handler.extensions());
+    }
+
+    #[test]
+    fn the_gate_of_rustgrid_104_is_extended_instead_of_wound_down() {
+        // A gate at 18 and 22 times its usual 30 seconds, but inside its own
+        // limit, decided on twice within a second.
+        let mut handler = BudgetHandler::new(budget(60, 180), RuleConfig::default());
+        for (at, diff) in [(40, 100), (50, 200)] {
+            handler.observe(sample(at, diff));
+        }
+        for seconds in [3_600, 3_601, 3_602, 3_660] {
+            let mut gate = agent_done(sample(60, 300));
+            gate.at = Duration::from_secs(seconds);
+            gate.gate_elapsed = Some(Duration::from_secs(seconds - 3_062));
+            gate.gate_expected = Some(Duration::from_secs(30));
+            gate.gate_limit = Some(minutes(45));
+            let record = handler.observe(gate);
+            assert!(
+                !matches!(record.decision, BudgetDecision::WindDown { .. }),
+                "{record:?}"
+            );
+        }
+        let last = handler.extensions().last().unwrap();
+        assert!(last.by >= minutes(15), "{last:?}");
+        assert!(handler.deadline() >= minutes(51 + 45));
+    }
+
+    #[test]
+    fn a_gate_past_its_own_limit_no_longer_counts_as_progress() {
+        let mut gate = sample(50, 100);
+        gate.gate_elapsed = Some(minutes(46));
+        gate.gate_limit = Some(minutes(45));
+        assert!(!gate.gate_running_healthy());
     }
 
     #[test]
@@ -1413,7 +1653,19 @@ mod tests {
             Duration::from_secs(1500)
         );
         let mut fast = DurationHistory::default();
-        fast.record("o/r", "fmt", Duration::from_secs(5));
+        for runs in 1..=HISTORY_MIN_SAMPLES {
+            assert_eq!(
+                fast.elastic_limit("o/r", "fmt", configured, ceiling),
+                Duration::from_secs(2700),
+                "the cold-cache allowance holds until there are enough samples"
+            );
+            assert_eq!(fast.expected("o/r", "fmt"), None);
+            fast.record("o/r", "fmt", Duration::from_secs(5));
+            assert_eq!(fast.repositories["o/r"]["fmt"].len(), runs);
+        }
+        assert_eq!(fast.expected("o/r", "fmt"), Some(Duration::from_secs(5)));
+        assert_eq!(fast.expected("other/repo", "fmt"), None);
+        assert_eq!(fast.expected("o/r", "cargo test"), None);
         assert_eq!(
             fast.elastic_limit("o/r", "fmt", configured, ceiling),
             configured,

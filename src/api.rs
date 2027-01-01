@@ -262,6 +262,9 @@ fn default_capabilities() -> Vec<String> {
     vec![
         VERIFICATION_CAPABILITY.to_owned(),
         crate::starting_point::CAPABILITY.to_owned(),
+        crate::starting_point::START_COMMIT_CAPABILITY.to_owned(),
+        crate::manifest::QUALITY_GATE_POLICY_CAPABILITY.to_owned(),
+        crate::manifest::LOCAL_GATES_ONLY_COMPLETION_CAPABILITY.to_owned(),
     ]
 }
 
@@ -742,6 +745,14 @@ impl RustGridClient {
         }
     }
 
+    /// [`Self::for_tests`] with a credential of the test's own.
+    #[cfg(test)]
+    pub(crate) fn for_tests_with_key(base_url: &str, api_key: &str) -> Self {
+        let mut client = Self::for_tests(base_url);
+        client.api_key = api_key.to_owned();
+        client
+    }
+
     /// Replaces the capabilities this worker advertises in its heartbeat.
     /// RustGrid only assigns work whose kind the worker advertises.
     pub fn with_capabilities(mut self, capabilities: Vec<String>) -> Self {
@@ -1150,6 +1161,12 @@ impl RustGridClient {
     /// The gateway base URL for a token, under the configured API origin.
     pub fn model_gateway_base_url(&self, token: &ModelGatewayToken) -> String {
         format!("{}{}", self.base_url, token.base_path)
+    }
+
+    /// RustGrid's run-scoped OpenAI Agents API gateway (RUSTGRID-200). The
+    /// run is the token's, so the path names no session.
+    pub fn agents_api_gateway_url(&self) -> String {
+        format!("{}/agent-gateway/openai-agents", self.base_url)
     }
 
     pub fn publish_run_event(
@@ -1700,7 +1717,29 @@ impl RustGridClient {
         name: &str,
         summary: &str,
     ) -> Result<()> {
-        let body = quality_gate_not_run_body(run_id, gate_id, name, summary);
+        let body = quality_gate_not_run_body(run_id, gate_id, name, summary, None);
+        let fingerprint = payload_fingerprint(&body);
+        self.send_empty(
+            Method::POST,
+            &format!("tickets/{ticket_id}/quality-gate-results"),
+            Some(body),
+            Some(&format!("gate-{run_id}-{fingerprint}")),
+        )
+    }
+
+    /// An approved incomplete result always carries policy provenance. A
+    /// wholly unstarted gate has no tree; a partially executed gate does.
+    /// Legacy servers keep the older representation above.
+    pub fn report_approved_gate_not_run(
+        &self,
+        ticket_id: &str,
+        run_id: &str,
+        gate_id: &str,
+        name: &str,
+        summary: &str,
+        evidence: (&crate::manifest::QualityGatePolicyProvenance, Option<&str>),
+    ) -> Result<()> {
+        let body = quality_gate_not_run_body(run_id, gate_id, name, summary, Some(evidence));
         let fingerprint = payload_fingerprint(&body);
         self.send_empty(
             Method::POST,
@@ -2036,6 +2075,90 @@ impl RustGridClient {
             Some(body),
             Some(&format!("pr-link-{run_id}-{fingerprint}")),
         )
+    }
+
+    /// One call on the run's Standard source route (ADD-731): `GET` reads the
+    /// site's source, `POST` with a JSON `body` submits the run's whole new
+    /// tree. Returns the status and at most `max_response` bytes of the
+    /// answer, for `crate::standard` to decode.
+    ///
+    /// The worker credential and the site's data must never follow a
+    /// redirect, so this call has a client of its own that follows none.
+    /// Nothing of either body is logged. A transport error, a `5xx` or a
+    /// `429` is tried again: the read changes nothing, and the submission
+    /// carries its idempotency key in the body, so a repeat replays.
+    pub(crate) fn standard_source_call(
+        &self,
+        run: Uuid,
+        body: Option<&[u8]>,
+        max_response: u64,
+        with_submission: bool,
+    ) -> Result<(StatusCode, Vec<u8>)> {
+        const ATTEMPTS: u32 = 3;
+        let http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(60))
+            .user_agent(concat!("rustgrid-agent/", env!("CARGO_PKG_VERSION")))
+            .build()?;
+        let url = format!("{}/{RUNS}/{run}/standard-source", self.base_url);
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let request = match body {
+                None if with_submission => http.get(&url).query(&[("with_submission", true)]),
+                None => http.get(&url),
+                Some(body) => http
+                    .post(&url)
+                    .header("Content-Type", "application/json")
+                    .body(body.to_vec()),
+            };
+            let answer = request
+                .bearer_auth(&self.api_key)
+                .header("Accept", "application/json")
+                .send()
+                .ok()
+                .and_then(|response| {
+                    let status = response.status();
+                    let retry_after = response
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.parse::<u64>().ok());
+                    let mut bytes = Vec::new();
+                    response
+                        .take(max_response.saturating_add(1))
+                        .read_to_end(&mut bytes)
+                        .ok()?;
+                    Some((status, retry_after, bytes))
+                });
+            let again = match &answer {
+                None => true,
+                Some((status, _, _)) => {
+                    *status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+                }
+            };
+            if again && attempt < ATTEMPTS {
+                let delay = match answer.and_then(|(_, retry_after, _)| retry_after) {
+                    Some(seconds) => Duration::from_secs(seconds.min(5)),
+                    None => Duration::from_millis(250 * u64::from(attempt)),
+                };
+                std::thread::sleep(delay);
+                continue;
+            }
+            let Some((status, _, bytes)) = answer else {
+                bail!("Standard source route could not be reached");
+            };
+            if bytes.len() as u64 > max_response {
+                bail!("Standard source route answered with too large a body");
+            }
+            return Ok((status, bytes));
+        }
+    }
+
+    /// Whether `bytes` hold this worker's own credential.
+    pub(crate) fn credential_appears_in(&self, bytes: &[u8]) -> bool {
+        let key = self.api_key.as_bytes();
+        !key.is_empty() && bytes.windows(key.len()).any(|window| window == key)
     }
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
@@ -2980,10 +3103,6 @@ fn run_update_body(
 /// Naming a commit needs a gate that runs on an export of that commit which
 /// the worker made and the command could not prepare. Until the worker has
 /// one, a field here would only invite a claim it cannot back.
-///
-/// It may name the tests the gate ran (ADD-652), read from the runner's
-/// report by [`crate::test_ids`]: the run's own statement, which RustGrid
-/// stores unverified and which says nothing about pass or fail per test.
 #[derive(Debug, Clone, Copy)]
 pub struct QualityGateReport<'a> {
     pub run_id: &'a str,
@@ -2991,16 +3110,17 @@ pub struct QualityGateReport<'a> {
     pub command: &'a str,
     pub passed: bool,
     pub output: &'a str,
-    /// `None` when the gate wrote no report the worker can read.
+    pub policy_evidence: Option<(&'a crate::manifest::QualityGatePolicyProvenance, &'a str)>,
+    /// Best-effort unverified test names from this completed command attempt.
     pub tests: Option<&'a crate::test_ids::ReportedTests>,
 }
 
 fn quality_gate_body(report: &QualityGateReport<'_>) -> Value {
     let status = if report.passed { "passed" } else { "failed" };
     let mut check = json!({"id": report.gate_id, "name": report.command, "status": status, "summary": truncate(report.output, 16000)});
-    // The check carries its own status, which RustGrid requires of a check
-    // that names tests. With the list, the total is its length; alone, it
-    // says the gate ran more tests than a check may list.
+    // These are the reporter's unverified names, not an assertion that any
+    // individual test passed. The check's own status and provenance stay
+    // exactly as before, independent of whether JUnit was available.
     match report.tests {
         Some(crate::test_ids::ReportedTests::Listed(ids)) => {
             check["test_ids"] = json!(ids);
@@ -3011,21 +3131,41 @@ fn quality_gate_body(report: &QualityGateReport<'_>) -> Value {
         }
         None => {}
     }
-    json!({
+    let mut body = json!({
         "run_id": report.run_id,
         "status": status,
         "checks": [check],
         "summary": truncate(if report.passed { "Local quality gate passed" } else { report.output }, 5000)
-    })
+    });
+    if let Some((policy, tree)) = report.policy_evidence {
+        body["policy_version"] = json!(policy.version);
+        body["policy_sha256"] = json!(policy.policy_sha256);
+        body["tested_tree_sha"] = json!(tree);
+    }
+    body
 }
 
-fn quality_gate_not_run_body(run_id: &str, gate_id: &str, name: &str, summary: &str) -> Value {
-    json!({
+fn quality_gate_not_run_body(
+    run_id: &str,
+    gate_id: &str,
+    name: &str,
+    summary: &str,
+    approved: Option<(&crate::manifest::QualityGatePolicyProvenance, Option<&str>)>,
+) -> Value {
+    let mut body = json!({
         "run_id": run_id,
-        "status": "failed",
+        "status": if approved.is_some() { "not_run" } else { "failed" },
         "checks": [{"id": gate_id, "name": name, "status": "not_run", "summary": truncate(summary, 16000)}],
         "summary": truncate(summary, 5000)
-    })
+    });
+    if let Some((policy, tree)) = approved {
+        body["policy_version"] = json!(policy.version);
+        body["policy_sha256"] = json!(policy.policy_sha256);
+        if let Some(tree) = tree {
+            body["tested_tree_sha"] = json!(tree);
+        }
+    }
+    body
 }
 
 fn payload_fingerprint(value: &Value) -> String {
@@ -3098,6 +3238,89 @@ pub(crate) mod test_support {
             "429 Too Many Requests",
             r#"{"error":{"code":"rate_limited"}}"#.to_owned(),
         )
+    }
+
+    /// One request a [`routed_server`] received.
+    #[derive(Clone, Debug)]
+    pub(crate) struct Routed {
+        pub method: String,
+        /// The path with its query, as sent.
+        pub path: String,
+        pub body: String,
+    }
+
+    /// A RustGrid stand-in for a whole run: every request, from whichever of
+    /// the run's threads, is answered by `answer` with a status line and a
+    /// body, and kept in order of arrival.
+    pub(crate) fn routed_server(
+        answer: impl Fn(&Routed) -> (&'static str, String) + Send + Sync + 'static,
+    ) -> (
+        RustGridClient,
+        std::sync::Arc<std::sync::Mutex<Vec<Routed>>>,
+    ) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::{Arc, Mutex};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap_or_else(|error| panic!("could not bind the loopback test server: {error}"));
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&received);
+        let answer = Arc::new(answer);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let (log, answer) = (Arc::clone(&log), Arc::clone(&answer));
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut parts = line.split_whitespace();
+                    let method = parts.next().unwrap_or_default().to_owned();
+                    let path = parts.next().unwrap_or_default().to_owned();
+                    let mut length = 0;
+                    loop {
+                        let mut header = String::new();
+                        if reader.read_line(&mut header).unwrap_or(0) == 0
+                            || header.trim().is_empty()
+                        {
+                            break;
+                        }
+                        if let Some(value) =
+                            header.to_ascii_lowercase().strip_prefix("content-length:")
+                        {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                    let mut payload = vec![0; length];
+                    if reader.read_exact(&mut payload).is_err() {
+                        return;
+                    }
+                    let request = Routed {
+                        method,
+                        path,
+                        body: String::from_utf8_lossy(&payload).into_owned(),
+                    };
+                    let (status, body) = answer(&request);
+                    // A ticket is read with its row version, as RustGrid sends it.
+                    let etag = request
+                        .path
+                        .strip_prefix("/tickets/")
+                        .filter(|id| !id.contains(['/', '?']))
+                        .map(|id| format!("ETag: \"tickets:{id}:1\"\r\n"))
+                        .unwrap_or_default();
+                    log.lock().unwrap().push(request);
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\n{etag}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                });
+            }
+        });
+        (RustGridClient::for_tests(&url), received)
     }
 
     fn serve(
@@ -3244,6 +3467,7 @@ mod tests {
             command: "cargo test",
             passed: true,
             output: "ok",
+            policy_evidence: None,
             tests: None,
         };
         let passed = quality_gate_body(&report);
@@ -3259,7 +3483,7 @@ mod tests {
         assert_eq!(failed["status"], "failed");
         assert_eq!(failed["checks"][0]["status"], "failed");
         assert_eq!(failed["summary"], "1 test failed");
-        let not_run = quality_gate_not_run_body("run-1", "gate-1", "Gate", "Not run.");
+        let not_run = quality_gate_not_run_body("run-1", "gate-1", "Gate", "Not run.", None);
         // The worker cannot establish the commit a gate ran on, so no report
         // says one: not as a value, not as null.
         for body in [&passed, &failed, &not_run] {
@@ -3279,6 +3503,7 @@ mod tests {
             passed: false,
             output: "1 test failed",
             tests: Some(&listed),
+            policy_evidence: None,
         };
         let body = quality_gate_body(&report);
         let check = &body["checks"][0];
@@ -3305,7 +3530,7 @@ mod tests {
         let check = &body["checks"][0];
         assert!(check.get("test_ids").is_none(), "{body}");
         assert!(check.get("test_ids_total").is_none(), "{body}");
-        let not_run = quality_gate_not_run_body("run-1", "gate-1", "Gate", "Not run.");
+        let not_run = quality_gate_not_run_body("run-1", "gate-1", "Gate", "Not run.", None);
         assert!(not_run["checks"][0].get("test_ids").is_none());
         assert!(not_run["checks"][0].get("test_ids_total").is_none());
     }
@@ -3317,11 +3542,42 @@ mod tests {
             "focused_validation",
             "Focused validation",
             "Not validated: no browser.",
+            None,
         );
         assert_eq!(body["status"], "failed");
         assert_eq!(body["checks"][0]["status"], "not_run");
         assert_eq!(body["checks"][0]["id"], "focused_validation");
         assert_eq!(body["summary"], "Not validated: no browser.");
+    }
+
+    #[test]
+    fn approved_not_run_names_policy_but_no_tested_tree() {
+        let policy = crate::manifest::QualityGatePolicyProvenance {
+            source: "approved".into(),
+            version: 3,
+            policy_sha256: "a".repeat(64),
+            repository_id: 7,
+            tooling: vec![],
+            required_checks: vec![],
+            completion_mode: Default::default(),
+        };
+        let body =
+            quality_gate_not_run_body("run-1", "gate-1", "true", "No tool", Some((&policy, None)));
+        assert_eq!(body["status"], "not_run");
+        assert_eq!(body["policy_version"], 3);
+        assert_eq!(body["policy_sha256"], policy.policy_sha256);
+        assert!(body.get("tested_tree_sha").is_none());
+        assert!(body.get("reported_commit_sha").is_none());
+        let tree = "b".repeat(40);
+        let partial = quality_gate_not_run_body(
+            "run-1",
+            "gate-1",
+            "true",
+            "Skipped database checks",
+            Some((&policy, Some(&tree))),
+        );
+        assert_eq!(partial["status"], "not_run");
+        assert_eq!(partial["tested_tree_sha"], tree);
     }
 
     #[test]

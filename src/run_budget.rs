@@ -43,6 +43,11 @@ pub const DEFAULT_SAMPLE_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_UNTRACKED_FILES: usize = 1_000;
 const MAX_UNTRACKED_BYTES: u64 = 1024 * 1024;
 
+/// Shortest time between two decisions, so an extension that moves the
+/// checkpoint time does not call for another decision right away. Well under
+/// the time a checkpoint leads the deadline.
+const MIN_DECISION_GAP: Duration = Duration::from_secs(60);
+
 /// The configured sampling interval; unset or zero is the default.
 pub fn sample_interval(configured_seconds: Option<u64>) -> Duration {
     configured_seconds
@@ -91,6 +96,7 @@ struct RunningGate {
     step: String,
     started: Duration,
     expected: Option<Duration>,
+    limit: Duration,
 }
 
 #[derive(Default)]
@@ -179,6 +185,12 @@ impl RunBudget {
         self.deadline.clone()
     }
 
+    /// Applied once the worker has classified the checked-out mission.
+    /// Does not move the deadline or manufacture progress.
+    pub fn set_coding_stall_after(&self, grace: Duration) {
+        lock(&self.handler).set_coding_stall_after(grace);
+    }
+
     pub fn set_phase(&self, phase: RunPhase) {
         let now = self.now();
         let mut state = lock(&self.state);
@@ -238,7 +250,8 @@ impl RunBudget {
         }
     }
 
-    pub fn gate_started(&self, step: &str) {
+    /// A gate step started, with the command limit that ends it.
+    pub fn gate_started(&self, step: &str, limit: Duration) {
         let expected = self.history.as_ref().and_then(|history| {
             DurationHistory::load(&history.path).expected(&history.repository, step)
         });
@@ -247,6 +260,7 @@ impl RunBudget {
             step: step.to_owned(),
             started,
             expected,
+            limit,
         });
     }
 
@@ -300,12 +314,16 @@ impl RunBudget {
         let snapshot = work.as_ref().map(work_snapshot).unwrap_or_default();
         let now = self.now();
         let state = lock(&self.state);
-        let (gate_elapsed, gate_expected) = match &state.gate {
-            Some(gate) => (Some(now.saturating_sub(gate.started)), gate.expected),
+        let (gate_elapsed, gate_expected, gate_limit) = match &state.gate {
+            Some(gate) => (
+                Some(now.saturating_sub(gate.started)),
+                gate.expected,
+                Some(gate.limit),
+            ),
             None if matches!(state.phase, Some(RunPhase::Planning | RunPhase::Publishing)) => {
-                (Some(now.saturating_sub(state.phase_started)), None)
+                (Some(now.saturating_sub(state.phase_started)), None, None)
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         let (tests_passed, tests_failed) = state
             .tests
@@ -316,6 +334,7 @@ impl RunBudget {
         ProgressSample {
             at: now,
             phase: state.phase,
+            phase_started: state.phase.map(|_| state.phase_started),
             diff_lines: snapshot.diff_lines,
             changed_files: snapshot.changed_files,
             commits: snapshot.commits,
@@ -325,6 +344,7 @@ impl RunBudget {
             errors_seen: state.errors_seen,
             gate_elapsed,
             gate_expected,
+            gate_limit,
             total_tokens: state.total_tokens,
             agent_estimate: state.agent_estimate.clone(),
         }
@@ -361,15 +381,17 @@ impl RunBudget {
 
     /// Whether a sample is due: the interval passed since the last one, or
     /// the handler's checkpoint time arrived since, so a long interval
-    /// cannot carry the run past its ceiling between samples.
+    /// cannot carry the run past its ceiling between samples. Never twice
+    /// within one interval, or within a minute of a longer one.
     pub fn due(&self) -> bool {
         let now = self.now();
         let checkpoint_at = lock(&self.handler).checkpoint_at();
         match *lock(&self.last_sample) {
             None => true,
             Some(last) => {
-                now.saturating_sub(last) >= self.interval
-                    || (last < checkpoint_at && checkpoint_at <= now)
+                let since = now.saturating_sub(last);
+                since >= self.interval
+                    || (last < checkpoint_at && checkpoint_at <= now && since >= MIN_DECISION_GAP)
             }
         }
     }
@@ -403,7 +425,7 @@ impl RunBudget {
 
     /// What is done, what is left and the gate status, for the checkpoint's
     /// pull request.
-    fn checkpoint_summary(&self) -> (String, String, String) {
+    pub(crate) fn checkpoint_summary(&self) -> (String, String, String) {
         let sample = self.sample();
         let state = lock(&self.state);
         let estimate = state.agent_estimate.as_ref();
@@ -757,6 +779,158 @@ mod tests {
     }
 
     #[test]
+    fn small_mission_phase_transition_preserves_original_stall_window() {
+        let clock = ManualClock::default();
+        let budget = run_budget(&clock, 210, 210, 1);
+        budget.set_phase(RunPhase::Implementing);
+        budget.observe(budget.sample());
+        clock.set(minutes(19));
+        budget.set_phase(RunPhase::Repair);
+        assert_eq!(
+            budget.observe(budget.sample()).decision,
+            BudgetDecision::Continue
+        );
+        clock.set(minutes(20));
+        assert_eq!(
+            budget.observe(budget.sample()).decision,
+            BudgetDecision::WindDown {
+                reason: WindDownReason::Stalled
+            }
+        );
+    }
+
+    #[test]
+    fn substantive_coding_has_a_full_hour_from_worker_phase_entry_without_fake_progress() {
+        let clock = ManualClock::default();
+        let budget = run_budget(&clock, 210, 210, 1);
+        budget.set_phase(RunPhase::Planning);
+        budget.observe(budget.sample());
+        budget.set_coding_stall_after(crate::mission::LONG_CODING_GRACE);
+        // The observed run planned for 6m23s and was stopped at 26m23s.
+        let started = Duration::from_secs(6 * 60 + 23);
+        clock.set(started);
+        budget.set_phase(RunPhase::Implementing);
+        for elapsed in [
+            Duration::from_secs(20 * 60),
+            Duration::from_secs(60 * 60 - 1),
+        ] {
+            clock.set(started + elapsed);
+            // Agent percentages, token activity and repeated phase reports
+            // are not worker-observed repository or test progress.
+            budget.record_agent_text(r#"RUSTGRID_PROGRESS: {"phase":"implementing","done_percent":90,"remaining_minutes":5}"#);
+            budget.record_total_tokens(elapsed.as_secs());
+            budget.set_phase(RunPhase::Implementing);
+            let record = budget.observe(budget.sample());
+            assert_eq!(record.decision, BudgetDecision::Continue);
+            assert!(!record.progressing);
+        }
+        clock.set(started + crate::mission::LONG_CODING_GRACE);
+        assert_eq!(
+            budget.observe(budget.sample()).decision,
+            BudgetDecision::WindDown {
+                reason: WindDownReason::Stalled
+            }
+        );
+        assert_eq!(budget.deadline().current(), minutes(210));
+    }
+
+    #[test]
+    fn substantive_repair_gets_its_own_hour_after_a_cold_long_gate() {
+        let clock = ManualClock::default();
+        let budget = run_budget(&clock, 210, 210, 1);
+        budget.set_coding_stall_after(crate::mission::LONG_CODING_GRACE);
+        budget.set_phase(RunPhase::Implementing);
+        budget.observe(budget.sample());
+        clock.set(minutes(10));
+        budget.set_phase(RunPhase::Gate);
+        // Cold tool/database preparation can precede gate_started. It gets
+        // a bounded phase grace too, not the old 20-minute coding stall.
+        clock.set(minutes(40));
+        let preparing = budget.observe(budget.sample());
+        assert_eq!(preparing.decision, BudgetDecision::Continue);
+        assert!(!preparing.progressing);
+        budget.gate_started("backend", minutes(90));
+        clock.set(minutes(80));
+        let record = budget.observe(budget.sample());
+        assert!(record.progressing, "cold build within signed gate limit");
+        assert_eq!(record.decision, BudgetDecision::Continue);
+        // No sample between the last gate poll and repair entry.
+        clock.set(minutes(90));
+        budget.gate_finished("backend", minutes(50), "", false);
+        budget.set_phase(RunPhase::Repair);
+        clock.set(minutes(149));
+        assert_eq!(
+            budget.observe(budget.sample()).decision,
+            BudgetDecision::Continue
+        );
+        clock.set(minutes(150));
+        assert_eq!(
+            budget.observe(budget.sample()).decision,
+            BudgetDecision::WindDown {
+                reason: WindDownReason::Stalled
+            }
+        );
+    }
+
+    #[test]
+    fn coding_grace_never_overrides_short_deadlines_token_caps_or_looping() {
+        let clock = ManualClock::default();
+        let short = run_budget(&clock, 30, 30, 1);
+        short.set_coding_stall_after(crate::mission::LONG_CODING_GRACE);
+        short.set_phase(RunPhase::Implementing);
+        short.observe(short.sample());
+        clock.set(minutes(21));
+        assert_eq!(
+            short.observe(short.sample()).decision,
+            BudgetDecision::WindDown {
+                reason: WindDownReason::HardCeiling
+            }
+        );
+
+        let clock = ManualClock::default();
+        let capped = RunBudget::new(
+            Box::new(clock.clone()),
+            TimeBudget {
+                soft: minutes(210),
+                ceiling: minutes(210),
+                step: minutes(15),
+                max_total_tokens: Some(100),
+            },
+            RuleConfig::default(),
+            minutes(1),
+        );
+        capped.set_coding_stall_after(crate::mission::LONG_CODING_GRACE);
+        capped.set_phase(RunPhase::Implementing);
+        capped.record_total_tokens(100);
+        assert_eq!(
+            capped.observe(capped.sample()).decision,
+            BudgetDecision::WindDown {
+                reason: WindDownReason::CostCeiling
+            }
+        );
+
+        let clock = ManualClock::default();
+        let looping = run_budget(&clock, 210, 210, 1);
+        looping.set_coding_stall_after(crate::mission::LONG_CODING_GRACE);
+        looping.set_phase(RunPhase::Repair);
+        for at in 0..3 {
+            clock.set(minutes(at));
+            looping.record_error("same-error");
+            let decision = looping.observe(looping.sample()).decision;
+            if at < 2 {
+                assert_eq!(decision, BudgetDecision::Continue);
+            } else {
+                assert_eq!(
+                    decision,
+                    BudgetDecision::WindDown {
+                        reason: WindDownReason::Looping
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_stalled_run_stops_early_with_a_checkpoint_and_a_draft_pull_request() {
         let directory = tempfile::tempdir().unwrap();
         let (clone, remote) = run_clone(directory.path());
@@ -884,7 +1058,7 @@ mod tests {
     fn a_compile_failure_carries_the_last_test_counts_forward() {
         let clock = ManualClock::default();
         let budget = run_budget(&clock, 60, 180, 5);
-        budget.gate_started("test");
+        budget.gate_started("test", minutes(30));
         budget.gate_finished(
             "test",
             minutes(2),
@@ -915,18 +1089,23 @@ mod tests {
             minutes(30),
             "cold cache"
         );
-        budget.gate_started("test");
+        budget.gate_started("test", minutes(30));
         clock.set(minutes(3));
         let running = budget.sample();
         assert_eq!(running.gate_elapsed, Some(minutes(3)));
         assert_eq!(running.gate_expected, None);
+        assert_eq!(running.gate_limit, Some(minutes(30)));
         budget.gate_finished("test", minutes(30), "", true);
         assert_eq!(
             DurationHistory::load(&path).p90("o/r", "test"),
             Some(minutes(30))
         );
+        assert_eq!(budget.sample().gate_limit, None, "the gate ended");
+        for _ in 1..crate::time_budget::HISTORY_MIN_SAMPLES {
+            budget.gate_finished("test", minutes(30), "", true);
+        }
         assert_eq!(budget.elastic_gate_limit("test", configured), minutes(45));
-        budget.gate_started("test");
+        budget.gate_started("test", minutes(30));
         assert_eq!(budget.sample().gate_expected, Some(minutes(30)));
     }
 
@@ -938,7 +1117,7 @@ mod tests {
         let budget = run_budget(&clock, 60, 240, 5).with_history(path.clone(), "o/r");
         // Failures that stop the gate early say nothing about a full gate.
         for seconds in [15, 0, 17] {
-            budget.gate_started("repository_gate");
+            budget.gate_started("repository_gate", minutes(30));
             budget.gate_finished(
                 "repository_gate",
                 Duration::from_secs(seconds),
@@ -950,7 +1129,7 @@ mod tests {
             DurationHistory::load(&path).p90("o/r", "repository_gate"),
             None
         );
-        budget.gate_started("repository_gate");
+        budget.gate_started("repository_gate", minutes(30));
         budget.gate_finished("repository_gate", minutes(20), "", true);
         assert_eq!(
             DurationHistory::load(&path).p90("o/r", "repository_gate"),
@@ -976,6 +1155,59 @@ mod tests {
             }
         );
         assert!(budget.tick().is_none(), "nothing after a wind-down");
+    }
+
+    #[test]
+    fn decisions_within_a_sample_window_are_coalesced() {
+        let clock = ManualClock::default();
+        let budget = run_budget(&clock, 60, 180, 5);
+        budget.set_phase(RunPhase::Publishing);
+        clock.set(Duration::from_secs(50 * MIN - 1));
+        assert!(budget.tick().is_some(), "just before the checkpoint time");
+        // The checkpoint time passes a second later: the last decision still
+        // stands, and the interval brings the next one.
+        for seconds in [50 * MIN, 50 * MIN + 1, 50 * MIN + 58] {
+            clock.set(Duration::from_secs(seconds));
+            assert!(budget.tick().is_none(), "at {seconds}s");
+        }
+        clock.set(minutes(55));
+        assert!(budget.tick().is_some());
+    }
+
+    #[test]
+    fn a_long_gate_after_a_finished_agent_is_not_wound_down() {
+        // Run 1096101e on a simulated clock, sampled every 15 seconds.
+        let clock = ManualClock::default();
+        let budget = RunBudget::new(
+            Box::new(clock.clone()),
+            TimeBudget {
+                soft: minutes(60),
+                ceiling: minutes(180),
+                step: minutes(15),
+                max_total_tokens: None,
+            },
+            RuleConfig::default(),
+            minutes(1),
+        );
+        budget.set_phase(RunPhase::Implementing);
+        budget.tick();
+        budget.record_agent_text(
+            r#"RUSTGRID_PROGRESS: {"phase":"validating","done_percent":100,"remaining_minutes":0,"blockers":[]}"#,
+        );
+        let deadline = budget.deadline();
+        clock.set(minutes(5));
+        budget.gate_started("repository_gate", minutes(135));
+        for seconds in (5 * MIN..=95 * MIN).step_by(15) {
+            clock.set(Duration::from_secs(seconds));
+            assert!(
+                Duration::from_secs(seconds) < deadline.current(),
+                "stopped at {seconds}s"
+            );
+            budget.tick();
+            assert_eq!(budget.wind_down_reason(), None, "at {seconds}s");
+        }
+        assert_eq!(budget.take_decisions().len(), 1, "one extension covers it");
+        assert!(deadline.current() <= minutes(180));
     }
 
     #[test]

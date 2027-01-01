@@ -31,7 +31,7 @@ use crate::{
     reporting::Reporter,
     repository_gate,
     run_error::RunFailure,
-    rust_toolchain::{self, RustReadiness, ToolchainPin},
+    rust_toolchain::{self, RustReadiness},
     telemetry::SessionOutcome,
     time_budget::RunPhase as BudgetPhase,
 };
@@ -201,21 +201,37 @@ pub(crate) fn implement_and_commit(
         &format!("Running {agent_name}"),
         AgentSessionKind::Implementation,
     )?;
+    let worker_gates_must_validate = matches!(delivery, AgentSession::DeliveredForWorkerGates);
     let unvalidated = match delivery {
         AgentSession::Delivered(change) => change,
+        AgentSession::DeliveredForWorkerGates => None,
         AgentSession::NoChangeNeeded { summary } => {
             verify_unchanged(gates, &initial_tree, &summary)?;
             return Ok(ImplementationResult::VerifiedUnchanged);
         }
     };
-    run_gates_with_repairs(&codex_context, gates, "local quality gates")?;
+    let validated = run_gates_with_repairs(&codex_context, gates, "local quality gates")?;
+    if worker_gates_must_validate {
+        require_worker_gate_validation(
+            reporter,
+            agent_name,
+            &repo.new_agent_paths(baseline)?,
+            &validated
+                .commands
+                .iter()
+                .map(|command| expanded_gate_command(&repo.root, command))
+                .collect::<Vec<_>>(),
+        )?;
+    }
     if let Some(unvalidated) = &unvalidated {
-        api.report_quality_gate_not_run(
+        report_gate_not_run(
+            api,
             &ticket.id,
             &run.id,
             UnvalidatedChange::GATE_ID,
             "Focused validation",
             &unvalidated.note(),
+            manifest.policy()?.quality_gate_policy.as_ref(),
         )?;
     }
 
@@ -237,6 +253,9 @@ pub(crate) fn implement_and_commit(
         None,
     )?;
     let commit = repo.commit_paths(&paths, &format!("{}: {}", ticket.key, ticket.title))?;
+    if let Some(tree) = validated.local_tested_tree.as_deref() {
+        require_local_tested_commit(repo, &commit, tree)?;
+    }
     reporter.record_commit(&commit)?;
     reporter.step(
         "commit",
@@ -291,7 +310,6 @@ impl PreparationLog for Reporter<'_> {
 /// The limits and environment workspace preparation runs with.
 #[derive(Clone, Copy)]
 pub(crate) struct PreparationPolicy<'a> {
-    pub bootstrap_rust: bool,
     pub timeout_seconds: u64,
     pub environment_allowlist: &'a [String],
 }
@@ -301,10 +319,6 @@ impl<'a> PreparationPolicy<'a> {
         Self {
             timeout_seconds: policy.timeout_seconds,
             environment_allowlist: &policy.agent.environment_allowlist,
-            bootstrap_rust: policy
-                .quality_gates
-                .iter()
-                .any(|g| g.required && rust_toolchain::allows_bootstrap(&g.command)),
         }
     }
 }
@@ -1117,7 +1131,8 @@ pub(crate) struct CiGatePostgres<'a> {
     environment_allowlist: &'a [String],
     executor: &'a Executor,
     executor_handle: &'a ExecutionHandle,
-    container: String,
+    /// [`gate_tools::PostgresPlan::stop_command`] for this run's Postgres.
+    stop: String,
 }
 
 impl Drop for CiGatePostgres<'_> {
@@ -1128,7 +1143,7 @@ impl Drop for CiGatePostgres<'_> {
             self.environment_allowlist,
             self.executor,
             self.executor_handle,
-            &self.container,
+            &self.stop,
         );
     }
 }
@@ -1151,6 +1166,12 @@ pub(crate) fn step_timeout(limit: Duration, deadline: Instant, now: Instant) -> 
     (left >= MIN_GATE_STEP).then(|| limit.min(left))
 }
 
+/// Approved gates must start with their complete approved timeout, not a
+/// shortened attempt due to the hard run deadline or reporting reserve.
+fn approved_gate_budget_fits(limit: Duration, deadline: Instant, now: Instant) -> bool {
+    step_timeout(limit, deadline, now).is_some_and(|available| available >= limit)
+}
+
 /// [`step_timeout`] for a preparation step: `None` unless the time left
 /// covers its whole `limit`, or [`MIN_PREPARATION_STEP`] when that is longer.
 pub(crate) fn preparation_timeout(
@@ -1161,12 +1182,130 @@ pub(crate) fn preparation_timeout(
     step_timeout(limit, deadline, now).filter(|timeout| *timeout >= limit.min(MIN_PREPARATION_STEP))
 }
 
+/// Gives the run user ownership of every regular file in the checkout outside
+/// `.git` and `target` that it does not own yet, by copying it (mode and
+/// times kept) and renaming the copy over it. On a disposable VM the worker
+/// clones and writes the repository as its own user while the gate runs as
+/// the run user. Group write lets that user edit those files, but setting a
+/// file's mtime to a given time needs its owner: `cargo sqlx prepare`'s
+/// minimal recompile then fails ("Failed to update mtime"), cleans the whole
+/// target directory and rebuilds the workspace from scratch. The run user
+/// gains nothing it could not already do: it can rewrite those files, and
+/// the worker keeps reading and writing them through the shared group.
+/// Each copy goes to a temporary sibling that `mktemp` creates exclusively
+/// (`O_EXCL`), so no existing file is overwritten, and only that file is
+/// removed when a step fails. In the shared setgid workspace the copy gets
+/// the workspace group, and `cp -p` keeps the original's mode and times.
+/// A file it cannot take over is named on stderr and left as it is.
+pub(crate) const TAKE_OVER_WORKTREE_FILES: &str = "find . \\( -path ./.git -o -path ./target \\) -prune -o -type f ! -user \"$(id -u)\" -exec sh -c 'for f do if t=$(mktemp \"${f%/*}/.rustgrid-take-over.XXXXXXXXXX\"); then if cp -p -- \"$f\" \"$t\" && mv -f -- \"$t\" \"$f\"; then :; else rm -f -- \"$t\"; echo \"could not take over $f\" >&2; fi; else echo \"could not take over $f: no temporary file\" >&2; fi; done' sh {} +";
+
+/// Runs [`TAKE_OVER_WORKTREE_FILES`] as the run user before a gate. A file
+/// it cannot take over is a problem of the VM's setup, not of the change:
+/// it is reported as an infrastructure failure, and the run ends without
+/// running the gate or spending a repair attempt on it.
+#[allow(clippy::too_many_arguments)]
+fn take_over_worktree_files(
+    app: &AppContext,
+    reporter: &dyn PreparationLog,
+    repo: &Repo,
+    running: &AtomicBool,
+    environment_allowlist: &[String],
+    executor: &Executor,
+    executor_handle: &ExecutionHandle,
+    script: &str,
+) -> Result<()> {
+    let timeout = Duration::from_secs(300);
+    let output = executor.captured(
+        executor_handle,
+        &gate_tools::shell(script),
+        RunCommand {
+            args: &[],
+            cwd: &repo.root,
+            stdin_text: None,
+            running,
+            timeout,
+            idle_timeout: None,
+            output_is_activity: None,
+            max_output_bytes: app.config.max_command_output_bytes as usize,
+            environment_allowlist,
+            extra_environment: &[],
+            limits: Some(child_limits(app, timeout)),
+            max_workspace_bytes: app.config.max_workspace_bytes,
+            on_quiet: None,
+        },
+    );
+    let problem = match output {
+        Ok(output) if output.status.success() && output.stderr.trim().is_empty() => None,
+        Ok(output) => Some(combine_output(&output.stdout, &output.stderr)),
+        Err(error)
+            if preparation_error_is_fatal(
+                executor.runs_on_host(),
+                !running.load(Ordering::SeqCst),
+                &error,
+            ) =>
+        {
+            return Err(error.context("could not give the run user its checkout's files"));
+        }
+        Err(error) => Some(format!("{error:#}")),
+    };
+    let Some(problem) = problem else {
+        return Ok(());
+    };
+    let detail = format!(
+        "The run user could not take over every checkout file before the quality gate: {}. This is an infrastructure failure, not a code failure; the gate was not run",
+        truncate_text(problem.trim(), 2_000)
+    );
+    reporter.step(
+        "worktree_ownership",
+        StepStatus::Failed,
+        &detail,
+        Some(json!({
+            "classification": "infrastructure",
+            "cause": "worktree_ownership",
+        })),
+    )?;
+    Err(RunFailure::InfrastructureTransient { detail }.into())
+}
+
+/// The CPU limit of a preparation step that leaves a server running for the
+/// gate: the processes it starts inherit the step's limit, so the limit
+/// covers the rest of the run (to its `deadline`), never less than the
+/// step's own `cpu_seconds`. A single-threaded process cannot use more CPU
+/// time than the wall time it lives.
+fn outliving_cpu_seconds(cpu_seconds: u64, deadline: Instant, now: Instant) -> u64 {
+    cpu_seconds.max(
+        deadline
+            .saturating_duration_since(now)
+            .as_secs()
+            .saturating_add(1),
+    )
+}
+
 /// An agent session's timeout: the run's `limit`, capped at the time left
 /// before the run started at `run_started` reaches it, and at least a second.
 fn agent_session_timeout(limit: Duration, run_started: Instant, now: Instant) -> Duration {
     limit
         .min((run_started + limit).saturating_duration_since(now))
         .max(Duration::from_secs(1))
+}
+
+/// A compact completion-only handoff does not need the longer coding idle
+/// default. Explicit signed idle limits remain authoritative. The active
+/// one-prompt session must drain its own terminal usage; it cannot start a
+/// separate handoff and remains subject to run-level cancellation/ceilings.
+fn idle_duration_from_limits(
+    explicit_idle_seconds: Option<u64>,
+    hard_timeout_seconds: u64,
+    long_coding_grace: bool,
+    completion_only: bool,
+    remaining: Duration,
+) -> Duration {
+    crate::manifest::effective_agent_idle_timeout(
+        explicit_idle_seconds,
+        hard_timeout_seconds,
+        long_coding_grace && !completion_only,
+        remaining,
+    )
 }
 
 /// Whether a preparation command's error must stop the run rather than
@@ -1314,46 +1453,58 @@ pub(crate) fn prepare_ci_gate<'a>(
         preparation.environment.push(("PATH".to_owned(), path));
     }
     // `None` when the step no longer fits before the run's deadline.
-    let run = |script: &str, environment: &[(String, String)], limit: Duration| {
-        let Some(timeout) = preparation_timeout(limit, deadline, Instant::now()) else {
-            return Ok(None);
-        };
-        let output = executor.captured(
-            executor_handle,
-            &gate_tools::shell(script),
-            RunCommand {
-                args: &[],
-                cwd: &repo.root,
-                stdin_text: None,
-                running,
-                timeout,
-                idle_timeout: None,
-                output_is_activity: None,
-                max_output_bytes: app.config.max_command_output_bytes as usize,
-                environment_allowlist,
-                extra_environment: environment,
-                limits: Some(child_limits(app, timeout)),
-                max_workspace_bytes: app.config.max_workspace_bytes,
-                on_quiet: None,
-            },
-        );
-        Ok(Some(match output {
-            Ok(output) => (
-                output.status.success(),
-                output.status.code(),
-                combine_output(&output.stdout, &output.stderr),
-            ),
-            Err(error)
-                if preparation_error_is_fatal(
-                    executor.runs_on_host(),
-                    !running.load(Ordering::SeqCst),
-                    &error,
-                ) =>
-            {
-                return Err(error.context("could not prepare the backend gate's tools"));
+    // `outlives` is for a step that leaves a server running for the gate (a
+    // native Postgres): its processes inherit the step's CPU limit, so that
+    // limit covers the rest of the run instead of the step's own timeout.
+    let run_step =
+        |script: &str, environment: &[(String, String)], limit: Duration, outlives: bool| {
+            let now = Instant::now();
+            let Some(timeout) = preparation_timeout(limit, deadline, now) else {
+                return Ok(None);
+            };
+            let mut limits = child_limits(app, timeout);
+            if outlives {
+                limits.cpu_seconds = outliving_cpu_seconds(limits.cpu_seconds, deadline, now);
             }
-            Err(error) => (false, None, format!("{error:#}")),
-        }))
+            let output = executor.captured(
+                executor_handle,
+                &gate_tools::shell(script),
+                RunCommand {
+                    args: &[],
+                    cwd: &repo.root,
+                    stdin_text: None,
+                    running,
+                    timeout,
+                    idle_timeout: None,
+                    output_is_activity: None,
+                    max_output_bytes: app.config.max_command_output_bytes as usize,
+                    environment_allowlist,
+                    extra_environment: environment,
+                    limits: Some(limits),
+                    max_workspace_bytes: app.config.max_workspace_bytes,
+                    on_quiet: None,
+                },
+            );
+            Ok(Some(match output {
+                Ok(output) => (
+                    output.status.success(),
+                    output.status.code(),
+                    combine_output(&output.stdout, &output.stderr),
+                ),
+                Err(error)
+                    if preparation_error_is_fatal(
+                        executor.runs_on_host(),
+                        !running.load(Ordering::SeqCst),
+                        &error,
+                    ) =>
+                {
+                    return Err(error.context("could not prepare the backend gate's tools"));
+                }
+                Err(error) => (false, None, format!("{error:#}")),
+            }))
+        };
+    let run = |script: &str, environment: &[(String, String)], limit: Duration| {
+        run_step(script, environment, limit, false)
     };
     let last_line = |output: &str| {
         crate::optimization::strip_ansi(output)
@@ -1441,6 +1592,8 @@ pub(crate) fn prepare_ci_gate<'a>(
     }
 
     let mut environment = std::mem::take(&mut preparation.environment);
+    // The Docker image or native server version that ran, for the step.
+    let mut postgres_server = None;
     match &plan.postgres {
         None => {}
         Some(Err(reason)) => unprepared(&mut preparation, "Postgres", reason),
@@ -1453,22 +1606,26 @@ pub(crate) fn prepare_ci_gate<'a>(
                 environment_allowlist,
                 executor,
                 executor_handle,
-                container: container.clone(),
+                stop: postgres.stop_command(&container),
             };
-            let started = run(
+            let started = run_step(
                 &postgres.start_command(&container),
                 &tool_environment,
                 POSTGRES_START_TIMEOUT,
+                true,
             )?;
             let port = match started {
                 None => Err(NO_TIME.to_owned()),
-                Some((true, _, output)) => gate_tools::published_port(&output).ok_or_else(|| {
-                    format!(
-                        "{} did not report its port: {}",
-                        postgres.image,
-                        last_line(&output)
-                    )
-                }),
+                Some((true, _, output)) => {
+                    postgres_server = gate_tools::started_server(&output);
+                    gate_tools::published_port(&output).ok_or_else(|| {
+                        format!(
+                            "{} did not report its port: {}",
+                            postgres.image,
+                            last_line(&output)
+                        )
+                    })
+                }
                 Some((false, _, output)) => Err(format!(
                     "{} could not start: {}",
                     postgres.image,
@@ -1531,6 +1688,7 @@ pub(crate) fn prepare_ci_gate<'a>(
         Some(json!({
             "unprepared": preparation.unprepared,
             "postgres": postgres,
+            "postgres_server": postgres_server,
             "migrations_failed": preparation.migration_failure.is_some(),
             "duration_ms": started.elapsed().as_millis()
         })),
@@ -1579,12 +1737,12 @@ fn stop_ci_gate_postgres(
     environment_allowlist: &[String],
     executor: &Executor,
     executor_handle: &ExecutionHandle,
-    container: &str,
+    stop: &str,
 ) {
     let running = AtomicBool::new(true);
     let _ = executor.captured(
         executor_handle,
-        &gate_tools::shell(&gate_tools::PostgresPlan::stop_command(container)),
+        &gate_tools::shell(stop),
         RunCommand {
             args: &[],
             cwd: &repo.root,
@@ -1632,10 +1790,8 @@ pub(crate) fn dependency_bootstrap_command(
     }
 }
 
-/// Installs the repository's pinned Rust toolchain and fetches locked crates
-/// before coding. Failure to provision explicitly required sandbox packages
-/// stops the run before model spend. Other unavailable tooling is reported
-/// to the agent and carried into the validation summary.
+/// Makes the repository's Rust toolchain ready before coding, the same way
+/// on cloud VMs and in local Docker Sandboxes. See [`rust_toolchain`].
 pub(crate) fn prepare_rust_toolchain(
     app: &AppContext,
     reporter: &dyn PreparationLog,
@@ -1645,140 +1801,157 @@ pub(crate) fn prepare_rust_toolchain(
     executor: &Executor,
     executor_handle: &ExecutionHandle,
 ) -> Result<RustReadiness> {
-    let Some(pin) = ToolchainPin::read(&repo.root) else {
-        return Ok(RustReadiness::NotApplicable);
-    };
     let environment = rust_toolchain::build_environment(&repo.root);
-    let run = |command_text: &str| -> Result<(bool, String)> {
-        let output = executor.captured(
-            executor_handle,
-            command_text,
+    rust_toolchain::prepare(
+        reporter,
+        &repo.root,
+        executor.externally_isolated(),
+        Duration::from_secs(2),
+        || {
+            executor
+                .allow_hosts(
+                    executor_handle,
+                    rust_toolchain::DOWNLOAD_HOSTS,
+                    &repo.root,
+                    running,
+                )
+                .map_err(|error| {
+                    RunFailure::InfrastructureTransient {
+                        detail: format!("could not allow the Rust download hosts: {error:#}"),
+                    }
+                    .into()
+                })
+        },
+        |command_text| {
+            let output = executor.captured(
+                executor_handle,
+                command_text,
+                RunCommand {
+                    args: &[],
+                    cwd: &repo.root,
+                    stdin_text: None,
+                    running,
+                    timeout: RUST_TOOLCHAIN_TIMEOUT,
+                    idle_timeout: None,
+                    output_is_activity: None,
+                    max_output_bytes: app.config.max_command_output_bytes as usize,
+                    environment_allowlist: policy.environment_allowlist,
+                    extra_environment: &environment,
+                    limits: Some(child_limits(app, RUST_TOOLCHAIN_TIMEOUT)),
+                    max_workspace_bytes: app.config.max_workspace_bytes,
+                    on_quiet: None,
+                },
+            );
+            match output {
+                Ok(output) => Ok((
+                    output.status.success(),
+                    combine_output(&output.stdout, &output.stderr),
+                )),
+                // Neither is the toolchain's failure, and neither is retried.
+                Err(error)
+                    if error.is::<crate::workspace::WorkspaceLimitExceeded>()
+                        || !running.load(Ordering::SeqCst) =>
+                {
+                    Err(error)
+                }
+                Err(error) => Ok((false, format!("{error:#}"))),
+            }
+        },
+    )
+}
+
+/// Check approved language prerequisites before the first model prompt. These
+/// are fixed worker-owned probes, not commands supplied by the manifest.
+/// Postgres uses the existing pinned base workflow and isolated preparation;
+/// keep the actual DB disposable per gate, not a production connection.
+pub(crate) fn check_approved_gate_tooling(ctx: QualityGateContext<'_>) -> Result<()> {
+    let policy = ctx.manifest.policy()?;
+    let Some(approved) = &policy.quality_gate_policy else {
+        return Ok(());
+    };
+    let mut missing = Vec::new();
+    let environment = rust_toolchain::build_environment(&ctx.repo.root);
+    for tool in &approved.tooling {
+        let probe = match tool.as_str() {
+            "rust" => "cargo --version",
+            "node" => "node --version",
+            "python" => "python --version",
+            "go" => "go version",
+            "postgres" => {
+                // No generic service version or image is in this contract.
+                // Refuse rather than infer one or use ambient DATABASE_URL.
+                let usable = ctx.app.config.provision_gate_tools
+                    && crate::workspace::RunWorkspace::base_commit(&ctx.repo.root).is_some()
+                    && crate::workspace::RunWorkspace::base_workflow(&ctx.repo.root).is_some_and(
+                        |workflow| {
+                            matches!(
+                                GatePlan::read(&ctx.repo.root, &workflow).postgres,
+                                Some(Ok(_))
+                            )
+                        },
+                    );
+                if !usable {
+                    missing.push("postgres (no usable pinned disposable database plan)".to_owned());
+                }
+                continue;
+            }
+            // Manifest validation refuses unknown names before this point.
+            _ => bail!("approved quality gate policy requests unsupported worker tooling"),
+        };
+        let timeout = Duration::from_secs(policy.timeout_seconds.min(30));
+        // Propagate transport, cancellation and timeout from the executor;
+        // an unsuccessful exit means the tool is not usable in the sandbox.
+        let output = ctx.executor.captured(
+            ctx.executor_handle,
+            probe,
             RunCommand {
                 args: &[],
-                cwd: &repo.root,
+                cwd: &ctx.repo.root,
                 stdin_text: None,
-                running,
-                timeout: RUST_TOOLCHAIN_TIMEOUT,
+                running: ctx.running,
+                timeout,
                 idle_timeout: None,
                 output_is_activity: None,
-                max_output_bytes: app.config.max_command_output_bytes as usize,
-                environment_allowlist: policy.environment_allowlist,
+                max_output_bytes: ctx.app.config.max_command_output_bytes as usize,
+                environment_allowlist: &policy.agent.environment_allowlist,
                 extra_environment: &environment,
-                limits: Some(child_limits(app, RUST_TOOLCHAIN_TIMEOUT)),
-                max_workspace_bytes: app.config.max_workspace_bytes,
+                limits: Some(child_limits(ctx.app, timeout)),
+                max_workspace_bytes: ctx.app.config.max_workspace_bytes,
                 on_quiet: None,
             },
-        );
-        Ok(match output {
-            Ok(output) => (
-                output.status.success(),
-                combine_output(&output.stdout, &output.stderr),
-            ),
-            // The workspace limit stops the run instead of skipping the toolchain.
-            Err(error) if error.is::<crate::workspace::WorkspaceLimitExceeded>() => {
-                return Err(error);
-            }
-            Err(error) => (false, format!("{error:#}")),
-        })
-    };
-    if !run("rustup --version")?.0 {
-        // Only run the fixed package setup that the required gate already authorizes.
-        // Never run the gate itself, repository shell text, or host package installs.
-        if executor.externally_isolated() && policy.bootstrap_rust {
-            reporter.step(
-                "rust_bootstrap",
-                StepStatus::Running,
-                "Preparing Rust in the isolated worker before coding",
-                None,
-            )?;
-            if !run(rust_toolchain::BOOTSTRAP)?.0 || !run("rustup --version")?.0 {
-                reporter.step(
-                    "rust_bootstrap",
-                    StepStatus::Failed,
-                    "Rust bootstrap failed before coding",
-                    None,
-                )?;
-                bail!("isolated worker could not prepare required rustup before coding");
-            }
-            reporter.step(
-                "rust_bootstrap",
-                StepStatus::Completed,
-                "Rustup available in isolated worker",
-                None,
-            )?;
+        )?;
+        if !output.status.success() {
+            missing.push(tool.clone());
+        }
+    }
+    let passed = missing.is_empty();
+    ctx.reporter.step(
+        "approved_gate_tooling",
+        if passed {
+            StepStatus::Completed
         } else {
-            if run("cargo --version")?.0 {
-                return Ok(RustReadiness::NotApplicable);
-            }
-            let readiness = RustReadiness::Unavailable {
-                reason: "rustup and cargo are missing from PATH".into(),
-            };
-            reporter.step(
-                "rust_toolchain",
-                StepStatus::Failed,
-                readiness.note().as_deref().unwrap_or_default(),
-                None,
-            )?;
-            return Ok(readiness);
-        }
-    }
-    let started = Instant::now();
-    reporter.step(
-        "rust_toolchain",
-        StepStatus::Running,
-        &format!("Installing pinned Rust toolchain {}", pin.channel),
-        Some(json!({
-            "channel": pin.channel,
-            "components": pin.components,
-            "sqlx_offline": !environment.is_empty()
-        })),
+            StepStatus::Failed
+        },
+        if passed {
+            "Approved quality gate tooling is available"
+        } else {
+            "Approved quality gate tooling is unavailable"
+        },
+        Some(json!({"quality_gate_policy": approved, "missing": missing})),
     )?;
-    let mut commands = vec![pin.install_command(), "cargo --version".to_owned()];
-    if repo.root.join("Cargo.lock").is_file() {
-        commands.push("cargo fetch --locked".to_owned());
+    if !passed {
+        let reason = format!("Approved gate tooling unavailable: {}", missing.join(", "));
+        report_unstarted_approved_gates(
+            ctx.api,
+            &ctx.ticket.id,
+            &ctx.run.id,
+            ctx.reporter,
+            &policy,
+            &reason,
+        );
+        return Err(approved_gate_environment_failure("approved_gate_tooling", &reason).into());
     }
-    for command_text in &commands {
-        let mut attempt = 1;
-        let failure = loop {
-            let (succeeded, output) = run(command_text)?;
-            if succeeded {
-                break None;
-            }
-            if attempt >= DEPENDENCY_INSTALL_ATTEMPTS {
-                break Some(output);
-            }
-            thread::sleep(Duration::from_secs(u64::from(attempt) * 2));
-            attempt += 1;
-        };
-        if let Some(output) = failure {
-            let readiness = RustReadiness::Unavailable {
-                reason: format!("`{command_text}` failed after {attempt} attempt(s)"),
-            };
-            reporter.step(
-                "rust_toolchain",
-                StepStatus::Failed,
-                readiness.note().as_deref().unwrap_or_default(),
-                Some(json!({
-                    "command": command_text,
-                    "attempt": attempt,
-                    "output": truncate_text(&output, 8_000)
-                })),
-            )?;
-            return Ok(readiness);
-        }
-    }
-    reporter.step(
-        "rust_toolchain",
-        StepStatus::Completed,
-        &format!("Rust toolchain {} is ready", pin.channel),
-        Some(json!({
-            "channel": pin.channel,
-            "components": pin.components,
-            "sqlx_offline": !environment.is_empty(),
-            "duration_ms": started.elapsed().as_millis()
-        })),
-    )?;
-    Ok(RustReadiness::Ready)
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -1834,7 +2007,27 @@ pub(crate) fn run_agent_prompt(
         AgentSessionKind::Coding,
     )? {
         AgentSession::Delivered(unvalidated) => Ok(unvalidated),
+        AgentSession::DeliveredForWorkerGates => Ok(None),
         AgentSession::NoChangeNeeded { .. } => bail!("A repair prompt requires a diff"),
+    }
+}
+
+/// Runs the session of a Standard site step (AGENT-114): the implementation
+/// session of a run, with `context.repo` the site's folder. No gate follows
+/// it, since RustGrid builds the site. Whether the agent changed the folder;
+/// `false` is the session's own verified no-change outcome.
+pub(crate) fn run_site_session(context: &AgentContext<'_>, prompt: &str) -> Result<bool> {
+    let provider = context.manifest.policy()?.agent.provider;
+    match run_agent_session(
+        context,
+        prompt,
+        &[],
+        provider.as_str(),
+        &format!("Running {}", provider.display_name()),
+        AgentSessionKind::Implementation,
+    )? {
+        AgentSession::Delivered(_) | AgentSession::DeliveredForWorkerGates => Ok(true),
+        AgentSession::NoChangeNeeded { .. } => Ok(false),
     }
 }
 
@@ -1855,7 +2048,7 @@ fn run_validation_repair_prompt(
             message,
             AgentSessionKind::ValidationRepair,
         )? {
-            AgentSession::Delivered(_) => None,
+            AgentSession::Delivered(_) | AgentSession::DeliveredForWorkerGates => None,
             AgentSession::NoChangeNeeded { summary } => Some(summary),
         },
     )
@@ -1878,7 +2071,9 @@ pub(crate) fn run_ci_repair_prompt(
             message,
             AgentSessionKind::CiRepair,
         )? {
-            AgentSession::Delivered(_) => CiRepairOutcome::Delivered,
+            AgentSession::Delivered(_) | AgentSession::DeliveredForWorkerGates => {
+                CiRepairOutcome::Delivered
+            }
             AgentSession::NoChangeNeeded { summary } => CiRepairOutcome::NoChangeNeeded { summary },
         },
     )
@@ -1886,7 +2081,14 @@ pub(crate) fn run_ci_repair_prompt(
 
 enum AgentSession {
     Delivered(Option<UnvalidatedChange>),
-    NoChangeNeeded { summary: String },
+    /// The agent declared the implementation complete without current
+    /// focused validation, on a route that cannot ask it again: the change
+    /// may be committed only if worker gates that ran in full on the final
+    /// tree cover it ([`worker_gates_validated`]).
+    DeliveredForWorkerGates,
+    NoChangeNeeded {
+        summary: String,
+    },
 }
 
 fn run_agent_session(
@@ -1900,6 +2102,28 @@ fn run_agent_session(
     let policy = context.manifest.policy()?;
     let provider = policy.agent.provider;
     let agent_name = provider.display_name();
+    let long_coding_grace = context.mission_class.long_coding_grace(
+        policy.quality_gate_policy.is_some(),
+        &policy.quality_gates,
+        &context.repo.root,
+    );
+    // Only typed duration fields and the gate-applicability decision enter
+    // timeout reporting; agent command/environment fields stay out.
+    let explicit_idle_seconds = policy.agent.idle_timeout_seconds;
+    let hard_timeout_seconds = policy.timeout_seconds;
+    let idle_timeout = idle_duration_from_limits(
+        explicit_idle_seconds,
+        hard_timeout_seconds,
+        long_coding_grace,
+        false,
+        agent_session_timeout(
+            context
+                .reporter
+                .run_limit(Duration::from_secs(hard_timeout_seconds)),
+            context.reporter.run_started(),
+            Instant::now(),
+        ),
+    );
     let externally_isolated = context.executor.externally_isolated();
     let codex_sandbox_mode = if externally_isolated {
         "danger-full-access"
@@ -1917,7 +2141,7 @@ fn run_agent_session(
         StepStatus::Running,
         message,
         Some(json!({
-            "idle_timeout_seconds": policy.agent_idle_timeout().as_secs(),
+            "idle_timeout_seconds": idle_timeout.as_secs(),
             "max_idle_attempts": AGENT_IDLE_ATTEMPTS,
             "agent_provider": provider.as_str(),
             "codex_sandbox_mode": codex_sandbox_mode,
@@ -1927,7 +2151,16 @@ fn run_agent_session(
     let blocked_action = RefCell::new(None);
     let escalation_signal = RefCell::new(None);
     let session_tree = session_start_tree(kind, &context.repo.root)?;
-    let agent_args = policy.agent_args(externally_isolated, image_paths);
+    let mut agent_args = policy.agent_args(externally_isolated, image_paths);
+    // The Codex CLI the policy pins for this run's route (AGENT-108); a run
+    // without one runs its command as it is.
+    if let Some(program) = context.executor.pinned_codex_program(&policy)? {
+        agent_args[0] = program;
+    }
+    let agents_api = provider == AgentProvider::Codex && policy.uses_agents_api();
+    if agents_api {
+        agents_api_session_allowed(kind, 1, prompt, prompt)?;
+    }
     let mut agent_sessions = 0u32;
     // Idle attempts are counted per phase: the completion handoff gets its own.
     let mut idle_attempt = 1u32;
@@ -1959,6 +2192,10 @@ fn run_agent_session(
     let completion_rejection_reported = Cell::new(false);
     // What the latest rejected completion lacked, for the failure a person reads.
     let last_missing_evidence = RefCell::new(Vec::<&'static str>::new());
+    // The agent's latest completion message, eligible or not: a later
+    // incomplete one replaces an earlier complete one.
+    let latest_completion_message = RefCell::new(None::<String>);
+    let worker_gates_validate = std::cell::Cell::new(false);
     // Explicit unchanged outcome, provisional until the worker verifies the tree.
     let no_change_declared = RefCell::new(None::<String>);
     let deferred_validation_reason = RefCell::new(None::<String>);
@@ -2000,7 +2237,15 @@ fn run_agent_session(
             )?;
         }
     }
-    let codex_usage = if provider == AgentProvider::Codex {
+    let agents_api = policy.uses_agents_api();
+    if agents_api && !context.executor.runs_on_host() {
+        bail!(
+            "the Agents API runtime runs its exec-server in the run's workspace on this host; this worker's executor isolates runs in a sandbox it cannot reach, so it cannot take this run"
+        );
+    }
+    // The Agents API reports usage per turn; there is no Codex process to
+    // export per-call usage.
+    let codex_usage = if provider == AgentProvider::Codex && !agents_api {
         match codex_usage_receiver(context) {
             Ok(receiver) => Some(receiver),
             Err(error) => {
@@ -2019,21 +2264,35 @@ fn run_agent_session(
     } else {
         None
     };
+    // The Agents API route's one prompt: what the first attempt sends.
+    let first_session_prompt = session_prompt.clone();
     let agent_succeeded = loop {
         agent_sessions = agent_sessions.saturating_add(1);
         let agent_attempt = agent_sessions;
+        if agents_api {
+            // Before anything reaches the gateway: the session's one input
+            // is this run's first prompt.
+            agents_api_session_allowed(
+                kind,
+                agent_attempt,
+                &session_prompt,
+                &first_session_prompt,
+            )?;
+        }
         completion_rejection_reported.set(false);
         let mut stream = AgentStream::new(provider);
         // Each session gets a fresh run-scoped token; the tenant key stays in RustGrid.
         let GatewaySession {
             args: session_args,
             environment: mut gateway_environment,
+            agents_api_token,
         } = if policy.uses_model_gateway() {
             model_gateway_session(context, provider, &agent_args, step_id, agent_attempt)?
         } else {
             GatewaySession {
                 args: agent_args.clone(),
                 environment: Vec::new(),
+                agents_api_token: None,
             }
         };
         gateway_environment.extend(playwright_environment(
@@ -2062,6 +2321,7 @@ fn run_agent_session(
             step_id,
             agent_attempt,
             retry_of_call_id,
+            agents_api_token.as_ref().map(|token| token.model.as_str()),
         ));
         // Codex exports each response's usage about a second after it ends,
         // often while it runs a tool and prints nothing. Reporting it then,
@@ -2080,9 +2340,16 @@ fn run_agent_session(
         let agent_timeout = agent_session_timeout(
             context
                 .reporter
-                .run_limit(Duration::from_secs(policy.timeout_seconds)),
+                .run_limit(Duration::from_secs(hard_timeout_seconds)),
             context.reporter.run_started(),
             Instant::now(),
+        );
+        let idle_timeout = idle_duration_from_limits(
+            explicit_idle_seconds,
+            hard_timeout_seconds,
+            long_coding_grace,
+            in_completion_handoff,
+            agent_timeout,
         );
         last_provider_error.replace(None);
         let result = context.executor.streaming(
@@ -2093,7 +2360,7 @@ fn run_agent_session(
                 stdin_text: Some(&session_prompt),
                 running: context.running,
                 timeout: agent_timeout,
-                idle_timeout: Some(policy.agent_idle_timeout()),
+                idle_timeout: Some(idle_timeout),
                 output_is_activity: Some(provider.output_is_activity()),
                 max_output_bytes: context.app.config.max_command_output_bytes as usize,
                 environment_allowlist: &policy.agent.environment_allowlist,
@@ -2201,6 +2468,9 @@ fn run_agent_session(
                         published_feedback.set(published_feedback.get().saturating_add(1));
                     }
                     if is_completion_feedback(&message) {
+                        // Every completion message, a no-change one included,
+                        // replaces the latest one.
+                        latest_completion_message.replace(Some(message.clone()));
                         let changed_paths = context.repo.new_agent_paths(context.baseline)?;
                         let unchanged = match kind {
                             AgentSessionKind::CiRepair => declares_no_change_needed(&message, &changed_paths),
@@ -2322,6 +2592,30 @@ fn run_agent_session(
                 Ok(())
             },
         );
+        // An attempt that did not end on its own (killed at a timeout, a
+        // stop, or a worker-owned command) leaves OpenAI's turn running:
+        // cancel it, so it spends nothing more. A turn that already ended
+        // makes this a no-op.
+        if let Some(token) = &agents_api_token
+            && !matches!(&result, Ok(exit) if exit.status.success())
+        {
+            let (observe, binding) = {
+                let session = telemetry.borrow();
+                (
+                    session.permits_interrupted_agents_api_usage(),
+                    session.agents_api_root_binding().map(str::to_owned),
+                )
+            };
+            if let Some(line) = cancel_agents_api_turn(
+                context,
+                token,
+                &crate::agents_api::input_key(&context.manifest.run.id),
+                observe,
+                binding.as_deref(),
+            ) {
+                telemetry.borrow_mut().observe_line(&line);
+            }
+        }
         let outcome = match &result {
             Ok(exit) if exit.status.success() => SessionOutcome::Succeeded,
             Ok(_) => SessionOutcome::Failed,
@@ -2342,8 +2636,14 @@ fn run_agent_session(
                 .unwrap_or(u64::MAX),
         );
         accumulated_usage = accumulated_usage.combined_with(session_usage);
-        let delta = telemetry.take_legacy_delta();
-        context.reporter.record_token_consumption_delta(delta)?;
+        if agents_api {
+            context
+                .reporter
+                .record_agents_api_token_consumption(telemetry.agents_api_legacy_snapshot());
+        } else {
+            let delta = telemetry.take_legacy_delta();
+            context.reporter.record_token_consumption_delta(delta)?;
+        }
         context.reporter.flush_telemetry();
         // A process that exited non-zero after declaring completion may have
         // kept editing, or been killed mid-write, so its earlier completion
@@ -2383,12 +2683,34 @@ fn run_agent_session(
             )
             .ready)
         };
+        // The Agents API takes one prompt per run, so there a clean exit
+        // without complete evidence cannot get a compact restart.
+        // An idle timeout there cannot be retried either: the worker cancels
+        // the session's one turn when it kills the attempt.
+        let one_prompt = one_prompt_route(agents_api);
+        let missing_now = if one_prompt
+            && result
+                .as_ref()
+                .map_or_else(command::is_idle_timeout, |_| true)
+        {
+            missing_completion_evidence(
+                latest_completion_message.borrow().as_deref(),
+                &context.repo.new_agent_paths(context.baseline)?,
+                &source_tree_hash(&context.repo.root)?,
+                &code_tree_hash(&context.repo.root)?,
+                &focused_validation.borrow(),
+            )
+        } else {
+            None
+        };
         match result {
             Ok(exit) => match exited_session_action(
                 exit.status.success(),
                 completion_holds(exit.status.success())?,
                 escalation_signal.borrow().is_some(),
                 completion_restarts,
+                !one_prompt,
+                only_validation_missing(missing_now.as_deref()),
             ) {
                 ExitedSessionAction::ProceedToGates => break true,
                 ExitedSessionAction::ProceedDespiteFailedExit => {
@@ -2416,6 +2738,34 @@ fn run_agent_session(
                         })),
                     )?;
                     break true;
+                }
+                ExitedSessionAction::DeferValidationToGates => {
+                    worker_gates_validate.set(true);
+                    context.reporter.step(
+                        &format!("{step_id}_validation_deferred_to_gates"),
+                        StepStatus::Completed,
+                        &format!("{agent_name} declared the implementation complete without current focused validation; this route takes one prompt per run, so the worker's quality gates validate the change"),
+                        Some(json!({
+                            "validation_mode": "deferred_to_worker",
+                            "deferred_by": "worker",
+                            "missing": missing_now,
+                            "changed_paths": context.repo.new_agent_paths(context.baseline)?,
+                            "action": "worker_gates"
+                        })),
+                    )?;
+                    break true;
+                }
+                ExitedSessionAction::EndWithoutFollowUp => {
+                    let missing = missing_now
+                        .as_deref()
+                        .map(|missing| missing.join(", "))
+                        .unwrap_or_else(|| "a completion message with committable_diff and implementation_complete_declaration".to_owned());
+                    return Err(RunFailure::HumanIntervention {
+                        action: format!(
+                            "{agent_name} ended its session without complete delivery evidence (missing: {missing}). This route (the OpenAI Agents API) takes one prompt per run, so the worker cannot ask it again. Nothing was committed or published. Only a worker that keeps its workspace (a local or retained sandbox) still has the work; a disposable hosted VM is destroyed with it when the run ends. Review it there if it exists, or run the ticket again"
+                        ),
+                    }
+                    .into());
                 }
                 ExitedSessionAction::RestartForEvidence => {
                     completion_restarts = completion_restarts.saturating_add(1);
@@ -2489,6 +2839,76 @@ fn run_agent_session(
                 if !command::is_idle_timeout(&error) {
                     return Err(error);
                 }
+                if one_prompt {
+                    let idle_seconds = idle_timeout.as_secs();
+                    match one_prompt_silent_action(missing_now.as_deref()) {
+                        OnePromptSilentAction::Deliver => {
+                            // The latest completion decides whether the agent
+                            // itself deferred validation to the worker.
+                            let latest = latest_completion_message
+                                .borrow()
+                                .clone()
+                                .unwrap_or_default();
+                            let readiness = completion_readiness(
+                                &latest,
+                                &context.repo.new_agent_paths(context.baseline)?,
+                                &source_tree_hash(&context.repo.root)?,
+                                &code_tree_hash(&context.repo.root)?,
+                                &focused_validation.borrow(),
+                            );
+                            deferred_validation_reason.replace(
+                                (readiness.validation_mode == "deferred_to_worker")
+                                    .then(|| validation_reason(&latest))
+                                    .flatten(),
+                            );
+                            context.reporter.step(
+                                &format!("{step_id}_silent_after_completion"),
+                                StepStatus::Completed,
+                                &format!("{agent_name} supplied complete delivery evidence, then produced no output; continuing with runner-owned quality gates"),
+                                Some(json!({
+                                    "idle_timeout_seconds": idle_seconds,
+                                    "action": "worker_gates"
+                                })),
+                            )?;
+                            break true;
+                        }
+                        OnePromptSilentAction::WorkerGates => {
+                            worker_gates_validate.set(true);
+                            context.reporter.step(
+                                &format!("{step_id}_validation_deferred_to_gates"),
+                                StepStatus::Completed,
+                                &format!("{agent_name} declared the implementation complete without current focused validation, then produced no output; this route takes one prompt per run, so the worker's quality gates validate the change"),
+                                Some(json!({
+                                    "validation_mode": "deferred_to_worker",
+                                    "deferred_by": "worker",
+                                    "missing": missing_now,
+                                    "idle_timeout_seconds": idle_seconds,
+                                    "changed_paths": context.repo.new_agent_paths(context.baseline)?,
+                                    "action": "worker_gates"
+                                })),
+                            )?;
+                            break true;
+                        }
+                        OnePromptSilentAction::EndForPerson(missing) => {
+                            return Err(RunFailure::HumanIntervention {
+                                action: format!(
+                                    "{agent_name} produced no output for {idle_seconds} seconds, and its latest completion message lacked {}. This route (the OpenAI Agents API) takes one prompt per run and its turn was cancelled, so the worker cannot restart it. Nothing was committed or published. Only a worker that keeps its workspace (a local or retained sandbox) still has the work; a disposable hosted VM is destroyed with it when the run ends. Review it there if it exists, or run the ticket again",
+                                    missing.join(", ")
+                                ),
+                            }
+                            .into());
+                        }
+                        OnePromptSilentAction::Fail => {
+                            context.reporter.step(
+                                &format!("{step_id}_idle_not_retried"),
+                                StepStatus::Failed,
+                                &format!("{agent_name} produced no output for {idle_seconds} seconds before any completion message; this route takes one prompt per run and its turn was cancelled, so it is not retried"),
+                                Some(json!({"idle_timeout_seconds": idle_seconds})),
+                            )?;
+                            return Err(error);
+                        }
+                    }
+                }
                 // A silent handoff may go no further than a handoff that exits
                 // cleanly: the agent's last completion message must pass the same
                 // readiness check against the tree as it is now. Ordinary coding
@@ -2536,7 +2956,7 @@ fn run_agent_session(
                             Some(json!({
                                 "attempt": attempt,
                                 "max_attempts": idle_attempt_limit,
-                                "idle_timeout_seconds": policy.agent_idle_timeout().as_secs()
+                                "idle_timeout_seconds": idle_timeout.as_secs()
                             })),
                         )?;
                         thread::sleep(delay);
@@ -2557,7 +2977,7 @@ fn run_agent_session(
                             StepStatus::Completed,
                             &format!("{agent_name} declared the work complete and its completion handoff produced no output; continuing with runner-owned quality gates"),
                             Some(json!({
-                                "idle_timeout_seconds": policy.agent_idle_timeout().as_secs(),
+                                "idle_timeout_seconds": idle_timeout.as_secs(),
                                 "changed_paths": changed_paths,
                                 "action": "worker_gates"
                             })),
@@ -2567,8 +2987,8 @@ fn run_agent_session(
                     SilentSessionAction::RetainCompletedWork => {
                         return Err(RunFailure::HumanIntervention {
                             action: format!(
-                                "{agent_name} declared the implementation complete, but its completion handoff produced no output for {} seconds and no current focused validation covers the change. The retained workspace holds the completed work: review it and recover it from there, or run the ticket again with metadata.resume_from_run_id",
-                                policy.agent_idle_timeout().as_secs()
+                                "{agent_name} declared the implementation complete, but its completion handoff produced no output for {} seconds and no current focused validation covers the change. Nothing was committed or published. Only a worker that keeps its workspace (a local or retained sandbox) still has the completed work; a disposable hosted VM is destroyed with it when the run ends. Review and recover it there if it exists, or run the ticket again with metadata.resume_from_run_id",
+                                idle_timeout.as_secs()
                             ),
                         }
                         .into());
@@ -2669,6 +3089,9 @@ fn run_agent_session(
             "duration_ms": started.elapsed().as_millis()
         })),
     )?;
+    if worker_gates_validate.get() {
+        return Ok(AgentSession::DeliveredForWorkerGates);
+    }
     let Some(reason) = deferred_validation_reason.into_inner() else {
         return Ok(AgentSession::Delivered(None));
     };
@@ -2762,20 +3185,100 @@ fn model_gateway_session(
         )?;
     }
     let base_url = context.api.model_gateway_base_url(&token);
+    let policy = context.manifest.policy()?;
+    if provider == AgentProvider::Codex && policy.uses_agents_api() {
+        if token.provider != "openai" {
+            bail!(
+                "RustGrid issued a {} model gateway token for an OpenAI Agents API run",
+                token.provider
+            );
+        }
+        let exec_server = policy
+            .agent
+            .exec_server_command
+            .as_deref()
+            .context("the Agents API runtime requires an exec-server command")?;
+        return Ok(GatewaySession {
+            args: crate::agents_api::session_args()?,
+            environment: crate::agents_api::session_environment(
+                &context.api.agents_api_gateway_url(),
+                &token,
+                &crate::agents_api::input_key(&context.manifest.run.id),
+                exec_server,
+            ),
+            agents_api_token: Some(token),
+        });
+    }
     Ok(match provider {
         AgentProvider::Claude => GatewaySession {
             args: agent_args.to_vec(),
             environment: gateway_environment(&base_url, &token),
+            agents_api_token: None,
         },
         AgentProvider::Codex => GatewaySession {
             args: codex_gateway_args(agent_args, &base_url, &token.model),
             environment: codex_gateway_environment(&token),
+            agents_api_token: None,
         },
         AgentProvider::Gemini => GatewaySession {
             args: gemini_gateway_args(agent_args, &token.model),
             environment: gemini_gateway_environment(&base_url, &token),
+            agents_api_token: None,
         },
     })
+}
+
+/// On the OpenAI Agents API route a run sends one prompt: its
+/// implementation session's first, or that same prompt again (a restarted
+/// worker; an idle timeout is never retried there). A repair session, or a later attempt with another
+/// prompt, ends the run for a person before anything reaches the gateway.
+fn agents_api_session_allowed(
+    kind: AgentSessionKind,
+    agent_attempt: u32,
+    prompt: &str,
+    first_prompt: &str,
+) -> Result<()> {
+    let reason = match kind {
+        AgentSessionKind::Implementation if agent_attempt <= 1 || prompt == first_prompt => {
+            return Ok(());
+        }
+        AgentSessionKind::Implementation => "a follow-up prompt after the run's first",
+        AgentSessionKind::Coding => "a repair prompt",
+        AgentSessionKind::CiRepair => "a CI repair prompt",
+        AgentSessionKind::ValidationRepair => "a validation repair prompt",
+    };
+    Err(crate::agents_api::repair_unsupported(reason))
+}
+
+/// Cancels the run's active Agents API turn after an interrupted attempt.
+/// Best effort: RustGrid also cancels and deletes the session when the run
+/// ends.
+fn cancel_agents_api_turn(
+    context: &AgentContext<'_>,
+    token: &ModelGatewayToken,
+    input_key: &str,
+    observe: bool,
+    expected_root_binding: Option<&str>,
+) -> Option<String> {
+    let gateway = match crate::agents_api::Gateway::new(
+        &context.api.agents_api_gateway_url(),
+        &token.token,
+    ) {
+        Ok(gateway) => gateway,
+        Err(error) => {
+            eprintln!("[warning] could not cancel the Agents API turn: {error}");
+            return None;
+        }
+    };
+    let (cancelled, observation) = gateway.cancel_and_observe_usage(
+        &format!("{input_key}-cancel"),
+        observe,
+        expected_root_binding,
+    );
+    if let Err(error) = cancelled {
+        eprintln!("[warning] could not cancel the Agents API turn: {error}");
+    }
+    observation
 }
 
 /// Starts the receiver for Codex's per-response usage and resolves how Codex
@@ -2812,6 +3315,8 @@ fn is_turn_completion(line: &str) -> bool {
 struct GatewaySession {
     args: Vec<String>,
     environment: Vec<(String, String)>,
+    /// The attempt's token on the Agents API runtime, to cancel its turn.
+    agents_api_token: Option<ModelGatewayToken>,
 }
 
 /// The vendors whose key the tenant connects in RustGrid for the agent; the
@@ -3056,23 +3561,156 @@ enum ExitedSessionAction {
     ProceedDespiteFailedExit,
     /// A clean exit without complete evidence gets one compact restart.
     RestartForEvidence,
+    /// On a route that takes one prompt per run (the Agents API), a clean
+    /// exit with a committable diff and a completion declaration, missing
+    /// only its focused validation: the worker's quality gates validate it,
+    /// as when the agent defers validation to the worker itself.
+    DeferValidationToGates,
+    /// On a route that takes one prompt per run, a clean exit missing other
+    /// evidence: no follow-up prompt can be sent, so a person decides.
+    EndWithoutFollowUp,
     Fail,
 }
 
-/// What to do after an agent session's process exited.
+/// What to do after an agent session's process exited. `follow_up_allowed`
+/// is false on a route that takes one prompt per run (the Agents API);
+/// `only_validation_missing` is whether the last completion message, checked
+/// against the tree as it is now, lacks nothing but focused validation.
 fn exited_session_action(
     exit_succeeded: bool,
     completion_ready: bool,
     escalation_requested: bool,
     completion_restarts: u32,
+    follow_up_allowed: bool,
+    only_validation_missing: bool,
 ) -> ExitedSessionAction {
     match (exit_succeeded, completion_ready) {
         (true, true) => ExitedSessionAction::ProceedToGates,
         (false, true) => ExitedSessionAction::ProceedDespiteFailedExit,
         (true, false) if escalation_requested => ExitedSessionAction::ProceedToGates,
+        (true, false) if !follow_up_allowed && only_validation_missing => {
+            ExitedSessionAction::DeferValidationToGates
+        }
+        (true, false) if !follow_up_allowed => ExitedSessionAction::EndWithoutFollowUp,
         (true, false) if completion_restarts < 1 => ExitedSessionAction::RestartForEvidence,
         _ => ExitedSessionAction::Fail,
     }
+}
+
+/// The evidence missing from `message`, the agent's last completion message,
+/// checked against the tree as it is now; `None` without such a message.
+fn missing_completion_evidence(
+    message: Option<&str>,
+    changed_paths: &[String],
+    source_tree_hash: &str,
+    code_tree_hash: &str,
+    focused_validation: &[FocusedValidationEvidence],
+) -> Option<Vec<&'static str>> {
+    message.map(|message| {
+        completion_readiness(
+            message,
+            changed_paths,
+            source_tree_hash,
+            code_tree_hash,
+            focused_validation,
+        )
+        .missing
+    })
+}
+
+/// Whether the run's route takes one prompt per run, so a session cannot be
+/// restarted with a compact handoff: the Agents API.
+#[cfg(not(test))]
+fn one_prompt_route(agents_api: bool) -> bool {
+    agents_api
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Lets a session-loop test treat its stub route as one prompt per run,
+    /// without the Agents API's gateway and exec-server.
+    pub(crate) static TEST_ONE_PROMPT_ROUTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn one_prompt_route(agents_api: bool) -> bool {
+    agents_api || TEST_ONE_PROMPT_ROUTE.with(std::cell::Cell::get)
+}
+
+/// Whether the run's route can take a repair prompt after its first one:
+/// not the Agents API, which takes one prompt per run.
+pub(crate) fn takes_repair_prompts(manifest: &ExecutionManifest) -> Result<bool> {
+    let policy = manifest.policy()?;
+    let agents_api = policy.agent.provider == AgentProvider::Codex && policy.uses_agents_api();
+    Ok(!one_prompt_route(agents_api))
+}
+
+/// Whether `missing` names focused validation and nothing else.
+fn only_validation_missing(missing: Option<&[&str]>) -> bool {
+    missing == Some(&["current_focused_validation_or_not_applicable_reason"][..])
+}
+
+/// Whether worker gates validated a change whose agent left no current
+/// focused validation: at least one gate ran in full and passed on the final
+/// tree (`validated`, configured commands), and those gates cover every
+/// changed path that needs a particular kind of gate. Returns the changed
+/// paths left uncovered, or `None` when no gate validated the tree at all.
+fn worker_gates_validated(
+    changed_paths: &[String],
+    validated: &[String],
+) -> Result<(), Option<Vec<String>>> {
+    if validated.is_empty() {
+        return Err(None);
+    }
+    let uncovered = uncovered_by_gates(changed_paths, validated);
+    if uncovered.is_empty() {
+        Ok(())
+    } else {
+        Err(Some(uncovered))
+    }
+}
+
+/// Stops before the commit, for a person, when worker gates did not
+/// validate a change that only they could validate ([`worker_gates_validated`]).
+/// Nothing is committed or published.
+fn require_worker_gate_validation(
+    reporter: &Reporter<'_>,
+    agent_name: &str,
+    changed_paths: &[String],
+    validated: &[String],
+) -> Result<()> {
+    let problem = match worker_gates_validated(changed_paths, validated) {
+        Ok(()) => {
+            reporter.step(
+                "worker_gate_validation",
+                StepStatus::Completed,
+                "Worker quality gates that ran in full on the final tree validated the change",
+                Some(json!({"validated_by": validated, "changed_paths": changed_paths})),
+            )?;
+            return Ok(());
+        }
+        Err(None) => "no worker quality gate ran in full and passed on the final tree".to_owned(),
+        Err(Some(uncovered)) => format!(
+            "no worker quality gate that ran in full on the final tree covers {}",
+            uncovered
+                .iter()
+                .map(|path| format!("`{path}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    reporter.step(
+        "worker_gate_validation",
+        StepStatus::Failed,
+        &format!("Not committed: {problem}"),
+        Some(json!({"validated_by": validated, "changed_paths": changed_paths})),
+    )?;
+    Err(RunFailure::HumanIntervention {
+        action: format!(
+            "{agent_name} declared the implementation complete without current focused validation, and this route (the OpenAI Agents API) takes one prompt per run, so only the worker's quality gates could validate it; but {problem}. Nothing was committed or published. Only a worker that keeps its workspace (a local or retained sandbox) still has the work; a disposable hosted VM is destroyed with it when the run ends. Review and validate it there if it exists, or run the ticket again"
+        ),
+    }
+    .into())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3088,6 +3726,34 @@ enum SilentSessionAction {
     /// stop for a person and keep the workspace.
     RetainCompletedWork,
     Fail,
+}
+
+/// What to do when a session on a one-prompt route produced no output for the
+/// idle timeout. Its turn was cancelled, and the route takes no other prompt,
+/// so it is never retried: the worker decides from the agent's latest
+/// completion message (`missing`, as [`missing_completion_evidence`] gives it).
+#[derive(Debug, PartialEq, Eq)]
+enum OnePromptSilentAction {
+    /// The evidence is complete: on to the gates, as after a clean exit.
+    Deliver,
+    /// Only focused validation is missing: the worker's gates must validate
+    /// the change ([`worker_gates_validated`]).
+    WorkerGates,
+    /// Something else is missing: a person decides.
+    EndForPerson(Vec<&'static str>),
+    /// No completion message: the idle timeout ends the run.
+    Fail,
+}
+
+fn one_prompt_silent_action(missing: Option<&[&'static str]>) -> OnePromptSilentAction {
+    match missing {
+        None => OnePromptSilentAction::Fail,
+        Some([]) => OnePromptSilentAction::Deliver,
+        Some(missing) if only_validation_missing(Some(missing)) => {
+            OnePromptSilentAction::WorkerGates
+        }
+        Some(missing) => OnePromptSilentAction::EndForPerson(missing.to_vec()),
+    }
 }
 
 /// What to do after a session produced no output for the idle timeout.
@@ -3217,6 +3883,33 @@ fn require_original_checkout(repo: &Repo, tree: &str) -> Result<()> {
     Ok(())
 }
 
+/// A recovered journal commit does not itself prove the local gates passed.
+/// Local-only completion may publish it only after a fresh full approved gate
+/// pass, with no second model prompt or source-tree mutation.
+pub(crate) fn verify_recovered_local_only(ctx: QualityGateContext<'_>, commit: &str) -> Result<()> {
+    let actual_head = command::capture("git", ["rev-parse", "HEAD"], &ctx.repo.root)?.stdout;
+    if actual_head.trim() != commit {
+        bail!("Local-only recovery requires the exact recorded commit checked out");
+    }
+    let tree = source_tree_hash(&ctx.repo.root)?;
+    require_original_checkout(ctx.repo, &tree)?;
+    let policy = ctx.manifest.policy()?;
+    let mut history = GateHistory::default();
+    let result = run_quality_gates(ctx, &mut history)?;
+    require_original_checkout(ctx.repo, &tree)?;
+    let actual_head = command::capture("git", ["rev-parse", "HEAD"], &ctx.repo.root)?.stdout;
+    if actual_head.trim() != commit
+        || !result.passed()
+        || !approved_required_gates_validated(&policy, &history, &tree)
+    {
+        return Err(RunFailure::PolicyViolation {
+            detail: "Recovered commit did not pass every approved required local gate on the exact source tree".into(),
+        }.into());
+    }
+    let tested = require_local_tested_tree(&policy, &history, ctx.repo, &tree)?;
+    require_local_tested_commit(ctx.repo, commit, &tested)
+}
+
 fn verify_unchanged(ctx: QualityGateContext<'_>, tree: &str, summary: &str) -> Result<()> {
     require_original_checkout(ctx.repo, tree)?;
     let policy = ctx.manifest.policy()?;
@@ -3225,12 +3918,18 @@ fn verify_unchanged(ctx: QualityGateContext<'_>, tree: &str, summary: &str) -> R
     require_original_checkout(ctx.repo, tree)?;
     if !result.passed()
         || !required_gates_passed(&policy.quality_gates, &history, tree)
+        || (policy.completion_mode() == crate::manifest::CompletionMode::LocalGatesOnly
+            && !approved_required_gates_validated(&policy, &history, tree))
         || !ctx.reporter.repository_gate_skips().is_empty()
     {
         bail!(
             "Cannot verify an unchanged implementation without passing every required gate: {}",
             result.diagnostics()
         );
+    }
+    if policy.completion_mode() == crate::manifest::CompletionMode::LocalGatesOnly {
+        let tested = require_local_tested_tree(&policy, &history, ctx.repo, tree)?;
+        require_local_tested_commit(ctx.repo, "HEAD", &tested)?;
     }
     ctx.reporter.step(
         "verified_unchanged",
@@ -3627,11 +4326,20 @@ fn is_validation_command(command: &str) -> bool {
     .any(|needle| command.contains(needle))
 }
 
+pub(crate) struct GateValidation {
+    pub(crate) commands: Vec<String>,
+    /// Actual Git tree named by every required gate in local-only mode.
+    pub(crate) local_tested_tree: Option<String>,
+}
+
+/// Runs the gates, with validation repairs, until the required ones pass.
+/// Returns the configured commands of the gates that ran in full and passed
+/// on the final source tree (see [`GateHistory::validated`]).
 pub(crate) fn run_gates_with_repairs(
     codex: &AgentContext<'_>,
     gates: QualityGateContext<'_>,
     source: &str,
-) -> Result<()> {
+) -> Result<GateValidation> {
     let mut history = GateHistory::default();
     let mut failure_repetitions = HashMap::<(String, String), u32>::new();
     for attempt in 1..=VALIDATION_REPAIR_ATTEMPTS {
@@ -3641,7 +4349,29 @@ pub(crate) fn run_gates_with_repairs(
             if let Some(budget) = time_budget {
                 budget.clear_error();
             }
-            return Ok(());
+            let tree = source_tree_hash(&gates.repo.root)?;
+            let policy = gates.manifest.policy()?;
+            if policy.quality_gate_policy.is_some()
+                && !approved_required_gates_validated(&policy, &history, &tree)
+            {
+                return Err(RunFailure::PolicyViolation {
+                    detail: "Approved quality gates did not validate the final source tree"
+                        .to_owned(),
+                }
+                .into());
+            }
+            let local_tested_tree =
+                if policy.completion_mode() == crate::manifest::CompletionMode::LocalGatesOnly {
+                    Some(require_local_tested_tree(
+                        &policy, &history, gates.repo, &tree,
+                    )?)
+                } else {
+                    None
+                };
+            return Ok(GateValidation {
+                commands: history.validated_on(&tree),
+                local_tested_tree,
+            });
         }
         let diagnostics = outcome.diagnostics();
         let failure_fingerprint = hex::encode(Sha256::digest(diagnostics.as_bytes()));
@@ -3668,6 +4398,15 @@ pub(crate) fn run_gates_with_repairs(
         if attempt == VALIDATION_REPAIR_ATTEMPTS {
             return Err(RunFailure::ValidationRepairsExhausted {
                 attempts: VALIDATION_REPAIR_ATTEMPTS,
+                diagnostics: truncate_text(&diagnostics, 20_000),
+            }
+            .into());
+        }
+        // A repair is a second prompt, which a one-prompt route refuses: the
+        // gate's own failure is the run's result.
+        if !takes_repair_prompts(codex.manifest)? {
+            return Err(RunFailure::RepairNeedsAnotherPrompt {
+                source: source.to_owned(),
                 diagnostics: truncate_text(&diagnostics, 20_000),
             }
             .into());
@@ -3710,6 +4449,75 @@ pub(crate) fn run_gates_with_repairs(
         validation_repair_outcome(declined, &diagnostics)?;
     }
     unreachable!("bounded validation repair loop always returns")
+}
+
+fn approved_required_gates_validated(
+    policy: &crate::manifest::ExecutionPolicy,
+    history: &GateHistory,
+    tree: &str,
+) -> bool {
+    let mut required = policy
+        .quality_gates
+        .iter()
+        .filter(|gate| gate.required)
+        .peekable();
+    policy.quality_gate_policy.is_some()
+        && required.peek().is_some()
+        && required.all(|gate| {
+            history
+                .validated
+                .contains(&(gate.command.clone(), tree.to_owned()))
+        })
+}
+
+fn require_local_tested_tree(
+    policy: &crate::manifest::ExecutionPolicy,
+    history: &GateHistory,
+    repo: &Repo,
+    source: &str,
+) -> Result<String> {
+    let common = policy
+        .quality_gates
+        .iter()
+        .filter(|gate| gate.required)
+        .map(|gate| {
+            history
+                .validated_git_trees
+                .get(&(gate.command.clone(), source.to_owned()))
+        })
+        .collect::<Option<Vec<_>>>();
+    if approved_required_gates_validated(policy, history, source)
+        && let Some(common) = common
+        && let Some(first) = common.first().copied()
+        && common.iter().all(|tree| *tree == first)
+        && tested_worktree_sha(&repo.root)?.as_str() == first.as_str()
+    {
+        return Ok(first.clone());
+    }
+    Err(RunFailure::PolicyViolation {
+        detail: "Local-only completion requires every approved required gate to name the same exact Git tree; the worktree must still match".into(),
+    }.into())
+}
+
+/// Read the tree from the immutable commit, not whatever happens to be
+/// in the checkout when evidence is reported.
+pub(crate) fn local_commit_tree(repo: &Repo, commit: &str) -> Result<String> {
+    Ok(command::checked(
+        "git",
+        ["rev-parse", &format!("{commit}^{{tree}}")],
+        &repo.root,
+    )?
+    .trim()
+    .to_owned())
+}
+
+pub(crate) fn require_local_tested_commit(repo: &Repo, commit: &str, tested: &str) -> Result<()> {
+    if local_commit_tree(repo, commit)? != tested {
+        return Err(RunFailure::PolicyViolation {
+            detail: "Local-only completion refuses a commit that does not contain the exact tested Git tree".into(),
+        }.into());
+    }
+    Ok(())
 }
 
 /// What a validation repair session is told about the failure.
@@ -3755,12 +4563,47 @@ fn validation_repair_prompt(prompt: &ValidationRepairPrompt<'_>) -> String {
 struct GateHistory {
     /// Gate commands that passed, with the source tree they passed on.
     executed: HashSet<(String, String)>,
+    /// Of those, the ones that ran their command in full: not satisfied by a
+    /// reused dependency bootstrap, not unavailable, and with no part
+    /// skipped. Only these validate a change nobody else validated.
+    validated: HashSet<(String, String)>,
+    /// Actual Git tree each approved full gate tested, keyed by its command
+    /// and validated working-tree fingerprint.
+    validated_git_trees: HashMap<(String, String), String>,
     /// The repository gate ran and failed in an earlier round, for a reason
     /// other than being unavailable.
     repository_gate_failed: bool,
 }
 
 impl GateHistory {
+    /// Records a gate that ran its command on `source_tree_hash`: it
+    /// validates only if it passed, was available and skipped nothing.
+    fn record_validation(
+        &mut self,
+        command: &str,
+        source_tree_hash: &str,
+        passed: bool,
+        unavailable: bool,
+        skipped_parts: bool,
+    ) {
+        if passed && !unavailable && !skipped_parts {
+            self.validated
+                .insert((command.to_owned(), source_tree_hash.to_owned()));
+        }
+    }
+
+    /// The configured commands that validated `source_tree_hash`, sorted.
+    fn validated_on(&self, source_tree_hash: &str) -> Vec<String> {
+        let mut commands = self
+            .validated
+            .iter()
+            .filter(|(_, tree)| tree == source_tree_hash)
+            .map(|(command, _)| command.clone())
+            .collect::<Vec<_>>();
+        commands.sort();
+        commands
+    }
+
     /// Records a repository gate round. Only a real failure counts: a round
     /// that was unavailable (or out of time) blocked nothing.
     fn record_repository_gate(
@@ -3799,9 +4642,84 @@ impl GateHistory {
     }
 }
 
+/// Called on a known fresh run that stops before worker gate execution.
+/// Preserve the original failure even if reporting itself is unavailable.
+/// No tested tree exists. A recovery cannot safely infer that no gate ran.
+pub(crate) fn report_unstarted_approved_gates(
+    api: &RustGridClient,
+    ticket: &str,
+    run: &str,
+    reporter: &Reporter<'_>,
+    policy: &crate::manifest::ExecutionPolicy,
+    reason: &str,
+) {
+    let Some(approved) = &policy.quality_gate_policy else {
+        return;
+    };
+    if reporter.approved_gate_evidence_started() {
+        return;
+    }
+    reporter.mark_approved_gate_evidence_started();
+    for gate in &policy.quality_gates {
+        if let Err(error) = api.report_approved_gate_not_run(
+            ticket,
+            run,
+            &gate.id,
+            &gate.command,
+            reason,
+            (approved, None),
+        ) {
+            eprintln!(
+                "[warning] could not report unstarted approved gate {}: {error:#}",
+                gate.id
+            );
+        }
+    }
+}
+
 fn run_quality_gates(
     context: QualityGateContext<'_>,
     history: &mut GateHistory,
+) -> Result<QualityGateOutcome> {
+    context.reporter.mark_approved_gate_evidence_started();
+    let mut attempted = HashSet::new();
+    let mut reported = HashSet::new();
+    let result = run_quality_gates_inner(context, history, &mut attempted, &mut reported);
+    // Do not turn an interrupted or failed report of an attempted command
+    // into "not_run". Gates the loop never reached (or prepared but did not
+    // launch) genuinely did not run. Keep the original error if posting
+    // that evidence also fails, rather than asking the model for a repair.
+    if result.is_err()
+        && let Ok(policy) = context.manifest.policy()
+        && let Some(approved) = &policy.quality_gate_policy
+    {
+        for gate in &policy.quality_gates {
+            if !attempted.contains(&gate.id)
+                && !reported.contains(&gate.id)
+                && let Err(error) = context.api.report_approved_gate_not_run(
+                    &context.ticket.id,
+                    &context.run.id,
+                    &gate.id,
+                    &gate.command,
+                    "The run stopped before this approved quality gate could start",
+                    (approved, None),
+                )
+            {
+                eprintln!(
+                    "[warning] could not report unstarted approved gate {}: {error:#}",
+                    gate.id
+                );
+            }
+        }
+    }
+    result
+}
+
+fn run_quality_gates_inner(
+    context: QualityGateContext<'_>,
+    history: &mut GateHistory,
+    attempted: &mut HashSet<String>,
+    reported: &mut HashSet<String>,
 ) -> Result<QualityGateOutcome> {
     let QualityGateContext {
         app,
@@ -3816,6 +4734,7 @@ fn run_quality_gates(
         executor_handle,
     } = context;
     let policy = manifest.policy()?;
+    let approved = policy.quality_gate_policy.as_ref();
     reporter.set_phase(RunPhase::Verifying);
     let mut outcome = QualityGateOutcome::default();
     // Every gate attempt and preparation step ends before the run's hard
@@ -3828,10 +4747,9 @@ fn run_quality_gates(
     let base_commit = crate::workspace::RunWorkspace::base_commit(&repo.root);
     let base_workflow = crate::workspace::RunWorkspace::base_workflow(&repo.root);
     // The repository's own full gate runs last, after every configured gate.
-    let repository_gate =
-        repository_gate::repository_gate(&repo.root, &policy.quality_gates, policy.timeout_seconds);
+    let repository_gate = repository_gate::for_policy(&repo.root, &policy);
     for gate_policy in policy.quality_gates.iter().chain(repository_gate.as_ref()) {
-        if !gate_policy.applies_to(&repo.root) {
+        if approved.is_none() && !gate_policy.applies_to(&repo.root) {
             reporter.step(
                 &gate_policy.id,
                 StepStatus::Completed,
@@ -3845,9 +4763,10 @@ fn run_quality_gates(
             continue;
         }
         let source_tree_hash = source_tree_hash(&repo.root)?;
-        if history
-            .executed
-            .contains(&(gate_policy.command.clone(), source_tree_hash.clone()))
+        if approved.is_none()
+            && history
+                .executed
+                .contains(&(gate_policy.command.clone(), source_tree_hash.clone()))
         {
             reporter.step(
                 &format!("{}_duplicate_avoided", gate_policy.id),
@@ -3862,23 +4781,33 @@ fn run_quality_gates(
             )?;
             continue;
         }
-        let (effective_command, dependency_bootstrap_reused) =
+        let (effective_command, dependency_bootstrap_reused) = if approved.is_some() {
+            // An approved command is not interchangeable with a previously
+            // installed dependency set or a worker-rewritten command.
+            (gate_policy.command.clone(), false)
+        } else {
             gate_command_without_redundant_bootstrap(
                 &repo.root,
                 &gate_policy.command,
                 reporter.dependency_state().as_ref(),
-            )?;
+            )?
+        };
+        // Ties live progress to this run of the gate and to its result.
+        let invocation = uuid::Uuid::new_v4().to_string();
         reporter.step(
             &gate_policy.id,
             StepStatus::Running,
             &format!("Running quality gate: {effective_command}"),
             Some(json!({
                 "gate_id": gate_policy.id,
+                "gate_invocation": invocation,
                 "required": gate_policy.required,
                 "configured_command": gate_policy.command,
                 "effective_command": effective_command,
                 "dependency_bootstrap_reused": dependency_bootstrap_reused,
-                "source_tree_hash": source_tree_hash
+                "source_tree_hash": source_tree_hash,
+                "base_commit": base_commit,
+                "quality_gate_policy": approved
             })),
         )?;
         if effective_command.is_empty() {
@@ -3890,17 +4819,41 @@ fn run_quality_gates(
                 &gate_policy.id,
                 StepStatus::Completed,
                 "Quality gate satisfied by reusable dependency bootstrap state",
-                Some(json!({"gate_id": gate_policy.id, "source_tree_hash": source_tree_hash})),
+                Some(json!({
+                    "gate_id": gate_policy.id, "gate_invocation": invocation,
+                    "source_tree_hash": source_tree_hash,
+                })),
             )?;
             continue;
+        }
+        if matches!(executor, Executor::DisposableVm { .. }) {
+            take_over_worktree_files(
+                app,
+                reporter,
+                repo,
+                running,
+                &policy.agent.environment_allowlist,
+                executor,
+                executor_handle,
+                TAKE_OVER_WORKTREE_FILES,
+            )?;
         }
         // Playwright's browser cache and, for Rust repositories, SQLX_OFFLINE.
         let mut gate_environment =
             playwright_environment(app, executor, executor_handle, &repo.root);
         gate_environment.extend(rust_toolchain::build_environment(&repo.root));
         // The backend gate gets its CI's pinned tools and a fresh Postgres.
-        let ci_gate = (gate_policy.id == repository_gate::REPOSITORY_GATE_ID
-            && gate_policy.command == repository_gate::CI_GATE_COMMAND)
+        let is_repository_gate = gate_policy.id == repository_gate::REPOSITORY_GATE_ID
+            || (approved.is_some()
+                && gate_policy
+                    .command
+                    .contains(repository_gate::CI_GATE_COMMAND));
+        let needs_postgres = approved.is_some_and(|policy| policy.needs_postgres());
+        let ci_gate = ((is_repository_gate
+            && gate_policy
+                .command
+                .contains(repository_gate::CI_GATE_COMMAND))
+            || needs_postgres)
             .then(|| {
                 prepare_ci_gate(
                     app,
@@ -3930,23 +4883,77 @@ fn run_quality_gates(
         if let Some(preparation) = &ci_gate {
             gate_environment.extend(preparation.environment.iter().cloned());
         }
-        let is_repository_gate = gate_policy.id == repository_gate::REPOSITORY_GATE_ID;
-        // Elastic from the step's duration history, never below its limit.
+        // Approved run gates retain the person's exact per-gate bound. The
+        // existing legacy gate is elastic from duration history.
         let configured_limit = Duration::from_secs(gate_policy.timeout_seconds);
-        let gate_limit = reporter.time_budget().map_or(configured_limit, |budget| {
-            budget.elastic_gate_limit(&gate_policy.id, configured_limit)
-        });
+        let gate_limit = if approved.is_some() {
+            configured_limit
+        } else {
+            reporter.time_budget().map_or(configured_limit, |budget| {
+                budget.elastic_gate_limit(&gate_policy.id, configured_limit)
+            })
+        };
+        // A missing explicitly approved prerequisite is not a coding failure.
+        // Report it before the command could accidentally pass without its
+        // requested service. Never turn absence into a green required gate.
+        if approved.is_some()
+            && let Some(reason) =
+                approved_gate_preparation_problem(needs_postgres, ci_gate.as_ref())
+        {
+            report_gate_not_run(
+                api,
+                &ticket.id,
+                &run.id,
+                &gate_policy.id,
+                &gate_policy.command,
+                &reason,
+                approved,
+            )?;
+            reporter.step(
+                &gate_policy.id,
+                StepStatus::Failed,
+                &reason,
+                Some(json!({
+                    "gate_id": gate_policy.id, "gate_invocation": invocation,
+                    "required": gate_policy.required,
+                    "quality_gate_policy": approved, "source_tree_hash": source_tree_hash,
+                    "base_commit": base_commit, "not_run": true,
+                })),
+            )?;
+            reported.insert(gate_policy.id.clone());
+            if gate_policy.required {
+                return Err(approved_gate_environment_failure(&gate_policy.id, &reason).into());
+            }
+            continue;
+        }
+        let tested_tree = approved
+            .map(|_| tested_worktree_sha(&repo.root))
+            .transpose()?;
+        let evidence = approved.zip(tested_tree.as_deref());
         let gate_total_started = Instant::now();
         // The gate's whole budget: transient and out-of-memory retries share
         // its timeout rather than each starting a fresh one.
         let budget_end = gate_total_started + gate_limit;
+        let progress =
+            crate::gate_progress::Progress::new(&effective_command, gate_total_started, gate_limit);
+        let first_gate_attempt = Cell::new(true);
         let run_gate = |extra_environment: &[(String, String)]| -> Result<GateRun> {
             let mut gate_attempt = 1u32;
             loop {
-                let timeout = gate_attempt_timeout(budget_end, deadline, Instant::now())
-                    .unwrap_or(MIN_GATE_STEP);
+                let first = first_gate_attempt.replace(false);
+                let timeout = if approved.is_some() && first {
+                    gate_limit
+                } else {
+                    gate_attempt_timeout(budget_end, deadline, Instant::now())
+                        .unwrap_or(MIN_GATE_STEP)
+                };
+                // Snapshot per command attempt, not per logical gate: an
+                // earlier transient/OOM retry's report must not accompany the
+                // final attempt's status or source evidence.
+                let test_reports = crate::test_ids::ReportSnapshot::take(&repo.root);
+                let command_started = std::time::SystemTime::now();
                 let gate_started = Instant::now();
-                let gate = executor.captured(
+                let gate = executor.captured_with_progress(
                     executor_handle,
                     &effective_command,
                     RunCommand {
@@ -3962,8 +4969,11 @@ fn run_quality_gates(
                         extra_environment,
                         limits: Some(child_limits(app, timeout)),
                         max_workspace_bytes: app.config.max_workspace_bytes,
-                        on_quiet: None,
+                        // A gate can run for hours: what the time budget
+                        // decides meanwhile shows in the run's activity then.
+                        on_quiet: Some(&|| reporter.publish_time_budget_decisions()),
                     },
+                    Some(progress.output()),
                 )?;
                 let output = combine_output(&gate.stdout, &gate.stderr);
                 let delay = Duration::from_secs(u64::from(gate_attempt) * 2);
@@ -3972,7 +4982,16 @@ fn run_quality_gates(
                     || !is_transient_gate_failure(&output)
                     || !retry_fits(budget_end, deadline, Instant::now() + delay, MIN_GATE_STEP)
                 {
-                    return Ok(GateRun::from_output(gate, gate_started.elapsed()));
+                    let duration = gate_started.elapsed();
+                    let command_finished = std::time::SystemTime::now();
+                    let mut result = GateRun::from_output(gate, duration);
+                    // A signalled process did not complete its attempt. A
+                    // report from such an attempt may describe only a prefix.
+                    if result.code.is_some() && result.signal.is_none() {
+                        result.tests =
+                            test_reports.tests_since(&repo.root, command_started, command_finished);
+                    }
+                    return Ok(result);
                 }
                 let message = format!(
                     "Quality gate hit a transient network failure; retrying attempt {} of 3 in {}s",
@@ -3988,11 +5007,6 @@ fn run_quality_gates(
         // Set when a required gate was killed for lack of memory and no retry
         // with fewer build jobs passed: the run stops once it is reported.
         let mut out_of_memory = None;
-        // The test reports present before the gate, so that only one it
-        // writes names the tests it ran (ADD-652).
-        let test_reports = crate::test_ids::ReportSnapshot::take(&repo.root);
-        let command_started = std::time::SystemTime::now();
-        let mut command_ran = false;
         let gate = if let Some(failure) = ci_gate
             .as_ref()
             .and_then(|preparation| preparation.migration_failure.as_ref())
@@ -4000,16 +5014,22 @@ fn run_quality_gates(
             GateRun::failed(format!(
                 "cargo sqlx migrate run failed on a fresh database before the gate ran:\n{failure}"
             ))
-        } else if step_timeout(gate_limit, deadline, Instant::now()).is_none() {
-            if let Some(error) = history.out_of_time_error(&gate_policy.id, is_repository_gate) {
+        } else if (approved.is_some()
+            && !approved_gate_budget_fits(gate_limit, deadline, Instant::now()))
+            || step_timeout(gate_limit, deadline, Instant::now()).is_none()
+        {
+            if approved.is_none()
+                && let Some(error) = history.out_of_time_error(&gate_policy.id, is_repository_gate)
+            {
                 bail!(error);
             }
             GateRun::out_of_time()
         } else {
             if let Some(budget) = reporter.time_budget() {
-                budget.gate_started(&gate_policy.id);
+                budget.gate_started(&gate_policy.id, gate_limit);
             }
-            command_ran = true;
+            attempted.insert(gate_policy.id.clone());
+            let live = progress.start(api, &run.id, &gate_policy.id, &invocation);
             let checked = run_gate_with_memory_retry(
                 reporter,
                 &gate_policy.id,
@@ -4021,6 +5041,7 @@ fn run_quality_gates(
                 },
                 run_gate,
             );
+            drop(live);
             if let Some(budget) = reporter.time_budget() {
                 match &checked {
                     Ok(checked) => budget.gate_finished(
@@ -4032,16 +5053,65 @@ fn run_quality_gates(
                     Err(_) => budget.gate_abandoned(&gate_policy.id),
                 }
             }
-            let checked = checked?;
+            let checked =
+                match checked {
+                    Err(error) if approved.is_some() && command::is_timeout(&error) => {
+                        let summary = progress.message();
+                        let reason = format!("Approved gate timed out: {error:#}");
+                        api.report_quality_gate(
+                            &ticket.id,
+                            &crate::api::QualityGateReport {
+                                run_id: &run.id,
+                                gate_id: &gate_policy.id,
+                                command: &gate_policy.command,
+                                passed: false,
+                                output: &reason,
+                                policy_evidence: evidence,
+                                tests: None,
+                            },
+                        )?;
+                        let reason = format!("{reason} · {summary}");
+                        reporter.step(&gate_policy.id, StepStatus::Failed, &reason, Some(json!({
+                        "gate_id": gate_policy.id, "gate_invocation": invocation,
+                        "required": gate_policy.required,
+                        "quality_gate_policy": approved, "source_tree_hash": source_tree_hash,
+                        "base_commit": base_commit, "timed_out": true,
+                    })))?;
+                        reported.insert(gate_policy.id.clone());
+                        if gate_policy.required {
+                            return Err(error.context(crate::failed_gate::GateTimedOut {
+                                gate_id: gate_policy.id.clone(),
+                                message: reason,
+                            }));
+                        }
+                        continue;
+                    }
+                    Err(error) if command::is_timeout(&error) => {
+                        let message = format!("Gate timed out · {}", progress.message());
+                        // The run fails either way; this only ends the gate
+                        // in its activity.
+                        if let Err(error) = reporter.step(
+                            &gate_policy.id,
+                            StepStatus::Failed,
+                            &message,
+                            Some(json!({
+                                "gate_id": gate_policy.id, "gate_invocation": invocation,
+                                "required": gate_policy.required, "timed_out": true,
+                            })),
+                        ) {
+                            eprintln!("[warning] could not report the timed-out gate: {error:#}");
+                        }
+                        return Err(error.context(crate::failed_gate::GateTimedOut {
+                            gate_id: gate_policy.id.clone(),
+                            message,
+                        }));
+                    }
+                    result => result?,
+                };
             out_of_memory = checked.out_of_memory;
             checked.gate
         };
         let gate_duration = gate.duration;
-        let tests_run = command_ran
-            .then(|| {
-                test_reports.tests_since(&repo.root, command_started, std::time::SystemTime::now())
-            })
-            .flatten();
         let database_provisioned = ci_gate
             .as_ref()
             .is_some_and(|preparation| preparation.postgres.is_some());
@@ -4062,7 +5132,8 @@ fn run_quality_gates(
         let unavailable = if gate.out_of_time {
             Some("the run has no time left for it".to_owned())
         } else if out_of_memory.is_none()
-            && history.may_report_unavailable(is_repository_gate, passed)
+            && ((approved.is_some() && !passed)
+                || history.may_report_unavailable(is_repository_gate, passed))
             && ci_gate
                 .as_ref()
                 .is_none_or(|preparation| preparation.migration_failure.is_none())
@@ -4092,7 +5163,7 @@ fn run_quality_gates(
         } else {
             None
         };
-        let infrastructure = gate_infrastructure_failure(
+        let mut infrastructure = gate_infrastructure_failure(
             &gate_policy.id,
             &gate_output,
             &repo.root,
@@ -4113,8 +5184,66 @@ fn run_quality_gates(
             }
             reporter.set_repository_gate_skips(skips.clone());
         }
+        let after_tree = if approved.is_some() {
+            Some(self::source_tree_hash(&repo.root)?)
+        } else {
+            None
+        };
+        let changed_tree = after_tree
+            .as_ref()
+            .is_some_and(|after| after != &source_tree_hash);
+        let approved_incomplete =
+            approved.is_some() && (unavailable.is_some() || !skips.is_empty() || changed_tree);
+        let approved_problem = approved_incomplete.then(|| {
+            if changed_tree {
+                "Approved gate changed the source tree; no verification claim is possible"
+                    .to_owned()
+            } else if let Some(reason) = &unavailable {
+                format!("Approved gate did not run in full: {reason}")
+            } else {
+                format!(
+                    "Approved gate skipped required preparation or checks: {}",
+                    skips.join("; ")
+                )
+            }
+        });
+        if let Some(reason) = &approved_problem
+            && infrastructure.is_none()
+        {
+            infrastructure = Some(if changed_tree {
+                RunFailure::PolicyViolation {
+                    detail: reason.clone(),
+                }
+            } else if gate.out_of_time {
+                RunFailure::HumanIntervention {
+                    action: format!(
+                        "Approved gate {} did not have its full approved timeout remaining; review the run budget",
+                        gate_policy.id
+                    ),
+                }
+            } else {
+                approved_gate_environment_failure(&gate_policy.id, reason)
+            });
+        }
+        let passed = passed && !approved_incomplete;
         history.record_repository_gate(is_repository_gate, passed, unavailable.is_some());
+        history.record_validation(
+            &gate_policy.command,
+            &source_tree_hash,
+            passed,
+            unavailable.is_some(),
+            !skips.is_empty(),
+        );
         if passed {
+            if let Some(tested) = tested_tree.as_ref()
+                && unavailable.is_none()
+                && skips.is_empty()
+            {
+                history.validated_git_trees.insert(
+                    (gate_policy.command.clone(), source_tree_hash.clone()),
+                    tested.clone(),
+                );
+            }
             history
                 .executed
                 .insert((gate_policy.command.clone(), source_tree_hash.clone()));
@@ -4136,26 +5265,78 @@ fn run_quality_gates(
             gate_duration,
         )?;
         reporter.log(&processed.model_summary)?;
-        api.report_quality_gate(
-            &ticket.id,
-            &crate::api::QualityGateReport {
-                run_id: &run.id,
-                gate_id: &gate_policy.id,
-                command: &effective_command,
-                passed,
-                output: &gate_output,
-                tests: tests_run.as_ref(),
-            },
-        )?;
-        // A gate that ran only in part must not look like a pass: the parts
-        // it skipped show on the ticket as `not_run`.
-        if let Some(note) = repository_gate::skipped_note(&effective_command, &skips) {
-            api.report_quality_gate_not_run(
+        // A git tree names the committable snapshot, not an observed commit.
+        // Never attach a tested tree when the command did not run.
+        let report_output = approved_problem
+            .as_ref()
+            .map(|reason| format!("{reason}\n{gate_output}"));
+        let never_executed = gate.out_of_time || gate.status == "failed before the gate ran";
+        let partial_execution = approved.is_some()
+            && !never_executed
+            && !changed_tree
+            && !skips.is_empty()
+            && (gate.success || unavailable.is_some());
+        if partial_execution {
+            // Some checks ran, but the approved gate did not execute in full.
+            // Retain the actual tested tree and report the incomplete result.
+            api.report_approved_gate_not_run(
+                &ticket.id,
+                &run.id,
+                &gate_policy.id,
+                &effective_command,
+                report_output.as_deref().unwrap_or(&gate_output),
+                (
+                    approved.expect("approved partial gate"),
+                    tested_tree.as_deref(),
+                ),
+            )?;
+        } else if approved.is_some() && never_executed {
+            report_gate_not_run(
+                api,
+                &ticket.id,
+                &run.id,
+                &gate_policy.id,
+                &effective_command,
+                report_output.as_deref().unwrap_or(&gate_output),
+                approved,
+            )?;
+        } else {
+            api.report_quality_gate(
+                &ticket.id,
+                &crate::api::QualityGateReport {
+                    run_id: &run.id,
+                    gate_id: &gate_policy.id,
+                    command: &effective_command,
+                    passed,
+                    output: report_output.as_deref().unwrap_or(&gate_output),
+                    policy_evidence: evidence,
+                    tests: if never_executed
+                        || changed_tree
+                        || unavailable.is_some()
+                        || !skips.is_empty()
+                        || infrastructure.is_some()
+                    {
+                        None
+                    } else {
+                        gate.tests.as_ref()
+                    },
+                },
+            )?;
+        }
+        reported.insert(gate_policy.id.clone());
+        // Keep explicit partial checks non-green, even if the command exited
+        // successfully. A failed gate result above is not a report of passes.
+        if approved.is_none()
+            && let Some(note) = repository_gate::skipped_note(&effective_command, &skips)
+        {
+            report_gate_not_run(
+                api,
                 &ticket.id,
                 &run.id,
                 repository_gate::PARTIAL_GATE_ID,
                 "Repository gate (parts not run)",
                 &note,
+                approved,
             )?;
         }
         reporter.step(
@@ -4167,6 +5348,8 @@ fn run_quality_gates(
             },
             if passed {
                 "Quality gate passed"
+            } else if approved_problem.is_some() {
+                "Approved quality gate did not verify the source tree"
             } else if let Some(RunFailure::GateOutOfMemory { retry, .. }) = &infrastructure {
                 match retry {
                     gate_memory::OutOfMemoryRetry::KilledAgain { .. } => "Quality gate was killed for lack of memory again on the retry with fewer build jobs; the sandbox needs more memory",
@@ -4184,8 +5367,18 @@ fn run_quality_gates(
             },
             Some(json!({
                 "gate_id": gate_policy.id,
+                "gate_invocation": invocation,
                 "exit_code": gate.code,
+                // The signal that ended it, when one did: SIGTERM from a
+                // stopping service is not SIGKILL from the OOM killer.
+                "signal": gate.signal,
                 "source_tree_hash": source_tree_hash,
+                "source_tree_hash_after": after_tree,
+                "tested_tree_sha": tested_tree,
+                "base_commit": base_commit,
+                "quality_gate_policy": approved,
+                "incomplete": approved_incomplete,
+                "not_run": never_executed || partial_execution,
                 "raw_output_location": processed.raw_output_location,
                 "original_characters": processed.original_characters,
                 "model_characters": processed.model_characters,
@@ -4213,6 +5406,41 @@ fn run_quality_gates(
 
     reporter.set_phase(RunPhase::Publishing);
     Ok(outcome)
+}
+
+/// Approved prerequisites may not silently degrade to a partial gate. The
+/// legacy CI preparation path already uses a pinned base workflow and a
+/// disposable Postgres guard rather than external database credentials.
+fn approved_gate_preparation_problem(
+    needs_postgres: bool,
+    preparation: Option<&CiGatePreparation<'_>>,
+) -> Option<String> {
+    if let Some(preparation) = preparation {
+        if preparation.migration_failure.is_some() {
+            return None;
+        }
+        if !preparation.unprepared.is_empty() {
+            return Some(format!(
+                "Approved gate preparation is incomplete: {}",
+                preparation.unprepared.join("; ")
+            ));
+        }
+    }
+    if needs_postgres && preparation.is_none_or(|p| p.postgres.is_none()) {
+        return Some("Approved policy needs a disposable Postgres, but the worker could not provision one from the base workflow".to_owned());
+    }
+    None
+}
+
+fn approved_gate_environment_failure(gate_id: &str, reason: &str) -> RunFailure {
+    RunFailure::GateEnvironmentMissing {
+        gate_id: gate_id.to_owned(),
+        missing: gate_environment::MissingEnvironment {
+            signature: "approved repository quality gate".to_owned(),
+            missing: reason.to_owned(),
+            remedy: "Review the approved policy and prepare its required worker tools/services before retrying".to_owned(),
+        },
+    }
 }
 
 /// Records how a gate ended. A required gate killed for lack of memory, or
@@ -4495,6 +5723,7 @@ struct GateRun {
     duration: Duration,
     /// The repository gate did not run: the run had no time left for it.
     out_of_time: bool,
+    tests: Option<crate::test_ids::ReportedTests>,
 }
 
 impl GateRun {
@@ -4508,6 +5737,7 @@ impl GateRun {
             stderr: output.stderr,
             duration,
             out_of_time: false,
+            tests: None,
         }
     }
 
@@ -4522,6 +5752,7 @@ impl GateRun {
             status: "failed before the gate ran".to_owned(),
             duration: Duration::ZERO,
             out_of_time: false,
+            tests: None,
         }
     }
 
@@ -4592,6 +5823,51 @@ fn documentation_exclude_pathspecs() -> impl Iterator<Item = String> {
                 .iter()
                 .map(|name| format!(":(exclude,icase,glob)**/{name}")),
         )
+}
+
+/// Git tree of committable source contents, including unstaged and untracked
+/// non-ignored changes. A private temporary index preserves the real index;
+/// HEAD alone is not the tree of the model's edited checkout.
+fn tested_worktree_sha(root: &std::path::Path) -> Result<String> {
+    let scratch = tempfile::tempdir()?;
+    let index = scratch.path().join("index");
+    let capture = |args: &[&str]| -> Result<String> {
+        let output =
+            command::capture_with_env("git", args, root, [("GIT_INDEX_FILE", index.as_os_str())])?;
+        if !output.status.success() {
+            bail!("could not snapshot the gate worktree: {}", output.stderr);
+        }
+        Ok(output.stdout)
+    };
+    capture(&["read-tree", "HEAD"])?;
+    capture(&["add", "-A", "--", "."])?;
+    let tree = capture(&["write-tree"])?;
+    let tree = tree.trim();
+    if !matches!(tree.len(), 40 | 64)
+        || !tree
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        bail!("git did not produce a valid worktree tree id");
+    }
+    Ok(tree.to_owned())
+}
+
+fn report_gate_not_run(
+    api: &RustGridClient,
+    ticket: &str,
+    run: &str,
+    id: &str,
+    command: &str,
+    summary: &str,
+    approved: Option<&crate::manifest::QualityGatePolicyProvenance>,
+) -> Result<()> {
+    match approved {
+        Some(policy) => {
+            api.report_approved_gate_not_run(ticket, run, id, command, summary, (policy, None))
+        }
+        None => api.report_quality_gate_not_run(ticket, run, id, command, summary),
+    }
 }
 
 fn source_tree_hash(root: &std::path::Path) -> Result<String> {
@@ -4721,7 +5997,7 @@ fn command_starts_with_dependency_bootstrap(command: &str, manager: &str) -> boo
     }
 }
 
-fn truncate_text(value: &str, max: usize) -> String {
+pub(crate) fn truncate_text(value: &str, max: usize) -> String {
     if value.len() <= max {
         return value.to_owned();
     }
@@ -5172,6 +6448,7 @@ mod tests {
             signal: None,
             duration: Duration::from_secs(1),
             out_of_time: false,
+            tests: None,
         }
     }
 
@@ -5323,9 +6600,53 @@ mod tests {
     /// Playwright with Firefox and WebKit missing, as in WEB-11.
     const MISSING_BROWSERS_OUTPUT: &str = "  ✓  1 [chromium] › tests/board.spec.ts:12:3 › shows columns\n  1) [firefox] › tests/board.spec.ts:12:3 › shows columns\n    Error: browserType.launch: Executable doesn't exist at /home/agent/.cache/ms-playwright/firefox-1532/firefox/firefox\n  2) [webkit] › tests/board.spec.ts:12:3 › shows columns\n    Error: browserType.launch: Executable doesn't exist at /home/agent/.cache/ms-playwright/webkit-2248/pw_run.sh\n  96 failed\n  48 passed (41.0s)\n";
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum JunitFixture {
+        Fresh,
+        PriorRetry,
+        Invalid,
+    }
+
+    thread_local! {
+        /// Makes the fixture's gate outlast a one-second limit.
+        static SLOW_FIXTURE_GATE: Cell<bool> = const { Cell::new(false) };
+        static JUNIT_FIXTURE: Cell<Option<JunitFixture>> = const { Cell::new(None) };
+    }
+
     /// Drive the same repair loop as a real run, but with a local gate, a
     /// scripted Codex event stream and a loopback-only RustGrid reporter.
     fn run_gate_repair_fixture(output: &str) -> (anyhow::Error, usize, usize) {
+        let (result, gates, repairs) = run_policy_gate_fixture(output, false, 1, false, false);
+        (result.unwrap_err(), gates, repairs)
+    }
+
+    fn run_policy_gate_fixture(
+        output: &str,
+        approved: bool,
+        exit_code: i32,
+        mutate_tree: bool,
+        postgres_required: bool,
+    ) -> (Result<Vec<String>>, usize, usize) {
+        run_policy_gate_fixture_with_suffix(
+            output,
+            approved,
+            exit_code,
+            mutate_tree,
+            postgres_required,
+            false,
+            false,
+        )
+    }
+
+    fn run_policy_gate_fixture_with_suffix(
+        output: &str,
+        approved: bool,
+        exit_code: i32,
+        mutate_tree: bool,
+        postgres_required: bool,
+        second_gate: bool,
+        partial_gate: bool,
+    ) -> (Result<Vec<String>>, usize, usize) {
         use crate::{
             api::test_support::run_server,
             credentials::{CredentialSource, CredentialStore},
@@ -5341,10 +6662,34 @@ mod tests {
         // A pre-existing implementation diff must not count as a repair.
         std::fs::write(repo.root.join("tracked.txt"), "implemented\n").unwrap();
         let gate = tools.path().join("gate.sh");
+        let junit = JUNIT_FIXTURE.with(Cell::get);
+        // Nextest reports are ignored build output, not changed source.
+        if junit.is_some() {
+            std::fs::write(repo.root.join(".git/info/exclude"), "target/\n").unwrap();
+        }
+        let junit_script = match junit {
+            None => "",
+            Some(JunitFixture::Fresh) => {
+                "mkdir -p target/nextest/ci; printf '%s' '<testsuite><testcase name=\"kept\" classname=\"fixture\"/><testcase name=\"omitted\"><skipped/></testcase></testsuite>' > target/nextest/ci/junit.xml"
+            }
+            Some(JunitFixture::PriorRetry) => {
+                "if [ ! -f .git/junit-retry ]; then mkdir -p target/nextest/ci; printf '%s' '<testsuite><testcase name=\"earlier\"/></testsuite>' > target/nextest/ci/junit.xml; touch .git/junit-retry; echo 'temporary failure in name resolution'; exit 1; fi"
+            }
+            Some(JunitFixture::Invalid) => {
+                "mkdir -p target/nextest/ci; printf '%s' '<testsuite><testcase name=\"broken\"></testsuite>' > target/nextest/ci/junit.xml"
+            }
+        };
         std::fs::write(
             &gate,
             format!(
-                "echo gate >> .git/fixture-gates\ncat <<'GATE_RESULT'\n{output}\nGATE_RESULT\nexit 1\n"
+                "echo gate >> .git/fixture-gates\n{junit_script}\ncat <<'GATE_RESULT'\n{output}\nGATE_RESULT\n{}\nexit {exit_code}\n",
+                if mutate_tree {
+                    "printf 'changed by gate\\n' > tracked.txt"
+                } else if SLOW_FIXTURE_GATE.with(Cell::get) {
+                    "exec sleep 60"
+                } else {
+                    ":"
+                }
             ),
         )
         .unwrap();
@@ -5377,7 +6722,7 @@ AGENT_EVENTS
             credentials_path: tools.path().join("no-credentials"),
             workspace_root: tools.path().to_path_buf(),
         };
-        let (api, _requests) = run_server(vec![
+        let (api, requests) = run_server(vec![
             ("200 OK", r#"{"sequence":1,"data":{}}"#.to_owned());
             128
         ]);
@@ -5407,7 +6752,7 @@ AGENT_EVENTS
             "id": run.ticket_id, "key": "TEST-1", "title": "Synthetic gate fixture"
         }))
         .unwrap();
-        let manifest: ExecutionManifest = serde_json::from_value(json!({
+        let mut manifest: ExecutionManifest = serde_json::from_value(json!({
             "manifest_version": 1,
             "run": {"id": run.id, "ticket_id": ticket.id},
             "project_id": "fixture-project", "project_key": "TEST", "project_name": "Fixture",
@@ -5420,13 +6765,38 @@ AGENT_EVENTS
                 "codex": {"command": ["/bin/sh", agent, "-"], "environment_allowlist": []},
                 "quality_gates": [{
                     "id": "fixture_gate", "command": format!("/bin/sh '{}'", gate.display()),
-                    "required": true, "timeout_seconds": 120
+                    "required": true,
+                    "timeout_seconds": if SLOW_FIXTURE_GATE.with(Cell::get) { 1 } else { 120 }
                 }],
                 "timeout_seconds": 600,
                 "sandbox": {"mode": "workspace-write", "network_access": false, "writable_roots": [], "approval_policy": "never"}
             }
         }))
         .unwrap();
+        if approved {
+            // Legacy would skip a root-level npm command when no package.json
+            // exists. Here npm is merely a harmless fixture script argument;
+            // approved execution must not skip the signed command.
+            manifest.execution_policy["quality_gates"][0]["command"] =
+                json!(format!("/bin/sh '{}' npm", gate.display()));
+            manifest.execution_policy["quality_gate_policy"] = json!({
+                "source": "approved", "version": 3, "policy_sha256": "a".repeat(64), "repository_id": 1,
+                "tooling": if postgres_required { vec!["postgres"] } else { vec![] },
+            });
+        }
+        if partial_gate {
+            manifest.execution_policy["quality_gates"][0]["id"] =
+                json!(repository_gate::REPOSITORY_GATE_ID);
+        }
+        if second_gate {
+            let mut gate = manifest.execution_policy["quality_gates"][0].clone();
+            gate["id"] = json!("suffix_gate");
+            gate["command"] = json!("true");
+            manifest.execution_policy["quality_gates"]
+                .as_array_mut()
+                .unwrap()
+                .push(gate);
+        }
         let running = AtomicBool::new(true);
         let gate_context = QualityGateContext {
             app: &app,
@@ -5454,17 +6824,525 @@ AGENT_EVENTS
             budget: MissionClass::SingleFile.budget(),
             baseline: &BTreeSet::new(),
         };
-        let error = run_gates_with_repairs(&agent_context, gate_context, "fixture").unwrap_err();
+        let result = if postgres_required {
+            check_approved_gate_tooling(gate_context).map(|()| Vec::new())
+        } else {
+            run_gates_with_repairs(&agent_context, gate_context, "fixture")
+                .map(|validation| validation.commands)
+        };
+        let requests: Vec<String> = requests.try_iter().collect();
+        // Every gate that starts also ends, under the same invocation: that
+        // is how the console tells late progress from current progress.
+        let mut invocations: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for step in requests
+            .iter()
+            .filter(|request| request.lines().next().unwrap().contains("/steps"))
+            .filter_map(|request| {
+                serde_json::from_str::<serde_json::Value>(request.lines().last()?).ok()
+            })
+        {
+            if let Some(invocation) = step["metadata"]["gate_invocation"].as_str() {
+                invocations
+                    .entry(invocation.to_owned())
+                    .or_default()
+                    .push(step["status"].as_str().unwrap().to_owned());
+            }
+        }
+        assert_eq!(invocations.is_empty(), postgres_required);
+        for statuses in invocations.values() {
+            assert_eq!(statuses.len(), 2, "{statuses:?}");
+            assert_eq!(statuses[0], "running");
+            assert!(matches!(statuses[1].as_str(), "completed" | "failed"));
+        }
+        if approved {
+            let reports: Vec<serde_json::Value> = requests
+                .iter()
+                .filter(|request| {
+                    request
+                        .lines()
+                        .next()
+                        .unwrap()
+                        .contains("/quality-gate-results")
+                })
+                .map(|request| serde_json::from_str(request.lines().last().unwrap()).unwrap())
+                .collect();
+            assert_eq!(
+                reports.len(),
+                if second_gate { 2 } else { 1 },
+                "one report per approved gate"
+            );
+            if second_gate {
+                assert_eq!(reports[1]["checks"][0]["id"], "suffix_gate");
+                assert_eq!(reports[1]["status"], "not_run");
+                assert_eq!(reports[1]["policy_version"], 3);
+                assert!(reports[1].get("tested_tree_sha").is_none());
+            }
+            assert_eq!(
+                reports[0]["checks"][0]["id"],
+                if partial_gate {
+                    repository_gate::REPOSITORY_GATE_ID
+                } else {
+                    "fixture_gate"
+                }
+            );
+            let expected = if postgres_required || partial_gate {
+                "not_run"
+            } else if result.is_ok() {
+                "passed"
+            } else {
+                "failed"
+            };
+            assert_eq!(reports[0]["checks"][0]["status"], expected);
+            assert_eq!(reports[0]["status"], expected);
+            assert_eq!(reports[0]["policy_version"], 3);
+            assert_eq!(reports[0]["policy_sha256"], "a".repeat(64));
+            if postgres_required {
+                assert!(reports[0].get("tested_tree_sha").is_none());
+            } else {
+                assert!(
+                    reports[0]["tested_tree_sha"]
+                        .as_str()
+                        .is_some_and(|tree| tree.len() == 40 || tree.len() == 64)
+                );
+            }
+            assert!(reports[0].get("reported_commit_sha").is_none());
+            let check = &reports[0]["checks"][0];
+            #[cfg(unix)]
+            if junit == Some(JunitFixture::Fresh) && expected == "passed" {
+                assert_eq!(check["test_ids"], json!(["fixture kept"]));
+                assert_eq!(check["test_ids_total"], 1);
+            } else {
+                assert!(check.get("test_ids").is_none());
+                assert!(check.get("test_ids_total").is_none());
+            }
+            #[cfg(not(unix))]
+            {
+                assert!(check.get("test_ids").is_none());
+                assert!(check.get("test_ids_total").is_none());
+            }
+        }
         let count = |path| match std::fs::read_to_string(repo.root.join(path)) {
             Ok(log) => log.lines().count(),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
             Err(err) => panic!("read fixture trace {path}: {err}"),
         };
         (
-            error,
+            result,
             count(".git/fixture-gates"),
             count(".git/fixture-repairs"),
         )
+    }
+
+    /// Cross-repository wire fixture: policy objects and their digests come
+    /// from the disposable RUSTGRID-203 backend's configured_execution_policy
+    /// after actual repository policy approval. Only the enclosing worker
+    /// manifest (not a live HTTP manifest), local checkout and reporting
+    /// endpoint are synthetic. Never call the model or the real API here.
+    #[test]
+    fn backend_emitted_gate_policy_survives_worker_decode_and_execution() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/rustgrid203-backend-policies.json"
+        ))
+        .unwrap();
+        let repository_id = fixture["approved"]["quality_gate_policy"]["repository_id"]
+            .as_u64()
+            .unwrap();
+        const RUN: &str = "00000000-0000-4000-8000-000000000001";
+        const TICKET: &str = "00000000-0000-4000-8000-000000000002";
+        let wrap = |policy: &str, hash: &str, pin: serde_json::Value| -> ExecutionManifest {
+            serde_json::from_value(json!({
+                "manifest_version": 2,
+                "run": {"id": RUN, "ticket_id": TICKET, "input_prompt": "Synthetic gate fixture; no model dispatch",
+                    "metadata": {"quality_gate_policy_version": pin, "quality_gate_policy_repository_id": if pin.is_null() { serde_json::Value::Null } else { json!(repository_id) }}},
+                "project_id": "00000000-0000-4000-8000-000000000003",
+                "project_key": "FIXTURE", "project_name": "Synthetic backend wire fixture",
+                "ticket_id": TICKET, "ticket_key": "FIXTURE-1", "ticket_title": "Gate fixture",
+                "repository_id": repository_id, "repository": "fixture/gates",
+                "clone_url": "https://example.invalid/fixture/gates.git",
+                "web_base_url": "https://example.invalid", "installation_id": 1,
+                "default_branch": "main", "execution_policy": fixture[policy],
+                "execution_policy_sha256": fixture[hash],
+            }))
+            .unwrap()
+        };
+        let pin = fixture["approved"]["quality_gate_policy"]["version"].clone();
+        assert_eq!(pin, json!(2));
+        let approved = wrap("approved", "approved_sha", pin);
+        let legacy = wrap("legacy", "legacy_sha", serde_json::Value::Null);
+        approved.validate(RUN, TICKET).unwrap();
+        legacy.validate(RUN, TICKET).unwrap();
+        let policy = approved.policy().unwrap();
+        let provenance = policy.quality_gate_policy.as_ref().unwrap();
+        assert_eq!(
+            serde_json::to_value(provenance).unwrap(),
+            fixture["approved"]["quality_gate_policy"]
+        );
+        assert!(legacy.policy().unwrap().quality_gate_policy.is_none());
+        exercise_actual_gate_manifest(&approved);
+        exercise_unstarted_gate_manifest(&approved);
+    }
+
+    /// Opt-in, local-only fixture bridge. The actual manifest must come from
+    /// a disposable backend and approve just the fixed harmless `true` gate.
+    #[test]
+    #[ignore = "requires separately prepared disposable synthetic backend manifest"]
+    fn backend_http_fixture_manifest_reports_actual_gate_result() {
+        let path = std::env::var_os("RUSTGRID_SYNTHETIC_GATE_MANIFEST").expect("fixture path");
+        let output =
+            PathBuf::from(std::env::var_os("RUSTGRID_SYNTHETIC_GATE_REPORT").expect("report path"));
+        if let Some(path) = std::env::var_os("RUSTGRID_SYNTHETIC_LEGACY_MANIFEST") {
+            let legacy: ExecutionManifest =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            legacy.validate(&legacy.run.id, &legacy.ticket_id).unwrap();
+            assert!(legacy.policy().unwrap().quality_gate_policy.is_none());
+        }
+        let manifest: ExecutionManifest =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let result = exercise_actual_gate_manifest(&manifest);
+        let scratch = tempfile::NamedTempFile::new_in(output.parent().unwrap()).unwrap();
+        std::fs::write(scratch.path(), serde_json::to_vec_pretty(&result).unwrap()).unwrap();
+        scratch.persist_noclobber(output).unwrap();
+        if let Some(path) = std::env::var_os("RUSTGRID_SYNTHETIC_NOT_RUN_MANIFEST") {
+            let output = PathBuf::from(
+                std::env::var_os("RUSTGRID_SYNTHETIC_NOT_RUN_REPORT").expect("not-run report path"),
+            );
+            let manifest: ExecutionManifest =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            let result = exercise_unstarted_gate_manifest(&manifest);
+            let scratch = tempfile::NamedTempFile::new_in(output.parent().unwrap()).unwrap();
+            std::fs::write(scratch.path(), serde_json::to_vec_pretty(&result).unwrap()).unwrap();
+            scratch.persist_noclobber(output).unwrap();
+        }
+    }
+
+    fn exercise_unstarted_gate_manifest(manifest: &ExecutionManifest) -> serde_json::Value {
+        use crate::{api::test_support::run_server, journal::RunJournal};
+        use std::sync::{Arc, atomic::AtomicI64};
+        let run = manifest.run.id.as_str();
+        let ticket = manifest.ticket_id.as_str();
+        manifest.validate(run, ticket).unwrap();
+        let policy = manifest.policy().unwrap();
+        let provenance = policy.quality_gate_policy.as_ref().unwrap();
+        assert_eq!(policy.quality_gates.len(), 1);
+        assert_eq!(policy.quality_gates[0].command, "true");
+        let tools = tempfile::tempdir().unwrap();
+        let (api, requests) = run_server(vec![
+            ("200 OK", r#"{"sequence":1,"data":{}}"#.to_owned());
+            128
+        ]);
+        let journal = RunJournal::create(&tools.path().join("journal.json"), run, ticket).unwrap();
+        let reporter = Reporter::new(
+            &api,
+            run,
+            Arc::new(AtomicI64::new(1)),
+            ticket,
+            1,
+            journal,
+            tools.path(),
+        );
+        // Same early-stop path called by execute_claimed on a failed fresh run.
+        // No checkout, gate command or model is created or executed.
+        for _ in 0..2 {
+            report_unstarted_approved_gates(
+                &api,
+                ticket,
+                run,
+                &reporter,
+                &policy,
+                "The run stopped before any approved quality gate started",
+            );
+        }
+        let reports: Vec<serde_json::Value> = requests
+            .try_iter()
+            .filter(|request| {
+                request
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .contains("/quality-gate-results")
+            })
+            .map(|request| serde_json::from_str(request.lines().last().unwrap()).unwrap())
+            .collect();
+        assert_eq!(reports.len(), 1, "no duplicate evidence on early stop");
+        let result = &reports[0];
+        assert_eq!(result["status"], "not_run");
+        assert_eq!(result["checks"][0]["status"], "not_run");
+        assert_eq!(result["checks"][0]["id"], policy.quality_gates[0].id);
+        assert_eq!(result["run_id"], run);
+        assert_eq!(result["policy_version"], provenance.version);
+        assert_eq!(result["policy_sha256"], provenance.policy_sha256);
+        assert!(result.get("tested_tree_sha").is_none());
+        assert!(result.get("reported_commit_sha").is_none());
+        result.clone()
+    }
+
+    fn exercise_actual_gate_manifest(approved: &ExecutionManifest) -> serde_json::Value {
+        use crate::{
+            api::test_support::run_server,
+            credentials::{CredentialSource, CredentialStore},
+            journal::RunJournal,
+        };
+        use std::sync::{Arc, atomic::AtomicI64};
+
+        let run_id = approved.run.id.as_str();
+        let ticket_id = approved.ticket_id.as_str();
+        approved.validate(run_id, ticket_id).unwrap();
+        let policy = approved.policy().unwrap();
+        let provenance = policy.quality_gate_policy.as_ref().unwrap();
+        assert_eq!(policy.quality_gates.len(), 1);
+        let gate = &policy.quality_gates[0];
+        // Data read from a fixture is not authorization to execute arbitrary
+        // commands. The backend fixture's only approved command is `true`.
+        assert_eq!(gate.command, "true");
+        assert!(gate.required);
+        assert!(provenance.tooling.is_empty());
+
+        let checkout = initialized_source_hash_repository();
+        let tools = tempfile::tempdir().unwrap();
+        let repo = Repo {
+            root: checkout.path().to_path_buf(),
+        };
+        std::fs::write(repo.root.join("tracked.txt"), "implementation fixture\n").unwrap();
+        std::fs::write(
+            repo.root.join("package.json"),
+            r#"{"scripts":{"verify":"false"}}"#,
+        )
+        .unwrap();
+        assert!(repository_gate::for_policy(&repo.root, &policy).is_none());
+        let tree = source_tree_hash(&repo.root).unwrap();
+        let local = "http://127.0.0.1:9".to_owned();
+        let app = AppContext {
+            config: serde_json::from_value(json!({})).unwrap(),
+            config_path: tools.path().join("config.json"),
+            instance_url: local.clone(),
+            api_url: local.clone(),
+            api_key: None,
+            worker_id: None,
+            tenant_id: None,
+            worker_name: None,
+            installation_id: "fixture".into(),
+            credential_source: CredentialSource::Missing,
+            credential_expires_at_unix: None,
+            credential_store: CredentialStore::new(&local, "fixture").unwrap(),
+            credentials_path: tools.path().join("no-credentials"),
+            workspace_root: tools.path().to_path_buf(),
+        };
+        let (api, requests) = run_server(vec![
+            ("200 OK", r#"{"sequence":1,"data":{}}"#.to_owned());
+            128
+        ]);
+        let journal =
+            RunJournal::create(&tools.path().join("journal.json"), run_id, ticket_id).unwrap();
+        let reporter = Reporter::new(
+            &api,
+            run_id,
+            Arc::new(AtomicI64::new(1)),
+            ticket_id,
+            1,
+            journal,
+            tools.path(),
+        );
+        reporter.set_phase(RunPhase::Preparing);
+        reporter.set_phase(RunPhase::Executing);
+        let run = AgentRun {
+            id: run_id.into(),
+            ticket_id: ticket_id.into(),
+            row_version: 1,
+        };
+        let ticket: Ticket = serde_json::from_value(
+            json!({"id": ticket_id, "key": "FIXTURE-1", "title": "Gate fixture"}),
+        )
+        .unwrap();
+        let running = AtomicBool::new(true);
+        let context = QualityGateContext {
+            app: &app,
+            api: &api,
+            run: &run,
+            ticket: &ticket,
+            reporter: &reporter,
+            repo: &repo,
+            running: &running,
+            manifest: approved,
+            executor: &Executor::Local,
+            executor_handle: &ExecutionHandle::Local,
+        };
+        check_approved_gate_tooling(context).unwrap();
+        let mut history = GateHistory::default();
+        let outcome = run_quality_gates(context, &mut history).unwrap();
+        assert!(outcome.passed());
+        assert_eq!(history.validated_on(&tree), vec!["true".to_owned()]);
+        assert_eq!(source_tree_hash(&repo.root).unwrap(), tree);
+        let mut reports = Vec::new();
+        let mut gate_steps = Vec::new();
+        let running_step = format!("{}-running", gate.id.replace('_', "-"));
+        let completed_step = format!("{}-completed", gate.id.replace('_', "-"));
+        for request in requests.try_iter() {
+            let first = request.lines().next().unwrap();
+            let Some(payload) = request
+                .lines()
+                .last()
+                .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            else {
+                continue;
+            };
+            if first.contains("/quality-gate-results") {
+                reports.push(payload);
+            } else if first.contains("/steps")
+                && payload["step_key"]
+                    .as_str()
+                    .is_some_and(|key| key == running_step || key == completed_step)
+            {
+                gate_steps.push(payload);
+            }
+        }
+        assert_eq!(reports.len(), 1, "exactly one actual worker gate report");
+        assert_eq!(reports[0]["run_id"], run_id);
+        assert_eq!(reports[0]["status"], "passed");
+        assert_eq!(reports[0]["checks"][0]["id"], gate.id);
+        assert_eq!(reports[0]["checks"][0]["name"], "true");
+        assert_eq!(reports[0]["checks"][0]["status"], "passed");
+        assert!(reports[0].get("reported_commit_sha").is_none());
+        assert_eq!(reports[0]["policy_version"], provenance.version);
+        assert_eq!(reports[0]["policy_sha256"], provenance.policy_sha256);
+        assert_eq!(
+            reports[0]["tested_tree_sha"],
+            tested_worktree_sha(&repo.root).unwrap()
+        );
+        assert_eq!(gate_steps.len(), 2, "running and completed gate step");
+        for step in &gate_steps {
+            assert_eq!(
+                step["metadata"]["quality_gate_policy"],
+                serde_json::to_value(provenance).unwrap()
+            );
+            assert_eq!(step["metadata"]["source_tree_hash"], tree);
+        }
+        assert_eq!(gate_steps[0]["status"], "running");
+        assert_eq!(gate_steps[1]["status"], "completed");
+        assert_eq!(gate_steps[1]["metadata"]["source_tree_hash_after"], tree);
+        reports.remove(0)
+    }
+
+    #[test]
+    fn approved_gate_runs_exact_command_even_if_legacy_would_skip_it() {
+        let (result, gates, repairs) =
+            run_policy_gate_fixture("fixture passed", true, 0, false, false);
+        let validated = result.unwrap();
+        assert_eq!(validated.len(), 1);
+        assert!(validated[0].ends_with(" npm"));
+        assert_eq!((gates, repairs), (1, 0));
+    }
+
+    #[test]
+    fn approved_gate_reports_only_fresh_valid_final_attempt_junit_without_changing_verdict() {
+        for (case, expected_runs) in [
+            (JunitFixture::Fresh, 1),
+            (JunitFixture::PriorRetry, 2),
+            (JunitFixture::Invalid, 1),
+        ] {
+            JUNIT_FIXTURE.with(|fixture| fixture.set(Some(case)));
+            let (result, gates, repairs) =
+                run_policy_gate_fixture("fixture passed", true, 0, false, false);
+            JUNIT_FIXTURE.with(|fixture| fixture.set(None));
+            assert!(result.is_ok(), "JUnit presence is not the gate verdict");
+            assert_eq!((gates, repairs), (expected_runs, 0));
+        }
+    }
+
+    #[test]
+    fn approved_gate_missing_tool_fails_without_a_model_repair() {
+        let (result, gates, repairs) =
+            run_policy_gate_fixture("sh: 1: fixture-tool: not found", true, 1, false, false);
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error.downcast_ref::<RunFailure>(), Some(RunFailure::GateEnvironmentMissing { gate_id, .. }) if gate_id == "fixture_gate"),
+            "{error:#}"
+        );
+        assert_eq!((gates, repairs), (1, 0));
+    }
+
+    #[test]
+    fn approved_gate_cannot_publish_after_mutating_its_tested_source_tree() {
+        let (result, gates, repairs) =
+            run_policy_gate_fixture("fixture passed", true, 0, true, false);
+        let error = result.unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<RunFailure>(),
+                Some(RunFailure::PolicyViolation { .. })
+            ),
+            "{error:#}"
+        );
+        assert_eq!((gates, repairs), (1, 0));
+    }
+
+    #[test]
+    fn approved_full_gate_never_starts_with_a_shortened_timeout() {
+        let now = Instant::now();
+        let full = Duration::from_secs(2700);
+        assert!(!approved_gate_budget_fits(full, now + full, now));
+        assert!(!approved_gate_budget_fits(
+            full,
+            now + full + GATE_DEADLINE_MARGIN - Duration::from_secs(1),
+            now
+        ));
+        assert!(approved_gate_budget_fits(
+            full,
+            now + full + GATE_DEADLINE_MARGIN,
+            now
+        ));
+    }
+
+    #[test]
+    fn approved_partial_gate_names_tree_and_is_not_green() {
+        let (result, gates, repairs) = run_policy_gate_fixture_with_suffix(
+            "unit tests passed; skipping database integration tests",
+            true,
+            0,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert!(result.is_err());
+        assert_eq!((gates, repairs), (1, 0));
+    }
+
+    #[test]
+    fn approved_required_infrastructure_failure_reports_unstarted_suffix() {
+        let (result, gates, repairs) = run_policy_gate_fixture_with_suffix(
+            "must not publish",
+            true,
+            0,
+            true,
+            false,
+            true,
+            false,
+        );
+        assert!(result.is_err());
+        assert_eq!((gates, repairs), (1, 0));
+    }
+
+    #[test]
+    fn approved_missing_postgres_reports_not_run_before_any_gate_or_model() {
+        let (result, gates, repairs) =
+            run_policy_gate_fixture("must not run", true, 0, false, true);
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error.downcast_ref::<RunFailure>(), Some(RunFailure::GateEnvironmentMissing { gate_id, .. }) if gate_id == "approved_gate_tooling"),
+            "{error:#}"
+        );
+        assert_eq!((gates, repairs), (0, 0));
+    }
+
+    #[test]
+    fn approved_postgres_prerequisite_cannot_be_satisfied_by_no_preparation() {
+        assert!(approved_gate_preparation_problem(true, None).is_some());
+        assert!(approved_gate_preparation_problem(false, None).is_none());
+        let preparation = CiGatePreparation {
+            unprepared: vec!["pinned tools absent".into()],
+            ..Default::default()
+        };
+        assert!(approved_gate_preparation_problem(false, Some(&preparation)).is_some());
     }
 
     #[test]
@@ -5492,6 +7370,55 @@ AGENT_EVENTS
             "{error:#}"
         );
         assert_eq!((gates, repairs), (1, 1));
+    }
+
+    /// The same failure on a one-prompt route (the Agents API) launches no
+    /// repair session, which the route would refuse: the gate's own failure
+    /// ends the run, not a refused prompt read as a spend-cap stop.
+    #[test]
+    fn a_failed_gate_on_a_one_prompt_route_never_asks_for_a_repair() {
+        TEST_ONE_PROMPT_ROUTE.with(|route| route.set(true));
+        let (error, gates, repairs) = run_gate_repair_fixture("sh: 1: fixture-tool: not found");
+        TEST_ONE_PROMPT_ROUTE.with(|route| route.set(false));
+        assert!(
+            matches!(
+                error.downcast_ref::<RunFailure>(),
+                Some(RunFailure::RepairNeedsAnotherPrompt { source, diagnostics })
+                    if source == "fixture" && diagnostics.contains("fixture-tool: not found")
+            ),
+            "{error:#}"
+        );
+        assert!(
+            !format!("{error:#}").contains(crate::agents_api::REPAIR_UNSUPPORTED),
+            "{error:#}"
+        );
+        assert_eq!((gates, repairs), (1, 0));
+        assert_eq!(
+            crate::error::ExecutionFailure::from_anyhow(error).failure_kind(),
+            crate::error::FailureKind::Other
+        );
+    }
+
+    /// A gate stopped at its limit still ends the run as timed out, and names
+    /// the gate for the pull request that saves the code (AGENT-112).
+    #[test]
+    fn a_gate_stopped_at_its_limit_names_itself_and_stays_a_timeout() {
+        for approved in [false, true] {
+            SLOW_FIXTURE_GATE.with(|slow| slow.set(true));
+            let (result, gates, repairs) =
+                run_policy_gate_fixture("still compiling", approved, 0, false, false);
+            SLOW_FIXTURE_GATE.with(|slow| slow.set(false));
+            let error = result.unwrap_err();
+            assert!(command::is_timeout(&error), "{error:#}");
+            assert!(error.to_string().contains("ate timed out"), "{error:#}");
+            assert!(
+                crate::failed_gate::report(&error, true)
+                    .unwrap()
+                    .starts_with("Quality gate fixture_gate: "),
+                "{error:#}"
+            );
+            assert_eq!((gates, repairs), (1, 0));
+        }
     }
 
     fn record_failed_gate(output: &str) -> (Result<()>, QualityGateOutcome) {
@@ -5661,6 +7588,61 @@ AGENT_EVENTS
             Some(RunFailure::GateOutOfMemory { .. })
         ));
         assert!(outcome.failures.is_empty(), "no repair session");
+    }
+
+    /// June's review: on the Agents API route a repair or follow-up prompt
+    /// ends the run for a person before any gateway call, so no input, old
+    /// output, usage, message or evidence is ever reported for it.
+    #[test]
+    fn the_agents_api_route_sends_one_prompt_per_run() {
+        let first = "Implement the ticket.";
+        assert!(
+            agents_api_session_allowed(AgentSessionKind::Implementation, 1, first, first).is_ok()
+        );
+        assert!(
+            agents_api_session_allowed(AgentSessionKind::Implementation, 2, first, first).is_ok(),
+            "the same prompt again (an idle retry) is the same input"
+        );
+        for (kind, attempt, prompt) in [
+            (
+                AgentSessionKind::Implementation,
+                2,
+                "Finish: the completion check failed.",
+            ),
+            (AgentSessionKind::Coding, 1, "Repair the gate failure."),
+            (AgentSessionKind::CiRepair, 1, "Repair the failed CI check."),
+            (
+                AgentSessionKind::ValidationRepair,
+                1,
+                "Repair the validation failure.",
+            ),
+        ] {
+            let error = agents_api_session_allowed(kind, attempt, prompt, first).unwrap_err();
+            let exit = error
+                .downcast_ref::<crate::agent_exit::AgentProcessExit>()
+                .expect("a typed agent exit");
+            assert_eq!(
+                exit.cause,
+                crate::agent_exit::AgentExitCause::AgentsApiOnePromptOnly,
+                "{kind:?}"
+            );
+            assert!(
+                format!("{error:#}").contains(crate::agents_api::REPAIR_UNSUPPORTED)
+                    || exit
+                        .provider_error
+                        .as_deref()
+                        .is_some_and(|text| text.contains(crate::agents_api::REPAIR_UNSUPPORTED))
+            );
+            // Told as what it is: no spend-cap stop, and not a person's
+            // approval such as an architecture escalation.
+            assert!(!format!("{error:#}").contains("spend cap"), "{error:#}");
+            let failure = crate::error::ExecutionFailure::from_anyhow(error);
+            assert_eq!(
+                failure.failure_kind(),
+                crate::error::FailureKind::Other,
+                "{kind:?}"
+            );
+        }
     }
 
     #[test]
@@ -5941,6 +7923,268 @@ AGENT_EVENTS
         assert!(gate.stderr.contains("migration 3 failed"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_run_user_takes_over_checkout_files_it_does_not_own_with_their_mode_and_times() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        let path = |name: &str| root.path().join(name);
+        for dir in ["src", ".git", "target/debug"] {
+            std::fs::create_dir_all(path(dir)).unwrap();
+        }
+        for file in [
+            "src/lib.rs",
+            "src/with space.rs",
+            ".git/index",
+            "target/debug/out",
+            // An unrelated file named as an earlier scheme named its
+            // temporary copy of src/lib.rs: it must survive.
+            "src/lib.rs.rustgrid-take-over",
+        ] {
+            std::fs::write(path(file), file).unwrap();
+        }
+        std::fs::set_permissions(path("src/lib.rs"), std::fs::Permissions::from_mode(0o664))
+            .unwrap();
+        let old = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(path("src/lib.rs"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let inode = |name: &str| std::fs::metadata(path(name)).unwrap().ino();
+        let before = [
+            "src/lib.rs",
+            "src/with space.rs",
+            ".git/index",
+            "target/debug/out",
+        ]
+        .map(inode);
+        let run = |script: &str| {
+            std::process::Command::new("sh")
+                .args(["-c", script])
+                .current_dir(root.path())
+                .output()
+                .unwrap()
+        };
+        // Files this user already owns are left alone.
+        let unchanged = run(TAKE_OVER_WORKTREE_FILES);
+        assert!(unchanged.status.success());
+        assert!(unchanged.stderr.is_empty());
+        assert_eq!(
+            [
+                "src/lib.rs",
+                "src/with space.rs",
+                ".git/index",
+                "target/debug/out"
+            ]
+            .map(inode),
+            before
+        );
+        // As if another user (the worker) owned them all: each is replaced
+        // by a copy this user owns, keeping content, mode and mtime, except
+        // under .git and target.
+        let as_foreign = TAKE_OVER_WORKTREE_FILES.replace("! -user", "-user");
+        assert_ne!(as_foreign, TAKE_OVER_WORKTREE_FILES);
+        let taken = run(&as_foreign);
+        assert!(taken.status.success(), "{taken:?}");
+        assert!(taken.stderr.is_empty(), "{taken:?}");
+        let after = [
+            "src/lib.rs",
+            "src/with space.rs",
+            ".git/index",
+            "target/debug/out",
+        ]
+        .map(inode);
+        assert_ne!(after[0], before[0]);
+        assert_ne!(after[1], before[1]);
+        assert_eq!(after[2..], before[2..]);
+        let lib = std::fs::metadata(path("src/lib.rs")).unwrap();
+        assert_eq!(lib.permissions().mode() & 0o777, 0o664);
+        assert_eq!(lib.modified().unwrap(), old);
+        assert_eq!(
+            std::fs::read_to_string(path("src/lib.rs")).unwrap(),
+            "src/lib.rs"
+        );
+        assert_eq!(
+            std::fs::read_to_string(path("src/with space.rs")).unwrap(),
+            "src/with space.rs"
+        );
+        assert_eq!(
+            std::fs::read_to_string(path("src/lib.rs.rustgrid-take-over")).unwrap(),
+            "src/lib.rs.rustgrid-take-over"
+        );
+        assert_eq!(temporary_copies(&path("src")), 0);
+    }
+
+    /// The temporary copies the takeover left in `dir`.
+    #[cfg(unix)]
+    pub(super) fn temporary_copies(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".rustgrid-take-over.")
+            })
+            .count()
+    }
+
+    /// The real case on a disposable VM: two users in a shared group, a
+    /// setgid workspace and umask 002, set up as the VM's boot script does.
+    /// The worker writes the checkout; the run user takes it over and can
+    /// then set file times, as `cargo sqlx prepare` does; the worker can
+    /// still write the files through the group. It creates system users,
+    /// so it needs root on Linux and runs only with
+    /// `RUSTGRID_TEST_TWO_USERS=1`, in a throwaway container or VM:
+    /// `RUSTGRID_TEST_TWO_USERS=1 cargo test --lib -- --exact
+    /// execution::tests::two_real_users_share_a_checkout_the_run_user_takes_over`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn two_real_users_share_a_checkout_the_run_user_takes_over() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if std::env::var_os("RUSTGRID_TEST_TWO_USERS").is_none() {
+            eprintln!(
+                "skipped: set RUSTGRID_TEST_TWO_USERS=1 and run as root in a throwaway Linux machine"
+            );
+            return;
+        }
+        // SAFETY: geteuid has no preconditions.
+        assert_eq!(
+            unsafe { libc::geteuid() },
+            0,
+            "RUSTGRID_TEST_TWO_USERS needs root"
+        );
+        let suffix = std::process::id();
+        let group = format!("rgt-work-{suffix}");
+        let worker = format!("rgt-agent-{suffix}");
+        let runner = format!("rgt-run-{suffix}");
+        let root_run = |program: &str, args: &[&str]| {
+            let output = std::process::Command::new(program)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{program} {args:?}: {output:?}");
+            output
+        };
+        struct Cleanup(Vec<String>, String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for user in &self.0 {
+                    let _ = std::process::Command::new("userdel").arg(user).status();
+                }
+                let _ = std::process::Command::new("groupdel").arg(&self.1).status();
+            }
+        }
+        root_run("groupadd", &["--system", &group]);
+        let _cleanup = Cleanup(vec![worker.clone(), runner.clone()], group.clone());
+        for user in [&worker, &runner] {
+            root_run(
+                "useradd",
+                &[
+                    "--system",
+                    "--no-create-home",
+                    "--shell",
+                    "/bin/sh",
+                    "--groups",
+                    &group,
+                    user,
+                ],
+            );
+        }
+        let scratch = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let workspace = scratch.path().join("workspace");
+        let workspace_text = workspace.to_str().unwrap();
+        root_run(
+            "install",
+            &[
+                "-d",
+                "-o",
+                &worker,
+                "-g",
+                &group,
+                "-m",
+                "2770",
+                workspace_text,
+            ],
+        );
+        let as_user = |user: &str, script: &str| {
+            std::process::Command::new("runuser")
+                .args([
+                    "-u",
+                    user,
+                    "--",
+                    "sh",
+                    "-c",
+                    &format!("umask 002; cd \"$0\" && {script}"),
+                    workspace_text,
+                ])
+                .output()
+                .unwrap()
+        };
+        // The worker clones: its files, in the workspace group, mode 0664.
+        let cloned = as_user(
+            &worker,
+            "mkdir -p repo/src repo/.git && cd repo && printf lib > src/lib.rs && printf old > src/lib.rs.rustgrid-take-over && printf head > .git/HEAD && touch -d @1700000000 src/lib.rs",
+        );
+        assert!(cloned.status.success(), "{cloned:?}");
+        let repo = workspace.join("repo");
+        let lib = repo.join("src/lib.rs");
+        let worker_uid = std::fs::metadata(&lib).unwrap().uid();
+        // Before: the run user cannot set the file's time (EPERM), the
+        // failure that made sqlx clean the whole target directory.
+        let touch = "touch -d @1700000100 src/lib.rs";
+        let refused = as_user(&runner, &format!("cd repo && {touch}"));
+        assert!(!refused.status.success(), "{refused:?}");
+
+        let taken = as_user(&runner, &format!("cd repo && {TAKE_OVER_WORKTREE_FILES}"));
+        assert!(taken.status.success(), "{taken:?}");
+        assert!(taken.stderr.is_empty(), "{taken:?}");
+
+        let group_id = std::fs::metadata(&workspace).unwrap().gid();
+        let metadata = std::fs::metadata(&lib).unwrap();
+        assert_ne!(metadata.uid(), worker_uid);
+        assert_eq!(metadata.gid(), group_id);
+        assert_eq!(metadata.permissions().mode() & 0o7777, 0o664);
+        assert_eq!(metadata.mtime(), 1_700_000_000);
+        assert_eq!(std::fs::read_to_string(&lib).unwrap(), "lib");
+        // The unrelated file with the old temporary name keeps its content,
+        // .git stays the worker's, and no temporary copy is left.
+        assert_eq!(
+            std::fs::read_to_string(repo.join("src/lib.rs.rustgrid-take-over")).unwrap(),
+            "old"
+        );
+        assert_eq!(
+            std::fs::metadata(repo.join(".git/HEAD")).unwrap().uid(),
+            worker_uid
+        );
+        assert_eq!(temporary_copies(&repo.join("src")), 0);
+        // After: the run user sets the time, and the worker still writes.
+        let touched = as_user(&runner, &format!("cd repo && {touch}"));
+        assert!(touched.status.success(), "{touched:?}");
+        assert_eq!(std::fs::metadata(&lib).unwrap().mtime(), 1_700_000_100);
+        let written = as_user(&worker, "printf ' edited' >> repo/src/lib.rs");
+        assert!(written.status.success(), "{written:?}");
+        assert_eq!(std::fs::read_to_string(&lib).unwrap(), "lib edited");
+    }
+
+    #[test]
+    fn a_server_left_running_for_the_gate_may_use_cpu_until_the_deadline() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(3_600);
+        // The native Postgres outlives its 300-second start step.
+        assert_eq!(outliving_cpu_seconds(301, deadline, now), 3_601);
+        // Never less than the step's own limit, even past the deadline.
+        assert_eq!(
+            outliving_cpu_seconds(301, now, now + Duration::from_secs(5)),
+            301
+        );
+    }
+
     #[test]
     fn a_preparation_step_needs_its_time_or_ten_minutes() {
         let now = Instant::now();
@@ -5957,6 +8201,77 @@ AGENT_EVENTS
             preparation_timeout(SQLX_BUILD_TIMEOUT, deadline, now),
             Some(Duration::from_secs(12 * 60))
         );
+    }
+
+    #[test]
+    fn local_only_requires_each_approved_required_gate_on_the_delivered_tree() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/rustgrid203-backend-policies.json"
+        ))
+        .unwrap();
+        let mut policy: crate::manifest::ExecutionPolicy =
+            serde_json::from_value(fixture["approved"].clone()).unwrap();
+        policy.quality_gate_policy.as_mut().unwrap().completion_mode =
+            crate::manifest::CompletionMode::LocalGatesOnly;
+        let gate = policy
+            .quality_gates
+            .iter()
+            .find(|g| g.required)
+            .unwrap()
+            .command
+            .clone();
+        let mut history = GateHistory::default();
+        assert!(!approved_required_gates_validated(
+            &policy,
+            &history,
+            "delivered"
+        ));
+        history.record_validation(&gate, "old", true, false, false);
+        history.record_validation(&gate, "delivered", false, false, false);
+        history.record_validation(&gate, "delivered", true, true, false);
+        history.record_validation(&gate, "delivered", true, false, true);
+        assert!(!approved_required_gates_validated(
+            &policy,
+            &history,
+            "delivered"
+        ));
+        history.record_validation(&gate, "delivered", true, false, false);
+        for required in policy.quality_gates.iter().filter(|g| g.required) {
+            history.record_validation(&required.command, "delivered", true, false, false);
+        }
+        assert!(approved_required_gates_validated(
+            &policy,
+            &history,
+            "delivered"
+        ));
+        let checkout = initialized_source_hash_repository();
+        let repo = Repo {
+            root: checkout.path().to_path_buf(),
+        };
+        let actual = tested_worktree_sha(&repo.root).unwrap();
+        assert!(require_local_tested_tree(&policy, &history, &repo, "delivered").is_err());
+        for required in policy.quality_gates.iter().filter(|g| g.required) {
+            history.validated_git_trees.insert(
+                (required.command.clone(), "delivered".into()),
+                actual.clone(),
+            );
+        }
+        assert_eq!(
+            require_local_tested_tree(&policy, &history, &repo, "delivered").unwrap(),
+            actual
+        );
+        std::fs::write(repo.root.join("tracked.txt"), "a late change").unwrap();
+        assert!(require_local_tested_tree(&policy, &history, &repo, "delivered").is_err());
+
+        policy
+            .quality_gates
+            .iter_mut()
+            .for_each(|g| g.required = false);
+        assert!(!approved_required_gates_validated(
+            &policy,
+            &history,
+            "delivered"
+        ));
     }
 
     #[test]
@@ -6803,6 +9118,31 @@ AGENT_EVENTS
     }
 
     #[test]
+    fn compact_completion_handoff_retains_ordinary_idle_default() {
+        let remaining = Duration::from_secs(12_600);
+        assert_eq!(
+            idle_duration_from_limits(None, 12_600, true, false, remaining),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(
+            idle_duration_from_limits(None, 12_600, true, true, remaining),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            idle_duration_from_limits(Some(120), 12_600, true, true, remaining),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            idle_duration_from_limits(None, 12_600, true, false, Duration::from_secs(17)),
+            Duration::from_secs(17)
+        );
+        assert_eq!(
+            idle_duration_from_limits(None, 900, true, false, remaining),
+            Duration::from_secs(900)
+        );
+    }
+
+    #[test]
     fn a_silent_completion_handoff_ends_after_one_idle_timeout() {
         // The coding session gets its own bounded retries.
         assert_eq!(
@@ -6830,39 +9170,127 @@ AGENT_EVENTS
     }
 
     #[test]
+    fn on_a_one_prompt_route_a_clean_exit_never_restarts_for_evidence() {
+        // RUSTGRID-198 run fc9c143d: Codex left a diff and declared the
+        // implementation complete, but no current focused validation. The
+        // Agents API takes one prompt per run, so the restart was refused.
+        // Now the worker's gates validate the change instead.
+        assert_eq!(
+            exited_session_action(true, false, false, 0, false, true),
+            ExitedSessionAction::DeferValidationToGates
+        );
+        // Anything else missing: no follow-up prompt, a person decides.
+        assert_eq!(
+            exited_session_action(true, false, false, 0, false, false),
+            ExitedSessionAction::EndWithoutFollowUp
+        );
+        // Neither depends on a restart having been used.
+        assert_eq!(
+            exited_session_action(true, false, false, 1, false, true),
+            ExitedSessionAction::DeferValidationToGates
+        );
+        // Unchanged on that route: complete evidence, an escalation, and a
+        // failing exit.
+        assert_eq!(
+            exited_session_action(true, true, false, 0, false, false),
+            ExitedSessionAction::ProceedToGates
+        );
+        assert_eq!(
+            exited_session_action(true, false, true, 0, false, false),
+            ExitedSessionAction::ProceedToGates
+        );
+        assert_eq!(
+            exited_session_action(false, true, false, 0, false, false),
+            ExitedSessionAction::ProceedDespiteFailedExit
+        );
+        assert_eq!(
+            exited_session_action(false, false, false, 0, false, true),
+            ExitedSessionAction::Fail
+        );
+        // Routes that take follow-up prompts keep their one restart, even
+        // when only validation is missing.
+        assert_eq!(
+            exited_session_action(true, false, false, 0, true, true),
+            ExitedSessionAction::RestartForEvidence
+        );
+    }
+
+    #[test]
+    fn only_a_completion_message_missing_just_its_validation_is_deferred_to_the_gates() {
+        let changed = ["crates/ticket-db/src/adapters/ticket_repo/labels.rs".to_owned()];
+        let evidence = |tree: &str| {
+            vec![FocusedValidationEvidence {
+                command: "cargo test -p ticket-db labels".into(),
+                source_tree_hash: tree.into(),
+                code_tree_hash: tree.into(),
+            }]
+        };
+        let missing = |message: Option<&str>, changed: &[String], tree: &str| {
+            missing_completion_evidence(message, changed, tree, tree, &evidence("tree-1"))
+        };
+        // Declared complete and validated, then edited: the validation is no
+        // longer current, and that is all that is missing.
+        let validated = "RUSTGRID_IMPLEMENTATION_COMPLETE: YES\nRUSTGRID_FOCUSED_VALIDATION: PASSED\nRUSTGRID_AGENT_STATUS: COMPLETED";
+        assert!(only_validation_missing(
+            missing(Some(validated), &changed, "tree-2").as_deref()
+        ));
+        // Declared complete with no validation line at all.
+        let undeclared = "RUSTGRID_IMPLEMENTATION_COMPLETE: YES\nRUSTGRID_AGENT_STATUS: COMPLETED";
+        assert!(only_validation_missing(
+            missing(Some(undeclared), &changed, "tree-1").as_deref()
+        ));
+        // Not declared complete, no diff, or no completion message: more
+        // than validation is missing, so the run goes to a person.
+        let incomplete = "RUSTGRID_FOCUSED_VALIDATION: PASSED\nRUSTGRID_AGENT_STATUS: COMPLETED";
+        assert!(!only_validation_missing(
+            missing(Some(incomplete), &changed, "tree-2").as_deref()
+        ));
+        assert!(!only_validation_missing(
+            missing(Some(undeclared), &[], "tree-1").as_deref()
+        ));
+        assert!(!only_validation_missing(
+            missing(None, &changed, "tree-1").as_deref()
+        ));
+        // Complete evidence is not "only validation missing".
+        assert!(!only_validation_missing(
+            missing(Some(validated), &changed, "tree-1").as_deref()
+        ));
+    }
+
+    #[test]
     fn a_completed_agent_that_exits_non_zero_continues_to_the_gates() {
         assert_eq!(
-            exited_session_action(true, true, false, 0),
+            exited_session_action(true, true, false, 0, true, false),
             ExitedSessionAction::ProceedToGates
         );
         // ADD-567: complete evidence, then a failing exit.
         assert_eq!(
-            exited_session_action(false, true, false, 0),
+            exited_session_action(false, true, false, 0, true, false),
             ExitedSessionAction::ProceedDespiteFailedExit
         );
         assert_eq!(
-            exited_session_action(false, true, false, 1),
+            exited_session_action(false, true, false, 1, true, false),
             ExitedSessionAction::ProceedDespiteFailedExit
         );
         // Without completion evidence a failing exit still fails the run.
         assert_eq!(
-            exited_session_action(false, false, false, 0),
+            exited_session_action(false, false, false, 0, true, false),
             ExitedSessionAction::Fail
         );
         assert_eq!(
-            exited_session_action(false, false, true, 0),
+            exited_session_action(false, false, true, 0, true, false),
             ExitedSessionAction::Fail
         );
         assert_eq!(
-            exited_session_action(true, false, true, 1),
+            exited_session_action(true, false, true, 1, true, false),
             ExitedSessionAction::ProceedToGates
         );
         assert_eq!(
-            exited_session_action(true, false, false, 0),
+            exited_session_action(true, false, false, 0, true, false),
             ExitedSessionAction::RestartForEvidence
         );
         assert_eq!(
-            exited_session_action(true, false, false, 1),
+            exited_session_action(true, false, false, 1, true, false),
             ExitedSessionAction::Fail
         );
     }
@@ -6974,7 +9402,7 @@ AGENT_EVENTS
         // restarts once for evidence.
         let mut restarts = 0;
         assert_eq!(
-            exited_session_action(true, false, false, restarts),
+            exited_session_action(true, false, false, restarts, true, false),
             ExitedSessionAction::RestartForEvidence
         );
         restarts += 1;
@@ -6982,7 +9410,7 @@ AGENT_EVENTS
         restarts = restarts_after_ownership_interrupt(restarts, true);
         // The session after that still gets its chance to hand in evidence.
         assert_eq!(
-            exited_session_action(true, false, false, restarts),
+            exited_session_action(true, false, false, restarts, true, false),
             ExitedSessionAction::RestartForEvidence
         );
         // Outside a handoff an ownership interrupt changes nothing.
@@ -7211,6 +9639,70 @@ AGENT_EVENTS
         directory
     }
 
+    #[test]
+    fn local_only_refuses_drift_between_tested_worktree_and_commit() {
+        let directory = initialized_source_hash_repository();
+        let repo = Repo {
+            root: directory.path().to_path_buf(),
+        };
+        std::fs::write(repo.root.join("tracked.txt"), "tested content").unwrap();
+        let tested = tested_worktree_sha(&repo.root).unwrap();
+        // A late mutation lands after gates have passed.
+        std::fs::write(repo.root.join("tracked.txt"), "different content").unwrap();
+        let commit = |message| {
+            command::checked("git", ["add", "tracked.txt"], &repo.root).unwrap();
+            command::checked(
+                "git",
+                [
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-m",
+                    message,
+                ],
+                &repo.root,
+            )
+            .unwrap();
+            command::checked("git", ["rev-parse", "HEAD"], &repo.root).unwrap()
+        };
+        let drifted = commit("drift");
+        assert!(require_local_tested_commit(&repo, drifted.trim(), &tested).is_err());
+        std::fs::write(repo.root.join("tracked.txt"), "tested content").unwrap();
+        let exact = commit("exact");
+        require_local_tested_commit(&repo, exact.trim(), &tested).unwrap();
+    }
+
+    #[test]
+    fn tested_worktree_tree_tracks_edits_without_mutating_the_real_index() {
+        let directory = initialized_source_hash_repository();
+        let root = directory.path();
+        let head_tree = command::checked("git", ["rev-parse", "HEAD^{tree}"], root).unwrap();
+        assert_eq!(tested_worktree_sha(root).unwrap(), head_tree.trim());
+        std::fs::write(root.join("tracked.txt"), "staged\n").unwrap();
+        command::checked("git", ["add", "tracked.txt"], root).unwrap();
+        let real_index = command::checked("git", ["write-tree"], root).unwrap();
+        std::fs::write(root.join("tracked.txt"), "unstaged\n").unwrap();
+        std::fs::write(root.join("untracked.txt"), "new file\n").unwrap();
+        let actual = tested_worktree_sha(root).unwrap();
+        assert_ne!(actual, head_tree.trim());
+        assert_ne!(actual, real_index.trim());
+        assert_eq!(
+            command::checked("git", ["write-tree"], root).unwrap(),
+            real_index
+        );
+        command::checked("git", ["add", "-A"], root).unwrap();
+        assert_eq!(
+            actual,
+            command::checked("git", ["write-tree"], root)
+                .unwrap()
+                .trim()
+        );
+    }
+
     /// Why a gate report names no commit (ADD-652): the checkout looks the
     /// same before and after a gate that read inputs no commit holds.
     #[test]
@@ -7394,6 +9886,8 @@ case "$0" in
         if [ "$1" = sh ] && [ "$4" = rustgrid-env ]; then
             set -a; . "$5"; set +a
             shift 5
+        elif [ "$1" = sh ] && [ "$4" = rustgrid-run ]; then
+            shift 4
         fi
         case "$1" in
             codex) echo "codex-cli 1.2.3" ;;
@@ -7625,7 +10119,6 @@ done
                 &self.repo,
                 &AtomicBool::new(true),
                 PreparationPolicy {
-                    bootstrap_rust: false,
                     timeout_seconds: 60,
                     environment_allowlist: &allowlist,
                 },
@@ -8465,4 +10958,91 @@ done
         );
         assert!(environment_for_agent_and_gates(&app, &run).is_empty());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_the_run_user_cannot_take_over_ends_the_run_as_infrastructure_without_the_gate() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root reads any file");
+            return;
+        }
+        let workspaces = tempfile::tempdir().unwrap();
+        let app = app(workspaces.path());
+        let root = workspaces.path().join("repo");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "lib").unwrap();
+        std::fs::write(root.join("src/secret.rs"), "secret").unwrap();
+        std::fs::set_permissions(
+            root.join("src/secret.rs"),
+            std::fs::Permissions::from_mode(0o0),
+        )
+        .unwrap();
+        let steps = Steps::default();
+        let running = AtomicBool::new(true);
+        // As if the worker owned every file.
+        let as_foreign = TAKE_OVER_WORKTREE_FILES.replace("! -user", "-user");
+
+        let error = take_over_worktree_files(
+            &app,
+            &steps,
+            &Repo { root: root.clone() },
+            &running,
+            &[],
+            &Executor::Local,
+            &ExecutionHandle::Local,
+            &as_foreign,
+        )
+        .unwrap_err();
+
+        let Some(RunFailure::InfrastructureTransient { detail }) =
+            error.downcast_ref::<RunFailure>()
+        else {
+            panic!("a takeover failure is an infrastructure failure: {error:#}");
+        };
+        assert!(
+            detail.contains("could not take over ./src/secret.rs"),
+            "{detail}"
+        );
+        assert!(
+            detail.ends_with(
+                "This is an infrastructure failure, not a code failure; the gate was not run"
+            ),
+            "{detail}"
+        );
+        // Classified as infrastructure, never as a code failure to repair.
+        assert!(matches!(
+            crate::run_error::classify(&error),
+            crate::run_error::RunErrorKind::Transient
+        ));
+        let (status, message, details) = steps.last();
+        assert_eq!(status, "failed");
+        assert_eq!(&message, detail);
+        assert_eq!(details["classification"], "infrastructure");
+        assert_eq!(details["cause"], "worktree_ownership");
+        // The other file was taken over; the unreadable one is left as it
+        // was, and no temporary copy remains.
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+            "lib"
+        );
+        assert_eq!(
+            std::fs::metadata(root.join("src/secret.rs"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0
+        );
+        assert_eq!(super::tests::temporary_copies(&root.join("src")), 0);
+    }
 }
+
+#[cfg(all(test, unix))]
+#[path = "execution_pinned_codex_tests.rs"]
+mod pinned_codex_tests;
+
+#[cfg(all(test, unix))]
+#[path = "execution_one_prompt_tests.rs"]
+mod one_prompt_tests;
