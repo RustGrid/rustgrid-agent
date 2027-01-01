@@ -11,8 +11,8 @@
 //! `standard_sites_it.rs`, then
 //!
 //! ```text
-//! AGENT114_DIR=<empty folder> AGENT114_ADDR=127.0.0.1:<port> \
-//! TEST_DATABASE_URL=<throwaway postgres> TEST_DB_PER_PROCESS=1 \
+//! AGENT114_DIR=<empty private folder> AGENT114_ADDR=127.0.0.1:<port> \
+//! AGENT114_DISPOSABLE_DB=1 TEST_DATABASE_URL=<throwaway postgres> TEST_DB_PER_PROCESS=1 \
 //! cargo test -p ticket-cmd --test it -- --ignored --exact \
 //!   standard_sites_it::worker_interop::serve_the_source_route_for_the_worker
 //! ```
@@ -22,7 +22,12 @@
 //! `stop` file appears in the folder, or after thirty minutes.
 #![allow(clippy::unwrap_used)]
 
-use std::sync::{Arc, Mutex};
+use std::{
+    fs::{self, OpenOptions},
+    io::Write as _,
+    os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
+    sync::{Arc, Mutex},
+};
 
 use axum::{
     extract::{Path as UrlPath, Request, State},
@@ -63,6 +68,41 @@ async fn record(State(log): State<Log>, request: Request, next: Next) -> Respons
 #[ignore = "served by hand for rustgrid-agent's interoperability capture"]
 async fn serve_the_source_route_for_the_worker() {
     let dir = PathBuf::from(std::env::var("AGENT114_DIR").unwrap());
+    let meta = fs::symlink_metadata(&dir).expect("create a private empty capture directory first");
+    assert!(
+        meta.is_dir()
+            && !meta.file_type().is_symlink()
+            && meta.permissions().mode() & 0o777 == 0o700,
+        "capture directory must be a real mode-0700 directory"
+    );
+    assert!(
+        fs::read_dir(&dir).unwrap().next().is_none(),
+        "capture directory must be empty"
+    );
+    // World::new truncates the test process's tables; require its canonical
+    // throwaway database clone path, explicit operator opt-in, and a private
+    // local server (not a default-port workstation or a remote database).
+    assert_eq!(
+        std::env::var("AGENT114_DISPOSABLE_DB").ok().as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        std::env::var("TEST_DB_PER_PROCESS").ok().as_deref(),
+        Some("1")
+    );
+    let db_url =
+        std::env::var("TEST_DATABASE_URL").expect("explicit disposable test database required");
+    let opts: sqlx::postgres::PgConnectOptions = db_url
+        .parse()
+        .unwrap_or_else(|_| panic!("invalid disposable test database URL"));
+    assert!(
+        opts.get_host() == "127.0.0.1"
+            && opts.get_socket().is_none()
+            && opts.get_port() != 0
+            && opts.get_port() != 5432
+            && opts.get_database().is_some_and(|db| !db.is_empty()),
+        "test database must be on an explicit non-default loopback port"
+    );
     let addr: std::net::SocketAddr = std::env::var("AGENT114_ADDR").unwrap().parse().unwrap();
     assert!(
         addr.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) && addr.port() != 0,
@@ -160,17 +200,34 @@ async fn serve_the_source_route_for_the_worker() {
         .await
         .unwrap();
     });
-    std::fs::write(
-        dir.join("session.json"),
-        json!({
-            "api": format!("http://{addr}/api/v1"),
-            "fixture": format!("http://{addr}/fixture"),
-            "workers": workers,
-            "contract": if modern { "receipt-v2" } else { "legacy" },
-        })
-        .to_string(),
-    )
-    .unwrap();
+    // Only the disposable credential file is sensitive. Create it with
+    // mode 0600, fail if the scratch file already exists, then publish the
+    // finished file atomically so the worker never reads a partial session.
+    let pending = dir.join("session.json.pending");
+    let mut session = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&pending)
+        .unwrap();
+    session
+        .set_permissions(fs::Permissions::from_mode(0o600))
+        .unwrap();
+    session
+        .write_all(
+            json!({
+                "api": format!("http://{addr}/api/v1"),
+                "fixture": format!("http://{addr}/fixture"),
+                "workers": workers,
+                "contract": if modern { "receipt-v2" } else { "legacy" },
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+    session.sync_all().unwrap();
+    drop(session);
+    fs::rename(pending, dir.join("session.json")).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(1_800);
     while !dir.join("stop").exists() && std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(200)).await;

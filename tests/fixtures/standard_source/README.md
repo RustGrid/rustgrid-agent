@@ -50,8 +50,11 @@ The ids in the file are random ids of the throwaway database.
    `apps/ticket-cmd/tests/it/standard_sites_it/worker_interop.rs` and add
    `mod worker_interop;` beside the other modules at the end of
    `apps/ticket-cmd/tests/it/standard_sites_it.rs`.
-2. Start it with the backend's usual integration-test settings and an empty
-   folder (the file's header has the command). It writes `session.json` and
+2. Start it with the backend's usual integration-test settings and a new
+   mode-0700 empty folder (the file's header has the command). The harness now
+   requires `AGENT114_DISPOSABLE_DB=1`, `TEST_DB_PER_PROCESS=1` and a dedicated
+   disposable Postgres on a non-default numeric loopback port. It writes
+   `session.json` and
    keeps `exchanges.json` up to date.
 3. Here, run
    `AGENT114_SESSION=<folder>/session.json cargo test --locked --lib -- --ignored --exact standard::tests::live_backend_interoperability`.
@@ -80,13 +83,20 @@ AGENT114_SESSION=<disposable folder>/session.json \
   standard::tests::modern_interop::live_modern_backend_interoperability
 ```
 
-Use a new, private scratch directory (`umask 077`), an explicitly bound
-`127.0.0.1:<unused port>` and the disposable backend integration database and
-local stores only. Start the server as in the previous instructions, with
+Use a new mode-0700 empty scratch directory (`umask 077; mktemp -d`),
+`AGENT114_DISPOSABLE_DB=1`, `TEST_DB_PER_PROCESS=1`, a dedicated throwaway
+Postgres server on an explicit non-default numeric loopback port, and an
+explicitly bound `127.0.0.1:<unused port>` for the service. Use the disposable
+backend integration database and local stores only. Start the server as in the previous instructions, with
 `AGENT114_MODERN=1`; use no proxy, production settings, provider credentials,
 model/session invocation or real hosted VM. The worker rejects non-loopback
-session endpoints; both endpoints must have the same origin. Stop the fixture
-and keep the exact checked-out backend/worker commit and tree, exit statuses
+session endpoints; both endpoints must have the same origin. The test-only
+worker API constructor and dedicated Standard transport disable proxies and
+redirects. The server requires the explicit disposable-clone settings and
+atomically creates the session with mode 0600. These guards do not establish
+that a loopback database was actually provisioned as disposable; the operator
+must verify its dedicated data directory and port before starting. Stop the
+fixture and keep the exact checked-out backend/worker commit and tree, exit statuses
 and redacted exchange log separate from the historical capture. Never commit
 `session.json` or credentials.
 

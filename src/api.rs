@@ -239,6 +239,8 @@ pub struct RustGridClient {
     /// The run's shared allowance for waiting out `429`s; without one each
     /// call gets [`RUN_RATE_LIMIT_BUDGET`] of its own.
     rate_limits: Option<RateLimitBudget>,
+    #[cfg(test)]
+    local_fixture: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -724,6 +726,8 @@ impl RustGridClient {
             capabilities: default_capabilities(),
             retry_override: None,
             rate_limits: None,
+            #[cfg(test)]
+            local_fixture: false,
         })
     }
 
@@ -742,6 +746,7 @@ impl RustGridClient {
             capabilities: default_capabilities(),
             retry_override: None,
             rate_limits: None,
+            local_fixture: false,
         }
     }
 
@@ -751,6 +756,40 @@ impl RustGridClient {
         let mut client = Self::for_tests(base_url);
         client.api_key = api_key.to_owned();
         client
+    }
+
+    /// Only the explicit disposable IPv4 loopback fixture may use this
+    /// test-only credential. Neither general nor source-route requests use
+    /// system proxies or redirects in this mode.
+    #[cfg(test)]
+    pub(crate) fn for_local_fixture(base_url: &str, api_key: &str) -> Result<Self> {
+        let url = reqwest::Url::parse(base_url)?;
+        anyhow::ensure!(
+            url.scheme() == "http"
+                && url.host_str() == Some("127.0.0.1")
+                && url.port().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && url.path() == "/api/v1",
+            "local fixture requires an explicit IPv4 loopback API endpoint"
+        );
+        Ok(Self {
+            http: Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(5))
+                .build()?,
+            base_url: base_url.to_owned(),
+            api_key: api_key.to_owned(),
+            session_id: Uuid::new_v4(),
+            max_concurrency: 1,
+            capabilities: default_capabilities(),
+            retry_override: None,
+            rate_limits: None,
+            local_fixture: true,
+        })
     }
 
     /// Replaces the capabilities this worker advertises in its heartbeat.
@@ -2095,11 +2134,17 @@ impl RustGridClient {
         with_submission: bool,
     ) -> Result<(StatusCode, Vec<u8>)> {
         const ATTEMPTS: u32 = 3;
-        let http = Client::builder()
+        let builder = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(60))
-            .user_agent(concat!("rustgrid-agent/", env!("CARGO_PKG_VERSION")))
-            .build()?;
+            .user_agent(concat!("rustgrid-agent/", env!("CARGO_PKG_VERSION")));
+        #[cfg(test)]
+        let builder = if self.local_fixture {
+            builder.no_proxy()
+        } else {
+            builder
+        };
+        let http = builder.build()?;
         let url = format!("{}/{RUNS}/{run}/standard-source", self.base_url);
         let mut attempt = 0;
         loop {

@@ -20,7 +20,9 @@ fn fixture_base(url: &str, path: &str) -> Option<reqwest::Url> {
 
 #[test]
 fn modern_capture_requires_explicit_loopback_fixture_endpoints() {
-    assert!(fixture_base("http://127.0.0.1:19876/api/v1", "/api/v1").is_some());
+    let local = "http://127.0.0.1:19876/api/v1";
+    assert!(fixture_base(local, "/api/v1").is_some());
+    assert!(RustGridClient::for_local_fixture(local, "synthetic-fixture").is_ok());
     for url in [
         "https://127.0.0.1:19876/api/v1",
         "http://localhost:19876/api/v1",
@@ -31,7 +33,51 @@ fn modern_capture_requires_explicit_loopback_fixture_endpoints() {
         "http://example.invalid:19876/api/v1",
     ] {
         assert!(fixture_base(url, "/api/v1").is_none());
+        assert!(RustGridClient::for_local_fixture(url, "synthetic-fixture").is_err());
     }
+}
+
+/// The separate Standard source transport must also honor the fixture's
+/// no-redirect boundary. Both listeners are ephemeral and local.
+#[test]
+fn modern_capture_source_transport_refuses_redirect() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+    };
+    let source = TcpListener::bind("127.0.0.1:0").unwrap();
+    let destination = TcpListener::bind("127.0.0.1:0").unwrap();
+    destination.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/api/v1", source.local_addr().unwrap());
+    let redirect = format!(
+        "http://{}/should-not-be-requested",
+        destination.local_addr().unwrap()
+    );
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = source.accept().unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(&stream);
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        drop(reader);
+        write!(stream, "HTTP/1.1 302 Found\r\nLocation: {redirect}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+    });
+    let client = RustGridClient::for_local_fixture(&url, "synthetic-fixture").unwrap();
+    let (status, _) = client
+        .standard_source_call(Uuid::new_v4(), None, 1024, true)
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(
+        destination.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 fn deliver(api: &RustGridClient, run_id: &str, step: SiteStep<'_>) -> Step<Delivery> {
@@ -73,10 +119,16 @@ fn expected_receipt(delivery: Delivery, receipt: &Receipt, preview: Preview) {
 #[test]
 #[ignore = "needs a disposable real backend harness in modern receipt mode"]
 fn live_modern_backend_interoperability() {
-    let session: Value = serde_json::from_str(
-        &fs::read_to_string(std::env::var("AGENT114_SESSION").unwrap()).unwrap(),
-    )
-    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = PathBuf::from(std::env::var("AGENT114_SESSION").unwrap());
+    let meta = fs::symlink_metadata(&path).unwrap();
+    assert!(
+        meta.is_file()
+            && !meta.file_type().is_symlink()
+            && meta.permissions().mode() & 0o777 == 0o600,
+        "fixture session must be a real mode-0600 file"
+    );
+    let session: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     assert_eq!(session["contract"], "receipt-v2");
     let api = fixture_base(session["api"].as_str().unwrap(), "/api/v1")
         .expect("only a disposable loopback router is supported");
@@ -109,10 +161,11 @@ fn live_modern_backend_interoperability() {
             .to_string()
     };
     let worker = |name: &str| {
-        RustGridClient::for_tests_with_key(
+        RustGridClient::for_local_fixture(
             api.as_str(),
             session["workers"][name]["token"].as_str().unwrap(),
         )
+        .unwrap()
     };
     let recovered = |name: &str, scenario: &str, receipt: &Receipt, preview: Preview| {
         action(&format!("scenario/{scenario}"));
