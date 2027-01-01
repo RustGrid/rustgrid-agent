@@ -4947,6 +4947,11 @@ fn run_quality_gates_inner(
                     gate_attempt_timeout(budget_end, deadline, Instant::now())
                         .unwrap_or(MIN_GATE_STEP)
                 };
+                // Snapshot per command attempt, not per logical gate: an
+                // earlier transient/OOM retry's report must not accompany the
+                // final attempt's status or source evidence.
+                let test_reports = crate::test_ids::ReportSnapshot::take(&repo.root);
+                let command_started = std::time::SystemTime::now();
                 let gate_started = Instant::now();
                 let gate = executor.captured_with_progress(
                     executor_handle,
@@ -4977,7 +4982,16 @@ fn run_quality_gates_inner(
                     || !is_transient_gate_failure(&output)
                     || !retry_fits(budget_end, deadline, Instant::now() + delay, MIN_GATE_STEP)
                 {
-                    return Ok(GateRun::from_output(gate, gate_started.elapsed()));
+                    let duration = gate_started.elapsed();
+                    let command_finished = std::time::SystemTime::now();
+                    let mut result = GateRun::from_output(gate, duration);
+                    // A signalled process did not complete its attempt. A
+                    // report from such an attempt may describe only a prefix.
+                    if result.code.is_some() && result.signal.is_none() {
+                        result.tests =
+                            test_reports.tests_since(&repo.root, command_started, command_finished);
+                    }
+                    return Ok(result);
                 }
                 let message = format!(
                     "Quality gate hit a transient network failure; retrying attempt {} of 3 in {}s",
@@ -5053,6 +5067,7 @@ fn run_quality_gates_inner(
                                 passed: false,
                                 output: &reason,
                                 policy_evidence: evidence,
+                                tests: None,
                             },
                         )?;
                         let reason = format!("{reason} · {summary}");
@@ -5295,6 +5310,16 @@ fn run_quality_gates_inner(
                     passed,
                     output: report_output.as_deref().unwrap_or(&gate_output),
                     policy_evidence: evidence,
+                    tests: if never_executed
+                        || changed_tree
+                        || unavailable.is_some()
+                        || !skips.is_empty()
+                        || infrastructure.is_some()
+                    {
+                        None
+                    } else {
+                        gate.tests.as_ref()
+                    },
                 },
             )?;
         }
@@ -5698,6 +5723,7 @@ struct GateRun {
     duration: Duration,
     /// The repository gate did not run: the run had no time left for it.
     out_of_time: bool,
+    tests: Option<crate::test_ids::ReportedTests>,
 }
 
 impl GateRun {
@@ -5711,6 +5737,7 @@ impl GateRun {
             stderr: output.stderr,
             duration,
             out_of_time: false,
+            tests: None,
         }
     }
 
@@ -5725,6 +5752,7 @@ impl GateRun {
             status: "failed before the gate ran".to_owned(),
             duration: Duration::ZERO,
             out_of_time: false,
+            tests: None,
         }
     }
 
@@ -6420,6 +6448,7 @@ mod tests {
             signal: None,
             duration: Duration::from_secs(1),
             out_of_time: false,
+            tests: None,
         }
     }
 
@@ -6571,9 +6600,18 @@ mod tests {
     /// Playwright with Firefox and WebKit missing, as in WEB-11.
     const MISSING_BROWSERS_OUTPUT: &str = "  ✓  1 [chromium] › tests/board.spec.ts:12:3 › shows columns\n  1) [firefox] › tests/board.spec.ts:12:3 › shows columns\n    Error: browserType.launch: Executable doesn't exist at /home/agent/.cache/ms-playwright/firefox-1532/firefox/firefox\n  2) [webkit] › tests/board.spec.ts:12:3 › shows columns\n    Error: browserType.launch: Executable doesn't exist at /home/agent/.cache/ms-playwright/webkit-2248/pw_run.sh\n  96 failed\n  48 passed (41.0s)\n";
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum JunitFixture {
+        Fresh,
+        Large,
+        PriorRetry,
+        Invalid,
+    }
+
     thread_local! {
         /// Makes the fixture's gate outlast a one-second limit.
         static SLOW_FIXTURE_GATE: Cell<bool> = const { Cell::new(false) };
+        static JUNIT_FIXTURE: Cell<Option<JunitFixture>> = const { Cell::new(None) };
     }
 
     /// Drive the same repair loop as a real run, but with a local gate, a
@@ -6625,10 +6663,32 @@ mod tests {
         // A pre-existing implementation diff must not count as a repair.
         std::fs::write(repo.root.join("tracked.txt"), "implemented\n").unwrap();
         let gate = tools.path().join("gate.sh");
+        let junit = JUNIT_FIXTURE.with(Cell::get);
+        // Nextest reports are ignored build output, not changed source.
+        if junit.is_some() {
+            std::fs::write(repo.root.join(".git/info/exclude"), "target/\n").unwrap();
+        }
+        let junit_script = match junit {
+            None => "",
+            Some(JunitFixture::Fresh) => {
+                "mkdir -p target/nextest/ci; printf '%s' '<testsuite><testcase name=\"kept\" classname=\"fixture\"/><testcase name=\"omitted\"><skipped/></testcase></testsuite>' > target/nextest/ci/junit.xml"
+            }
+            Some(JunitFixture::Large) => {
+                // 2,001 distinct completed tests: the gate's actual output
+                // crosses the backend list cap, not just a serializer mock.
+                "mkdir -p target/llvm-cov-target/nextest/ci; { printf '%s' '<testsuite>'; i=1; while [ \"$i\" -le 2001 ]; do printf '<testcase classname=\"fixture\" name=\"test_%04d\"/>' \"$i\"; i=$((i + 1)); done; printf '%s' '</testsuite>'; } > target/llvm-cov-target/nextest/ci/junit.xml"
+            }
+            Some(JunitFixture::PriorRetry) => {
+                "if [ ! -f .git/junit-retry ]; then mkdir -p target/nextest/ci; printf '%s' '<testsuite><testcase name=\"earlier\"/></testsuite>' > target/nextest/ci/junit.xml; touch .git/junit-retry; echo 'temporary failure in name resolution'; exit 1; fi"
+            }
+            Some(JunitFixture::Invalid) => {
+                "mkdir -p target/nextest/ci; printf '%s' '<testsuite><testcase name=\"broken\"></testsuite>' > target/nextest/ci/junit.xml"
+            }
+        };
         std::fs::write(
             &gate,
             format!(
-                "echo gate >> .git/fixture-gates\ncat <<'GATE_RESULT'\n{output}\nGATE_RESULT\n{}\nexit {exit_code}\n",
+                "echo gate >> .git/fixture-gates\n{junit_script}\ncat <<'GATE_RESULT'\n{output}\nGATE_RESULT\n{}\nexit {exit_code}\n",
                 if mutate_tree {
                     "printf 'changed by gate\\n' > tracked.txt"
                 } else if SLOW_FIXTURE_GATE.with(Cell::get) {
@@ -6852,6 +6912,23 @@ AGENT_EVENTS
                 );
             }
             assert!(reports[0].get("reported_commit_sha").is_none());
+            let check = &reports[0]["checks"][0];
+            #[cfg(unix)]
+            if junit == Some(JunitFixture::Fresh) && expected == "passed" {
+                assert_eq!(check["test_ids"], json!(["fixture kept"]));
+                assert_eq!(check["test_ids_total"], 1);
+            } else if junit == Some(JunitFixture::Large) && expected == "passed" {
+                assert!(check.get("test_ids").is_none());
+                assert_eq!(check["test_ids_total"], 2_001);
+            } else {
+                assert!(check.get("test_ids").is_none());
+                assert!(check.get("test_ids_total").is_none());
+            }
+            #[cfg(not(unix))]
+            {
+                assert!(check.get("test_ids").is_none());
+                assert!(check.get("test_ids_total").is_none());
+            }
         }
         let count = |path| match std::fs::read_to_string(repo.root.join(path)) {
             Ok(log) => log.lines().count(),
@@ -7162,6 +7239,23 @@ AGENT_EVENTS
         assert_eq!(validated.len(), 1);
         assert!(validated[0].ends_with(" npm"));
         assert_eq!((gates, repairs), (1, 0));
+    }
+
+    #[test]
+    fn approved_gate_reports_only_fresh_valid_final_attempt_junit_without_changing_verdict() {
+        for (case, expected_runs) in [
+            (JunitFixture::Fresh, 1),
+            (JunitFixture::Large, 1),
+            (JunitFixture::PriorRetry, 2),
+            (JunitFixture::Invalid, 1),
+        ] {
+            JUNIT_FIXTURE.with(|fixture| fixture.set(Some(case)));
+            let (result, gates, repairs) =
+                run_policy_gate_fixture("fixture passed", true, 0, false, false);
+            JUNIT_FIXTURE.with(|fixture| fixture.set(None));
+            assert!(result.is_ok(), "JUnit presence is not the gate verdict");
+            assert_eq!((gates, repairs), (expected_runs, 0));
+        }
     }
 
     #[test]
