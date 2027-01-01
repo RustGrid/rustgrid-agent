@@ -272,6 +272,13 @@ fn candidate_reports(root: &Path) -> Option<Vec<PathBuf>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
         Err(_) => return None,
     }
+    // llvm-cov's conventional target alias is itself a supported report
+    // location; a symlink there can hide a whole second nextest tree.
+    if fs::symlink_metadata(target.join("llvm-cov-target"))
+        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+    {
+        return None;
+    }
     let mut budget = MAX_SCAN_ENTRIES;
     let mut nextest_dirs = vec![target.join("nextest")];
     nextest_dirs.extend(
@@ -893,7 +900,7 @@ mod boundary_tests {
 
     #[test]
     fn shallow_valid_report_and_ambiguous_subtree_omit_entire_list() {
-        for variant in ["deep", "symlink", "fifo"] {
+        for variant in ["deep", "symlink", "fifo", "llvm-cov-alias"] {
             let checkout = tempfile::tempdir().unwrap();
             let outside = tempfile::tempdir().unwrap();
             let snapshot = ReportSnapshot::take(checkout.path());
@@ -911,6 +918,16 @@ mod boundary_tests {
                 "symlink" => {
                     fs::write(outside.path().join("other.xml"), xml).unwrap();
                     symlink(outside.path(), folder.join("other-profile")).unwrap();
+                }
+                "llvm-cov-alias" => {
+                    let nested = outside.path().join("nextest/ci");
+                    fs::create_dir_all(&nested).unwrap();
+                    fs::write(nested.join("other.xml"), xml).unwrap();
+                    symlink(
+                        outside.path(),
+                        checkout.path().join("target/llvm-cov-target"),
+                    )
+                    .unwrap();
                 }
                 "fifo" => {
                     use std::ffi::CString;
