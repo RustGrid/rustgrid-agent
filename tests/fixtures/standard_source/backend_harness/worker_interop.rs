@@ -40,6 +40,7 @@ async fn record(State(log): State<Log>, request: Request, next: Next) -> Respons
     let sent = to_bytes(body, usize::MAX).await.unwrap();
     let method = parts.method.to_string();
     let path = parts.uri.path().to_owned();
+    let query = parts.uri.query().map(str::to_owned);
     let response = next
         .run(Request::from_parts(parts, Body::from(sent.clone())))
         .await;
@@ -49,6 +50,7 @@ async fn record(State(log): State<Log>, request: Request, next: Next) -> Respons
         log.lock().unwrap().push(json!({
             "method": method,
             "path": path,
+            "query": query,
             "request_body": String::from_utf8_lossy(&sent),
             "status": parts.status.as_u16(),
             "response_body": String::from_utf8_lossy(&answered),
@@ -62,6 +64,11 @@ async fn record(State(log): State<Log>, request: Request, next: Next) -> Respons
 async fn serve_the_source_route_for_the_worker() {
     let dir = PathBuf::from(std::env::var("AGENT114_DIR").unwrap());
     let addr: std::net::SocketAddr = std::env::var("AGENT114_ADDR").unwrap().parse().unwrap();
+    assert!(
+        addr.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) && addr.port() != 0,
+        "fixture requires an explicit loopback port"
+    );
+    let modern = std::env::var_os("AGENT114_MODERN").as_deref() == Some("1".as_ref());
     let world = World::new().await;
     // FIXTURE, as everywhere in `standard_sites_it`: each run is a row born
     // running on a hosted worker with a running hosted session, and its
@@ -86,11 +93,20 @@ async fn serve_the_source_route_for_the_worker() {
             json!({ "run_id": site.run, "token": bare(&token) }),
         );
     }
+    if modern {
+        let a3 = world.another_run(&a).await;
+        let token = world.worker_credential(a3.worker).await;
+        workers.insert(
+            "a3".to_owned(),
+            json!({ "run_id": a3.run, "token": bare(&token) }),
+        );
+    }
     let log: Log = Arc::default();
     let fixture = {
         let app = world.app.clone();
         let tenant = world.tenant;
         let marks = log.clone();
+        let snapshot = log.clone();
         axum::Router::new()
             .route(
                 "/fixture/admit/{run}",
@@ -110,6 +126,13 @@ async fn serve_the_source_route_for_the_worker() {
                             Err(e) => (StatusCode::CONFLICT, e.code().to_owned()),
                         }
                     }
+                }),
+            )
+            .route(
+                "/fixture/exchanges",
+                axum::routing::get(move || {
+                    let snapshot = snapshot.clone();
+                    async move { axum::Json(snapshot.lock().unwrap().clone()) }
                 }),
             )
             .route(
@@ -143,6 +166,7 @@ async fn serve_the_source_route_for_the_worker() {
             "api": format!("http://{addr}/api/v1"),
             "fixture": format!("http://{addr}/fixture"),
             "workers": workers,
+            "contract": if modern { "receipt-v2" } else { "legacy" },
         })
         .to_string(),
     )

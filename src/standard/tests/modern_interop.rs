@@ -1,0 +1,183 @@
+//! Opt-in real backend readback capture. The checked-in December legacy
+//! recording remains unchanged; this test is not a recorded modern proof.
+use super::*;
+
+fn fixture_base(url: &str, path: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(url).ok()?;
+    if url.scheme() != "http"
+        || url.host_str() != Some("127.0.0.1")
+        || url.port().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != path
+    {
+        return None;
+    }
+    Some(url)
+}
+
+#[test]
+fn modern_capture_requires_explicit_loopback_fixture_endpoints() {
+    assert!(fixture_base("http://127.0.0.1:19876/api/v1", "/api/v1").is_some());
+    for url in [
+        "https://127.0.0.1:19876/api/v1",
+        "http://localhost:19876/api/v1",
+        "http://127.0.0.1/api/v1",
+        "http://127.0.0.1:19876/fixture",
+        "http://user@127.0.0.1:19876/api/v1",
+        "http://127.0.0.1:19876/api/v1?x=y",
+        "http://example.invalid:19876/api/v1",
+    ] {
+        assert!(fixture_base(url, "/api/v1").is_none());
+    }
+}
+
+fn deliver(api: &RustGridClient, run_id: &str, step: SiteStep<'_>) -> Step<Delivery> {
+    let manifest = manifest(run_id, &policy(), json!({}));
+    manifest.validate(run_id, "ticket").unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let delivery = run(
+        api,
+        &hosted(run_id),
+        &manifest,
+        &manifest.policy().unwrap(),
+        &AtomicBool::new(true),
+        true,
+        workspace.path(),
+        step,
+    );
+    assert!(!workspace.path().join("site").exists());
+    delivery
+}
+
+fn expected_receipt(delivery: Delivery, receipt: &Receipt, preview: Preview) {
+    let accepted = match (delivery, preview) {
+        (Delivery::Recovered(accepted), Preview::Current) => accepted,
+        (
+            Delivery::Historical(historical),
+            Preview::Superseded | Preview::Unavailable | Preview::None,
+        ) => historical.receipt().clone(),
+        _ => panic!("expected a typed receipt matching its current/historical standing"),
+    };
+    assert_eq!(accepted.revision, receipt.revision);
+    assert_eq!(accepted.release_id, receipt.release_id);
+    assert_eq!(accepted.outcome, receipt.outcome);
+    assert_eq!(accepted.version_id, receipt.version_id);
+    assert_eq!(accepted.preview, Some(preview));
+}
+
+/// The real router must see exactly one opted-in GET on every restart; a
+/// synthetic step that panics proves no second builder callback ran.
+#[test]
+#[ignore = "needs a disposable real backend harness in modern receipt mode"]
+fn live_modern_backend_interoperability() {
+    let session: Value = serde_json::from_str(
+        &fs::read_to_string(std::env::var("AGENT114_SESSION").unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(session["contract"], "receipt-v2");
+    let api = fixture_base(session["api"].as_str().unwrap(), "/api/v1")
+        .expect("only a disposable loopback router is supported");
+    let fixture = fixture_base(session["fixture"].as_str().unwrap(), "/fixture")
+        .expect("only a disposable loopback fixture is supported");
+    assert_eq!(api.origin(), fixture.origin());
+    let http = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let fixture = fixture.as_str().to_owned();
+    let action = |name: &str| {
+        let response = http.post(format!("{fixture}/{name}")).send().unwrap();
+        assert!(response.status().is_success(), "fixture action failed");
+    };
+    let snapshot = || -> Vec<Value> {
+        http.get(format!("{fixture}/exchanges"))
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    let run_of = |name: &str| {
+        Uuid::parse_str(session["workers"][name]["run_id"].as_str().unwrap())
+            .unwrap()
+            .to_string()
+    };
+    let worker = |name: &str| {
+        RustGridClient::for_tests_with_key(
+            api.as_str(),
+            session["workers"][name]["token"].as_str().unwrap(),
+        )
+    };
+    let recovered = |name: &str, scenario: &str, receipt: &Receipt, preview: Preview| {
+        action(&format!("scenario/{scenario}"));
+        let before = snapshot().len();
+        let got = deliver(&worker(name), &run_of(name), &mut |_| {
+            panic!("a recovered run must not build again")
+        })
+        .unwrap();
+        expected_receipt(got, receipt, preview);
+        let after = snapshot();
+        let calls = &after[before..];
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["method"], "GET");
+        assert_eq!(
+            calls[0]["path"],
+            format!("/api/v1/agent-runs/{}/standard-source", run_of(name))
+        );
+        assert_eq!(calls[0]["query"], "with_submission=true");
+        assert_eq!(calls[0]["status"], 200);
+        let body: Value =
+            serde_json::from_str(calls[0]["response_body"].as_str().unwrap()).unwrap();
+        assert_eq!(body["files"], json!([]));
+        assert!(body["limits"].is_object());
+    };
+
+    action("scenario/denied_not_admitted");
+    assert_eq!(
+        attempt(&worker("b"), &run_of("b"), Some(&mut never)),
+        Err(NOT_ADMITTED)
+    );
+    action("scenario/denied_not_bound");
+    assert_eq!(
+        attempt(&worker("a"), &run_of("b"), Some(&mut never)),
+        Err(NOT_BOUND)
+    );
+    action("scenario/first_build");
+    let first = attempt(&worker("a"), &run_of("a"), Some(&mut first_site)).unwrap();
+    assert_eq!(first.outcome, BuildOutcome::Built);
+    recovered("a", "receipt_current", &first, Preview::Current);
+
+    action(&format!("admit/{}", run_of("a2")));
+    action("scenario/unchanged");
+    let unchanged = attempt(&worker("a2"), &run_of("a2"), Some(&mut notes_only)).unwrap();
+    assert_eq!(unchanged.outcome, BuildOutcome::Unchanged);
+    assert_eq!(unchanged.release_id, first.release_id);
+    recovered("a2", "receipt_none", &unchanged, Preview::None);
+
+    action(&format!("admit/{}", run_of("a3")));
+    action("scenario/newer_preview");
+    let newer = attempt(
+        &worker("a3"),
+        &run_of("a3"),
+        Some(&mut |folder| {
+            write(
+                folder,
+                "site/index.html",
+                "<!doctype html><h1>Newer bakery</h1>",
+            );
+            Ok("A newer preview".into())
+        }),
+    )
+    .unwrap();
+    assert_eq!(newer.outcome, BuildOutcome::Built);
+    assert_ne!(newer.release_id, first.release_id);
+    recovered("a", "receipt_superseded", &first, Preview::Superseded);
+    recovered("a3", "receipt_newer_current", &newer, Preview::Current);
+    action("scenario/end");
+}

@@ -61,3 +61,43 @@ The ids in the file are random ids of the throwaway database.
 
 `session.json` holds worker credentials of the throwaway database. Do not
 commit it.
+
+## Modern receipt qualification (not yet a recording)
+
+The legacy recording and replay checks above intentionally remain pinned to
+`7f495203`. Do not overwrite them with results from a newer backend: that
+server supports `GET .../standard-source?with_submission=true`, where a
+restart obtains its own accepted receipt instead of performing another POST.
+The legacy ignored interoperability test expects a POST replay and is not the
+correct test against current backends.
+
+The same backend harness now supports an explicit `AGENT114_MODERN=1`
+mode. With it, run the **new** ignored worker test:
+
+```text
+AGENT114_SESSION=<disposable folder>/session.json \
+  cargo test --locked --lib -- --ignored --exact \
+  standard::tests::modern_interop::live_modern_backend_interoperability
+```
+
+Use a new, private scratch directory (`umask 077`), an explicitly bound
+`127.0.0.1:<unused port>` and the disposable backend integration database and
+local stores only. Start the server as in the previous instructions, with
+`AGENT114_MODERN=1`; use no proxy, production settings, provider credentials,
+model/session invocation or real hosted VM. The worker rejects non-loopback
+session endpoints; both endpoints must have the same origin. Stop the fixture
+and keep the exact checked-out backend/worker commit and tree, exit statuses
+and redacted exchange log separate from the historical capture. Never commit
+`session.json` or credentials.
+
+The modern test drives the released source adapter with synthetic folder edits
+and then checks the real router's synchronous exchange snapshot. A restart
+must produce exactly one opted-in GET, no second edit callback or source POST,
+no served files beside the receipt, unchanged revision/release/version
+identity, and the typed current/historical result. The sequence covers
+unadmitted and cross-worker refusals, first build and current recovery, changed
+source with unchanged release (no preview), and later-preview supersession.
+It does not prove the actual hosted run-user boundary, live Linux worker,
+owner-facing end-state projection, unavailable/erased receipt cases or return
+race; those require independent qualification on the actual backend and worker.
+No current backend capture or passed result is asserted by adding the test.
