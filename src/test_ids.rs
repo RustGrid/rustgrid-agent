@@ -275,13 +275,13 @@ fn candidate_reports(root: &Path) -> Option<Vec<PathBuf>> {
     let mut budget = MAX_SCAN_ENTRIES;
     let mut nextest_dirs = vec![target.join("nextest")];
     nextest_dirs.extend(
-        real_dirs(&target, &mut budget)?
+        real_dirs(&target, &mut budget, false)?
             .into_iter()
             .map(|dir| dir.join("nextest")),
     );
     let mut reports = Vec::new();
     for nextest in nextest_dirs {
-        for profile in real_dirs(&nextest, &mut budget)? {
+        for profile in real_dirs(&nextest, &mut budget, true)? {
             collect_xml(&profile, MAX_REPORT_DEPTH, &mut reports, &mut budget)?;
         }
     }
@@ -309,10 +309,19 @@ fn entries(dir: &Path, budget: &mut usize) -> Option<Vec<fs::DirEntry>> {
     Some(listed)
 }
 
-fn real_dirs(dir: &Path, budget: &mut usize) -> Option<Vec<PathBuf>> {
+fn real_dirs(dir: &Path, budget: &mut usize, nextest: bool) -> Option<Vec<PathBuf>> {
     let mut dirs = Vec::new();
+    if nextest && fs::symlink_metadata(dir).is_ok_and(|metadata| metadata.file_type().is_symlink())
+    {
+        return None;
+    }
     for entry in entries(dir, budget)? {
-        if entry.file_type().ok()?.is_dir() {
+        let kind = entry.file_type().ok()?;
+        if nextest && kind.is_symlink() {
+            // A linked profile could hide another report; no partial list.
+            return None;
+        }
+        if kind.is_dir() {
             dirs.push(entry.path());
         }
     }
@@ -323,12 +332,19 @@ fn collect_xml(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, budget: &mut us
     for entry in entries(dir, budget)? {
         let kind = entry.file_type().ok()?;
         let path = entry.path();
-        if kind.is_dir() && depth > 1 {
+        if kind.is_symlink() {
+            // A linked name may be a file or directory; either can hide
+            // additional reports. Omit the entire list, not just this path.
+            return None;
+        }
+        if kind.is_dir() {
+            if depth <= 1 {
+                // We cannot know whether the unseen subtree contains reports.
+                return None;
+            }
             collect_xml(&path, depth - 1, out, budget)?;
-        } else if (kind.is_file() || kind.is_symlink())
-            && path.extension().is_some_and(|ext| ext == "xml")
-        {
-            if out.len() >= MAX_CANDIDATES {
+        } else if path.extension().is_some_and(|ext| ext == "xml") {
+            if !kind.is_file() || out.len() >= MAX_CANDIDATES {
                 return None;
             }
             out.push(path);
@@ -361,6 +377,13 @@ pub fn junit_test_ids(text: &str) -> Option<BTreeSet<String>> {
                         return None;
                     }
                     root_seen = true;
+                }
+                if matches!(name.as_str(), "testsuite" | "testsuites")
+                    && stack.last().is_some_and(|parent| {
+                        !matches!(parent.as_str(), "testsuite" | "testsuites")
+                    })
+                {
+                    return None;
                 }
                 if name == "testcase" {
                     if case.is_some() || stack.last().is_none_or(|parent| parent != "testsuite") {
@@ -503,7 +526,9 @@ impl Parser<'_> {
         rest = &rest[name_end..];
         let mut attributes = Vec::new();
         loop {
-            rest = rest.trim_start();
+            let trimmed = rest.trim_start_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+            let separated = trimmed.len() != rest.len();
+            rest = trimmed;
             if let Some(after) = rest.strip_prefix("/>") {
                 self.rest = after;
                 return Some(Token::Open {
@@ -519,6 +544,11 @@ impl Parser<'_> {
                     attributes,
                     closed: false,
                 });
+            }
+            // XML attributes need a separator, including after a quoted
+            // preceding value. A close token itself needs no whitespace.
+            if !separated {
+                return None;
             }
             let equals = rest.find('=')?;
             let key = rest[..equals].trim();
@@ -661,6 +691,14 @@ mod tests {
             "<testsuites/><testsuites/>",
             "<testsuites/>trailing",
             "<testsuites><testcase name=\"a\"/></testsuites",
+        ] {
+            assert_eq!(junit_test_ids(text), None, "{text}");
+        }
+        for text in [
+            "<testsuite><testcase name='a'classname='b'/></testsuite>",
+            "<testsuite><system-out><testsuite><testcase name='spoof'/></testsuite></system-out></testsuite>",
+            "<testsuites><extension><testsuite><testcase name='spoof'/></testsuite></extension></testsuites>",
+            "<testsuites><testcase name='direct'/></testsuites>",
         ] {
             assert_eq!(junit_test_ids(text), None, "{text}");
         }
@@ -851,6 +889,46 @@ mod boundary_tests {
         symlink(outside.path(), &parent).unwrap();
         let handle = snapshot.root.as_ref().unwrap();
         assert!(open_report(handle, &relative.with_file_name("fixture.xml")).is_none());
+    }
+
+    #[test]
+    fn shallow_valid_report_and_ambiguous_subtree_omit_entire_list() {
+        for variant in ["deep", "symlink", "fifo"] {
+            let checkout = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let snapshot = ReportSnapshot::take(checkout.path());
+            let before = SystemTime::now() - Duration::from_secs(1);
+            let folder = checkout.path().join("target/nextest/ci");
+            fs::create_dir_all(&folder).unwrap();
+            let xml = "<testsuite><testcase name='fixture'/></testsuite>";
+            fs::write(folder.join("shallow.xml"), xml).unwrap();
+            match variant {
+                "deep" => {
+                    let deep = folder.join("a/b/c/d");
+                    fs::create_dir_all(&deep).unwrap();
+                    fs::write(deep.join("other.xml"), xml).unwrap();
+                }
+                "symlink" => {
+                    fs::write(outside.path().join("other.xml"), xml).unwrap();
+                    symlink(outside.path(), folder.join("other-profile")).unwrap();
+                }
+                "fifo" => {
+                    use std::ffi::CString;
+                    use std::os::unix::ffi::OsStrExt;
+                    let name =
+                        CString::new(folder.join("other.xml").as_os_str().as_bytes()).unwrap();
+                    // SAFETY: NUL-terminated scratch-only pathname, mode owner only.
+                    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                snapshot
+                    .tests_since(checkout.path(), before, SystemTime::now())
+                    .is_none(),
+                "{variant} must not report only shallow IDs"
+            );
+        }
     }
 
     #[test]
