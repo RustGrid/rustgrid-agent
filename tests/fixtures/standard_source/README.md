@@ -1,7 +1,9 @@
 # Standard source route: recorded backend fixture (AGENT-114)
 
-Everything here comes from the real RustGrid backend, repository
-`RustGrid/rustgrid`, `main` at `7f4952036a38695af2af60e17f4b83dfb6aa50ce`.
+The two checked-in legacy recordings come from the real RustGrid backend,
+repository `RustGrid/rustgrid`, `main` at
+`7f4952036a38695af2af60e17f4b83dfb6aa50ce`. The modern fixture and its
+separate historical qualification are described below.
 
 | File | Where it comes from |
 | --- | --- |
@@ -12,7 +14,7 @@ Everything here comes from the real RustGrid backend, repository
 The route itself is `crates/ticket-http/src/agents/standard_source.rs`; its
 rules are in the backend's `docs/standard_sites.md`.
 
-## What was run
+## What was run for the legacy recording
 
 The harness builds on the backend's own Standard sites integration world
 (`apps/ticket-cmd/tests/it/standard_sites_it.rs`): the real router and
@@ -43,9 +45,13 @@ send exactly the recorded requests and read the recorded answers.
 No hosted VM, model, provider, production data or paid service was used.
 The ids in the file are random ids of the throwaway database.
 
-## Recording it again
+## Historical legacy recording recipe
 
-1. In a checkout of the backend at the commit to check, copy
+Use this recipe only for the historical pre-opt-in backend, not a current
+backend. Keep any regenerated capture separate from the checked-in legacy
+files and never overwrite them with a modern capture.
+
+1. In a checkout of the historical backend at `7f495203`, copy
    `backend_harness/worker_interop.rs` to
    `apps/ticket-cmd/tests/it/standard_sites_it/worker_interop.rs` and add
    `mod worker_interop;` beside the other modules at the end of
@@ -58,9 +64,10 @@ The ids in the file are random ids of the throwaway database.
    keeps `exchanges.json` up to date.
 3. Here, run
    `AGENT114_SESSION=<folder>/session.json cargo test --locked --lib -- --ignored --exact standard::tests::live_backend_interoperability`.
-4. Create `<folder>/stop`. Group `exchanges.json` by its `scenario` markers
-   into `backend_exchanges.json` and record the backend commit in `source`
-   there and in `openapi_extract.json`.
+4. Create `<folder>/stop`. For a separate historical verification, group
+   `exchanges.json` by its `scenario` markers into a scratch capture and
+   record the exact backend commit. Do not overwrite the checked-in
+   `backend_exchanges.json` or `openapi_extract.json`.
 
 `session.json` holds worker credentials of the throwaway database. Do not
 commit it.
