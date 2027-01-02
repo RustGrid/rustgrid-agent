@@ -6,6 +6,8 @@ use crate::{api::test_support::run_server, config::hosted_config};
 use serde_json::json;
 use std::sync::mpsc::Receiver;
 
+mod modern_interop;
+
 const ID: &str = "9d3d7ee6-0000-4000-8000-000000000001";
 const RECORDED: &str = include_str!("../../tests/fixtures/standard_source/backend_exchanges.json");
 const OPENAPI: &str = include_str!("../../tests/fixtures/standard_source/openapi_extract.json");
