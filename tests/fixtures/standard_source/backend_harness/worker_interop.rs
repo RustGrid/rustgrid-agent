@@ -150,6 +150,23 @@ async fn serve_the_source_route_for_the_worker() {
     );
     let modern = std::env::var_os("AGENT114_MODERN").as_deref() == Some("1".as_ref());
     let world = World::new().await;
+    if modern {
+        // Fixture-only exact allowance for the eleven distinct, synthetic
+        // worker identities below. Keep normal route issuance, membership
+        // scopes and entitlement enforcement; do not edit the Builder plan.
+        tenancy::scoped(world.tenant, async {
+            sqlx::query(
+                "INSERT INTO tenant_entitlements \
+                 (tenant_id, entitlement_key, limit_value, enabled, source, reason) \
+                 VALUES ($1, 'api_keys.active', 11, true, 'test', 'AGENT-114 disposable fixture')",
+            )
+            .bind(world.tenant)
+            .execute(world.pool())
+            .await
+            .unwrap();
+        })
+        .await;
+    }
     // FIXTURE, as everywhere in `standard_sites_it`: each run is a row born
     // running on a hosted worker with a running hosted session, and its
     // admission is the one the real hand-over makes (queue assignment,
@@ -218,6 +235,40 @@ async fn serve_the_source_route_for_the_worker() {
     } else {
         None
     };
+    if modern {
+        assert_eq!(workers.len(), 11);
+        // Verify the actual issued credential bindings and persisted scopes,
+        // without reading or recording key hashes or plaintext.
+        let bindings: Vec<(Uuid, Uuid, Value)> = tenancy::scoped(world.tenant, async {
+            sqlx::query_as(
+                "SELECT c.worker_id, c.api_key_id, k.scopes FROM agent_worker_credentials c \
+                 JOIN api_keys k ON k.tenant_id = c.tenant_id AND k.id = c.api_key_id \
+                 WHERE c.tenant_id = $1 AND c.revoked_at IS NULL \
+                 AND k.revoked_at IS NULL AND k.status = 'active'",
+            )
+            .bind(world.tenant)
+            .fetch_all(world.pool())
+            .await
+            .unwrap()
+        })
+        .await;
+        assert_eq!(bindings.len(), workers.len());
+        let mut worker_ids = std::collections::BTreeSet::new();
+        let mut key_ids = std::collections::BTreeSet::new();
+        let expected: std::collections::BTreeSet<&str> =
+            perms::WORKER_CREDENTIAL_SCOPES.iter().copied().collect();
+        for (worker_id, key_id, scopes) in &bindings {
+            assert!(worker_ids.insert(*worker_id));
+            assert!(key_ids.insert(*key_id));
+            let actual: std::collections::BTreeSet<&str> = scopes
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|scope| scope.as_str().unwrap())
+                .collect();
+            assert_eq!(actual, expected);
+        }
+    }
     let log: Log = Arc::default();
     let fixture = {
         let app = world.app.clone();
