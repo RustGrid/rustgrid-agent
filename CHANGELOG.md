@@ -5,6 +5,20 @@ Semantic Versioning.
 
 ## Unreleased
 
+### Added
+
+- A quality-gate check may report the tests named by a fresh cargo-nextest
+  JUnit report (ADD-652). On Unix workers with checkout-visible reports,
+  use the final completed command attempt's bounded, newly written XML
+  under `target/nextest/<profile>/` or `target/llvm-cov-target/nextest/<profile>/`.
+  The check sends up to 2,000 distinct, non-skipped test identifiers with
+  `test_ids_total`, or the total alone above that count. An absent, unsafe,
+  incomplete, malformed or credential-shaped report omits both fields;
+  it never changes the command's verdict. The RustGrid backend repository
+  already enables JUnit in `.config/nextest.toml`; other repositories need
+  equivalent configuration. This is the run's unverified statement,
+  not independent proof of which tests actually executed.
+
 ## 1.34.0 - 2026-12-31
 
 ### Changed

@@ -3156,14 +3156,30 @@ pub struct QualityGateReport<'a> {
     pub passed: bool,
     pub output: &'a str,
     pub policy_evidence: Option<(&'a crate::manifest::QualityGatePolicyProvenance, &'a str)>,
+    /// Best-effort unverified test names from this completed command attempt.
+    pub tests: Option<&'a crate::test_ids::ReportedTests>,
 }
 
 fn quality_gate_body(report: &QualityGateReport<'_>) -> Value {
     let status = if report.passed { "passed" } else { "failed" };
+    let mut check = json!({"id": report.gate_id, "name": report.command, "status": status, "summary": truncate(report.output, 16000)});
+    // These are the reporter's unverified names, not an assertion that any
+    // individual test passed. The check's own status and provenance stay
+    // exactly as before, independent of whether JUnit was available.
+    match report.tests {
+        Some(crate::test_ids::ReportedTests::Listed(ids)) => {
+            check["test_ids"] = json!(ids);
+            check["test_ids_total"] = json!(ids.len());
+        }
+        Some(crate::test_ids::ReportedTests::Counted(total)) => {
+            check["test_ids_total"] = json!(total);
+        }
+        None => {}
+    }
     let mut body = json!({
         "run_id": report.run_id,
         "status": status,
-        "checks": [{"id": report.gate_id, "name": report.command, "status": status, "summary": truncate(report.output, 16000)}],
+        "checks": [check],
         "summary": truncate(if report.passed { "Local quality gate passed" } else { report.output }, 5000)
     });
     if let Some((policy, tree)) = report.policy_evidence {
@@ -3497,6 +3513,7 @@ mod tests {
             passed: true,
             output: "ok",
             policy_evidence: None,
+            tests: None,
         };
         let passed = quality_gate_body(&report);
         assert_eq!(passed["status"], "passed");
@@ -3518,6 +3535,49 @@ mod tests {
             assert!(body.get("reported_commit_sha").is_none(), "{body}");
             assert!(!body.to_string().contains("commit"), "{body}");
         }
+    }
+
+    #[test]
+    fn a_gate_report_names_its_tests_on_its_own_check() {
+        use crate::test_ids::ReportedTests;
+        let listed = ReportedTests::Listed(vec!["core a::b".into(), "core c".into()]);
+        let report = QualityGateReport {
+            run_id: "run-1",
+            gate_id: "gate-1",
+            command: "cargo nextest run",
+            passed: false,
+            output: "1 test failed",
+            tests: Some(&listed),
+            policy_evidence: None,
+        };
+        let body = quality_gate_body(&report);
+        let check = &body["checks"][0];
+        assert_eq!(check["status"], "failed");
+        assert_eq!(check["test_ids"], json!(["core a::b", "core c"]));
+        assert_eq!(check["test_ids_total"], 2);
+
+        let counted = ReportedTests::Counted(3_336);
+        let body = quality_gate_body(&QualityGateReport {
+            tests: Some(&counted),
+            passed: true,
+            ..report
+        });
+        let check = &body["checks"][0];
+        assert_eq!(check["status"], "passed");
+        assert!(check.get("test_ids").is_none(), "{body}");
+        assert_eq!(check["test_ids_total"], 3_336);
+
+        // No report read: no member at all, not an empty list.
+        let body = quality_gate_body(&QualityGateReport {
+            tests: None,
+            ..report
+        });
+        let check = &body["checks"][0];
+        assert!(check.get("test_ids").is_none(), "{body}");
+        assert!(check.get("test_ids_total").is_none(), "{body}");
+        let not_run = quality_gate_not_run_body("run-1", "gate-1", "Gate", "Not run.", None);
+        assert!(not_run["checks"][0].get("test_ids").is_none());
+        assert!(not_run["checks"][0].get("test_ids_total").is_none());
     }
 
     #[test]
